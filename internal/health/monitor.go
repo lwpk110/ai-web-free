@@ -62,6 +62,16 @@ type ServerHealthSummary struct {
 	MemAllocMB         float64 `json:"mem_alloc_mb"`
 }
 
+// RuntimePathsInfo 描述服务当前生效的工作目录、数据根目录及 Worktree 回退状态。
+type RuntimePathsInfo struct {
+	WorkDir      string `json:"work_dir"`
+	DataRoot     string `json:"data_root"`
+	MainWorktree string `json:"main_worktree,omitempty"`
+	Source       string `json:"source"`
+	IsWorktree   bool   `json:"is_worktree"`
+	LockFile     string `json:"lock_file,omitempty"`
+}
+
 // ServerStatusReport 为管理端 /admin/api/v1/system/status 返回的完整服务器健康监控报告。
 type ServerStatusReport struct {
 	Status             string                    `json:"status"`
@@ -72,6 +82,7 @@ type ServerStatusReport struct {
 	CheckedAt          string                    `json:"checked_at"`
 	Summary            ServerHealthSummary       `json:"summary"`
 	Runtime            RuntimeMetrics            `json:"runtime"`
+	RuntimePaths       *RuntimePathsInfo         `json:"runtime_paths,omitempty"`
 	BackgroundServices []BackgroundServiceStatus `json:"background_services"`
 	Subsystems         []SubsystemHealth         `json:"subsystems"`
 }

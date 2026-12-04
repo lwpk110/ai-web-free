@@ -15,9 +15,13 @@ import (
 
 // SyncLocalFilesToDB 扫描本地凭据文件并增量写入 SQLite 数据库（用于备份前对齐）
 func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
+	rp := config.ActiveRuntimePaths()
 	if cfg == nil {
 		loaded := config.Load()
+		loaded.ApplyRuntimePaths(rp)
 		cfg = &loaded
+	} else {
+		cfg.ApplyRuntimePaths(rp)
 	}
 	database, err := db.InitDB(cfg.DatabaseURL)
 	if err != nil {
@@ -54,7 +58,7 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 1. 合并 access_tokens.txt
-	for _, t := range accounts.LoadTokensFromFile("access_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("access_tokens.txt")) {
 		chatGPTID := accounts.ExtractChatGPTAccountID(t.Token)
 		email := accounts.ExtractEmail(t.Token)
 		if matched := findExisting(email, chatGPTID, t.Token); matched != nil {
@@ -83,7 +87,7 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 2. 合并 refresh_tokens.txt
-	for _, t := range accounts.LoadTokensFromFile("refresh_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("refresh_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			if matched.RefreshToken == "" {
 				matched.RefreshToken = t.Token
@@ -98,7 +102,7 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 3. 合并 session_tokens.txt
-	for _, t := range accounts.LoadTokensFromFile("session_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("session_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			if matched.SessionToken == "" {
 				matched.SessionToken = t.Token
@@ -113,7 +117,7 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 4. 合并 free_tokens.txt
-	for _, t := range accounts.LoadTokensFromFile("free_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("free_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			continue
 		}
@@ -123,7 +127,7 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 5. 合并 kami_accounts.txt
-	for _, k := range accounts.LoadKamiFromFile("kami_accounts.txt") {
+	for _, k := range accounts.LoadKamiFromFile(rp.ResolvePath("kami_accounts.txt")) {
 		if matched := findExisting(k.Email, "", ""); matched != nil {
 			matched.Password = k.Password
 			matched.TOTPSecret = k.TOTPSecret
@@ -143,8 +147,9 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 6. 同步 proxies.txt 至数据库
-	if _, err := os.Stat("proxies.txt"); err == nil {
-		if data, err := os.ReadFile("proxies.txt"); err == nil {
+	proxiesPath := rp.ResolvePath("proxies.txt")
+	if _, err := os.Stat(proxiesPath); err == nil {
+		if data, err := os.ReadFile(proxiesPath); err == nil {
 			var pLines []string
 			for _, line := range strings.Split(string(data), "\n") {
 				line = strings.TrimSpace(line)
@@ -159,12 +164,13 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 	}
 
 	// 7. 同步 banned_accounts.txt 与 disabled_accounts.txt 至数据库
-	_ = db.SaveRestrictionsBatchToDB(database, accounts.LoadBannedFromFile("banned_accounts.txt"), "banned")
-	_ = db.SaveRestrictionsBatchToDB(database, accounts.LoadDisabledFromFile("disabled_accounts.txt"), "disabled")
+	_ = db.SaveRestrictionsBatchToDB(database, accounts.LoadBannedFromFile(rp.ResolvePath("banned_accounts.txt")), "banned")
+	_ = db.SaveRestrictionsBatchToDB(database, accounts.LoadDisabledFromFile(rp.ResolvePath("disabled_accounts.txt")), "disabled")
 
 	// 8. 同步 grok_accounts.txt 至数据库
-	if _, err := os.Stat("grok_accounts.txt"); err == nil {
-		if data, err := os.ReadFile("grok_accounts.txt"); err == nil {
+	grokPath := rp.ResolvePath("grok_accounts.txt")
+	if _, err := os.Stat(grokPath); err == nil {
+		if data, err := os.ReadFile(grokPath); err == nil {
 			var grokRecs []db.PoolAccountRecord
 			now := time.Now()
 			for _, line := range strings.Split(string(data), "\n") {
@@ -242,9 +248,13 @@ func SyncLocalFilesToDB(cfg *config.Config) (int, error) {
 
 // ExportDBToLocalFiles 从 SQLite 数据库读取全部账号、代理与黑白名单并回写至本地文本文件（用于恢复后对齐）
 func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
+	rp := config.ActiveRuntimePaths()
 	if cfg == nil {
 		loaded := config.Load()
+		loaded.ApplyRuntimePaths(rp)
 		cfg = &loaded
+	} else {
+		cfg.ApplyRuntimePaths(rp)
 	}
 	database, err := db.InitDB(cfg.DatabaseURL)
 	if err != nil {
@@ -274,7 +284,7 @@ func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
 		}
 	}
 	if len(accessLines) > 0 {
-		_ = writeAtomicFile("access_tokens.txt", []byte(strings.Join(accessLines, "\n")+"\n"))
+		_ = writeAtomicFile(rp.ResolvePath("access_tokens.txt"), []byte(strings.Join(accessLines, "\n")+"\n"))
 	}
 
 	// 2. 导出 kami_accounts.txt
@@ -289,12 +299,12 @@ func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
 		}
 	}
 	if len(kamiList) > 0 {
-		_ = writeAtomicFile("kami_accounts.txt", []byte(accounts.FormatKamiLines(kamiList)))
+		_ = writeAtomicFile(rp.ResolvePath("kami_accounts.txt"), []byte(accounts.FormatKamiLines(kamiList)))
 	}
 
 	// 3. 导出 proxies.txt
 	if proxies, err := db.LoadProxiesFromDB(database); err == nil && len(proxies) > 0 {
-		_ = writeAtomicFile("proxies.txt", []byte(strings.Join(proxies, "\n")+"\n"))
+		_ = writeAtomicFile(rp.ResolvePath("proxies.txt"), []byte(strings.Join(proxies, "\n")+"\n"))
 	}
 
 	// 4. 导出 banned_accounts.txt
@@ -304,7 +314,7 @@ func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
 		for id, reason := range bannedMap {
 			bLines = append(bLines, fmt.Sprintf("%s----%s", id, reason))
 		}
-		_ = writeAtomicFile("banned_accounts.txt", []byte(strings.Join(bLines, "\n")+"\n"))
+		_ = writeAtomicFile(rp.ResolvePath("banned_accounts.txt"), []byte(strings.Join(bLines, "\n")+"\n"))
 	}
 
 	// 5. 导出 disabled_accounts.txt
@@ -314,7 +324,7 @@ func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
 		for id, reason := range disabledMap {
 			dLines = append(dLines, fmt.Sprintf("%s----%s", id, reason))
 		}
-		_ = writeAtomicFile("disabled_accounts.txt", []byte(strings.Join(dLines, "\n")+"\n"))
+		_ = writeAtomicFile(rp.ResolvePath("disabled_accounts.txt"), []byte(strings.Join(dLines, "\n")+"\n"))
 	}
 
 	// 6. 导出 grok_accounts.txt
@@ -341,7 +351,7 @@ func ExportDBToLocalFiles(cfg *config.Config) (int, error) {
 			}
 		}
 		if len(gLines) > 0 {
-			_ = writeAtomicFile("grok_accounts.txt", []byte(strings.Join(gLines, "\n")+"\n"))
+			_ = writeAtomicFile(rp.ResolvePath("grok_accounts.txt"), []byte(strings.Join(gLines, "\n")+"\n"))
 		}
 	}
 

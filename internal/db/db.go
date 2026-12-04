@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"ai-web-free/internal/config"
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -320,7 +321,8 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 
 	// 若在直连云库模式下连接到云端 PostgreSQL，自动检查并从本地 SQLite 无缝自愈迁移历史数据
 	if runLegacySQLiteMigration && isPostgres {
-		if migErr := AutoMigrateSQLiteToPostgres("data/ai-web-free.db", db); migErr != nil {
+		localSQLite := config.ActiveRuntimePaths().ResolvePath("data/ai-web-free.db")
+		if migErr := AutoMigrateSQLiteToPostgres(localSQLite, db); migErr != nil {
 			log.Printf("[DB] 自动同步本地 SQLite 数据至 PostgreSQL 失败: %v", migErr)
 		}
 	}

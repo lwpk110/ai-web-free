@@ -1,7 +1,6 @@
 package bootstrap
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -32,7 +31,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/joho/godotenv"
 	"gorm.io/gorm"
 )
 
@@ -51,11 +49,21 @@ func Init() (*App, error) {
 	opsLog.InstallStdLogHook()
 
 	gin.SetMode(gin.ReleaseMode)
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	envPath, envLoaded := config.LoadDotEnv(rp)
 	browserfp.Init()
 
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	config.CaptureInitialEnvSnapshot()
+
+	instanceLock, lockErr := config.AcquireInstanceLock(rp, cfg.ServerPort)
+	if lockErr != nil {
+		config.ResetRuntimePaths()
+		return nil, lockErr
+	}
+	log.Printf("[Bootstrap] 运行态数据根 DataRoot=%s (source=%s, worktree=%s, env_loaded=%t, env=%s)", rp.DataRoot, rp.Source, rp.WorkDir, envLoaded, envPath)
 
 	// ─── 初始化持久化数据库与物化同步模式判断 ──────────────────────
 	materializeActive := cfg.DBMaterializeEnabled && db.IsRemoteDSN(cfg.DatabaseURL)
@@ -63,7 +71,7 @@ func Init() (*App, error) {
 	if materializeActive {
 		primaryDSN = cfg.DBLocalPath
 		if strings.TrimSpace(primaryDSN) == "" {
-			primaryDSN = "data/ai-web-free.db"
+			primaryDSN = rp.ResolvePath("data/ai-web-free.db")
 		}
 	}
 
@@ -92,6 +100,7 @@ func Init() (*App, error) {
 	if database != nil {
 		seedAndApplySystemSettings(database, &cfg, activeProfile)
 	}
+	syncRuntimeAndChatGPTConfig(&cfg, rp)
 	proxies, proxyMetas := loadProxyListForProfile(database, activeProfile)
 	proxyPool := proxy.NewPool(proxies)
 	proxyPool.SetActiveProfile(activeProfile)
@@ -104,9 +113,9 @@ func Init() (*App, error) {
 	var accs []*accounts.Account
 
 	// 加载已封禁账号持久化名单（结合 SQLite 数据库与本地文件双向对齐）
-	bannedMap := accounts.LoadBannedFromFile("banned_accounts.txt")
+	bannedMap := accounts.LoadBannedFromFile(rp.ResolvePath("banned_accounts.txt"))
 	// 加载管理员手动禁用名单（结合 SQLite 数据库与本地文件双向对齐）
-	disabledMap := accounts.LoadDisabledFromFile("disabled_accounts.txt")
+	disabledMap := accounts.LoadDisabledFromFile(rp.ResolvePath("disabled_accounts.txt"))
 
 	if database != nil {
 		dbBanned := db.LoadRestrictionsFromDB(database, "banned")
@@ -142,7 +151,7 @@ func Init() (*App, error) {
 		}
 	}
 	// 加载当前 Profile 专属的账号粘性代理绑定关系（与本地 account_proxies.txt 合并，保证不同 Profile 切换时出口 IP 独立且不互相污染）
-	accountProxyMap := accounts.LoadAccountProxiesFromFile("account_proxies.txt")
+	accountProxyMap := accounts.LoadAccountProxiesFromFile(rp.ResolvePath("account_proxies.txt"))
 	if database != nil {
 		for k, u := range db.LoadAccountProfileProxies(database, activeProfile) {
 			accountProxyMap[k] = u
@@ -245,7 +254,7 @@ func Init() (*App, error) {
 	var accountsToPersist []*accounts.Account
 
 	// 2. access_tokens.txt — 纯 access token，不可续期
-	for _, t := range accounts.LoadTokensFromFile("access_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("access_tokens.txt")) {
 		chatGPTID := accounts.ExtractChatGPTAccountID(t.Token)
 		email := accounts.ExtractEmail(t.Token)
 		if matched := findExisting(email, chatGPTID, t.Token); matched != nil {
@@ -289,7 +298,7 @@ func Init() (*App, error) {
 	}
 
 	// 3. refresh_tokens.txt — 带 refresh_token，可续期（冷启动不发起阻塞 HTTP 请求，由后台巡检异步换取）
-	for _, t := range accounts.LoadTokensFromFile("refresh_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("refresh_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			if matched.RefreshToken == "" {
 				matched.RefreshToken = t.Token
@@ -312,7 +321,7 @@ func Init() (*App, error) {
 	}
 
 	// 4. session_tokens.txt — ChatGPT session token，用于免费账号续期（冷启动不发起阻塞 HTTP 请求，由后台巡检异步换取）
-	for _, t := range accounts.LoadTokensFromFile("session_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("session_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			if matched.SessionToken == "" {
 				matched.SessionToken = t.Token
@@ -335,7 +344,7 @@ func Init() (*App, error) {
 	}
 
 	// 5. free_tokens.txt — 设备 UUID
-	for _, t := range accounts.LoadTokensFromFile("free_tokens.txt") {
+	for _, t := range accounts.LoadTokensFromFile(rp.ResolvePath("free_tokens.txt")) {
 		if matched := findExisting("", "", t.Token); matched != nil {
 			continue
 		}
@@ -348,7 +357,7 @@ func Init() (*App, error) {
 	}
 
 	// 6. kami_accounts.txt — 卡密账号（邮箱----密码----2FA密钥）
-	for _, k := range accounts.LoadKamiFromFile("kami_accounts.txt") {
+	for _, k := range accounts.LoadKamiFromFile(rp.ResolvePath("kami_accounts.txt")) {
 		if matched := findExisting(k.Email, "", ""); matched != nil {
 			changed := false
 			if matched.Password != k.Password {
@@ -834,6 +843,7 @@ func Init() (*App, error) {
 				}
 				if changedTables["system_setting_records"] > 0 {
 					applyDBSystemSettings(database, &cfg, curProf)
+					syncRuntimeAndChatGPTConfig(&cfg, rp)
 					provider.ApplyConfig(reg, &cfg)
 					applyPoolPolicy(accountPool, "chatgpt", accounts.TypeFree)
 					applyPoolPolicy(accountPool, "chatgpt", accounts.TypePUID)
@@ -935,6 +945,10 @@ func Init() (*App, error) {
 				healthTracker.MarkRunning("clash_multiport_sync", false, "已停止")
 			}
 			kamiWorker.Stop()
+			if instanceLock != nil {
+				_ = instanceLock.Release()
+			}
+			config.ResetRuntimePaths()
 		},
 	}, nil
 }
@@ -1055,7 +1069,7 @@ var sessionTokenFileMu sync.Mutex
 // 只替换旧令牌所在行，保留其它账号的行；文件不存在时直接写入。
 // 写入经临时文件 + rename，避免中途失败把整个凭据文件截断。
 func persistRotatedSessionToken(oldToken, newToken, teamID string) {
-	const path = "session_tokens.txt"
+	path := config.ActiveRuntimePaths().ResolvePath("session_tokens.txt")
 
 	value := newToken
 	if teamID != "" {
@@ -1157,9 +1171,10 @@ func loadProxyListForProfile(database *gorm.DB, profile string) ([]string, map[s
 	}
 
 	// 3. 合并 proxies.txt（仅在当前 Profile 数据库尚无专属节点或为默认 home Profile 时导入，避免把本地 proxies.txt 混入其他 Profile）
+	proxiesPath := config.ActiveRuntimePaths().ResolvePath("proxies.txt")
 	if dbProxyCount == 0 || normProfile == "home" {
-		if _, err := os.Stat("proxies.txt"); err == nil {
-			if data, err := os.ReadFile("proxies.txt"); err == nil {
+		if _, err := os.Stat(proxiesPath); err == nil {
+			if data, err := os.ReadFile(proxiesPath); err == nil {
 				for _, line := range strings.Split(string(data), "\n") {
 					addProxy(line, proxy.NodeMeta{Profile: normProfile, Source: "manual"})
 				}
@@ -1179,7 +1194,7 @@ func loadProxyListForProfile(database *gorm.DB, profile string) ([]string, map[s
 		_ = db.SaveProxiesByProfile(database, normProfile, proxies)
 	} else if database == nil && len(proxies) > 0 {
 		content := strings.Join(proxies, "\n") + "\n"
-		_ = os.WriteFile("proxies.txt", []byte(content), 0644)
+		_ = os.WriteFile(proxiesPath, []byte(content), 0644)
 	}
 
 	return proxies, metas
@@ -1276,24 +1291,20 @@ func applyDBSystemSettings(database *gorm.DB, cfg *config.Config, activeProfile 
 
 	effective, _ := config.BuildEffectiveMap(globalVals, profileVals)
 	config.ApplyEffectiveMap(cfg, effective)
+	syncRuntimeAndChatGPTConfig(cfg, config.ActiveRuntimePaths())
 	if len(globalVals) > 0 || len(profileVals) > 0 {
 		log.Printf("[Settings] 已加载并应用数据库系统配置（global=%d 项, profile[%s]=%d 项）", len(globalVals), normProf, len(profileVals))
 	}
 }
 
-func loadDotEnv() {
-	content, err := os.ReadFile(".env")
-	if err != nil {
+func syncRuntimeAndChatGPTConfig(cfg *config.Config, rp config.RuntimePaths) {
+	if cfg == nil {
 		return
 	}
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
-	envMap, err := godotenv.Unmarshal(string(content))
-	if err != nil {
-		return
+	cfg.ApplyRuntimePaths(rp)
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		chatgpt.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	}
-	for k, v := range envMap {
-		if os.Getenv(k) == "" {
-			_ = os.Setenv(k, v)
-		}
-	}
+	chatgpt.API_REVERSE_PROXY = cfg.APIReverseProxy
+	chatgpt.FILES_REVERSE_PROXY = cfg.FilesReverseProxy
 }

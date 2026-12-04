@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ai-web-free/internal/config"
 )
 
 const qiniuListCacheTTL = 5 * time.Minute
@@ -159,7 +161,11 @@ func (t *TieredStorageEngine) Read(ctx context.Context, path string) ([]byte, er
 			_, _, _ = t.local.SaveInCategory(ctx, cat, cleanID, data, "")
 			// 兼容 data/videos/ 传统直接文件访问路径
 			if strings.HasPrefix(normalized, "videos/") {
-				directPath := filepath.Join("data", normalized)
+				dataDir := config.ActiveRuntimePaths().ResolvePath("data")
+				if t.local != nil && strings.TrimSpace(t.local.BaseDir()) != "" {
+					dataDir = filepath.Dir(t.local.BaseDir())
+				}
+				directPath := filepath.Join(dataDir, normalized)
 				_ = os.MkdirAll(filepath.Dir(directPath), 0755)
 				_ = os.WriteFile(directPath, data, 0644)
 			}

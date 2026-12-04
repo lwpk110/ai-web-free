@@ -1,21 +1,25 @@
 ﻿param(
     [int]$Port = 18080,
-    [int]$WebPort = 5173
+    [int]$WebPort = 5173,
+    [switch]$Isolated
 )
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent (Split-Path -Parent $scriptDir)
 Set-Location $rootDir
 
+if ($Isolated) {
+    $env:AI_WEB_FREE_ISOLATED = "true"
+}
+
 # 1. 停止残留进程与端口占用
 & "$scriptDir/stop.ps1" -Port $Port -WebPort $WebPort
 
-# 2. 检查并安装前端依赖
-if (-not (Test-Path "web/node_modules")) {
-    Write-Host ">> 未检测到 web/node_modules，正在执行 npm install..."
-    Set-Location "$rootDir/web"
-    npm install
-    Set-Location $rootDir
+# 2. 初始化 Worktree 运行环境并智能复用/安装前端依赖
+& "$scriptDir/worktree_init.ps1"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "worktree_init 初始化失败，终止启动"
+    exit $LASTEXITCODE
 }
 
 # 3. 启动 Go 后端

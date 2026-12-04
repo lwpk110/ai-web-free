@@ -12,11 +12,8 @@ if [ -f "$ROOT_DIR/scripts/dev/stop.sh" ]; then
     bash "$ROOT_DIR/scripts/dev/stop.sh"
 fi
 
-# 2. 检查并安装前端依赖
-if [ ! -d "web/node_modules" ]; then
-    echo ">> 未检测到 web/node_modules，正在执行 npm install..."
-    (cd web && npm install)
-fi
+# 2. 初始化 Worktree 运行环境并智能复用/安装前端依赖
+bash "$ROOT_DIR/scripts/dev/worktree_init.sh"
 
 # 3. 进程退出清理钩子
 BACKEND_PID=""
