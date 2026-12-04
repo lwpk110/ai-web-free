@@ -71,8 +71,14 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 
 		renderMode := "ken_burns"
 		visualURL := ""
-		if sh.Video != "" {
-			if a, ok := proj.Assets[sh.Video]; ok && a.URL != "" {
+		videoAssetID := sh.Video
+		if videoAssetID == "" {
+			if st := proj.Nodes[VideoNodeKey(sh.ID)]; st != nil && st.Status == StatusReady && st.Output != "" {
+				videoAssetID = st.Output
+			}
+		}
+		if videoAssetID != "" {
+			if a, ok := proj.Assets[videoAssetID]; ok && a.URL != "" {
 				visualURL = a.URL
 				renderMode = "video"
 			}

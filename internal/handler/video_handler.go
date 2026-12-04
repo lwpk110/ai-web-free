@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/audit"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
@@ -160,12 +161,13 @@ func NewVideoHandler(reg *provider.Registry, auditLog *audit.RingBuffer) *VideoH
 		auditLog: auditLog,
 	}
 
-	// 尝试从持久化数据库恢复历史视频任务
+	// 尝试从持久化数据库恢复历史视频任务（按创建时间倒序取最新 200 条，再正序写入 h.order）
 	gormDB := db.GetDB()
 	if gormDB != nil {
 		var records []db.VideoTaskRecord
-		if err := gormDB.Order("created_at asc").Limit(200).Find(&records).Error; err == nil {
-			for _, r := range records {
+		if err := gormDB.Order("created_at desc").Limit(200).Find(&records).Error; err == nil {
+			for i := len(records) - 1; i >= 0; i-- {
+				r := records[i]
 				task := &VideoTask{
 					TaskID:       r.TaskID,
 					VidID:        r.VidID,
@@ -502,7 +504,7 @@ func (h *VideoHandler) DeleteTask(c *gin.Context) {
 	if gormDB := db.GetDB(); gormDB != nil {
 		_ = gormDB.Where("task_id = ?", id).Delete(&db.VideoTaskRecord{}).Error
 	}
-	_ = os.Remove(filepath.Join("data", "videos", id+".mp4"))
+	_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
 
 	if !existed {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
@@ -537,7 +539,7 @@ func (h *VideoHandler) ClearTasks(c *gin.Context) {
 		_ = gormDB.Where("status = ?", targetStatus).Delete(&db.VideoTaskRecord{}).Error
 	}
 	for _, id := range removedIDs {
-		_ = os.Remove(filepath.Join("data", "videos", id+".mp4"))
+		_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -1043,7 +1045,7 @@ func (h *VideoHandler) serveLocalVideoID(c *gin.Context, id string) bool {
 		return true
 	}
 	// 2. 优先检查传统磁盘目录 data/videos/{id}.mp4（必须在远端 Qiniu L2 回源之前命中！）
-	directFile := filepath.Join("data", "videos", id+".mp4")
+	directFile := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4"))
 	if info, err := os.Stat(directFile); err == nil && !info.IsDir() && info.Size() > 0 {
 		c.Header("Cache-Control", cacheCtl)
 		c.Header("Cross-Origin-Resource-Policy", "cross-origin")
@@ -1065,14 +1067,6 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 	// 1. 严格优先使用本地磁盘 data/ 缓存（包含 data/storage/videos 与 data/videos）
 	if h.serveLocalVideoID(c, id) {
 		return
-	}
-
-	// 2. 其次走存储引擎 Read（内存存储或 L2 七牛云按需回填并写回 L1）
-	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
-		if data, err := mse.Read(c.Request.Context(), "videos/"+id+".mp4"); err == nil && len(data) > 0 {
-			serveVideoBytes(c, id+".mp4", data)
-			return
-		}
 	}
 
 	h.mu.RLock()
@@ -1097,6 +1091,25 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 				}
 				exists = true
 			}
+		}
+	}
+
+	// 1.5 若任务别名（如 vtask_*）指向本地 /v1/videos/files/<subID>，先于远程存储引擎直接命中本地磁盘缓存
+	if exists && task != nil && strings.Contains(task.VideoURL, "/v1/videos/files/") {
+		parts := strings.Split(task.VideoURL, "/v1/videos/files/")
+		if len(parts) == 2 {
+			subID := strings.TrimSuffix(parts[1], ".mp4")
+			if subID != "" && subID != id && h.serveLocalVideoID(c, subID) {
+				return
+			}
+		}
+	}
+
+	// 2. 其次走存储引擎 Read（内存存储或 L2 七牛云按需回填并写回 L1）
+	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+		if data, err := mse.Read(c.Request.Context(), "videos/"+id+".mp4"); err == nil && len(data) > 0 {
+			serveVideoBytes(c, id+".mp4", data)
+			return
 		}
 	}
 

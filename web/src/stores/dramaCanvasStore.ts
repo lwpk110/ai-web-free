@@ -9,8 +9,10 @@ import {
   fetchDramaRun,
   fetchDramaRuns,
   lockDramaNode,
+  pruneDramaProjectAssets,
   retryDramaNode,
   saveDramaProject,
+  selectDramaProjectAsset,
   startDramaRun,
   subscribeDramaRunEvents,
   unlockDramaNode,
@@ -42,7 +44,7 @@ import {
   type ShotVersionBranch,
 } from "../lib/dramaPresets";
 
-export type DramaViewMode = "canvas" | "wizard";
+export type DramaViewMode = "canvas" | "wizard" | "project";
 export type DramaPipelineState =
   | "idle"
   | "running"
@@ -206,6 +208,14 @@ export interface DramaCanvasState {
   connectRunSSE: (projectId: string, runId: string) => void;
   toggleNodeLock: (nodeKey: string, locked: boolean) => Promise<void>;
   retrySingleNode: (nodeKey: string) => Promise<void>;
+  selectAssetVersion: (nodeKey: string, assetId: string) => Promise<void>;
+  pruneUnusedAssets: (deleteStorageFiles: boolean) => Promise<{
+    removed_assets: number;
+    deleted_files: string[];
+    skipped_referenced_files: string[];
+  }>;
+  replaceNodeMediaFromFile: (nodeKey: string, file: File) => Promise<void>;
+  focusNodeInCanvas: (nodeId: string) => void;
   syncFromBackendProject: (proj: DramaProjectSchema) => void;
   setLogPanelOpen: (open: boolean) => void;
   refreshRunsHistory: () => Promise<void>;
@@ -562,6 +572,120 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         });
         throw err;
       }
+    },
+
+    async selectAssetVersion(nodeKey: string, assetId: string) {
+      const pid = get().projectId;
+      const res = await selectDramaProjectAsset(pid, nodeKey, assetId);
+      if (res.project) {
+        get().syncFromBackendProject(res.project);
+      }
+      void get().refreshProjectsList();
+    },
+
+    async pruneUnusedAssets(deleteStorageFiles: boolean) {
+      const pid = get().projectId;
+      const res = await pruneDramaProjectAssets(pid, deleteStorageFiles);
+      if (res.project) {
+        get().syncFromBackendProject(res.project);
+      }
+      void get().refreshProjectsList();
+      return {
+        removed_assets: res.removed_assets,
+        deleted_files: res.deleted_files || [],
+        skipped_referenced_files: res.skipped_referenced_files || [],
+      };
+    },
+
+    async replaceNodeMediaFromFile(nodeKey: string, file: File) {
+      const category: "images" | "audio" | "videos" = nodeKey.startsWith("tts.line:")
+        ? "audio"
+        : nodeKey.startsWith("video.clip:")
+          ? "videos"
+          : "images";
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(reader.error || new Error("读取本地文件失败"));
+        reader.readAsDataURL(file);
+      });
+      const cached = await cacheDramaMedia({ data_url: dataUrl, category });
+      const localUrl = cached.local_url;
+      if (!localUrl) {
+        throw new Error("媒体缓存失败，未返回有效地址");
+      }
+
+      const state = get();
+      const nextNodes = state.nodes.map((node) => {
+        if (nodeKey.startsWith("image.portrait:") && node.type === "character") {
+          const cid = nodeKey.slice("image.portrait:".length);
+          if (node.data.charId === cid) {
+            return { ...node, data: { ...node.data, portraitUrl: localUrl, status: "ready" as const, error: undefined } };
+          }
+        } else if (nodeKey.startsWith("image.scene:") && node.type === "scene") {
+          const sid = nodeKey.slice("image.scene:".length);
+          if (node.data.sceneId === sid) {
+            return { ...node, data: { ...node.data, imageUrl: localUrl, status: "ready" as const, error: undefined } };
+          }
+        } else if (node.type === "shot") {
+          const targetId = nodeKey.split(":")[1];
+          if (node.data.shotId === targetId) {
+            const activeVer = node.data.activeVersionId;
+            const nextVersions = node.data.versions.map((v) => {
+              if (v.id !== activeVer) return v;
+              if (nodeKey.startsWith("image.keyframe:")) {
+                return { ...v, imageUrl: localUrl, keyframeStatus: "ready" as const, keyframeDegraded: false, error: undefined };
+              }
+              if (nodeKey.startsWith("tts.line:")) {
+                return { ...v, audioUrl: localUrl, audioStatus: "ready" as const, error: undefined };
+              }
+              if (nodeKey.startsWith("video.clip:")) {
+                return {
+                  ...v,
+                  videoUrl: localUrl,
+                  videoStatus: "ready" as const,
+                  renderMode: "video" as const,
+                  statusNote: "手动上传视频",
+                  error: undefined,
+                };
+              }
+              return v;
+            });
+            return { ...node, data: { ...node.data, versions: nextVersions } };
+          }
+        }
+        return node;
+      });
+
+      const nextBackend = state.backendProject
+        ? {
+            ...state.backendProject,
+            nodes: {
+              ...(state.backendProject.nodes || {}),
+              [nodeKey]: {
+                ...(state.backendProject.nodes?.[nodeKey] || { input_hash: "", locked: false, attempts: 0 }),
+                status: "ready" as const,
+                status_note: "手动上传替换素材",
+                error: undefined,
+              },
+            },
+          }
+        : null;
+
+      set({ nodes: nextNodes, backendProject: nextBackend });
+      await get().persistNow();
+      try {
+        const refreshed = await fetchDramaProject(state.projectId);
+        if (refreshed.project) {
+          get().syncFromBackendProject(refreshed.project);
+        }
+      } catch {
+        /* ignore */
+      }
+    },
+
+    focusNodeInCanvas(nodeId: string) {
+      set({ selectedNodeId: nodeId, viewMode: "canvas" });
     },
 
     async refreshCapabilities() {

@@ -25,6 +25,7 @@ tools/authenticator/.proxies.txt.swp
 *.db-wal
 *.sqlite
 *.sqlite3
+.instance.lock
 .claude/
 .gocache
 .atomcode
@@ -50,6 +51,7 @@ Thumbs.db
 # Allow tracking OpenUI React frontend under web/ (except node_modules)
 !web/**
 web/node_modules/
+web/.worktree-node-modules.lockhash
 !scripts/ops/kami_login.py
 !scripts/tests/__init__.py
 !scripts/tests/test_kami_login.py

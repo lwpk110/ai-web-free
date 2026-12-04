@@ -1,6 +1,8 @@
 // Pure-browser media composer & ZIP exporter for Short Drama Infinite Canvas
 // Zero native binary (ffmpeg) dependencies — works cleanly inside static CGO_ENABLED=0 builds.
 
+import type { DramaProjectSchema } from "../api/client";
+
 export interface ComposerShotItem {
   id: string;
   index: number;
@@ -611,8 +613,10 @@ export async function exportDramaBundleZip(params: {
   title: string;
   aspectRatio: string;
   shots: ComposerShotItem[];
-  characters?: Array<{ name: string; portraitUrl?: string }>;
-  scenes?: Array<{ name: string; imageUrl?: string }>;
+  characters?: Array<{ id?: string; name: string; role?: string; appearanceBible?: string; voiceName?: string; portraitUrl?: string }>;
+  scenes?: Array<{ id?: string; name: string; environmentPrompt?: string; lightingStyle?: string; imageUrl?: string }>;
+  scriptMeta?: { genre?: string; stylePreset?: string; outline?: string };
+  projectSchema?: DramaProjectSchema | null;
   projectJson: string;
   renderedVideo?: { blob: Blob; ext: string };
   onProgress?: (pct: number, stage: string) => void;
@@ -620,9 +624,52 @@ export async function exportDramaBundleZip(params: {
   const entries: ZipEntryInput[] = [];
   const { width, height } = getResolutionForAspectRatio(params.aspectRatio);
 
-  params.onProgress?.(10, "正在打包剧本工程、SRT字幕与剪映草稿...");
-  entries.push({ name: "project/project.drama.json", data: params.projectJson });
-  entries.push({ name: "subtitles/subtitles.srt", data: generateSrtContent(params.shots) });
+  params.onProgress?.(10, "正在打包剧本、设定、SRT字幕与剪映草稿...");
+  entries.push({ name: "project.json", data: params.projectJson });
+
+  const scriptLines: string[] = [
+    `# ${params.title || "未命名短剧工程"}`,
+    "",
+    `- 题材：${params.scriptMeta?.genre || params.projectSchema?.script.genre || "-"}`,
+    `- 画幅：${params.aspectRatio || params.projectSchema?.script.aspect_ratio || "9:16"}`,
+    `- 画风：${params.scriptMeta?.stylePreset || params.projectSchema?.script.style || "-"}`,
+    "",
+    "## 故事梗概",
+    params.scriptMeta?.outline || params.projectSchema?.script.outline || "（暂无）",
+    "",
+  ];
+  const beats = params.projectSchema?.analysis?.beats || [];
+  if (beats.length > 0) {
+    scriptLines.push("## 剧情节拍");
+    beats.forEach((b, i) => {
+      scriptLines.push(`${i + 1}. **${b.id}**：${b.summary}${b.conflict ? `（冲突：${b.conflict}）` : ""}`);
+    });
+    scriptLines.push("");
+  }
+  scriptLines.push("## 分镜台词表");
+  params.shots.forEach((sh, i) => {
+    scriptLines.push(`### 第 ${i + 1} 镜 (${sh.durationSec.toFixed(1)}s · ${sh.renderMode})`);
+    if (sh.dialogue) scriptLines.push(`- 台词：${sh.dialogue}`);
+    if (sh.cameraMotion) scriptLines.push(`- 运镜：${sh.cameraMotion}`);
+    scriptLines.push("");
+  });
+  entries.push({ name: "01_script/script.md", data: scriptLines.join("\n") });
+  entries.push({
+    name: "01_script/storyboard.json",
+    data: JSON.stringify(
+      params.projectSchema?.shots ||
+        params.shots.map((s, i) => ({
+          id: s.id,
+          index: i + 1,
+          dialogue: s.dialogue,
+          camera_motion: s.cameraMotion,
+          duration_sec: s.durationSec,
+          render_mode: s.renderMode,
+        })),
+      null,
+      2,
+    ),
+  });
 
   const jyVideoSegments: Record<string, unknown>[] = [];
   const jyAudioSegments: Record<string, unknown>[] = [];
@@ -634,23 +681,23 @@ export async function exportDramaBundleZip(params: {
     const shot = params.shots[i];
     const padIdx = String(i + 1).padStart(2, "0");
     const durUs = Math.round(Math.max(1.5, shot.durationSec || 4) * 1_000_000);
-    params.onProgress?.(Math.round(15 + (i / Math.max(1, params.shots.length)) * 70), `正在打包第 ${i + 1} 镜媒体资产...`);
+    params.onProgress?.(Math.round(15 + (i / Math.max(1, params.shots.length)) * 65), `正在打包第 ${i + 1} 镜媒体资产...`);
 
     const imgBytes = await fetchMediaAsUint8Array(shot.imageUrl);
     if (imgBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_keyframe.png`, data: imgBytes });
+      entries.push({ name: `04_keyframes/shot-${padIdx}_keyframe.png`, data: imgBytes });
     }
 
     const vidBytes = shot.renderMode === "video" ? await fetchMediaAsUint8Array(shot.videoUrl) : null;
     if (vidBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_video.mp4`, data: vidBytes });
+      entries.push({ name: `06_videos/shot-${padIdx}_video.mp4`, data: vidBytes });
     }
 
     const audBytes = await fetchMediaAsUint8Array(shot.audioUrl);
     if (audBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_audio.mp3`, data: audBytes });
+      entries.push({ name: `05_tts/shot-${padIdx}_tts.mp3`, data: audBytes });
       const audMatId = `aud-${shot.id}`;
-      jyMaterialsAudios.push({ id: audMatId, name: `shot_${padIdx}_audio.mp3`, path: `../shots/shot_${padIdx}_audio.mp3`, type: "extract_music", duration: durUs });
+      jyMaterialsAudios.push({ id: audMatId, name: `shot-${padIdx}_tts.mp3`, path: `../05_tts/shot-${padIdx}_tts.mp3`, type: "extract_music", duration: durUs });
       jyAudioSegments.push({
         id: `seg-aud-${shot.id}`,
         material_id: audMatId,
@@ -660,10 +707,10 @@ export async function exportDramaBundleZip(params: {
     }
 
     const visMatId = `vis-${shot.id}`;
-    const visFile = vidBytes ? `../shots/shot_${padIdx}_video.mp4` : `../shots/shot_${padIdx}_keyframe.png`;
+    const visFile = vidBytes ? `../06_videos/shot-${padIdx}_video.mp4` : `../04_keyframes/shot-${padIdx}_keyframe.png`;
     jyMaterialsVideos.push({
       id: visMatId,
-      material_name: vidBytes ? `shot_${padIdx}_video.mp4` : `shot_${padIdx}_keyframe.png`,
+      material_name: vidBytes ? `shot-${padIdx}_video.mp4` : `shot-${padIdx}_keyframe.png`,
       path: visFile,
       type: vidBytes ? "video" : "photo",
       width,
@@ -680,24 +727,34 @@ export async function exportDramaBundleZip(params: {
     usCursor += durUs;
   }
 
-  for (const ch of params.characters || []) {
+  const charMeta = params.projectSchema?.characters || params.characters || [];
+  entries.push({ name: "02_characters/characters.json", data: JSON.stringify(charMeta, null, 2) });
+  for (let i = 0; i < (params.characters || []).length; i++) {
+    const ch = params.characters![i];
     const bytes = await fetchMediaAsUint8Array(ch.portraitUrl);
     if (bytes) {
       const safe = ch.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-      entries.push({ name: `assets/characters/${safe}.png`, data: bytes });
-    }
-  }
-  for (const sc of params.scenes || []) {
-    const bytes = await fetchMediaAsUint8Array(sc.imageUrl);
-    if (bytes) {
-      const safe = sc.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-      entries.push({ name: `assets/scenes/${safe}.png`, data: bytes });
+      const prefix = ch.id ? `${ch.id}_` : `char-${i + 1}_`;
+      entries.push({ name: `02_characters/${prefix}${safe}.png`, data: bytes });
     }
   }
 
+  const sceneMeta = params.projectSchema?.scenes || params.scenes || [];
+  entries.push({ name: "03_scenes/scenes.json", data: JSON.stringify(sceneMeta, null, 2) });
+  for (let i = 0; i < (params.scenes || []).length; i++) {
+    const sc = params.scenes![i];
+    const bytes = await fetchMediaAsUint8Array(sc.imageUrl);
+    if (bytes) {
+      const safe = sc.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
+      const prefix = sc.id ? `${sc.id}_` : `scene-${i + 1}_`;
+      entries.push({ name: `03_scenes/${prefix}${safe}.png`, data: bytes });
+    }
+  }
+
+  entries.push({ name: "07_timeline/subtitles.srt", data: generateSrtContent(params.shots) });
   if (params.renderedVideo) {
     const buf = new Uint8Array(await params.renderedVideo.blob.arrayBuffer());
-    entries.push({ name: `film/final_cut.${params.renderedVideo.ext}`, data: buf });
+    entries.push({ name: `07_timeline/final_cut.${params.renderedVideo.ext}`, data: buf });
   }
 
   const jianyingDraft = {
@@ -712,10 +769,10 @@ export async function exportDramaBundleZip(params: {
       { id: "track-audio-dialogue", type: "audio", segments: jyAudioSegments },
     ],
   };
-  entries.push({ name: "jianying/draft_content.json", data: JSON.stringify(jianyingDraft, null, 2) });
+  entries.push({ name: "07_timeline/jianying_draft.json", data: JSON.stringify(jianyingDraft, null, 2) });
 
   params.onProgress?.(95, "正在写入 ZIP 归档包...");
   const blob = buildZipArchive(entries);
   const safeTitle = (params.title || "short-drama").replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-  return { blob, filename: `${safeTitle}-drama-bundle.zip` };
+  return { blob, filename: `${safeTitle}_工程物料包.zip` };
 }

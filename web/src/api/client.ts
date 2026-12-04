@@ -2682,7 +2682,13 @@ export interface DramaProjectSchema {
   }>;
   assets: Record<string, DramaAssetSchema>;
   nodes: Record<string, DramaNodeStateSchema>;
-  timeline?: { tracks?: unknown[]; srt?: string };
+  timeline?: {
+    duration_sec?: number;
+    tracks?: Array<Record<string, unknown>>;
+    srt?: string;
+    jianying_draft?: unknown;
+    rendered_mp4?: string;
+  };
 }
 
 export interface DramaLayoutData {
@@ -2746,6 +2752,11 @@ export interface DramaProjectRecord {
   graph_json: string;
   status: string;
   shot_count: number;
+  ready_nodes?: number;
+  total_nodes?: number;
+  asset_count?: number;
+  unused_asset_count?: number;
+  has_timeline?: boolean;
   schema_version?: number;
   revision?: number;
   project?: DramaProjectSchema;
@@ -2889,6 +2900,47 @@ export async function retryDramaNode(projectId: string, nodeKey: string): Promis
   );
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error || `Retry node failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function selectDramaProjectAsset(
+  projectId: string,
+  nodeKey: string,
+  assetId: string,
+): Promise<{ revision: number; project: DramaProjectSchema }> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/assets/select`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node_key: nodeKey, asset_id: assetId }),
+    },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Select asset failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function pruneDramaProjectAssets(
+  projectId: string,
+  deleteStorageFiles = false,
+): Promise<{
+  revision: number;
+  removed_assets: number;
+  deleted_files: string[];
+  skipped_referenced_files: string[];
+  project: DramaProjectSchema;
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/assets/prune`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_storage_files: deleteStorageFiles }),
+    },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Prune assets failed: HTTP ${res.status}`);
   return data;
 }
 

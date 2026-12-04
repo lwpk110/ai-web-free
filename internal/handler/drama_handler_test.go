@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/db"
+	"ai-web-free/internal/drama"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
 
@@ -116,5 +118,160 @@ func TestDramaHandlerCapabilitiesProjectsAndCache(t *testing.T) {
 	r.ServeHTTP(delResp, delReq)
 	if delResp.Code != http.StatusOK {
 		t.Fatalf("delete project failed: %d", delResp.Code)
+	}
+}
+
+func TestDramaProjectAssetSelectPruneAndSummary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	gdb, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	mem := storage.NewMemoryStorageEngine()
+	reg := provider.NewRegistry()
+	dh := NewDramaHandler(gdb, nil, reg, mem)
+	eng := drama.NewEngine(gdb, nil, nil)
+	dh.SetEngine(eng)
+
+	ctx := context.Background()
+	_, _, err = mem.SaveInCategory(ctx, "audio", "aud_old_unused", []byte("OLD-MP3"), "audio/mpeg")
+	if err != nil {
+		t.Fatalf("save unused audio: %v", err)
+	}
+	_, _, err = mem.SaveInCategory(ctx, "audio", "aud_active", []byte("NEW-MP3"), "audio/mpeg")
+	if err != nil {
+		t.Fatalf("save active audio: %v", err)
+	}
+	_, _, err = mem.SaveInCategory(ctx, "images", "img_shared", []byte("PNG-DATA"), "image/png")
+	if err != nil {
+		t.Fatalf("save shared image: %v", err)
+	}
+
+	// Simulate cross-table reference in GalleryWork so deep prune preserves shared file.
+	if err := gdb.Create(&db.GalleryWork{
+		ID:     "gw-shared-1",
+		Prompt: "shared portrait",
+		Model:  "gpt-image-1",
+		Size:   "1024x1024",
+		URL:    "/storage/images/img_shared.png",
+	}).Error; err != nil {
+		t.Fatalf("create gallery work: %v", err)
+	}
+
+	proj := &drama.DramaProject{
+		ID:            "proj-assets-1",
+		SchemaVersion: 1,
+		Revision:      1,
+		Script: drama.ScriptSpec{
+			Title:         "资产测试工程",
+			Genre:         "悬疑",
+			AspectRatio:   "9:16",
+			Style:         "电影感",
+			RoutingPolicy: "free_first",
+		},
+		Characters: []drama.CharacterSpec{
+			{ID: "c1", Name: "林默", Role: "主角", Portrait: "a_char_cur"},
+		},
+		Shots: []drama.ShotSpec{
+			{ID: "sh1", Index: 1, SpeakerID: "c1", Dialogue: "你好", Audio: "a_aud_cur"},
+		},
+		Assets: map[string]drama.AssetSpec{
+			"a_char_cur":   {ID: "a_char_cur", Kind: "image", URL: "/storage/images/char_cur.png"},
+			"a_char_old":   {ID: "a_char_old", Kind: "image", URL: "/storage/images/img_shared.png"},
+			"a_aud_cur":    {ID: "a_aud_cur", Kind: "audio", URL: "/storage/audio/aud_active.mp3"},
+			"a_aud_alt":    {ID: "a_aud_alt", Kind: "audio", URL: "/storage/audio/aud_old_unused.mp3"},
+		},
+		Nodes: map[string]*drama.NodeState{
+			drama.PortraitNodeKey("c1"): {Status: drama.StatusReady, Output: "a_char_cur"},
+			drama.TTSNodeKey("sh1"):     {Status: drama.StatusReady, Output: "a_aud_cur"},
+			drama.TimelineNodeKey():     {Status: drama.StatusReady},
+		},
+		Timeline: drama.TimelineSpec{
+			DurationSec: 3.0,
+			Tracks:      []drama.TimelineTrackItem{{ShotID: "sh1", Index: 1, DurationSec: 3.0}},
+		},
+	}
+	projBytes, _ := json.Marshal(proj)
+	if err := gdb.Create(&db.DramaProjectRecord{
+		ID:            "proj-assets-1",
+		Title:         proj.Script.Title,
+		SchemaVersion: 1,
+		Revision:      1,
+		ProjectJSON:   string(projBytes),
+		ShotCount:     1,
+	}).Error; err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+
+	r := gin.New()
+	r.GET("/admin/api/v1/drama/projects", dh.ListProjects)
+	r.POST("/admin/api/v1/drama/projects/:id/assets/select", dh.SelectProjectAsset)
+	r.POST("/admin/api/v1/drama/projects/:id/assets/prune", dh.PruneProjectAssets)
+
+	// 1. ListProjects includes summary counts.
+	listW := httptest.NewRecorder()
+	r.ServeHTTP(listW, httptest.NewRequest(http.MethodGet, "/admin/api/v1/drama/projects", nil))
+	if listW.Code != http.StatusOK {
+		t.Fatalf("list projects: %d %s", listW.Code, listW.Body.String())
+	}
+	var listResp struct {
+		Data []dramaProjectListItem `json:"data"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &listResp); err != nil || len(listResp.Data) != 1 {
+		t.Fatalf("decode list: err=%v body=%s", err, listW.Body.String())
+	}
+	if listResp.Data[0].AssetCount != 4 || listResp.Data[0].UnusedAssetCount != 2 || !listResp.Data[0].HasTimeline {
+		t.Fatalf("unexpected project summary item: %+v", listResp.Data[0])
+	}
+
+	// 2. SelectProjectAsset switches sh1 audio to a_aud_alt and marks timeline stale.
+	selReq := httptest.NewRequest(http.MethodPost, "/admin/api/v1/drama/projects/proj-assets-1/assets/select",
+		bytes.NewBufferString(`{"node_key":"tts.line:sh1","asset_id":"a_aud_alt"}`))
+	selReq.Header.Set("Content-Type", "application/json")
+	selW := httptest.NewRecorder()
+	r.ServeHTTP(selW, selReq)
+	if selW.Code != http.StatusOK {
+		t.Fatalf("select asset failed: %d %s", selW.Code, selW.Body.String())
+	}
+	var selOut struct {
+		Project drama.DramaProject `json:"project"`
+	}
+	_ = json.Unmarshal(selW.Body.Bytes(), &selOut)
+	if selOut.Project.Shots[0].Audio != "a_aud_alt" || selOut.Project.Nodes[drama.TimelineNodeKey()].Status != drama.StatusStale {
+		t.Fatalf("expected shot audio switched and timeline stale, got shot=%+v tl=%+v",
+			selOut.Project.Shots[0], selOut.Project.Nodes[drama.TimelineNodeKey()])
+	}
+
+	// 3. PruneProjectAssets with delete_storage_files=true deletes unreferenced aud_active.mp3,
+	//    but skips img_shared.png because GalleryWork references it.
+	pruneReq := httptest.NewRequest(http.MethodPost, "/admin/api/v1/drama/projects/proj-assets-1/assets/prune",
+		bytes.NewBufferString(`{"delete_storage_files":true}`))
+	pruneReq.Header.Set("Content-Type", "application/json")
+	pruneW := httptest.NewRecorder()
+	r.ServeHTTP(pruneW, pruneReq)
+	if pruneW.Code != http.StatusOK {
+		t.Fatalf("prune failed: %d %s", pruneW.Code, pruneW.Body.String())
+	}
+	var pruneOut struct {
+		RemovedAssets          int      `json:"removed_assets"`
+		DeletedFiles           []string `json:"deleted_files"`
+		SkippedReferencedFiles []string `json:"skipped_referenced_files"`
+	}
+	_ = json.Unmarshal(pruneW.Body.Bytes(), &pruneOut)
+	if pruneOut.RemovedAssets != 2 {
+		t.Fatalf("expected 2 removed assets, got %+v", pruneOut)
+	}
+	if len(pruneOut.DeletedFiles) != 1 || pruneOut.DeletedFiles[0] != "/storage/audio/aud_active.mp3" {
+		t.Fatalf("expected aud_active.mp3 deleted, got %+v", pruneOut)
+	}
+	if len(pruneOut.SkippedReferencedFiles) != 1 || pruneOut.SkippedReferencedFiles[0] != "/storage/images/img_shared.png" {
+		t.Fatalf("expected img_shared.png skipped due to GalleryWork ref, got %+v", pruneOut)
+	}
+	if mem.Exists(ctx, "audio/aud_active.mp3") {
+		t.Fatalf("expected audio/aud_active.mp3 removed from storage")
+	}
+	if !mem.Exists(ctx, "images/img_shared.png") {
+		t.Fatalf("expected images/img_shared.png preserved in storage")
 	}
 }

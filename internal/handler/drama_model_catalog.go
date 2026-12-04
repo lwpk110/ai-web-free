@@ -102,7 +102,16 @@ func dramaModelsForProvider(providerID string, featured []string, cachedChatGPT 
 	}
 	switch providerID {
 	case "chatgpt":
-		return filter(cachedChatGPT)
+		if !textOnly {
+			if imgs := filter(cachedChatGPT); len(imgs) > 0 {
+				return imgs
+			}
+			return []string{"gpt-image-1"}
+		}
+		if models := filter(cachedChatGPT); len(models) > 0 {
+			return models
+		}
+		return filter(featured)
 	case "siliconflow":
 		if textOnly {
 			return filter([]string{"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"})

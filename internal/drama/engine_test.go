@@ -461,3 +461,82 @@ func TestEngineMultiStageBreakdownAndTimeline(t *testing.T) {
 		t.Fatalf("expected timeline.assemble ready, got %+v", loaded2.Nodes[TimelineNodeKey()])
 	}
 }
+
+type mockForcedVideoExecutor struct {
+	mockExecutor
+	seenExisting []string
+	seq          int
+}
+
+func (m *mockForcedVideoExecutor) GenerateOrPollVideo(
+	ctx context.Context,
+	proj *DramaProject,
+	shot ShotSpec,
+	existingTaskID string,
+	onTaskID func(taskID string),
+) (AssetSpec, string, bool, string, error) {
+	m.mu.Lock()
+	m.seenExisting = append(m.seenExisting, existingTaskID)
+	m.seq++
+	tid := fmt.Sprintf("vtask_new_%d", m.seq)
+	m.mu.Unlock()
+	if onTaskID != nil {
+		onTaskID(tid)
+	}
+	return AssetSpec{Kind: "video", URL: "/v1/videos/files/" + tid}, "muse-talk", false, "ok", nil
+}
+
+func TestEngineForcedVideoRetryClearsExistingTaskIDAndTimelineFallback(t *testing.T) {
+	gdb := openTestDB(t)
+	seedSampleProject(t, gdb, "p_video_retry")
+
+	// Pre-populate stale/dead TaskID on video.clip:sh1 and ready video.clip:sh2 without sh2.Video set
+	proj, _, rec, err := NewEngine(gdb, &mockExecutor{}, nil).LoadOrMigrateProject("p_video_retry")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	proj.Assets["asset_vid_sh2"] = AssetSpec{ID: "asset_vid_sh2", Kind: "video", URL: "/v1/videos/files/vtask_sh2"}
+	proj.Nodes[VideoNodeKey("sh1")] = &NodeState{
+		Status: StatusDegraded,
+		TaskID: "vtask_dead_1",
+	}
+	proj.Nodes[VideoNodeKey("sh2")] = &NodeState{
+		Status: StatusReady,
+		Output: "asset_vid_sh2",
+	}
+	b, _ := json.Marshal(proj)
+	rec.ProjectJSON = string(b)
+	if err := gdb.Save(rec).Error; err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	// Verify AssembleTimeline resolves sh2 video via node output fallback even when sh.Video == ""
+	tl := AssembleTimeline(proj)
+	if len(tl.Tracks) != 3 || tl.Tracks[1].RenderMode != "video" || tl.Tracks[1].VisualURL != "/v1/videos/files/vtask_sh2" {
+		t.Fatalf("expected sh2 timeline fallback to video asset, got %+v", tl.Tracks)
+	}
+
+	exec := &mockForcedVideoExecutor{}
+	eng := NewEngine(gdb, exec, func() int { return 2 })
+	runRec, _, err := eng.StartRun(context.Background(), "p_video_retry", RunOptions{
+		Targets: []string{VideoNodeKey("sh1")},
+		Force:   []string{VideoNodeKey("sh1")},
+	})
+	if err != nil {
+		t.Fatalf("start forced video retry: %v", err)
+	}
+	fin := waitRunDone(t, gdb, runRec.ID)
+	if fin.Status != "completed" {
+		t.Fatalf("expected completed, got %s (%s)", fin.Status, fin.Error)
+	}
+	if len(exec.seenExisting) != 1 || exec.seenExisting[0] != "" {
+		t.Fatalf("expected forced retry to clear existingTaskID, saw %+v", exec.seenExisting)
+	}
+	updated, _, _, err := eng.LoadOrMigrateProject("p_video_retry")
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if updated.Nodes[VideoNodeKey("sh1")].TaskID != "vtask_new_1" {
+		t.Fatalf("expected new task_id persisted, got %+v", updated.Nodes[VideoNodeKey("sh1")])
+	}
+}

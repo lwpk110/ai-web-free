@@ -758,6 +758,13 @@ export function flowGraphToSchemaProject(
       }
       if (!br.audioUrl) audId = "";
 
+      let vidId = prevShot?.video || nodeStates[`video.clip:${d.shotId}`]?.output || "";
+      if (br.videoUrl && (!vidId || assets[vidId]?.url !== br.videoUrl)) {
+        vidId = `asset_vid_${d.shotId}`;
+        assets[vidId] = { id: vidId, kind: "video", url: br.videoUrl, model: br.modelUsed };
+      }
+      if (!br.videoUrl && br.videoStatus !== "ready") vidId = "";
+
       const kfKey = `image.keyframe:${d.shotId}`;
       const prevKf = nodeStates[kfKey];
       nodeStates[kfKey] = {
@@ -778,6 +785,18 @@ export function flowGraphToSchemaProject(
         attempts: prevTts?.attempts || 0,
       };
 
+      const vidKey = `video.clip:${d.shotId}`;
+      const prevVid = nodeStates[vidKey];
+      nodeStates[vidKey] = {
+        ...prevVid,
+        status: prevVid?.status || (br.videoUrl ? "ready" : "pending"),
+        input_hash: prevVid?.input_hash || "",
+        output: vidId || prevVid?.output,
+        task_id: br.videoTaskId || prevVid?.task_id,
+        locked: prevVid?.locked ?? false,
+        attempts: prevVid?.attempts || 0,
+      };
+
       shots.push({
         id: d.shotId,
         index: d.index,
@@ -795,6 +814,7 @@ export function flowGraphToSchemaProject(
         actual_audio_duration: d.actualAudioDuration,
         keyframe: kfId || undefined,
         audio: audId || undefined,
+        video: vidId || undefined,
       });
     }
   }
