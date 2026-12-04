@@ -882,7 +882,7 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		RotateRatio:    polCfg.RotateRatio,
 		ActivateBatch:  polCfg.ActivateBatch,
 	}
-	reg.Register(NewGrokProvider(pPool, "https://grok.com", "grok_accounts.txt", grokPolicy))
+	reg.Register(NewGrokProvider(pPool, "https://grok.com", config.ActiveRuntimePaths().ResolvePath("grok_accounts.txt"), grokPolicy))
 
 	reg.Register(NewStubProvider(ProviderDescriptor{
 		ID:                    "deepseek",

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/health"
 	"ai-web-free/internal/proxy"
@@ -96,6 +97,19 @@ func (h *AdminHandler) BuildServerStatus() health.ServerStatusReport {
 		MemAllocMB:         rtMetrics.MemAllocMB,
 	}
 
+	rp := h.effectiveRuntimePaths()
+	var runtimePathsInfo *health.RuntimePathsInfo
+	if strings.TrimSpace(rp.DataRoot) != "" {
+		runtimePathsInfo = &health.RuntimePathsInfo{
+			WorkDir:      rp.WorkDir,
+			DataRoot:     rp.DataRoot,
+			MainWorktree: rp.MainWorktree,
+			Source:       rp.Source,
+			IsWorktree:   rp.IsWorktree,
+			LockFile:     rp.LockFile,
+		}
+	}
+
 	return health.ServerStatusReport{
 		Status:             overall,
 		Service:            "ai-web-free",
@@ -105,9 +119,22 @@ func (h *AdminHandler) BuildServerStatus() health.ServerStatusReport {
 		CheckedAt:          now.Format(time.RFC3339),
 		Summary:            summary,
 		Runtime:            rtMetrics,
+		RuntimePaths:       runtimePathsInfo,
 		BackgroundServices: services,
 		Subsystems:         subsystems,
 	}
+}
+
+func (h *AdminHandler) effectiveRuntimePaths() config.RuntimePaths {
+	rp := config.ActiveRuntimePaths()
+	if h.cfg != nil && strings.TrimSpace(h.cfg.DataRoot) != "" {
+		rp.WorkDir = h.cfg.WorktreeDir
+		rp.DataRoot = h.cfg.DataRoot
+		rp.Source = h.cfg.DataSource
+		rp.IsWorktree = h.cfg.IsWorktree
+		rp.LockFile = h.cfg.LockFile
+	}
+	return rp
 }
 
 func (h *AdminHandler) collectSubsystemHealth() []health.SubsystemHealth {
@@ -257,13 +284,26 @@ func (h *AdminHandler) collectSubsystemHealth() []health.SubsystemHealth {
 
 	// 5. 媒体存储引擎
 	if h.runtime != nil && h.runtime.StorageEngine != nil {
+		rp := h.effectiveRuntimePaths()
+		storageMeta := map[string]any{
+			"data_root":   rp.DataRoot,
+			"data_source": rp.Source,
+		}
+		if h.cfg != nil && strings.TrimSpace(h.cfg.StorageDir) != "" {
+			storageMeta["storage_dir"] = h.cfg.StorageDir
+		}
+		sourceSuffix := ""
+		if rp.Source == config.DataSourceWorktreeFallback || rp.Source == config.DataSourceIsolated || rp.Source == config.DataSourceEnvHome {
+			sourceSuffix = fmt.Sprintf("（%s: %s）", rp.Source, rp.DataRoot)
+		}
 		switch h.runtime.StorageEngine.(type) {
 		case *storage.LocalStorageEngine:
 			subsystems = append(subsystems, health.SubsystemHealth{
 				Name:   "storage_engine",
 				Label:  "媒体存储引擎",
 				Status: "healthy",
-				Detail: "本地磁盘存储引擎就绪",
+				Detail: "本地磁盘存储引擎就绪" + sourceSuffix,
+				Meta:   storageMeta,
 			})
 		case *storage.MemoryStorageEngine:
 			subsystems = append(subsystems, health.SubsystemHealth{
@@ -271,13 +311,15 @@ func (h *AdminHandler) collectSubsystemHealth() []health.SubsystemHealth {
 				Label:  "媒体存储引擎",
 				Status: "degraded",
 				Detail: "当前使用内存临时存储（重启后不保留）",
+				Meta:   storageMeta,
 			})
 		default:
 			subsystems = append(subsystems, health.SubsystemHealth{
 				Name:   "storage_engine",
 				Label:  "媒体存储引擎",
 				Status: "healthy",
-				Detail: "存储引擎已挂载",
+				Detail: "存储引擎已挂载" + sourceSuffix,
+				Meta:   storageMeta,
 			})
 		}
 	} else {
@@ -358,7 +400,7 @@ func (h *AdminHandler) buildDBSyncStatus() db.SyncStatus {
 		return eng.Status()
 	}
 	mode := "local_only"
-	localPath := "data/ai-web-free.db"
+	localPath := config.ActiveRuntimePaths().ResolvePath("data/ai-web-free.db")
 	cloudTarget := ""
 	if h.cfg != nil {
 		if strings.TrimSpace(h.cfg.DBLocalPath) != "" {

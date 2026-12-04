@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/audit"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
@@ -502,7 +503,7 @@ func (h *VideoHandler) DeleteTask(c *gin.Context) {
 	if gormDB := db.GetDB(); gormDB != nil {
 		_ = gormDB.Where("task_id = ?", id).Delete(&db.VideoTaskRecord{}).Error
 	}
-	_ = os.Remove(filepath.Join("data", "videos", id+".mp4"))
+	_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
 
 	if !existed {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
@@ -537,7 +538,7 @@ func (h *VideoHandler) ClearTasks(c *gin.Context) {
 		_ = gormDB.Where("status = ?", targetStatus).Delete(&db.VideoTaskRecord{}).Error
 	}
 	for _, id := range removedIDs {
-		_ = os.Remove(filepath.Join("data", "videos", id+".mp4"))
+		_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -1043,7 +1044,7 @@ func (h *VideoHandler) serveLocalVideoID(c *gin.Context, id string) bool {
 		return true
 	}
 	// 2. 优先检查传统磁盘目录 data/videos/{id}.mp4（必须在远端 Qiniu L2 回源之前命中！）
-	directFile := filepath.Join("data", "videos", id+".mp4")
+	directFile := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4"))
 	if info, err := os.Stat(directFile); err == nil && !info.IsDir() && info.Size() > 0 {
 		c.Header("Cache-Control", cacheCtl)
 		c.Header("Cross-Origin-Resource-Policy", "cross-origin")

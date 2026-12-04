@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 
 	"github.com/chromedp/cdproto/network"
@@ -1168,7 +1169,7 @@ func (p *MetaMuseProvider) QueryVideoTask(ctx context.Context, taskID string) (s
 
 	if !ok {
 		// 检查本地磁盘是否已存在该任务的 MP4 产物
-		localFile := filepath.Join("data", "videos", taskID+".mp4")
+		localFile := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", taskID+".mp4"))
 		if _, err := os.Stat(localFile); err == nil {
 			return "SUCCEEDED", "/v1/videos/files/" + taskID, 100, nil
 		}
@@ -1773,7 +1774,7 @@ func saveMuseBase64VideoFile(saveTaskID, newVideoBase64 string) (string, error) 
 		return "", fmt.Errorf("视频二进制内容为空")
 	}
 
-	outDir := filepath.Join("data", "videos")
+	outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
 	_ = os.MkdirAll(outDir, 0755)
 	outPath := filepath.Join(outDir, saveTaskID+".mp4")
 	if err := os.WriteFile(outPath, videoBytes, 0644); err != nil {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -16,25 +15,7 @@ import (
 	"ai-web-free/internal/storage"
 
 	"github.com/g-utils/endless"
-	"github.com/joho/godotenv"
 )
-
-func loadDotEnv() {
-	content, err := os.ReadFile(".env")
-	if err != nil {
-		return
-	}
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
-	envMap, err := godotenv.Unmarshal(string(content))
-	if err != nil {
-		return
-	}
-	for k, v := range envMap {
-		if os.Getenv(k) == "" {
-			_ = os.Setenv(k, v)
-		}
-	}
-}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -57,7 +38,8 @@ func main() {
 
 	app, err := bootstrap.Init()
 	if err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "❌ 服务启动失败: %v\n", err)
+		os.Exit(1)
 	}
 	defer app.Cleanup()
 
@@ -81,8 +63,12 @@ func main() {
 }
 
 func handleBackup() {
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	defer config.ResetRuntimePaths()
+	_, _ = config.LoadDotEnv(rp)
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	if cfg.QiniuAccessKey == "" || cfg.QiniuSecretKey == "" {
 		fmt.Fprintf(os.Stderr, "❌ 缺少七牛云配置 (QINIU_ACCESS_KEY / QINIU_SECRET_KEY)，请在 .env 或环境变量中配置\n")
 		os.Exit(1)
@@ -102,15 +88,19 @@ func handleBackup() {
 		UploadURL: cfg.QiniuUploadURL,
 	})
 	fmt.Printf("🚀 开始向七牛云存储桶 [%s] 备份数据...\n\n", cfg.QiniuBucket)
-	if err := storage.PushBackup(client, cfg.DatabaseURL, ".env", cfg.StorageDir, "data/videos"); err != nil {
+	if err := storage.PushBackup(client, cfg.DatabaseURL, rp.ResolvePath(".env"), cfg.StorageDir, rp.ResolvePath("data/videos")); err != nil {
 		fmt.Fprintf(os.Stderr, "备份失败: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func handleRestore() {
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	defer config.ResetRuntimePaths()
+	_, _ = config.LoadDotEnv(rp)
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	if cfg.QiniuAccessKey == "" || cfg.QiniuSecretKey == "" {
 		fmt.Fprintf(os.Stderr, "❌ 缺少七牛云配置 (QINIU_ACCESS_KEY / QINIU_SECRET_KEY)，请在 .env 或环境变量中配置\n")
 		os.Exit(1)
@@ -130,7 +120,7 @@ func handleRestore() {
 		}
 	}
 	fmt.Printf("🚀 开始从七牛云存储桶 [%s] 恢复数据...\n\n", cfg.QiniuBucket)
-	if err := storage.PullRestore(client, cfg.DatabaseURL, ".env", pullAll); err != nil {
+	if err := storage.PullRestore(client, cfg.DatabaseURL, rp.ResolvePath(".env"), pullAll); err != nil {
 		fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
 		os.Exit(1)
 	}
