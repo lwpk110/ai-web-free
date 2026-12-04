@@ -16,6 +16,7 @@ import {
   Download,
   Film,
   FileAudio,
+  FolderKanban,
   FolderPlus,
   Globe,
   Image as ImageIcon,
@@ -52,6 +53,7 @@ import { CinematicTimeline, type TimelineShotItem } from "../components/drama/Ci
 import { analyzeChronoBottlenecks, ChronoEventTracker } from "../components/drama/ChronoEventTracker";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
 import { DramaTimelinePlayerModal } from "../components/drama/DramaTimelinePlayerModal";
+import { DramaProjectHubView } from "../components/drama/DramaProjectHubView";
 import { DramaWizardView } from "../components/drama/DramaWizardView";
 import { consumePendingDramaImports, DRAMA_IMPORT_EVENT, type DramaCanvasImportPayload } from "../lib/dramaCanvasBridge";
 import {
@@ -162,6 +164,13 @@ export const ShortDramaStudio: React.FC = () => {
     addShotVersionBranch,
     switchShotVersionBranch,
     importCrossStudioAsset,
+    persistNow,
+    retrySingleNode,
+    toggleNodeLock,
+    selectAssetVersion,
+    pruneUnusedAssets,
+    replaceNodeMediaFromFile,
+    focusNodeInCanvas,
   } = useDramaCanvasStore();
 
   const [voices, setVoices] = useState<VoiceDescriptor[]>([]);
@@ -186,6 +195,22 @@ export const ShortDramaStudio: React.FC = () => {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isCanvasMaximized]);
+
+  useEffect(() => {
+    const syncFromHash = () => {
+      const h = window.location.hash.toLowerCase();
+      if (h.startsWith("#/drama") && h.includes("view=project")) {
+        setViewMode("project");
+      } else if (h === "#/drama" || h === "#/drama/") {
+        if (useDramaCanvasStore.getState().viewMode === "project") {
+          setViewMode("canvas");
+        }
+      }
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, [setViewMode]);
 
   // 初始化双写持久化、探测能力 + 导入跨工坊素材（活跃后台 Run 由 store 自动重连 SSE）
   useEffect(() => {
@@ -333,10 +358,10 @@ export const ShortDramaStudio: React.FC = () => {
         error: undefined,
       });
       const chars = (nodes.filter((n) => n.type === "character") as Array<DramaFlowNode & { data: CharacterNodeData }>).map(
-        (c) => ({ name: c.data.name, portraitUrl: c.data.portraitUrl }),
+        (c) => ({ id: c.data.charId, name: c.data.name, role: c.data.role, appearanceBible: c.data.appearanceBible, voiceName: c.data.voiceName, portraitUrl: c.data.portraitUrl }),
       );
       const scns = (nodes.filter((n) => n.type === "scene") as Array<DramaFlowNode & { data: SceneNodeData }>).map(
-        (s) => ({ name: s.data.name, imageUrl: s.data.imageUrl }),
+        (s) => ({ id: s.data.sceneId, name: s.data.name, environmentPrompt: s.data.environmentPrompt, lightingStyle: s.data.lightingStyle, imageUrl: s.data.imageUrl }),
       );
       const out = await exportDramaBundleZip({
         title: scriptNode.data.title,
@@ -344,7 +369,9 @@ export const ShortDramaStudio: React.FC = () => {
         shots: composerShots,
         characters: chars,
         scenes: scns,
-        projectJson: JSON.stringify({ projectId, nodes, edges }, null, 2),
+        scriptMeta: { genre: scriptNode.data.genre, stylePreset: scriptNode.data.stylePreset, outline: scriptNode.data.outline },
+        projectSchema: backendProject,
+        projectJson: JSON.stringify({ projectId, backendProject, nodes, edges }, null, 2),
         renderedVideo: lastExportBlobRef.current || undefined,
         onProgress: (pct, stage) => {
           updateNodeData<ComposerNodeData>(composerNode.id, {
@@ -366,7 +393,7 @@ export const ShortDramaStudio: React.FC = () => {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }, [composerNode, composerShots, edges, nodes, projectId, scriptNode, updateNodeData]);
+  }, [backendProject, composerNode, composerShots, edges, nodes, projectId, scriptNode, updateNodeData]);
 
   const canvasStats = useMemo(() => {
     const map = backendProject?.nodes || {};
@@ -636,7 +663,7 @@ export const ShortDramaStudio: React.FC = () => {
             <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setViewMode("canvas")}
+                onClick={() => { setViewMode("canvas"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "canvas" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
@@ -646,13 +673,26 @@ export const ShortDramaStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setViewMode("wizard")}
+                onClick={() => { setViewMode("wizard"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "wizard" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
               >
                 <ListChecks className="h-3.5 w-3.5" />
                 5步分镜表
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("project");
+                  window.location.hash = "#/drama?view=project";
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  viewMode === "project" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
+                }`}
+              >
+                <FolderKanban className="h-3.5 w-3.5" />
+                工程资产
               </button>
             </div>
 
@@ -962,7 +1002,42 @@ export const ShortDramaStudio: React.FC = () => {
         </div>
 
         {/* 主体区：无限画布三栏 vs 5步分镜列表视图 */}
-        {viewMode === "wizard" ? (
+        {viewMode === "project" ? (
+          <DramaProjectHubView
+            projectId={projectId}
+            projects={projects}
+            backendProject={backendProject}
+            nodes={nodes}
+            voices={voices}
+            isRunning={pipelineState === "running" || Boolean(activeRunId)}
+            isSaving={isSaving}
+            onLoadProject={async (id) => {
+              await loadProject(id);
+            }}
+            onDeleteProject={async (id) => {
+              await removeProject(id);
+            }}
+            onUpdateScriptNode={updateScriptNode}
+            onUpdateNodeData={updateNodeData}
+            onPersistNow={() => persistNow()}
+            onRunBreakdown={async () => {
+              await Promise.resolve(handleRunBreakdown());
+            }}
+            onRetryNode={(nodeKey) => retrySingleNode(nodeKey)}
+            onToggleLock={(nodeKey, locked) => toggleNodeLock(nodeKey, locked)}
+            onSelectAssetVersion={(nodeKey, assetId) => selectAssetVersion(nodeKey, assetId)}
+            onPruneUnusedAssets={(deleteStorageFiles) => pruneUnusedAssets(deleteStorageFiles)}
+            onReplaceNodeMedia={(nodeKey, file) => replaceNodeMediaFromFile(nodeKey, file)}
+            onFocusNodeInCanvas={(nodeId) => {
+              focusNodeInCanvas(nodeId);
+              if (window.location.hash.includes("view=project")) {
+                window.location.hash = "#/drama";
+              }
+            }}
+            onOpenPlayer={() => setPlayerOpen(true)}
+            onExportZip={() => handleExportZip()}
+          />
+        ) : viewMode === "wizard" ? (
           <DramaWizardView
             nodes={nodes}
             updateNodeData={updateNodeData}
@@ -1146,7 +1221,7 @@ export const ShortDramaStudio: React.FC = () => {
         )}
 
         {/* 底部专业影视双模底栏：影视多轨时间轴 + 事件时光轴卡点分析 (最大化时收缩) */}
-        {!isCanvasMaximized && !bottomDrawerCollapsed && (
+        {!isCanvasMaximized && viewMode !== "project" && !bottomDrawerCollapsed && (
           <div className="flex shrink-0 flex-col border-t border-[var(--border-default)] bg-[var(--bg-surface)] text-xs shadow-2xl">
             {/* 底栏切换条 */}
             <div className="flex items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-1">
@@ -1299,7 +1374,7 @@ export const ShortDramaStudio: React.FC = () => {
         )}
 
         {/* 当底栏折叠时的微型展开条 */}
-        {!isCanvasMaximized && bottomDrawerCollapsed && (
+        {!isCanvasMaximized && viewMode !== "project" && bottomDrawerCollapsed && (
           <div className="h-6 shrink-0 bg-[var(--bg-elevated)] border-t border-[var(--border-default)] px-4 flex items-center justify-between text-[11px] text-[var(--text-muted)] select-none">
             <div className="flex items-center gap-3">
               <span className="flex items-center gap-1 text-amber-500 font-medium">

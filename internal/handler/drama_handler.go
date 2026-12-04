@@ -293,18 +293,139 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 	})
 }
 
+type dramaProjectListItem struct {
+	ID               string    `json:"id"`
+	Title            string    `json:"title"`
+	Genre            string    `json:"genre"`
+	AspectRatio      string    `json:"aspect_ratio"`
+	StylePreset      string    `json:"style_preset"`
+	RoutingPolicy    string    `json:"routing_policy"`
+	Outline          string    `json:"outline"`
+	SchemaVersion    int       `json:"schema_version"`
+	Revision         int64     `json:"revision"`
+	Status           string    `json:"status"`
+	ShotCount        int       `json:"shot_count"`
+	ReadyNodes       int       `json:"ready_nodes"`
+	TotalNodes       int       `json:"total_nodes"`
+	AssetCount       int       `json:"asset_count"`
+	UnusedAssetCount int       `json:"unused_asset_count"`
+	HasTimeline      bool      `json:"has_timeline"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+func collectActiveDramaAssetIDs(proj *drama.DramaProject) map[string]bool {
+	active := make(map[string]bool)
+	if proj == nil {
+		return active
+	}
+	for _, ch := range proj.Characters {
+		if ch.Portrait != "" {
+			active[ch.Portrait] = true
+		}
+	}
+	for _, sc := range proj.Scenes {
+		if sc.Anchor != "" {
+			active[sc.Anchor] = true
+		}
+	}
+	for _, sh := range proj.Shots {
+		if sh.Keyframe != "" {
+			active[sh.Keyframe] = true
+		}
+		if sh.Audio != "" {
+			active[sh.Audio] = true
+		}
+		if sh.Video != "" {
+			active[sh.Video] = true
+		}
+	}
+	for _, st := range proj.Nodes {
+		if st != nil && st.Output != "" && (st.Status == drama.StatusReady || st.Status == drama.StatusDegraded) {
+			active[st.Output] = true
+		}
+	}
+	if proj.Timeline.RenderedMP4 != "" {
+		for id, asset := range proj.Assets {
+			if asset.URL == proj.Timeline.RenderedMP4 {
+				active[id] = true
+			}
+		}
+	}
+	return active
+}
+
+func summarizeDramaProject(rec db.DramaProjectRecord) dramaProjectListItem {
+	item := dramaProjectListItem{
+		ID:            rec.ID,
+		Title:         rec.Title,
+		Genre:         rec.Genre,
+		AspectRatio:   rec.AspectRatio,
+		StylePreset:   rec.StylePreset,
+		RoutingPolicy: rec.RoutingPolicy,
+		Outline:       rec.Outline,
+		SchemaVersion: rec.SchemaVersion,
+		Revision:      rec.Revision,
+		Status:        rec.Status,
+		ShotCount:     rec.ShotCount,
+		CreatedAt:     rec.CreatedAt,
+		UpdatedAt:     rec.UpdatedAt,
+	}
+
+	var proj *drama.DramaProject
+	if strings.TrimSpace(rec.ProjectJSON) != "" {
+		var parsed drama.DramaProject
+		if json.Unmarshal([]byte(rec.ProjectJSON), &parsed) == nil {
+			parsed.EnsureMaps()
+			proj = &parsed
+		}
+	} else if strings.TrimSpace(rec.GraphJSON) != "" {
+		if migrated, _, err := drama.MigrateGraphJSON(
+			rec.ID, rec.Title, rec.Genre, rec.AspectRatio, rec.StylePreset, rec.RoutingPolicy, rec.Outline, rec.GraphJSON,
+		); err == nil {
+			proj = migrated
+		}
+	}
+
+	if proj != nil {
+		if len(proj.Shots) > 0 {
+			item.ShotCount = len(proj.Shots)
+		}
+		expectedKeys := drama.ExpectedNodeKeys(proj)
+		item.TotalNodes = len(expectedKeys)
+		for _, k := range expectedKeys {
+			if st := proj.Nodes[k]; st != nil && (st.Status == drama.StatusReady || st.Status == drama.StatusDegraded) {
+				item.ReadyNodes++
+			}
+		}
+		item.AssetCount = len(proj.Assets)
+		active := collectActiveDramaAssetIDs(proj)
+		for id := range proj.Assets {
+			if !active[id] {
+				item.UnusedAssetCount++
+			}
+		}
+		item.HasTimeline = len(proj.Timeline.Tracks) > 0
+	}
+	return item
+}
+
 // ListProjects GET /admin/api/v1/drama/projects
 func (h *DramaHandler) ListProjects(c *gin.Context) {
 	if h.db == nil {
-		c.JSON(http.StatusOK, gin.H{"data": []db.DramaProjectRecord{}})
+		c.JSON(http.StatusOK, gin.H{"data": []dramaProjectListItem{}})
 		return
 	}
 	var records []db.DramaProjectRecord
-	if err := h.db.Omit("project_json", "layout_json", "graph_json").Order("updated_at desc").Limit(100).Find(&records).Error; err != nil {
+	if err := h.db.Omit("layout_json").Order("updated_at desc").Limit(100).Find(&records).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": records})
+	out := make([]dramaProjectListItem, 0, len(records))
+	for _, rec := range records {
+		out = append(out, summarizeDramaProject(rec))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
 // GetProject GET /admin/api/v1/drama/projects/:id
@@ -1036,5 +1157,301 @@ func (h *DramaHandler) RetryNode(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{
 		"run":             runRec,
 		"already_running": alreadyRunning,
+	})
+}
+
+func (h *DramaHandler) loadProjectAndLayout(id string) (*drama.DramaProject, *drama.LayoutData, *db.DramaProjectRecord, error) {
+	if h.engine != nil {
+		return h.engine.LoadOrMigrateProject(id)
+	}
+	if h.db == nil {
+		return nil, nil, nil, errors.New("database not initialized")
+	}
+	var rec db.DramaProjectRecord
+	if err := h.db.First(&rec, "id = ?", id).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	var layout drama.LayoutData
+	if strings.TrimSpace(rec.LayoutJSON) != "" {
+		_ = json.Unmarshal([]byte(rec.LayoutJSON), &layout)
+	}
+	if strings.TrimSpace(rec.ProjectJSON) != "" {
+		var proj drama.DramaProject
+		if err := json.Unmarshal([]byte(rec.ProjectJSON), &proj); err == nil {
+			proj.ID = rec.ID
+			proj.EnsureMaps()
+			if rec.Revision > proj.Revision {
+				proj.Revision = rec.Revision
+			}
+			return &proj, &layout, &rec, nil
+		}
+	}
+	proj, migLayout, err := drama.MigrateGraphJSON(rec.ID, rec.Title, rec.Genre, rec.AspectRatio, rec.StylePreset, rec.RoutingPolicy, rec.Outline, rec.GraphJSON)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(layout.Positions) == 0 && migLayout != nil {
+		layout = *migLayout
+	}
+	return proj, &layout, &rec, nil
+}
+
+func (h *DramaHandler) saveProjectAndLayout(id string, proj *drama.DramaProject, layout *drama.LayoutData, rec *db.DramaProjectRecord) error {
+	if h.engine != nil {
+		return h.engine.SaveProjectState(id, proj, layout)
+	}
+	if h.db == nil || rec == nil || proj == nil {
+		return errors.New("database not initialized")
+	}
+	proj.EnsureMaps()
+	b, err := json.Marshal(proj)
+	if err != nil {
+		return err
+	}
+	rec.ProjectJSON = string(b)
+	rec.Revision = proj.Revision
+	rec.ShotCount = len(proj.Shots)
+	if layout != nil {
+		if lb, lErr := json.Marshal(layout); lErr == nil {
+			rec.LayoutJSON = string(lb)
+		}
+	}
+	return h.db.Save(rec).Error
+}
+
+// SelectProjectAsset POST /admin/api/v1/drama/projects/:id/assets/select
+// 将历史候选物料切换绑定为指定节点的当前生效版本，并自动标记下游时间线为待更新。
+func (h *DramaHandler) SelectProjectAsset(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	var req struct {
+		NodeKey string `json:"node_key"`
+		AssetID string `json:"asset_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	req.NodeKey = strings.TrimSpace(req.NodeKey)
+	req.AssetID = strings.TrimSpace(req.AssetID)
+	if req.NodeKey == "" || req.AssetID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "node_key and asset_id are required"})
+		return
+	}
+
+	proj, layout, rec, err := h.loadProjectAndLayout(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	asset, exists := proj.Assets[req.AssetID]
+	if !exists || strings.TrimSpace(asset.URL) == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found in project"})
+		return
+	}
+
+	bound := false
+	switch {
+	case strings.HasPrefix(req.NodeKey, "image.portrait:"):
+		cid := strings.TrimPrefix(req.NodeKey, "image.portrait:")
+		for i := range proj.Characters {
+			if proj.Characters[i].ID == cid {
+				proj.Characters[i].Portrait = req.AssetID
+				bound = true
+				break
+			}
+		}
+	case strings.HasPrefix(req.NodeKey, "image.scene:"):
+		sid := strings.TrimPrefix(req.NodeKey, "image.scene:")
+		for i := range proj.Scenes {
+			if proj.Scenes[i].ID == sid {
+				proj.Scenes[i].Anchor = req.AssetID
+				bound = true
+				break
+			}
+		}
+	case strings.HasPrefix(req.NodeKey, "image.keyframe:"):
+		shid := strings.TrimPrefix(req.NodeKey, "image.keyframe:")
+		for i := range proj.Shots {
+			if proj.Shots[i].ID == shid {
+				proj.Shots[i].Keyframe = req.AssetID
+				bound = true
+				break
+			}
+		}
+	case strings.HasPrefix(req.NodeKey, "tts.line:"):
+		shid := strings.TrimPrefix(req.NodeKey, "tts.line:")
+		for i := range proj.Shots {
+			if proj.Shots[i].ID == shid {
+				proj.Shots[i].Audio = req.AssetID
+				bound = true
+				break
+			}
+		}
+	case strings.HasPrefix(req.NodeKey, "video.clip:"):
+		shid := strings.TrimPrefix(req.NodeKey, "video.clip:")
+		for i := range proj.Shots {
+			if proj.Shots[i].ID == shid {
+				proj.Shots[i].Video = req.AssetID
+				bound = true
+				break
+			}
+		}
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported node_key for asset selection"})
+		return
+	}
+	if !bound {
+		c.JSON(http.StatusNotFound, gin.H{"error": "target entity for node_key not found"})
+		return
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	st := proj.Nodes[req.NodeKey]
+	if st == nil {
+		st = &drama.NodeState{}
+		proj.Nodes[req.NodeKey] = st
+	}
+	st.Status = drama.StatusReady
+	st.Output = req.AssetID
+	st.Error = ""
+	st.StatusNote = "已从历史版本切换绑定"
+	if asset.Model != "" {
+		st.ModelUsed = asset.Model
+	}
+	st.InputHash = drama.ComputeNodeInputHash(proj, req.NodeKey)
+	st.UpdatedAt = now
+
+	drama.SyncNodeHashesAndStates(proj, false)
+	if tlSt := proj.Nodes[drama.TimelineNodeKey()]; tlSt != nil && !tlSt.Locked && tlSt.Status == drama.StatusReady {
+		tlSt.Status = drama.StatusStale
+		tlSt.UpdatedAt = now
+	}
+	proj.Revision++
+
+	if err := h.saveProjectAndLayout(id, proj, layout, rec); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"revision": proj.Revision,
+		"project":  proj,
+		"layout":   layout,
+	})
+}
+
+func isStorageURLReferencedElsewhere(gdb *gorm.DB, currentProjectID, storageURL string) bool {
+	if gdb == nil || strings.TrimSpace(storageURL) == "" {
+		return false
+	}
+	likePattern := "%" + storageURL + "%"
+	var otherProjCount int64
+	_ = gdb.Model(&db.DramaProjectRecord{}).
+		Where("id <> ? AND (project_json LIKE ? OR graph_json LIKE ?)", currentProjectID, likePattern, likePattern).
+		Count(&otherProjCount).Error
+	if otherProjCount > 0 {
+		return true
+	}
+
+	var galleryCount int64
+	_ = gdb.Model(&db.GalleryWork{}).Where("url = ?", storageURL).Count(&galleryCount).Error
+	if galleryCount > 0 {
+		return true
+	}
+
+	var audioCount int64
+	_ = gdb.Model(&db.AudioGenerationRecord{}).Where("audio_url = ?", storageURL).Count(&audioCount).Error
+	if audioCount > 0 {
+		return true
+	}
+
+	var videoCount int64
+	_ = gdb.Model(&db.VideoTaskRecord{}).
+		Where("video_url = ? OR image_url = ? OR audio_url = ?", storageURL, storageURL, storageURL).
+		Count(&videoCount).Error
+	return videoCount > 0
+}
+
+// PruneProjectAssets POST /admin/api/v1/drama/projects/:id/assets/prune
+// 清理工程中未被任何角色、场景、分镜或时间线引用的冗余历史物料；
+// 当 delete_storage_files=true 时，先校验全库无跨工程/图库引用再删除底层 /storage/* 文件。
+func (h *DramaHandler) PruneProjectAssets(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	var req struct {
+		DeleteStorageFiles bool `json:"delete_storage_files"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	proj, layout, rec, err := h.loadProjectAndLayout(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	activeIDs := collectActiveDramaAssetIDs(proj)
+	removedAssets := make([]drama.AssetSpec, 0)
+	for assetID, asset := range proj.Assets {
+		if !activeIDs[assetID] {
+			removedAssets = append(removedAssets, asset)
+			delete(proj.Assets, assetID)
+		}
+	}
+
+	if len(removedAssets) > 0 {
+		proj.Revision++
+		if err := h.saveProjectAndLayout(id, proj, layout, rec); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	deletedFiles := []string{}
+	skippedFiles := []string{}
+	if req.DeleteStorageFiles && h.storageEngine != nil && len(removedAssets) > 0 {
+		remainingURLs := make(map[string]bool, len(proj.Assets))
+		for _, a := range proj.Assets {
+			if a.URL != "" {
+				remainingURLs[a.URL] = true
+			}
+		}
+		seenCandidate := make(map[string]bool)
+		for _, a := range removedAssets {
+			u := strings.TrimSpace(a.URL)
+			if !strings.HasPrefix(u, "/storage/") || seenCandidate[u] {
+				continue
+			}
+			seenCandidate[u] = true
+			if remainingURLs[u] || isStorageURLReferencedElsewhere(h.db, id, u) {
+				skippedFiles = append(skippedFiles, u)
+				continue
+			}
+			relPath := strings.TrimPrefix(u, "/storage/")
+			if delErr := h.storageEngine.Delete(c.Request.Context(), relPath); delErr == nil {
+				deletedFiles = append(deletedFiles, u)
+			} else {
+				skippedFiles = append(skippedFiles, u)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"revision":                 proj.Revision,
+		"removed_assets":           len(removedAssets),
+		"deleted_files":            deletedFiles,
+		"skipped_referenced_files": skippedFiles,
+		"project":                  proj,
 	})
 }

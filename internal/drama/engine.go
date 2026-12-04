@@ -55,6 +55,7 @@ type RunOptions struct {
 	Until            string   `json:"until,omitempty"`
 	ImageConcurrency int      `json:"image_concurrency,omitempty"`
 	TTSConcurrency   int      `json:"tts_concurrency,omitempty"`
+	VideoConcurrency int      `json:"video_concurrency,omitempty"`
 }
 
 type RunLogEntry struct {
@@ -709,8 +710,13 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	if ttsCap <= 0 {
 		ttsCap = 6
 	}
+	videoCap := opts.VideoConcurrency
+	if videoCap <= 0 {
+		videoCap = 1
+	}
 	imageSem := make(chan struct{}, imgCap)
 	ttsSem := make(chan struct{}, ttsCap)
+	videoSem := make(chan struct{}, videoCap)
 
 	state.broadcast(RunEvent{
 		Type:      "run.update",
@@ -890,15 +896,18 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 				sem := imageSem
 				if strings.HasPrefix(nodeKey, "tts.line:") {
 					sem = ttsSem
+				} else if strings.HasPrefix(nodeKey, "video.clip:") {
+					sem = videoSem
 				}
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				e.runSingleNode(ctx, state, nodeKey)
+				isForced := len(opts.Force) > 0 && matchesPattern(opts.Force, nodeKey)
+				e.runSingleNode(ctx, state, nodeKey, isForced)
 
 				schedMu.Lock()
 				delete(inFlight, nodeKey)
-				if len(opts.Force) > 0 && matchesPattern(opts.Force, nodeKey) {
+				if isForced {
 					forceExecuted[nodeKey] = true
 				}
 				doneCond.Broadcast()
@@ -935,7 +944,7 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	}
 }
 
-func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeKey string) {
+func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeKey string, isForced bool) {
 	nodeStart := time.Now()
 	lk := e.getProjectLock(state.projectID)
 	lk.Lock()
@@ -1095,8 +1104,21 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 				break
 			}
 			existingTaskID := ""
-			if prevSt := projSnap.Nodes[nodeKey]; prevSt != nil {
-				existingTaskID = prevSt.TaskID
+			if !isForced {
+				if prevSt := projSnap.Nodes[nodeKey]; prevSt != nil {
+					existingTaskID = prevSt.TaskID
+				}
+			} else {
+				// 强制重试视频节点时先清空旧 TaskID，避免续轮询旧的失败任务
+				lk.Lock()
+				if p, l, r, lErr := e.LoadOrMigrateProject(state.projectID); lErr == nil {
+					if p.Nodes[nodeKey] != nil && p.Nodes[nodeKey].TaskID != "" {
+						p.Nodes[nodeKey].TaskID = ""
+						p.Nodes[nodeKey].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+						_ = e.saveProjectLocked(r, p, l)
+					}
+				}
+				lk.Unlock()
 			}
 			asset, modelUsed, degraded, statusNote, lastErr = ve.GenerateOrPollVideo(ctx, projSnap, *sh, existingTaskID, func(tid string) {
 				if tid == "" {

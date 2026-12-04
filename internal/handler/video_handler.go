@@ -160,12 +160,13 @@ func NewVideoHandler(reg *provider.Registry, auditLog *audit.RingBuffer) *VideoH
 		auditLog: auditLog,
 	}
 
-	// 尝试从持久化数据库恢复历史视频任务
+	// 尝试从持久化数据库恢复历史视频任务（按创建时间倒序取最新 200 条，再正序写入 h.order）
 	gormDB := db.GetDB()
 	if gormDB != nil {
 		var records []db.VideoTaskRecord
-		if err := gormDB.Order("created_at asc").Limit(200).Find(&records).Error; err == nil {
-			for _, r := range records {
+		if err := gormDB.Order("created_at desc").Limit(200).Find(&records).Error; err == nil {
+			for i := len(records) - 1; i >= 0; i-- {
+				r := records[i]
 				task := &VideoTask{
 					TaskID:       r.TaskID,
 					VidID:        r.VidID,
@@ -1067,14 +1068,6 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 		return
 	}
 
-	// 2. 其次走存储引擎 Read（内存存储或 L2 七牛云按需回填并写回 L1）
-	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
-		if data, err := mse.Read(c.Request.Context(), "videos/"+id+".mp4"); err == nil && len(data) > 0 {
-			serveVideoBytes(c, id+".mp4", data)
-			return
-		}
-	}
-
 	h.mu.RLock()
 	task, exists := h.tasks[id]
 	h.mu.RUnlock()
@@ -1097,6 +1090,25 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 				}
 				exists = true
 			}
+		}
+	}
+
+	// 1.5 若任务别名（如 vtask_*）指向本地 /v1/videos/files/<subID>，先于远程存储引擎直接命中本地磁盘缓存
+	if exists && task != nil && strings.Contains(task.VideoURL, "/v1/videos/files/") {
+		parts := strings.Split(task.VideoURL, "/v1/videos/files/")
+		if len(parts) == 2 {
+			subID := strings.TrimSuffix(parts[1], ".mp4")
+			if subID != "" && subID != id && h.serveLocalVideoID(c, subID) {
+				return
+			}
+		}
+	}
+
+	// 2. 其次走存储引擎 Read（内存存储或 L2 七牛云按需回填并写回 L1）
+	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+		if data, err := mse.Read(c.Request.Context(), "videos/"+id+".mp4"); err == nil && len(data) > 0 {
+			serveVideoBytes(c, id+".mp4", data)
+			return
 		}
 	}
 
