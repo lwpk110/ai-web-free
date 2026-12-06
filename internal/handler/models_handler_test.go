@@ -13,6 +13,7 @@ import (
 	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/chatgpt"
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/provider"
 	"ai-web-free/middlewares"
 
 	"github.com/gin-gonic/gin"
@@ -252,5 +253,46 @@ func TestListModelsUsesUpstreamCatalogOnly(t *testing.T) {
 	h.ListModels(cCache)
 	if wCache.Code != 200 || client.calls != 1 || !strings.Contains(wCache.Body.String(), `"id":"gpt-5-6"`) {
 		t.Fatalf("expected cached /v1/models response with calls=1, got code=%d calls=%d body=%s", wCache.Code, client.calls, wCache.Body.String())
+	}
+}
+
+func TestListModelsDoesNotPolluteChatGPTPoolCacheWithOtherProviders(t *testing.T) {
+	client := &modelsTestClient{
+		status: 200,
+		body:   `{"models":[{"slug":"gpt-5-6"},{"slug":"gpt-image-2.5"}]}`,
+	}
+	acct := modelTestAccount(accounts.TypeFree, client)
+	pool := accounts.NewPool([]*accounts.Account{acct})
+
+	reg := provider.NewRegistry()
+	gemini := provider.NewGeminiProvider(nil)
+	if _, err := gemini.ImportCredentials(provider.ImportRequest{
+		CredentialType: "cookie",
+		RawText:        "acct@gmail.com----__Secure-1PSID=fake-psid; __Secure-1PSIDTS=fake-ts",
+	}); err != nil {
+		t.Fatalf("import gemini cookie failed: %v", err)
+	}
+	reg.Register(gemini)
+
+	h := NewModelsHandler(pool, &config.Config{})
+	h.SetRegistry(reg)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	h.ListModels(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"id":"gemini-2.5-flash-image"`) {
+		t.Fatalf("expected merged /v1/models response to contain gemini image model, got %s", w.Body.String())
+	}
+
+	chatgptModels, _ := pool.ProviderModels("chatgpt")
+	for _, id := range chatgptModels {
+		if strings.Contains(strings.ToLower(id), "gemini") || strings.Contains(strings.ToLower(id), "imagen") || strings.Contains(strings.ToLower(id), "nano-banana") {
+			t.Fatalf("chatgpt pool model cache polluted with non-ChatGPT model %q: %+v", id, chatgptModels)
+		}
 	}
 }
