@@ -1401,6 +1401,76 @@ func (h *VideoHandler) RegisterImportedVideo(taskID, title, sourceURL string) *V
 	return task
 }
 
+// RegisterConfirmedMuseVideo 将在 Muse Chat 中交互调优并确认定稿的视频登记至系统视频任务库。
+func (h *VideoHandler) RegisterConfirmedMuseVideo(taskID, prompt, localURL, accountID, sessionID, messageID, assetPath, assetURL string, byteLen int64) *VideoTask {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" {
+		if strings.HasPrefix(localURL, "/v1/videos/files/") {
+			cleanID = strings.TrimSuffix(strings.TrimPrefix(localURL, "/v1/videos/files/"), ".mp4")
+		}
+		if cleanID == "" {
+			cleanID = "muse_chat_" + uuid.NewString()[:8]
+		}
+	}
+	if strings.TrimSpace(localURL) == "" {
+		localURL = "/v1/videos/files/" + cleanID
+	}
+	now := time.Now().UTC()
+	task := &VideoTask{
+		TaskID:            cleanID,
+		VidID:             cleanID,
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            strings.TrimSpace(prompt),
+		Duration:          5,
+		Status:            "SUCCEEDED",
+		Progress:          100,
+		VideoURL:          strings.TrimSpace(localURL),
+		LocalURL:          strings.TrimSpace(localURL),
+		AccountEmail:      strings.TrimSpace(accountID),
+		UpstreamSessionID: strings.TrimSpace(sessionID),
+		UpstreamMsgID:     strings.TrimSpace(messageID),
+		UpstreamAssetPath: strings.TrimSpace(assetPath),
+		UpstreamAssetURL:  strings.TrimSpace(assetURL),
+		ExpectedBytes:     byteLen,
+		CreatedAt:         now,
+		CompletedAt:       now,
+	}
+
+	h.mu.Lock()
+	if _, exists := h.tasks[cleanID]; !exists {
+		h.order = append(h.order, cleanID)
+	}
+	h.tasks[cleanID] = task
+	h.mu.Unlock()
+
+	if gormDB := db.GetDB(); gormDB != nil {
+		completedAt := now
+		rec := db.VideoTaskRecord{
+			ID:                cleanID,
+			TaskID:            cleanID,
+			VidID:             cleanID,
+			Provider:          task.Provider,
+			Model:             task.Model,
+			Prompt:            task.Prompt,
+			Duration:          task.Duration,
+			Status:            "SUCCEEDED",
+			Progress:          100,
+			VideoURL:          task.VideoURL,
+			AccountEmail:      task.AccountEmail,
+			UpstreamSessionID: task.UpstreamSessionID,
+			UpstreamMsgID:     task.UpstreamMsgID,
+			UpstreamAssetPath: task.UpstreamAssetPath,
+			UpstreamAssetURL:  task.UpstreamAssetURL,
+			ExpectedBytes:     task.ExpectedBytes,
+			CreatedAt:         now,
+			CompletedAt:       &completedAt,
+		}
+		_ = gormDB.Save(&rec).Error
+	}
+	return task
+}
+
 // ListTasksSnapshot 线程安全地按时间倒序返回系统中的视频任务/缓存视频列表。
 func (h *VideoHandler) ListTasksSnapshot(query string, limit int) []*VideoTask {
 	if limit <= 0 {

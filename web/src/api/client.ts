@@ -3604,3 +3604,233 @@ export async function exportSystemSettings(params: {
   }
   return data;
 }
+
+// ─── Meta Muse Chat 交互与历史消息调整 API ───────────────────────────────────
+
+export interface MuseChatSession {
+  session_id: string;
+  title: string;
+  snippet?: string;
+  is_primary: boolean;
+  is_thread: boolean;
+  archived?: boolean;
+  status?: string;
+  can_send_messages: boolean;
+  unread_count?: number;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}
+
+export interface MuseChatVideo {
+  label?: string;
+  path?: string;
+  original_url?: string;
+  byte_len?: number;
+  local_url?: string;
+}
+
+export interface MuseChatMessage {
+  message_id: string;
+  seq: number;
+  session_id?: string;
+  event_name?: string;
+  role: "user" | "assistant" | "system" | string;
+  text: string;
+  status?: string;
+  reply_to_message_id?: string;
+  created_at_ms?: number;
+  videos?: MuseChatVideo[];
+}
+
+export interface MuseChatHistoryResponse {
+  provider: string;
+  account_id: string;
+  account_email?: string;
+  session_id?: string;
+  limit: number;
+  has_more: boolean;
+  next_cursor?: number;
+  sessions?: MuseChatSession[];
+  messages: MuseChatMessage[];
+}
+
+export interface MuseChatSendTask {
+  task_id: string;
+  account_id: string;
+  session_id?: string;
+  prompt: string;
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
+  progress: number;
+  stage_label?: string;
+  new_messages?: MuseChatMessage[];
+  videos?: MuseChatVideo[];
+  error?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface MuseChatConfirmResponse {
+  provider: string;
+  registered_task_id?: string;
+  result: {
+    ok: boolean;
+    account_id: string;
+    session_id?: string;
+    message_id?: string;
+    video?: MuseChatVideo;
+    session_closed: boolean;
+    message: string;
+  };
+}
+
+export async function listMuseChatSessions(
+  accountId: string,
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; sessions: MuseChatSession[] }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/sessions`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `获取 Muse 会话列表失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMuseChatMessages(
+  accountId: string,
+  params?: {
+    provider?: string;
+    sessionId?: string;
+    limit?: number;
+    beforeSeq?: number;
+    includeSessions?: boolean;
+  }
+): Promise<MuseChatHistoryResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.limit && params.limit > 0) qs.set("limit", String(params.limit));
+  if (params?.sessionId) qs.set("session_id", params.sessionId);
+  if (params?.beforeSeq && params.beforeSeq > 0) qs.set("before_seq", String(params.beforeSeq));
+  if (typeof params?.includeSessions === "boolean") {
+    qs.set("include_sessions", params.includeSessions ? "true" : "false");
+  }
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/messages${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `拉取 Muse 历史消息失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function sendMuseChatMessage(
+  accountId: string,
+  payload: {
+    session_id?: string;
+    prompt: string;
+    duration?: number;
+    aspect_ratio?: string;
+    resolution?: string;
+    image_url?: string;
+    audio_url?: string;
+  },
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; task: MuseChatSendTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/send`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `发送 Muse Chat 消息失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function getMuseChatTask(
+  accountId: string,
+  taskId: string,
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; task: MuseChatSendTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/tasks/${encodeURIComponent(taskId)}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `查询 Muse Chat 任务失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function materializeMuseChatVideo(
+  accountId: string,
+  video: MuseChatVideo,
+  provider = "meta_muse"
+): Promise<{ ok: boolean; provider: string; account_id: string; video: MuseChatVideo }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/video`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(video),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `加载 Muse 视频失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function confirmMuseChat(
+  accountId: string,
+  payload: {
+    session_id?: string;
+    message_id?: string;
+    video_path?: string;
+    original_url?: string;
+    local_url?: string;
+    label?: string;
+    byte_len?: number;
+    prompt?: string;
+    close_session?: boolean;
+  },
+  provider = "meta_muse"
+): Promise<MuseChatConfirmResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/confirm`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `确认 Muse Chat 结果失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function closeMuseChatSession(
+  accountId: string,
+  provider = "meta_muse"
+): Promise<{ ok: boolean; message?: string }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/close`,
+    { method: "POST" }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `关闭 Muse Chat 会话失败: HTTP ${res.status}`);
+  }
+  return data;
+}
