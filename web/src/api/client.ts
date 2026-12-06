@@ -4040,6 +4040,31 @@ export interface AssetCollection {
   updated_at: string;
 }
 
+export interface AssetAttachmentSummary {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  url?: string;
+  thumb_url?: string;
+  mime_type?: string;
+  file_size?: number;
+  is_cover?: boolean;
+}
+
+export interface AssetParentSummary {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  cover_url?: string;
+}
+
 export interface UserAsset {
   id: string;
   type: UserAssetType;
@@ -4047,10 +4072,14 @@ export interface UserAsset {
   title: string;
   description?: string;
   content?: string;
+  content_zh?: string;
   negative_prompt?: string;
   variables_json?: string;
   meta_json?: string;
   collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
   tags?: string[];
   is_pinned: boolean;
   is_favorite: boolean;
@@ -4068,6 +4097,9 @@ export interface UserAsset {
   last_used_at?: string;
   created_at: string;
   updated_at: string;
+  attachment_count?: number;
+  attachments?: AssetAttachmentSummary[];
+  parent_asset?: AssetParentSummary;
 }
 
 export interface UserAssetListResponse {
@@ -4086,10 +4118,14 @@ export interface CreateUserAssetInput {
   title: string;
   description?: string;
   content?: string;
+  content_zh?: string;
   negative_prompt?: string;
   variables_json?: string;
   meta_json?: string;
   collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
   tags?: string[];
   is_pinned?: boolean;
   is_favorite?: boolean;
@@ -4107,13 +4143,124 @@ export interface UpdateUserAssetInput {
   title?: string;
   description?: string;
   content?: string;
+  content_zh?: string;
   negative_prompt?: string;
   variables_json?: string;
   meta_json?: string;
   collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
   tags?: string[];
   is_pinned?: boolean;
   is_favorite?: boolean;
+}
+
+export interface AssetAIModelInfo {
+  id: string;
+  provider: string;
+  label: string;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  available: boolean;
+  recommended?: boolean;
+}
+
+export interface AssetAIModelsResponse {
+  models: AssetAIModelInfo[];
+  default_vision_model?: string;
+  default_text_model?: string;
+}
+
+export interface AssetAIDraft {
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  tags?: string[];
+  variables?: PromptVariable[];
+  meta?: Record<string, unknown>;
+}
+
+export interface ExtractURLCandidateImage {
+  url: string;
+  alt?: string;
+  source?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface AIParseAssetResponse {
+  draft: AssetAIDraft;
+  candidate_images?: ExtractURLCandidateImage[];
+  used_model?: string;
+  used_fallback?: boolean;
+  warning?: string;
+}
+
+export interface ExtractURLResponse {
+  url: string;
+  final_url: string;
+  layer: "direct_media" | "static_html" | "browser_spa";
+  browser_used: boolean;
+  mime_type?: string;
+  title?: string;
+  description?: string;
+  raw_text?: string;
+  candidate_images?: ExtractURLCandidateImage[];
+  draft: AssetAIDraft;
+  used_model?: string;
+  used_fallback?: boolean;
+  warnings?: string[];
+}
+
+export interface ReversePromptResponse {
+  reasoning?: string;
+  title: string;
+  prompt_en: string;
+  prompt_zh: string;
+  negative_prompt?: string;
+  tags?: string[];
+  variables?: PromptVariable[];
+  recommended_model?: string;
+  recommended_size?: string;
+  style_notes?: string;
+  used_model?: string;
+  used_provider?: string;
+}
+
+export interface BundleAttachmentInput {
+  asset_id?: string;
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  content?: string;
+  url?: string;
+  remote_url?: string;
+  b64_json?: string;
+  data_url?: string;
+  mime_type?: string;
+  tags?: string[];
+  is_cover?: boolean;
+}
+
+export interface CreateAssetBundleInput {
+  primary: CreateUserAssetInput;
+  attachments: BundleAttachmentInput[];
+  cover_url?: string;
+}
+
+export interface CreateAssetBundleResponse {
+  asset: UserAsset;
+  attachments?: UserAsset[];
+  primary_deduplicated?: boolean;
+  created_attachments: number;
+  deduplicated_attachments: number;
+  failed_attachments: number;
+  warnings?: string[];
 }
 
 export interface SyncExistingAssetsResponse {
@@ -4194,6 +4341,8 @@ export async function fetchUserAssets(params?: {
   type?: string;
   sub_type?: string;
   collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
   source?: string;
   tag?: string;
   pinned?: boolean;
@@ -4206,6 +4355,8 @@ export async function fetchUserAssets(params?: {
   if (params?.type && params.type !== "all") qs.set("type", params.type);
   if (params?.sub_type && params.sub_type !== "all") qs.set("sub_type", params.sub_type);
   if (params?.collection_id && params.collection_id !== "all") qs.set("collection_id", params.collection_id);
+  if (params?.parent_asset_id) qs.set("parent_asset_id", params.parent_asset_id);
+  if (params?.group_id) qs.set("group_id", params.group_id);
   if (params?.source && params.source !== "all") qs.set("source", params.source);
   if (params?.tag) qs.set("tag", params.tag);
   if (params?.pinned) qs.set("pinned", "true");
@@ -4217,6 +4368,15 @@ export async function fetchUserAssets(params?: {
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `加载资产库失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchUserAssetById(id: string): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载资产详情失败: HTTP ${res.status}`);
   }
   return data;
 }
@@ -4252,14 +4412,19 @@ export async function updateUserAsset(
   return data;
 }
 
-export async function deleteUserAsset(id: string): Promise<void> {
-  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`, {
+export async function deleteUserAsset(
+  id: string,
+  options?: { deleteChildren?: boolean }
+): Promise<{ success: boolean; unlinked_count?: number; deleted_children?: number }> {
+  const qs = options?.deleteChildren ? "?delete_children=true" : "";
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}${qs}`, {
     method: "DELETE",
   });
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
     throw new Error(data?.error || `删除资产失败: HTTP ${res.status}`);
   }
+  return data;
 }
 
 export async function recordUserAssetUse(id: string): Promise<UserAsset> {
@@ -4280,7 +4445,10 @@ export async function uploadUserAsset(payload: {
   title?: string;
   description?: string;
   content?: string;
+  content_zh?: string;
   collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
   tags?: string[];
   is_pinned?: boolean;
   source?: string;
@@ -4292,7 +4460,10 @@ export async function uploadUserAsset(payload: {
   if (payload.title) fd.append("title", payload.title);
   if (payload.description) fd.append("description", payload.description);
   if (payload.content) fd.append("content", payload.content);
+  if (payload.content_zh) fd.append("content_zh", payload.content_zh);
   if (payload.collection_id) fd.append("collection_id", payload.collection_id);
+  if (payload.parent_asset_id) fd.append("parent_asset_id", payload.parent_asset_id);
+  if (payload.group_id) fd.append("group_id", payload.group_id);
   if (payload.tags && payload.tags.length > 0) fd.append("tags", JSON.stringify(payload.tags));
   if (payload.is_pinned) fd.append("is_pinned", "true");
   if (payload.source) fd.append("source", payload.source);
@@ -4304,6 +4475,103 @@ export async function uploadUserAsset(payload: {
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `上传资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createUserAssetBundle(
+  payload: CreateAssetBundleInput
+): Promise<CreateAssetBundleResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/bundle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `创建复合资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchAssetAIModels(): Promise<AssetAIModelsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/ai-models");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `获取 AI 模型列表失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function aiParseAsset(payload: {
+  raw_text?: string;
+  raw_html?: string;
+  source_url?: string;
+  images?: string[];
+  model?: string;
+  hint_type?: string;
+}): Promise<AIParseAssetResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/ai-parse", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `AI 解析失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function extractURLForAsset(payload: {
+  url: string;
+  use_browser_fallback?: boolean;
+  ai_parse?: boolean;
+  model?: string;
+}): Promise<ExtractURLResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/extract-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `URL 智能提取失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function reversePromptFromImage(payload: {
+  file?: File;
+  image_data_url?: string;
+  b64_json?: string;
+  image_url?: string;
+  asset_id?: string;
+  model?: string;
+  focus?: string;
+  extra_hint?: string;
+}): Promise<ReversePromptResponse> {
+  let res: Response;
+  if (payload.file) {
+    const fd = new FormData();
+    fd.append("file", payload.file);
+    if (payload.model) fd.append("model", payload.model);
+    if (payload.focus) fd.append("focus", payload.focus);
+    if (payload.extra_hint) fd.append("extra_hint", payload.extra_hint);
+    res = await adminFetch("/admin/api/v1/assets/reverse-prompt", {
+      method: "POST",
+      body: fd,
+    });
+  } else {
+    res = await adminFetch("/admin/api/v1/assets/reverse-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `AI 看图反推失败: HTTP ${res.status}`);
   }
   return data;
 }

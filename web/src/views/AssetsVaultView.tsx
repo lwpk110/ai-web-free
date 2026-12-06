@@ -1,23 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  BookmarkPlus,
+  ArrowUpRight,
   Check,
   ClipboardPaste,
   Copy,
+  Crown,
   Download,
   ExternalLink,
-  FileText,
   Film,
   FolderOpen,
   FolderPlus,
   Globe,
   Grid,
   Image as ImageIcon,
+  Images,
+  Link2,
   List,
   Loader2,
   MessageSquare,
   Mic,
-  Paperclip,
   Pencil,
   Pin,
   Plus,
@@ -28,31 +29,45 @@ import {
   Trash2,
   Upload,
   UploadCloud,
-  UserCircle2,
   Video,
   X,
 } from "lucide-react";
 import {
   createAssetCollection,
-  createUserAsset,
+  createUserAssetBundle,
   deleteAssetCollection,
   deleteUserAsset,
   exportUserAssets,
-  fetchURLToUserAsset,
+  fetchAssetAIModels,
+  fetchUserAssetById,
   fetchUserAssets,
   importUserAssets,
+  reversePromptFromImage,
   syncExistingToAssetVault,
   updateAssetCollection,
   updateUserAsset,
   uploadUserAsset,
+  type AssetAIModelInfo,
   type AssetCollection,
-  type PromptVariable,
+  type ReversePromptResponse,
   type UserAsset,
   type UserAssetType,
 } from "../api/client";
+import {
+  AssetSmartIntakeModal,
+  type SmartIntakeInitialPayload,
+} from "../components/AssetSmartIntakeModal";
+import {
+  AssetTypeFormFields,
+  assetToDraftState,
+  draftStateToMetaJSON,
+  type AssetDraftState,
+  type GalleryItemDraft,
+} from "../components/AssetTypeFormFields";
 import { ASSET_TYPE_META } from "../components/AssetVaultPickerModal";
 import { triggerTextDownload } from "../components/ui";
 import {
+  buildAssetFromParentSummary,
   dispatchAssetToStudio,
   parseAssetMeta,
   parseAssetVariables,
@@ -67,6 +82,7 @@ const SOURCE_LABELS: Record<string, string> = {
   upload: "本地上传",
   clipboard: "剪贴板粘贴",
   url_fetch: "URL 抓存",
+  bundle_attachment: "复合资产附图",
   image_studio: "图像工坊",
   video_studio: "视频工坊",
   tts_studio: "语音工坊",
@@ -95,19 +111,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function extractVariablePlaceholders(content: string): PromptVariable[] {
-  const matches = content.match(/\[([^\[\]\n]{1,24})\]/g) || [];
-  const seen = new Set<string>();
-  const out: PromptVariable[] = [];
-  for (const m of matches) {
-    const key = m.slice(1, -1).trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push({ key, label: key, default_value: key });
-  }
-  return out;
-}
-
 export const AssetsVaultView: React.FC = () => {
   const [assets, setAssets] = useState<UserAsset[]>([]);
   const [collections, setCollections] = useState<AssetCollection[]>([]);
@@ -128,49 +131,26 @@ export const AssetsVaultView: React.FC = () => {
 
   // Active detail drawer
   const [activeAsset, setActiveAsset] = useState<UserAsset | null>(null);
-  const [detailDraft, setDetailDraft] = useState<{
-    title: string;
-    sub_type: string;
-    description: string;
-    content: string;
-    negative_prompt: string;
-    variables_json: string;
-    meta_json: string;
-    collection_id: string;
-    tagsText: string;
-  } | null>(null);
+  const [detailDraft, setDetailDraft] = useState<AssetDraftState | null>(null);
+  const [activeGalleryIdx, setActiveGalleryIdx] = useState(0);
   const [savingDetail, setSavingDetail] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Modals
-  const [createModalOpen, setCreateModalOpen] = useState(false);
-  const [createForm, setCreateForm] = useState({
-    type: "prompt" as UserAssetType,
-    sub_type: "image",
-    title: "",
-    description: "",
-    content: "",
-    negative_prompt: "",
-    variables_json: "[]",
-    meta_model: "",
-    meta_size: "",
-    meta_mode: "",
-    collection_id: "",
-    tagsText: "",
-    is_pinned: false,
-  });
-  const [creating, setCreating] = useState(false);
+  // Detail reverse prompt state
+  const [aiModels, setAiModels] = useState<AssetAIModelInfo[]>([]);
+  const [detailVisionModel, setDetailVisionModel] = useState("auto");
+  const [reversingDetail, setReversingDetail] = useState(false);
+  const [detailReverseResult, setDetailReverseResult] =
+    useState<ReversePromptResponse | null>(null);
 
-  const [urlModalOpen, setUrlModalOpen] = useState(false);
-  const [urlForm, setUrlForm] = useState({
-    url: "",
-    type: "auto",
-    title: "",
-    collection_id: "",
-    tagsText: "",
-  });
-  const [fetchingUrl, setFetchingUrl] = useState(false);
+  // Smart Intake Modal state
+  const [intakeOpen, setIntakeOpen] = useState(false);
+  const [intakePayload, setIntakePayload] = useState<SmartIntakeInitialPayload | null>(null);
 
+  // Delete confirmation for composite assets with children
+  const [deleteConfirmAsset, setDeleteConfirmAsset] = useState<UserAsset | null>(null);
+
+  // Auxiliary modals (Collection / Sync / Import)
   const [collectionModalOpen, setCollectionModalOpen] = useState(false);
   const [editingCollection, setEditingCollection] = useState<AssetCollection | null>(null);
   const [colForm, setColForm] = useState({ name: "", description: "", color: "indigo" });
@@ -184,14 +164,13 @@ export const AssetsVaultView: React.FC = () => {
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [syncGalleryFavOnly, setSyncGalleryFavOnly] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const importFileRef = useRef<HTMLInputElement | null>(null);
+  const importFileRef = React.useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
     window.setTimeout(() => {
       setToast((cur) => (cur?.text === text ? null : cur));
-    }, 3500);
+    }, 3600);
   }, []);
 
   const loadAssets = useCallback(async () => {
@@ -215,7 +194,15 @@ export const AssetsVaultView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [selectedType, selectedCollection, selectedSource, onlyPinned, onlyFavorite, searchQuery, showToast]);
+  }, [
+    selectedType,
+    selectedCollection,
+    selectedSource,
+    onlyPinned,
+    onlyFavorite,
+    searchQuery,
+    showToast,
+  ]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -225,59 +212,32 @@ export const AssetsVaultView: React.FC = () => {
   }, [loadAssets]);
 
   useEffect(() => {
+    fetchAssetAIModels()
+      .then((res) => setAiModels(res.models || []))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!activeAsset) {
       setDetailDraft(null);
+      setDetailReverseResult(null);
+      setActiveGalleryIdx(0);
       return;
     }
-    setDetailDraft({
-      title: activeAsset.title,
-      sub_type: activeAsset.sub_type || "",
-      description: activeAsset.description || "",
-      content: activeAsset.content || "",
-      negative_prompt: activeAsset.negative_prompt || "",
-      variables_json: activeAsset.variables_json || "",
-      meta_json: activeAsset.meta_json || "",
-      collection_id: activeAsset.collection_id || "",
-      tagsText: (activeAsset.tags || []).join(", "),
-    });
+    setDetailDraft(assetToDraftState(activeAsset));
+    setDetailReverseResult(null);
+    setActiveGalleryIdx(0);
   }, [activeAsset]);
 
-  const handleUploadFiles = useCallback(
-    async (files: FileList | File[], source = "upload") => {
-      const arr = Array.from(files);
-      if (arr.length === 0) return;
-      let okCount = 0;
-      let dupCount = 0;
-      for (const file of arr) {
-        try {
-          const res = await uploadUserAsset({
-            file,
-            collection_id:
-              selectedCollection !== "all" && selectedCollection !== "__none__"
-                ? selectedCollection
-                : undefined,
-            source,
-          });
-          if (res.deduplicated) dupCount++;
-          else okCount++;
-        } catch (err) {
-          showToast("err", err instanceof Error ? err.message : `上传 ${file.name} 失败`);
-        }
-      }
-      if (okCount > 0 || dupCount > 0) {
-        showToast(
-          "ok",
-          `已入库 ${okCount} 项${dupCount > 0 ? `，SHA-256 去重复用 ${dupCount} 项` : ""}`
-        );
-        void loadAssets();
-      }
-    },
-    [selectedCollection, loadAssets, showToast]
-  );
+  const openSmartIntake = useCallback((payload: SmartIntakeInitialPayload) => {
+    setIntakePayload(payload);
+    setIntakeOpen(true);
+  }, []);
 
-  // Global Ctrl+V paste support on AssetsVaultView
+  // Global Ctrl+V paste support on AssetsVaultView -> opens Smart Intake Modal
   useEffect(() => {
-    const onPaste = async (e: ClipboardEvent) => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (intakeOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -289,50 +249,49 @@ export const AssetsVaultView: React.FC = () => {
       }
       const items = e.clipboardData?.items;
       if (!items) return;
-      const imageFiles: File[] = [];
+      const files: File[] = [];
       for (const item of Array.from(items)) {
         if (item.kind === "file") {
           const f = item.getAsFile();
-          if (f) imageFiles.push(f);
+          if (f) files.push(f);
         }
       }
-      if (imageFiles.length > 0) {
+      if (files.length > 0) {
         e.preventDefault();
-        await handleUploadFiles(imageFiles, "clipboard");
+        openSmartIntake({ kind: "files", files });
         return;
       }
-      const text = e.clipboardData?.getData("text/plain")?.trim();
-      if (text) {
+      const text = e.clipboardData?.getData("text/plain")?.trim() || "";
+      const html = e.clipboardData?.getData("text/html") || "";
+      if (text || html) {
         e.preventDefault();
-        try {
-          const isURL = /^https?:\/\/\S+$/i.test(text);
-          if (isURL) {
-            setUrlForm((prev) => ({ ...prev, url: text }));
-            setUrlModalOpen(true);
-            return;
-          }
-          const firstLine = text.split("\n")[0].trim().slice(0, 42) || "剪贴板片段";
-          const res = await createUserAsset({
-            type: "prompt",
-            sub_type: "general",
-            title: firstLine,
-            content: text,
-            collection_id:
-              selectedCollection !== "all" && selectedCollection !== "__none__"
-                ? selectedCollection
-                : undefined,
-            source: "clipboard",
-          });
-          showToast("ok", res.deduplicated ? "剪贴板内容已在库中（SHA-256 去重）" : "已粘贴收藏到资产库");
-          void loadAssets();
-        } catch (err) {
-          showToast("err", err instanceof Error ? err.message : "粘贴保存失败");
+        if (/^https?:\/\/\S+$/i.test(text)) {
+          openSmartIntake({ kind: "url", url: text });
+        } else {
+          openSmartIntake({ kind: "text", rawText: text, rawHtml: html });
         }
       }
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [handleUploadFiles, selectedCollection, loadAssets, showToast]);
+  }, [intakeOpen, openSmartIntake]);
+
+  const selectAssetById = useCallback(
+    async (id: string) => {
+      const local = assets.find((a) => a.id === id);
+      if (local) {
+        setActiveAsset(local);
+        return;
+      }
+      try {
+        const fetched = await fetchUserAssetById(id);
+        setActiveAsset(fetched);
+      } catch (err) {
+        showToast("err", err instanceof Error ? err.message : "加载关联资产失败");
+      }
+    },
+    [assets, showToast]
+  );
 
   const handleToggleFlag = async (
     asset: UserAsset,
@@ -351,17 +310,32 @@ export const AssetsVaultView: React.FC = () => {
     }
   };
 
-  const handleDeleteAsset = async (asset: UserAsset, e?: React.MouseEvent) => {
-    if (e) e.stopPropagation();
+  const performDeleteAsset = async (asset: UserAsset, deleteChildren: boolean) => {
     try {
-      await deleteUserAsset(asset.id);
-      setAssets((prev) => prev.filter((a) => a.id !== asset.id));
-      setTotal((t) => Math.max(0, t - 1));
+      const res = await deleteUserAsset(asset.id, { deleteChildren });
+      setDeleteConfirmAsset(null);
       if (activeAsset?.id === asset.id) setActiveAsset(null);
-      showToast("ok", `已删除「${asset.title}」`);
+      showToast(
+        "ok",
+        deleteChildren && res.deleted_children
+          ? `已删除「${asset.title}」及 ${res.deleted_children} 张关联附图`
+          : res.unlinked_count
+            ? `已删除「${asset.title}」（已保留 ${res.unlinked_count} 张关联图片）`
+            : `已删除「${asset.title}」`
+      );
+      void loadAssets();
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : "删除失败");
     }
+  };
+
+  const handleDeleteRequest = (asset: UserAsset, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if ((asset.attachment_count || 0) > 0) {
+      setDeleteConfirmAsset(asset);
+      return;
+    }
+    void performDeleteAsset(asset, false);
   };
 
   const handleSaveDetail = async () => {
@@ -372,15 +346,22 @@ export const AssetsVaultView: React.FC = () => {
         .split(",")
         .map((t) => t.trim())
         .filter(Boolean);
+      const varsJson =
+        detailDraft.variables.length > 0
+          ? JSON.stringify(detailDraft.variables)
+          : "[]";
+      const metaJson = draftStateToMetaJSON(detailDraft);
       const updated = await updateUserAsset(activeAsset.id, {
         title: detailDraft.title,
         sub_type: detailDraft.sub_type,
         description: detailDraft.description,
         content: detailDraft.content,
+        content_zh: detailDraft.content_zh,
         negative_prompt: detailDraft.negative_prompt,
-        variables_json: detailDraft.variables_json,
-        meta_json: detailDraft.meta_json,
+        variables_json: varsJson,
+        meta_json: metaJson,
         collection_id: detailDraft.collection_id,
+        cover_url: detailDraft.cover_url,
         tags,
       });
       setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
@@ -393,97 +374,114 @@ export const AssetsVaultView: React.FC = () => {
     }
   };
 
-  const handleCreateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!createForm.title.trim() && !createForm.content.trim()) {
-      showToast("err", "请填写标题或正文内容");
-      return;
-    }
-    setCreating(true);
-    try {
-      const tags = createForm.tagsText
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-      const metaObj: Record<string, string> = {};
-      if (createForm.meta_model.trim()) metaObj.model = createForm.meta_model.trim();
-      if (createForm.meta_size.trim()) metaObj.size = createForm.meta_size.trim();
-      if (createForm.meta_mode.trim()) metaObj.mode = createForm.meta_mode.trim();
-
-      let varsJson = createForm.variables_json.trim();
-      if ((!varsJson || varsJson === "[]") && createForm.type === "prompt") {
-        const extracted = extractVariablePlaceholders(createForm.content);
-        if (extracted.length > 0) {
-          varsJson = JSON.stringify(extracted);
-        }
+  const handleAddDetailGalleryFiles = async (files: FileList | File[]) => {
+    if (!activeAsset) return;
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    let added = 0;
+    for (const file of arr) {
+      try {
+        await uploadUserAsset({
+          file,
+          type: "image",
+          sub_type: "reference",
+          collection_id: activeAsset.collection_id,
+          parent_asset_id: activeAsset.id,
+          group_id: activeAsset.group_id,
+          source: "bundle_attachment",
+        });
+        added++;
+      } catch (err) {
+        showToast("err", err instanceof Error ? err.message : `添加附图 ${file.name} 失败`);
       }
-
-      const res = await createUserAsset({
-        type: createForm.type,
-        sub_type: createForm.sub_type,
-        title:
-          createForm.title.trim() ||
-          createForm.content.trim().slice(0, 36) ||
-          "未命名资产",
-        description: createForm.description.trim(),
-        content: createForm.content,
-        negative_prompt: createForm.negative_prompt,
-        variables_json: varsJson,
-        meta_json: Object.keys(metaObj).length > 0 ? JSON.stringify(metaObj) : "",
-        collection_id: createForm.collection_id,
-        tags,
-        is_pinned: createForm.is_pinned,
-        source: "manual",
-      });
-      setCreateModalOpen(false);
-      setCreateForm({
-        type: "prompt",
-        sub_type: "image",
-        title: "",
-        description: "",
-        content: "",
-        negative_prompt: "",
-        variables_json: "[]",
-        meta_model: "",
-        meta_size: "",
-        meta_mode: "",
-        collection_id: "",
-        tagsText: "",
-        is_pinned: false,
-      });
-      showToast("ok", res.deduplicated ? "内容与已有资产相同，已自动合并去重" : "资产已保存到资产库");
+    }
+    if (added > 0) {
+      const refreshed = await fetchUserAssetById(activeAsset.id);
+      setActiveAsset(refreshed);
       void loadAssets();
-    } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "创建失败");
-    } finally {
-      setCreating(false);
+      showToast("ok", `已挂载 ${added} 张效果图`);
     }
   };
 
-  const handleFetchUrlSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!urlForm.url.trim()) return;
-    setFetchingUrl(true);
+  const handleSetDetailCover = async (attUrl: string) => {
+    if (!activeAsset || !attUrl) return;
     try {
-      const tags = urlForm.tagsText
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-      const res = await fetchURLToUserAsset({
-        url: urlForm.url.trim(),
-        type: urlForm.type,
-        title: urlForm.title.trim(),
-        collection_id: urlForm.collection_id,
-        tags,
-      });
-      setUrlModalOpen(false);
-      setUrlForm({ url: "", type: "auto", title: "", collection_id: "", tagsText: "" });
-      showToast("ok", res.deduplicated ? "远端资源与已有资产相同（SHA-256 去重）" : `已抓存「${res.asset.title}」`);
-      void loadAssets();
+      const updated = await updateUserAsset(activeAsset.id, { cover_url: attUrl });
+      setActiveAsset(updated);
+      setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      showToast("ok", "已设为封面图");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "URL 抓存失败");
+      showToast("err", err instanceof Error ? err.message : "设置封面失败");
+    }
+  };
+
+  const handleDetachChild = async (childId: string) => {
+    if (!activeAsset) return;
+    try {
+      await updateUserAsset(childId, { parent_asset_id: "" });
+      const refreshed = await fetchUserAssetById(activeAsset.id);
+      setActiveAsset(refreshed);
+      void loadAssets();
+      showToast("ok", "已解除与该附图的关联（图片保留在图片库中）");
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "解除关联失败");
+    }
+  };
+
+  const handleDetailReversePrompt = async () => {
+    if (!activeAsset) return;
+    setReversingDetail(true);
+    try {
+      const res = await reversePromptFromImage({
+        asset_id: activeAsset.id,
+        model: detailVisionModel || "auto",
+        focus: "image_generation",
+      });
+      setDetailReverseResult(res);
+      showToast("ok", `已由 ${res.used_provider} / ${res.used_model} 完成深度反推`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "看图反推失败");
     } finally {
-      setFetchingUrl(false);
+      setReversingDetail(false);
+    }
+  };
+
+  const handleUpgradeDetailImageToPromptBundle = async (res: ReversePromptResponse) => {
+    if (!activeAsset) return;
+    try {
+      const bundleRes = await createUserAssetBundle({
+        primary: {
+          type: "prompt",
+          sub_type: "image",
+          title: res.title || `${activeAsset.title} · 反推提示词`,
+          content: res.prompt_en,
+          content_zh: res.prompt_zh,
+          negative_prompt: res.negative_prompt,
+          variables_json:
+            res.variables && res.variables.length > 0
+              ? JSON.stringify(res.variables)
+              : "[]",
+          meta_json: JSON.stringify({
+            model: res.recommended_model || "",
+            size: res.recommended_size || "",
+            style_notes: res.style_notes || "",
+          }),
+          collection_id: activeAsset.collection_id,
+          tags: res.tags || activeAsset.tags || [],
+          source: "manual",
+        },
+        attachments: [
+          {
+            asset_id: activeAsset.id,
+            is_cover: true,
+          },
+        ],
+      });
+      showToast("ok", `已创建复合提示词「${bundleRes.asset.title}」并关联此效果图`);
+      await loadAssets();
+      setActiveAsset(bundleRes.asset);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : "创建复合资产失败");
     }
   };
 
@@ -544,7 +542,10 @@ export const AssetsVaultView: React.FC = () => {
     try {
       const content = await exportUserAssets({
         format,
-        collection_id: selectedCollection !== "all" && selectedCollection !== "__none__" ? selectedCollection : undefined,
+        collection_id:
+          selectedCollection !== "all" && selectedCollection !== "__none__"
+            ? selectedCollection
+            : undefined,
         type: selectedType !== "all" ? selectedType : undefined,
       });
       triggerTextDownload(
@@ -584,7 +585,9 @@ export const AssetsVaultView: React.FC = () => {
       setImportText("");
       showToast(
         "ok",
-        `导入完成：新增 ${res.imported} 条，去重 ${res.deduplicated} 条${res.failed > 0 ? `，失败 ${res.failed} 条` : ""}`
+        `导入完成：新增 ${res.imported} 条，去重 ${res.deduplicated} 条${
+          res.failed > 0 ? `，失败 ${res.failed} 条` : ""
+        }`
       );
       void loadAssets();
     } catch (err) {
@@ -613,6 +616,23 @@ export const AssetsVaultView: React.FC = () => {
   const activeVariables = useMemo(() => parseAssetVariables(activeAsset), [activeAsset]);
   const activeMeta = useMemo(() => parseAssetMeta(activeAsset), [activeAsset]);
 
+  const detailGalleryDrafts: GalleryItemDraft[] = useMemo(() => {
+    if (!activeAsset?.attachments?.length) return [];
+    const cover = activeAsset.cover_url || "";
+    return activeAsset.attachments.map((att, idx) => ({
+      id: att.id,
+      assetId: att.id,
+      previewUrl: att.thumb_url || toThumbImageUrl(att.url || "", 480) || att.url || "",
+      title: att.title,
+      isCover:
+        Boolean(att.is_cover) ||
+        (cover !== "" && (att.url === cover || att.thumb_url === cover)) ||
+        (cover === "" && idx === 0),
+      fileSize: att.file_size,
+      mimeType: att.mime_type,
+    }));
+  }, [activeAsset]);
+
   return (
     <div
       className="flex-1 flex flex-col lg:flex-row min-h-0 h-full overflow-hidden relative"
@@ -627,7 +647,10 @@ export const AssetsVaultView: React.FC = () => {
         e.preventDefault();
         setDragActive(false);
         if (e.dataTransfer.files?.length) {
-          void handleUploadFiles(e.dataTransfer.files, "upload");
+          openSmartIntake({
+            kind: "files",
+            files: Array.from(e.dataTransfer.files),
+          });
         }
       }}
     >
@@ -636,7 +659,9 @@ export const AssetsVaultView: React.FC = () => {
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-indigo-500/10 border-2 border-dashed border-indigo-500 backdrop-blur-[2px] pointer-events-none">
           <div className="p-card rounded-2xl px-6 py-4 flex items-center gap-3 shadow-xl">
             <UploadCloud size={22} className="text-indigo-500" />
-            <span className="text-sm font-semibold z-text">松开鼠标立即上传到统一资产库（支持图片 / 视频 / 音频 / 文档）</span>
+            <span className="text-sm font-semibold z-text">
+              松开鼠标立即打开智能收纳器（支持多图 / 视频 / 音频 / 文档）
+            </span>
           </div>
         </div>
       )}
@@ -856,7 +881,7 @@ export const AssetsVaultView: React.FC = () => {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索提示词、角色、标签或内容... (支持 Ctrl+V 粘贴/拖拽)"
+                placeholder="搜索提示词、双语内容、角色、标签... (随时 Ctrl+V 智能收纳)"
                 className="w-full rounded-xl p-input pl-8 pr-3 py-1.5 text-xs"
               />
             </div>
@@ -877,37 +902,27 @@ export const AssetsVaultView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setCreateModalOpen(true)}
+              onClick={() => openSmartIntake({ kind: "empty", defaultType: "prompt" })}
               className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-500 cursor-pointer shadow-sm"
             >
-              <Plus size={13} />
-              <span>新建提示词/设定</span>
+              <Sparkles size={13} />
+              <span>智能收纳</span>
             </button>
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => openSmartIntake({ kind: "upload_trigger" })}
               className="inline-flex items-center gap-1.5 rounded-xl border z-border z-surface px-2.5 py-1.5 text-xs z-text hover:bg-muted cursor-pointer"
             >
               <Upload size={13} />
               <span>上传文件</span>
             </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files) void handleUploadFiles(e.target.files, "upload");
-                e.target.value = "";
-              }}
-            />
             <button
               type="button"
-              onClick={() => setUrlModalOpen(true)}
+              onClick={() => openSmartIntake({ kind: "url", url: "" })}
               className="inline-flex items-center gap-1.5 rounded-xl border z-border z-surface px-2.5 py-1.5 text-xs z-text hover:bg-muted cursor-pointer"
             >
               <Globe size={13} />
-              <span>URL 抓存</span>
+              <span>URL 提取</span>
             </button>
             <button
               type="button"
@@ -983,8 +998,8 @@ export const AssetsVaultView: React.FC = () => {
               </div>
               <h3 className="text-sm font-semibold z-text">暂无匹配的收藏资产</h3>
               <p className="text-xs z-text-muted leading-relaxed">
-                支持直接 <strong>Ctrl+V 粘贴文本/图片/URL</strong>、拖拽文件到此页面、
-                点击「同步既有收藏」一键导入画廊与提示词广场收藏，或在任意创作工坊点击「⭐ 收藏入库」。
+                在页面任意位置按下 <strong>Ctrl+V 粘贴文本/图片/网页/URL</strong>、拖拽文件到此页面，
+                即可自动打开智能收纳器完成 AI 解析与入库；或点击「同步既有收藏」一键导入旧有数据。
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                 <button
@@ -997,11 +1012,11 @@ export const AssetsVaultView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCreateModalOpen(true)}
+                  onClick={() => openSmartIntake({ kind: "empty", defaultType: "prompt" })}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 text-white px-3 py-1.5 text-xs font-medium hover:bg-indigo-500 cursor-pointer"
                 >
                   <Plus size={13} />
-                  <span>新建第一条资产</span>
+                  <span>打开智能收纳器</span>
                 </button>
               </div>
             </div>
@@ -1015,10 +1030,16 @@ export const AssetsVaultView: React.FC = () => {
                 const previewImg =
                   asset.type === "image"
                     ? asset.thumb_url || toThumbImageUrl(asset.url || "", 480)
-                    : asset.type === "character" && asset.url
-                      ? toThumbImageUrl(asset.url, 480)
-                      : "";
+                    : asset.cover_url
+                      ? toThumbImageUrl(asset.cover_url, 480)
+                      : asset.attachments?.[0]
+                        ? asset.attachments[0].thumb_url ||
+                          toThumbImageUrl(asset.attachments[0].url || "", 480)
+                        : asset.type === "character" && asset.url
+                          ? toThumbImageUrl(asset.url, 480)
+                          : "";
                 const defaultTarget = resolveDefaultTargetForAsset(asset);
+                const attCount = asset.attachment_count || asset.attachments?.length || 0;
 
                 return (
                   <div
@@ -1033,7 +1054,9 @@ export const AssetsVaultView: React.FC = () => {
                         <span className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium p-badge-indigo border shrink-0">
                           <Icon size={11} />
                           <span>{meta.label}</span>
-                          {asset.sub_type ? <span className="opacity-75">· {asset.sub_type}</span> : null}
+                          {asset.sub_type ? (
+                            <span className="opacity-75">· {asset.sub_type}</span>
+                          ) : null}
                         </span>
                         {col && (
                           <span className="truncate rounded px-1.5 py-0.5 text-[10px] z-muted z-text-sec">
@@ -1070,13 +1093,19 @@ export const AssetsVaultView: React.FC = () => {
                     </div>
 
                     {previewImg && (
-                      <div className="h-36 w-full rounded-xl overflow-hidden z-muted border z-border">
+                      <div className="relative h-36 w-full rounded-xl overflow-hidden z-muted border z-border">
                         <img
                           src={previewImg}
                           alt={asset.title}
                           className="h-full w-full object-cover"
                           loading="lazy"
                         />
+                        {attCount > 0 && (
+                          <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-lg bg-black/70 text-white px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm">
+                            <Images size={10} />
+                            <span>+{attCount} 图</span>
+                          </span>
+                        )}
                       </div>
                     )}
 
@@ -1105,12 +1134,27 @@ export const AssetsVaultView: React.FC = () => {
                       <h4 className="text-xs font-semibold z-text line-clamp-1">
                         {asset.title}
                       </h4>
-                      {(asset.content || asset.description) && (
+                      {(asset.content || asset.content_zh || asset.description) && (
                         <p className="mt-1 text-[11px] z-text-muted line-clamp-3 whitespace-pre-wrap leading-relaxed">
-                          {asset.content || asset.description}
+                          {asset.content || asset.content_zh || asset.description}
                         </p>
                       )}
                     </div>
+
+                    {asset.parent_asset && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void selectAssetById(asset.parent_asset!.id);
+                        }}
+                        className="inline-flex items-center gap-1 self-start max-w-full rounded-lg border border-indigo-500/30 bg-indigo-500/5 px-2 py-0.5 text-[10px] text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/15 cursor-pointer"
+                        title="查看所属提示词/设定"
+                      >
+                        <Link2 size={10} className="shrink-0" />
+                        <span className="truncate">所属提示词: {asset.parent_asset.title}</span>
+                      </button>
+                    )}
 
                     {asset.tags && asset.tags.length > 0 && (
                       <div className="flex flex-wrap gap-1">
@@ -1149,7 +1193,11 @@ export const AssetsVaultView: React.FC = () => {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            dispatchAssetToStudio(defaultTarget, asset);
+                            dispatchAssetToStudio(
+                              defaultTarget,
+                              asset,
+                              attCount > 0 && defaultTarget === "image" ? "bundle" : "auto"
+                            );
                           }}
                           className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium p-badge-indigo border cursor-pointer"
                           title={`发送到 #/${defaultTarget}`}
@@ -1180,6 +1228,7 @@ export const AssetsVaultView: React.FC = () => {
                     const meta = ASSET_TYPE_META[asset.type] || ASSET_TYPE_META.prompt;
                     const defaultTarget = resolveDefaultTargetForAsset(asset);
                     const col = asset.collection_id ? collectionMap.get(asset.collection_id) : undefined;
+                    const attCount = asset.attachment_count || asset.attachments?.length || 0;
                     return (
                       <tr
                         key={asset.id}
@@ -1190,6 +1239,16 @@ export const AssetsVaultView: React.FC = () => {
                           <div className="font-medium z-text flex items-center gap-1.5">
                             {asset.is_pinned && <Pin size={11} className="text-indigo-500" />}
                             <span>{asset.title}</span>
+                            {attCount > 0 && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] p-badge-indigo border">
+                                +{attCount} 图
+                              </span>
+                            )}
+                            {asset.parent_asset && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] z-muted z-text-sec">
+                                关联: {asset.parent_asset.title}
+                              </span>
+                            )}
                           </div>
                           {asset.content && (
                             <div className="text-[11px] z-text-muted line-clamp-1 mt-0.5">
@@ -1222,7 +1281,7 @@ export const AssetsVaultView: React.FC = () => {
                             </button>
                             <button
                               type="button"
-                              onClick={(e) => handleDeleteAsset(asset, e)}
+                              onClick={(e) => handleDeleteRequest(asset, e)}
                               className="p-1 rounded-md z-text-muted hover:text-rose-500 cursor-pointer"
                             >
                               <Trash2 size={13} />
@@ -1241,7 +1300,7 @@ export const AssetsVaultView: React.FC = () => {
 
       {/* Right Detail Drawer */}
       {activeAsset && detailDraft && (
-        <aside className="w-full lg:w-[400px] shrink-0 border-t lg:border-t-0 lg:border-l z-border z-surface flex flex-col min-h-0 overflow-hidden">
+        <aside className="w-full lg:w-[460px] shrink-0 border-t lg:border-t-0 lg:border-l z-border z-surface flex flex-col min-h-0 overflow-hidden">
           <div className="px-4 py-3 border-b z-border flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="rounded-md px-2 py-0.5 text-[10px] font-medium p-badge-indigo border">
@@ -1272,7 +1331,7 @@ export const AssetsVaultView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => handleDeleteAsset(activeAsset)}
+                onClick={() => handleDeleteRequest(activeAsset)}
                 className="p-1.5 rounded-lg z-text-muted hover:text-rose-500 hover:bg-muted cursor-pointer"
                 title="删除资产"
               >
@@ -1289,26 +1348,125 @@ export const AssetsVaultView: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
-            {/* Media Preview */}
-            {activeAsset.type === "image" && activeAsset.url && (
-              <div className="rounded-xl overflow-hidden border z-border z-muted">
-                <img
-                  src={activeAsset.url}
-                  alt={activeAsset.title}
-                  className="w-full max-h-60 object-contain"
-                />
+          <div className="flex-1 overflow-y-auto p-4 space-y-3.5">
+            {/* Bidirectional Parent Link for Child Image */}
+            {activeAsset.parent_asset && (
+              <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.05] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+                    <Link2 size={13} />
+                    <span>所属提示词 / 角色设定</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void selectAssetById(activeAsset.parent_asset!.id)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-indigo-500 hover:underline cursor-pointer"
+                  >
+                    <span>跳转查看</span>
+                    <ArrowUpRight size={11} />
+                  </button>
+                </div>
+                <div className="text-xs font-medium z-text">{activeAsset.parent_asset.title}</div>
+                {activeAsset.parent_asset.content && (
+                  <p className="text-[11px] z-text-muted line-clamp-3 font-mono-num">
+                    {activeAsset.parent_asset.content}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatchAssetToStudio(
+                      "image",
+                      buildAssetFromParentSummary(activeAsset.parent_asset!, activeAsset),
+                      "bundle"
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 text-white px-2.5 py-1 text-[11px] font-medium hover:bg-indigo-500 cursor-pointer"
+                >
+                  <Sparkles size={11} />
+                  <span>带提示词 + 此参考图发送到生图工坊</span>
+                </button>
               </div>
             )}
-            {activeAsset.type === "video" && activeAsset.url && (
-              <video
-                src={activeAsset.url}
-                controls
-                className="w-full max-h-56 rounded-xl border z-border bg-black"
-              />
-            )}
-            {activeAsset.type === "audio" && activeAsset.url && (
-              <audio src={activeAsset.url} controls className="w-full" />
+
+            {/* Composite Gallery Carousel for Prompt / Character */}
+            {activeAsset.attachments && activeAsset.attachments.length > 0 && (
+              <div className="rounded-2xl border z-border p-2.5 space-y-2 z-muted/30">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold z-text flex items-center gap-1">
+                    <Images size={13} className="text-indigo-500" />
+                    <span>关联效果图画廊 ({activeAsset.attachments.length} 张)</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = activeAsset.attachments?.[activeGalleryIdx];
+                        if (cur) void handleSetDetailCover(cur.thumb_url || cur.url || "");
+                      }}
+                      className="inline-flex items-center gap-0.5 text-indigo-500 hover:underline cursor-pointer"
+                    >
+                      <Crown size={11} />
+                      <span>设为封面</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cur = activeAsset.attachments?.[activeGalleryIdx];
+                        if (cur) void selectAssetById(cur.id);
+                      }}
+                      className="inline-flex items-center gap-0.5 z-text-sec hover:z-text cursor-pointer"
+                    >
+                      <span>查看附图详情</span>
+                      <ArrowUpRight size={11} />
+                    </button>
+                  </div>
+                </div>
+                {(() => {
+                  const cur =
+                    activeAsset.attachments?.[activeGalleryIdx] ||
+                    activeAsset.attachments?.[0];
+                  const curSrc = cur?.url || cur?.thumb_url || "";
+                  return curSrc ? (
+                    <div className="h-48 w-full rounded-xl overflow-hidden bg-black/5 dark:bg-black/30 border z-border flex items-center justify-center">
+                      <img
+                        src={curSrc}
+                        alt={cur?.title || "附图预览"}
+                        className="max-h-48 w-auto object-contain"
+                      />
+                    </div>
+                  ) : null;
+                })()}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  {activeAsset.attachments.map((att, idx) => (
+                    <div key={att.id} className="relative shrink-0 group/thumb">
+                      <button
+                        type="button"
+                        onClick={() => setActiveGalleryIdx(idx)}
+                        className={`size-12 rounded-lg overflow-hidden border cursor-pointer ${
+                          idx === activeGalleryIdx
+                            ? "border-indigo-500 ring-2 ring-indigo-500/30"
+                            : "z-border opacity-75 hover:opacity-100"
+                        }`}
+                      >
+                        <img
+                          src={att.thumb_url || toThumbImageUrl(att.url || "", 320) || att.url}
+                          alt={att.title}
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDetachChild(att.id)}
+                        title="解除此附图关联"
+                        className="absolute -top-1 -right-1 hidden group-hover/thumb:flex size-4 items-center justify-center rounded-full bg-rose-600 text-white cursor-pointer"
+                      >
+                        <X size={9} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
 
             {/* Cross-studio dispatch bar */}
@@ -1331,7 +1489,16 @@ export const AssetsVaultView: React.FC = () => {
                   <button
                     key={target}
                     type="button"
-                    onClick={() => dispatchAssetToStudio(target, activeAsset)}
+                    onClick={() =>
+                      dispatchAssetToStudio(
+                        target,
+                        activeAsset,
+                        target === "image" &&
+                          (activeAsset.cover_url || (activeAsset.attachments?.length || 0) > 0)
+                          ? "bundle"
+                          : "auto"
+                      )
+                    }
                     className="inline-flex items-center gap-1 rounded-lg border z-border z-surface px-2 py-1 text-[11px] z-text hover:border-indigo-500/50 cursor-pointer"
                   >
                     <TargetIcon size={11} />
@@ -1341,159 +1508,113 @@ export const AssetsVaultView: React.FC = () => {
               </div>
             </div>
 
-            {/* Editable Metadata */}
-            <div className="space-y-2.5 text-xs">
-              <label className="block space-y-1">
-                <span className="text-[11px] z-text-muted">标题</span>
-                <input
-                  type="text"
-                  value={detailDraft.title}
-                  onChange={(e) => setDetailDraft({ ...detailDraft, title: e.target.value })}
-                  className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs"
-                />
-              </label>
+            {/* Type-Specific Form Fields */}
+            <AssetTypeFormFields
+              draft={detailDraft}
+              onChange={setDetailDraft}
+              collections={collections}
+              compact
+              galleryItems={detailGalleryDrafts}
+              onAddGalleryFiles={
+                activeAsset.type === "prompt" || activeAsset.type === "character"
+                  ? (files) => void handleAddDetailGalleryFiles(files)
+                  : undefined
+              }
+              onRemoveGalleryItem={(id) => void handleDetachChild(id)}
+              onSetCoverItem={(id) => {
+                const found = activeAsset.attachments?.find((a) => a.id === id);
+                if (found) void handleSetDetailCover(found.thumb_url || found.url || "");
+              }}
+              imagePreviewUrls={
+                activeAsset.type === "image" && activeAsset.url ? [activeAsset.url] : []
+              }
+              aiModels={aiModels}
+              selectedVisionModel={detailVisionModel}
+              onChangeVisionModel={setDetailVisionModel}
+              reversingPrompt={reversingDetail}
+              reverseResult={detailReverseResult}
+              onTriggerReversePrompt={
+                activeAsset.type === "image"
+                  ? () => void handleDetailReversePrompt()
+                  : undefined
+              }
+              onApplyReverseToImage={(res) => {
+                setDetailDraft((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        title: res.title || prev.title,
+                        content: res.prompt_en || prev.content,
+                        content_zh: res.prompt_zh || prev.content_zh,
+                        negative_prompt: res.negative_prompt || prev.negative_prompt,
+                        variables: res.variables || prev.variables,
+                        tagsText: (res.tags || []).join(", ") || prev.tagsText,
+                        meta: {
+                          ...prev.meta,
+                          model: res.recommended_model || prev.meta.model,
+                          size: res.recommended_size || prev.meta.size,
+                        },
+                      }
+                    : prev
+                );
+              }}
+              onUpgradeToPromptBundle={(res) =>
+                void handleUpgradeDetailImageToPromptBundle(res)
+              }
+            />
 
-              <div className="grid grid-cols-2 gap-2">
-                <label className="block space-y-1">
-                  <span className="text-[11px] z-text-muted">子场景</span>
-                  <input
-                    type="text"
-                    value={detailDraft.sub_type}
-                    onChange={(e) => setDetailDraft({ ...detailDraft, sub_type: e.target.value })}
-                    placeholder="image / video / chat_system..."
-                    className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] z-text-muted">所属合集</span>
-                  <select
-                    value={detailDraft.collection_id}
-                    onChange={(e) =>
-                      setDetailDraft({ ...detailDraft, collection_id: e.target.value })
-                    }
-                    className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="">未归档</option>
-                    {collections.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <label className="block space-y-1">
-                <span className="text-[11px] z-text-muted">标签（逗号分隔）</span>
-                <input
-                  type="text"
-                  value={detailDraft.tagsText}
-                  onChange={(e) => setDetailDraft({ ...detailDraft, tagsText: e.target.value })}
-                  className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="text-[11px] z-text-muted">描述 / 备注</span>
-                <input
-                  type="text"
-                  value={detailDraft.description}
-                  onChange={(e) => setDetailDraft({ ...detailDraft, description: e.target.value })}
-                  className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] z-text-muted">正文 / 正向提示词 / 设定内容</span>
-                  {detailDraft.content && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy("detail-content", detailDraft.content)}
-                      className="text-[10px] text-indigo-500 hover:underline cursor-pointer"
+            {activeVariables.length > 0 && (
+              <div className="rounded-xl border z-border p-2.5 space-y-1.5">
+                <div className="text-[11px] font-medium z-text-sec">
+                  已入库变量槽位 ({activeVariables.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {activeVariables.map((v) => (
+                    <span
+                      key={v.key}
+                      className="rounded-md px-2 py-0.5 text-[10px] p-badge-indigo border"
                     >
-                      {copiedKey === "detail-content" ? "已复制" : "复制"}
-                    </button>
+                      [{v.key}] = {v.default_value || v.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {Object.keys(activeMeta).length > 0 && (
+              <div className="rounded-xl border z-border p-2.5 space-y-1 text-[10px] z-text-muted font-mono-num">
+                <div className="text-[11px] font-medium z-text-sec font-sans">元信息摘要</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.entries(activeMeta).map(([k, v]) =>
+                    v ? (
+                      <span key={k} className="rounded-md px-2 py-0.5 z-muted z-text-sec">
+                        {k}: {String(v)}
+                      </span>
+                    ) : null
                   )}
                 </div>
-                <textarea
-                  rows={5}
-                  value={detailDraft.content}
-                  onChange={(e) => setDetailDraft({ ...detailDraft, content: e.target.value })}
-                  className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs font-mono-num"
-                />
-              </label>
-
-              {(activeAsset.type === "prompt" || detailDraft.negative_prompt) && (
-                <label className="block space-y-1">
-                  <span className="text-[11px] z-text-muted">负向提示词 (Negative Prompt)</span>
-                  <textarea
-                    rows={2}
-                    value={detailDraft.negative_prompt}
-                    onChange={(e) =>
-                      setDetailDraft({ ...detailDraft, negative_prompt: e.target.value })
-                    }
-                    className="w-full rounded-lg p-input px-2.5 py-1.5 text-xs font-mono-num"
-                  />
-                </label>
-              )}
-
-              {activeVariables.length > 0 && (
-                <div className="rounded-xl border z-border p-2.5 space-y-1.5">
-                  <div className="text-[11px] font-medium z-text-sec">
-                    变量槽位 ({activeVariables.length})
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {activeVariables.map((v) => (
-                      <span
-                        key={v.key}
-                        className="rounded-md px-2 py-0.5 text-[10px] p-badge-indigo border"
-                      >
-                        [{v.key}] = {v.default_value || v.label}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {Object.keys(activeMeta).length > 0 && (
-                <div className="rounded-xl border z-border p-2.5 space-y-1">
-                  <div className="text-[11px] font-medium z-text-sec">推荐参数</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {Object.entries(activeMeta).map(([k, v]) =>
-                      v ? (
-                        <span
-                          key={k}
-                          className="rounded-md px-2 py-0.5 text-[10px] z-muted z-text-sec font-mono-num"
-                        >
-                          {k}: {String(v)}
-                        </span>
-                      ) : null
-                    )}
-                  </div>
-                </div>
-              )}
-
-              <div className="rounded-xl border z-border p-2.5 space-y-1 text-[10px] z-text-muted font-mono-num">
-                {activeAsset.url && (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate">URL: {activeAsset.url}</span>
-                    <a
-                      href={activeAsset.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      download
-                      className="text-indigo-500 hover:underline shrink-0 inline-flex items-center gap-0.5"
-                    >
-                      <Download size={10} />
-                      <span>下载</span>
-                    </a>
-                  </div>
-                )}
-                {activeAsset.content_hash && (
-                  <div className="truncate">SHA-256: {activeAsset.content_hash}</div>
-                )}
               </div>
+            )}
+
+            <div className="rounded-xl border z-border p-2.5 space-y-1 text-[10px] z-text-muted font-mono-num">
+              {activeAsset.url && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate">URL: {activeAsset.url}</span>
+                  <a
+                    href={activeAsset.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    download
+                    className="text-indigo-500 hover:underline shrink-0 inline-flex items-center gap-0.5"
+                  >
+                    <Download size={10} />
+                    <span>下载</span>
+                  </a>
+                </div>
+              )}
+              {activeAsset.content_hash && (
+                <div className="truncate">SHA-256: {activeAsset.content_hash}</div>
+              )}
             </div>
           </div>
 
@@ -1511,275 +1632,63 @@ export const AssetsVaultView: React.FC = () => {
         </aside>
       )}
 
-      {/* Create Prompt / Character / Text Modal */}
-      {createModalOpen && (
-        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4">
+      {/* Unified Smart Intake Modal */}
+      <AssetSmartIntakeModal
+        open={intakeOpen}
+        onClose={() => setIntakeOpen(false)}
+        collections={collections}
+        defaultCollectionId={
+          selectedCollection !== "all" && selectedCollection !== "__none__"
+            ? selectedCollection
+            : ""
+        }
+        initialPayload={intakePayload}
+        onSaved={(msg) => {
+          showToast("ok", msg);
+          void loadAssets();
+        }}
+      />
+
+      {/* Delete Composite Asset Confirmation */}
+      {deleteConfirmAsset && (
+        <div className="fixed inset-0 z-[135] flex items-center justify-center p-4">
           <div
             className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
-            onClick={() => setCreateModalOpen(false)}
+            onClick={() => setDeleteConfirmAsset(null)}
           />
-          <form
-            onSubmit={handleCreateSubmit}
-            className="relative w-full max-w-xl rounded-2xl border z-border z-surface p-5 shadow-2xl space-y-3 max-h-[88vh] overflow-y-auto"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold z-text flex items-center gap-2">
-                <BookmarkPlus size={16} className="text-indigo-500" />
-                <span>新建创意资产</span>
-              </h3>
+          <div className="relative w-full max-w-md rounded-2xl border z-border z-surface p-5 shadow-2xl space-y-3">
+            <h3 className="text-sm font-semibold z-text">
+              删除复合资产「{deleteConfirmAsset.title}」
+            </h3>
+            <p className="text-xs z-text-muted leading-relaxed">
+              该资产当前关联了{" "}
+              <strong className="z-text">{deleteConfirmAsset.attachment_count} 张效果图</strong>。
+              请选择删除方式：
+            </p>
+            <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setCreateModalOpen(false)}
-                className="p-1 rounded hover:bg-muted z-text-muted cursor-pointer"
+                onClick={() => void performDeleteAsset(deleteConfirmAsset, false)}
+                className="w-full rounded-xl border z-border px-3 py-2 text-xs font-medium z-text hover:bg-muted text-left cursor-pointer"
               >
-                <X size={16} />
+                仅删除主提示词/设定，保留关联图片在「图片」库中（推荐）
               </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
-                <span className="text-[11px] z-text-muted">资产类型</span>
-                <select
-                  value={createForm.type}
-                  onChange={(e) =>
-                    setCreateForm({
-                      ...createForm,
-                      type: e.target.value as UserAssetType,
-                    })
-                  }
-                  className="w-full rounded-lg p-input px-2.5 py-1.5"
-                >
-                  <option value="prompt">提示词 (Prompt)</option>
-                  <option value="character">角色设定卡 (Character)</option>
-                  <option value="text">文本 / 脚本 (Text)</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] z-text-muted">适用子场景</span>
-                <select
-                  value={createForm.sub_type}
-                  onChange={(e) => setCreateForm({ ...createForm, sub_type: e.target.value })}
-                  className="w-full rounded-lg p-input px-2.5 py-1.5"
-                >
-                  <option value="image">生图 (image)</option>
-                  <option value="video">视频 (video)</option>
-                  <option value="chat_system">对话系统提示词 (chat_system)</option>
-                  <option value="general">通用 (general)</option>
-                </select>
-              </label>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
-                <span className="text-[11px] z-text-muted">标题</span>
-                <input
-                  type="text"
-                  value={createForm.title}
-                  onChange={(e) => setCreateForm({ ...createForm, title: e.target.value })}
-                  placeholder="如：赛博雨夜人物精绘模板"
-                  className="w-full rounded-lg p-input px-2.5 py-1.5"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] z-text-muted">所属合集</span>
-                <select
-                  value={createForm.collection_id}
-                  onChange={(e) =>
-                    setCreateForm({ ...createForm, collection_id: e.target.value })
-                  }
-                  className="w-full rounded-lg p-input px-2.5 py-1.5"
-                >
-                  <option value="">未归档</option>
-                  {collections.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <label className="block space-y-1 text-xs">
-              <span className="text-[11px] z-text-muted">
-                正文内容（提示词支持 `[变量名]` 占位符自动识别）
-              </span>
-              <textarea
-                rows={4}
-                value={createForm.content}
-                onChange={(e) => setCreateForm({ ...createForm, content: e.target.value })}
-                placeholder="输入提示词、角色设定或文本脚本..."
-                className="w-full rounded-lg p-input px-2.5 py-1.5 font-mono-num"
-              />
-            </label>
-
-            {createForm.type === "prompt" && (
-              <>
-                <label className="block space-y-1 text-xs">
-                  <span className="text-[11px] z-text-muted">负向提示词 (可选)</span>
-                  <input
-                    type="text"
-                    value={createForm.negative_prompt}
-                    onChange={(e) =>
-                      setCreateForm({ ...createForm, negative_prompt: e.target.value })
-                    }
-                    placeholder="blurry, lowres, deformed..."
-                    className="w-full rounded-lg p-input px-2.5 py-1.5 font-mono-num"
-                  />
-                </label>
-                <div className="grid grid-cols-3 gap-2 text-xs">
-                  <input
-                    type="text"
-                    value={createForm.meta_model}
-                    onChange={(e) => setCreateForm({ ...createForm, meta_model: e.target.value })}
-                    placeholder="推荐模型 (如 flux-schnell)"
-                    className="rounded-lg p-input px-2.5 py-1.5"
-                  />
-                  <input
-                    type="text"
-                    value={createForm.meta_size}
-                    onChange={(e) => setCreateForm({ ...createForm, meta_size: e.target.value })}
-                    placeholder="推荐画幅 (如 1024x1024)"
-                    className="rounded-lg p-input px-2.5 py-1.5"
-                  />
-                  <input
-                    type="text"
-                    value={createForm.meta_mode}
-                    onChange={(e) => setCreateForm({ ...createForm, meta_mode: e.target.value })}
-                    placeholder="模式 (generations/edits)"
-                    className="rounded-lg p-input px-2.5 py-1.5"
-                  />
-                </div>
-              </>
-            )}
-
-            <div className="grid grid-cols-2 gap-2.5 text-xs items-center">
-              <input
-                type="text"
-                value={createForm.tagsText}
-                onChange={(e) => setCreateForm({ ...createForm, tagsText: e.target.value })}
-                placeholder="标签，逗号分隔 (如 赛博, 人像)"
-                className="rounded-lg p-input px-2.5 py-1.5"
-              />
-              <label className="inline-flex items-center gap-2 text-xs z-text-sec cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={createForm.is_pinned}
-                  onChange={(e) => setCreateForm({ ...createForm, is_pinned: e.target.checked })}
-                />
-                <span>保存后立即置顶</span>
-              </label>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setCreateModalOpen(false)}
-                className="rounded-xl border z-border px-3.5 py-1.5 text-xs z-text-sec hover:bg-muted cursor-pointer"
+                onClick={() => void performDeleteAsset(deleteConfirmAsset, true)}
+                className="w-full rounded-xl bg-rose-600 text-white px-3 py-2 text-xs font-medium hover:bg-rose-500 text-left cursor-pointer"
+              >
+                连带删除主资产及所有 {deleteConfirmAsset.attachment_count} 张关联附图
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmAsset(null)}
+                className="w-full rounded-xl px-3 py-1.5 text-xs z-text-muted hover:z-text cursor-pointer"
               >
                 取消
               </button>
-              <button
-                type="submit"
-                disabled={creating}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 text-white px-4 py-1.5 text-xs font-medium hover:bg-indigo-500 cursor-pointer disabled:opacity-50"
-              >
-                {creating && <Loader2 size={13} className="animate-spin" />}
-                <span>保存入库</span>
-              </button>
             </div>
-          </form>
-        </div>
-      )}
-
-      {/* URL Fetch Modal */}
-      {urlModalOpen && (
-        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4">
-          <div
-            className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
-            onClick={() => setUrlModalOpen(false)}
-          />
-          <form
-            onSubmit={handleFetchUrlSubmit}
-            className="relative w-full max-w-md rounded-2xl border z-border z-surface p-5 shadow-2xl space-y-3"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold z-text flex items-center gap-2">
-                <Globe size={16} className="text-indigo-500" />
-                <span>从公开 URL 安全抓存资产</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setUrlModalOpen(false)}
-                className="p-1 rounded hover:bg-muted z-text-muted cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <input
-              type="url"
-              required
-              value={urlForm.url}
-              onChange={(e) => setUrlForm({ ...urlForm, url: e.target.value })}
-              placeholder="https://example.com/reference.png"
-              className="w-full rounded-lg p-input px-3 py-2 text-xs"
-            />
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <select
-                value={urlForm.type}
-                onChange={(e) => setUrlForm({ ...urlForm, type: e.target.value })}
-                className="rounded-lg p-input px-2.5 py-1.5"
-              >
-                <option value="auto">自动识别类型</option>
-                <option value="image">图片 (image)</option>
-                <option value="video">视频 (video)</option>
-                <option value="audio">音频 (audio)</option>
-                <option value="file">通用文件 (file)</option>
-              </select>
-              <select
-                value={urlForm.collection_id}
-                onChange={(e) => setUrlForm({ ...urlForm, collection_id: e.target.value })}
-                className="rounded-lg p-input px-2.5 py-1.5"
-              >
-                <option value="">未归档</option>
-                {collections.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <input
-              type="text"
-              value={urlForm.title}
-              onChange={(e) => setUrlForm({ ...urlForm, title: e.target.value })}
-              placeholder="自定义名称（留空则自动提取文件名）"
-              className="w-full rounded-lg p-input px-3 py-1.5 text-xs"
-            />
-            <input
-              type="text"
-              value={urlForm.tagsText}
-              onChange={(e) => setUrlForm({ ...urlForm, tagsText: e.target.value })}
-              placeholder="标签，逗号分隔"
-              className="w-full rounded-lg p-input px-3 py-1.5 text-xs"
-            />
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setUrlModalOpen(false)}
-                className="rounded-xl border z-border px-3 py-1.5 text-xs z-text-sec cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={fetchingUrl}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 text-white px-4 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-              >
-                {fetchingUrl && <Loader2 size={13} className="animate-spin" />}
-                <span>下载并入库</span>
-              </button>
-            </div>
-          </form>
+          </div>
         </div>
       )}
 

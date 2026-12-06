@@ -1,5 +1,6 @@
 import {
   recordUserAssetUse,
+  type AssetParentSummary,
   type PromptVariable,
   type UserAsset,
 } from "../api/client";
@@ -10,6 +11,7 @@ export type AssetDispatchAction =
   | "auto"
   | "prompt"
   | "reference"
+  | "bundle"
   | "system_prompt"
   | "voice"
   | "character"
@@ -113,4 +115,30 @@ export function consumePendingAssetDispatch(
     // ignore parse errors
   }
   return null;
+}
+
+export function buildAssetFromParentSummary(
+  parent: AssetParentSummary,
+  childImage?: UserAsset
+): UserAsset {
+  return {
+    id: parent.id,
+    type: parent.type,
+    sub_type: parent.sub_type,
+    title: parent.title,
+    content: parent.content,
+    content_zh: parent.content_zh,
+    negative_prompt: parent.negative_prompt,
+    variables_json: parent.variables_json,
+    meta_json: parent.meta_json,
+    cover_url: childImage?.url || parent.cover_url,
+    url: childImage?.url,
+    is_pinned: false,
+    is_favorite: true,
+    source: "vault",
+    file_size: childImage?.file_size || 0,
+    use_count: 0,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
 }
