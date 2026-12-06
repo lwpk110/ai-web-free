@@ -50,6 +50,10 @@ type geminiAccount struct {
 	FlowAccess         bool
 	FlowCredits        int
 	ProfileDir         string
+	SNlM0eReady        bool
+	SNlM0eSyncedAt     string
+	BLPresent          bool
+	FSIDPresent        bool
 	Status             string // "active" | "disabled" | "rate_limited" | "expired" | "banned" | "standby"
 	LastError          string
 	CooldownUntil      time.Time
@@ -64,15 +68,26 @@ type geminiAccount struct {
 }
 
 type geminiProfileMetaPayload struct {
-	Source          string `json:"source,omitempty"`
-	Tier            string `json:"tier,omitempty"`
-	FlowAccess      bool   `json:"flow_access,omitempty"`
-	FlowCredits     int    `json:"flow_credits,omitempty"`
-	ProfileDir      string `json:"profile_dir,omitempty"`
-	TLSProfile      string `json:"tls_profile,omitempty"`
-	StickyProxy     string `json:"sticky_proxy,omitempty"`
-	PSIDTSRotatedAt string `json:"psidts_rotated_at,omitempty"`
-	SyncedAt        string `json:"synced_at,omitempty"`
+	Source           string `json:"source,omitempty"`
+	Tier             string `json:"tier,omitempty"`
+	FlowAccess       bool   `json:"flow_access"`
+	FlowCredits      int    `json:"flow_credits,omitempty"`
+	ProfileDir       string `json:"profile_dir,omitempty"`
+	ProfileDirExists bool   `json:"profile_dir_exists"`
+	TLSProfile       string `json:"tls_profile,omitempty"`
+	StickyProxy      string `json:"sticky_proxy,omitempty"`
+	PSIDTSRotatedAt  string `json:"psidts_rotated_at,omitempty"`
+	SyncedAt         string `json:"synced_at,omitempty"`
+	Has1PSID         bool   `json:"has_1psid"`
+	Has1PSIDTS       bool   `json:"has_1psidts"`
+	Has1PSIDCC       bool   `json:"has_1psidcc"`
+	HasSID           bool   `json:"has_sid"`
+	HasSAPISID       bool   `json:"has_sapisid"`
+	HasLabsSession   bool   `json:"has_labs_session"`
+	SNlM0eReady      bool   `json:"snlm0e_ready"`
+	SNlM0eSyncedAt   string `json:"snlm0e_synced_at,omitempty"`
+	BLPresent        bool   `json:"bl_present"`
+	FSIDPresent      bool   `json:"fsid_present"`
 }
 
 type geminiProfileInfo struct {
@@ -82,15 +97,18 @@ type geminiProfileInfo struct {
 	Tier           string
 	FlowAccess     bool
 	FlowCredits    int
+	SNlM0eReady    bool
+	BLPresent      bool
+	FSIDPresent    bool
 	Cookie         string
 	ProfileMeta    string
 }
 
 type geminiBrowserLoginResult struct {
-	AccountID string
-	Cookie    string
-	Count     int
-	Profile   geminiProfileInfo
+	AccountID  string
+	Cookie     string
+	Count      int
+	Profile    geminiProfileInfo
 	ProfileDir string
 }
 
@@ -118,11 +136,14 @@ type GeminiProvider struct {
 	probeTaskMu     sync.RWMutex
 	activeProbeTask *ProbeTask
 
-	browserLoginFn  func(ctx context.Context, accountID, targetURL, proxyURL string) (geminiBrowserLoginResult, error)
-	openBrowserFn   func(ctx context.Context, acct *geminiAccount, targetURL string) (string, error)
-	syncProfileFn   func(ctx context.Context, acct *geminiAccount) (geminiProfileInfo, error)
-	flowRecaptchaFn func(ctx context.Context, acct *geminiAccount, flowURL, siteKey, action string) (string, error)
-	httpClientFn    func(proxyURL, tlsProfile string) (httpclient.HttpClient, error)
+	browserLoginFn      func(ctx context.Context, accountID, targetURL, proxyURL string) (geminiBrowserLoginResult, error)
+	openBrowserFn       func(ctx context.Context, acct *geminiAccount, targetURL string) (string, error)
+	syncProfileFn       func(ctx context.Context, acct *geminiAccount) (geminiProfileInfo, error)
+	flowRecaptchaFn     func(ctx context.Context, acct *geminiAccount, flowURL, siteKey, action string) (string, error)
+	httpClientFn        func(proxyURL, tlsProfile string) (httpclient.HttpClient, error)
+	listChromeProfilesFn func() []LocalChromeProfile
+	extractCDPFn        func(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error)
+	extractProfileCDPFn func(ctx context.Context, browser, userDataDir, profileDir string) (geminiBrowserLoginResult, error)
 }
 
 // NewGeminiProvider 创建 GeminiProvider 实例并从数据库恢复历史账号
@@ -405,20 +426,71 @@ func hydrateGeminiAccountFromProfileMeta(acct *geminiAccount) {
 		if acct.Proxy == "" && meta.StickyProxy != "" {
 			acct.Proxy = meta.StickyProxy
 		}
+		if meta.SNlM0eReady {
+			acct.SNlM0eReady = true
+		}
+		if meta.SNlM0eSyncedAt != "" {
+			acct.SNlM0eSyncedAt = meta.SNlM0eSyncedAt
+		}
+		if meta.BLPresent {
+			acct.BLPresent = true
+		}
+		if meta.FSIDPresent {
+			acct.FSIDPresent = true
+		}
 	}
 }
 
+func computeGeminiCookieFlags(cookieStr string) (has1PSID, has1PSIDTS, has1PSIDCC, hasSID, hasSAPISID, hasLabsSession bool) {
+	m := parseCookieMap(cookieStr)
+	has1PSID = m["__Secure-1PSID"] != ""
+	has1PSIDTS = m["__Secure-1PSIDTS"] != ""
+	has1PSIDCC = m["__Secure-1PSIDCC"] != ""
+	hasSID = m["SID"] != ""
+	hasSAPISID = m["SAPISID"] != ""
+	hasLabsSession = m["__Secure-next-auth.session-token"] != "" || m["next-auth.session-token"] != ""
+	return
+}
+
+func geminiProfileDirExistsOnDisk(acct *geminiAccount) (string, bool) {
+	if acct == nil {
+		return "", false
+	}
+	dir := strings.TrimSpace(acct.ProfileDir)
+	if dir != "" {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return dir, true
+		}
+	}
+	if existing := geminiProfileDirIfExists(acct.ID); existing != "" {
+		return existing, true
+	}
+	return dir, false
+}
+
 func buildGeminiProfileMeta(source string, acct *geminiAccount) string {
+	dir, dirExists := geminiProfileDirExistsOnDisk(acct)
+	has1PSID, has1PSIDTS, has1PSIDCC, hasSID, hasSAPISID, hasLabs := computeGeminiCookieFlags(acct.Cookie)
 	meta := geminiProfileMetaPayload{
-		Source:          source,
-		Tier:            acct.Tier,
-		FlowAccess:      acct.FlowAccess,
-		FlowCredits:     acct.FlowCredits,
-		ProfileDir:      acct.ProfileDir,
-		TLSProfile:      acct.TLSProfile,
-		StickyProxy:     acct.Proxy,
-		PSIDTSRotatedAt: "",
-		SyncedAt:        time.Now().UTC().Format(time.RFC3339),
+		Source:           source,
+		Tier:             acct.Tier,
+		FlowAccess:       acct.FlowAccess,
+		FlowCredits:      acct.FlowCredits,
+		ProfileDir:       dir,
+		ProfileDirExists: dirExists,
+		TLSProfile:       acct.TLSProfile,
+		StickyProxy:      acct.Proxy,
+		PSIDTSRotatedAt:  "",
+		Has1PSID:         has1PSID,
+		Has1PSIDTS:       has1PSIDTS,
+		Has1PSIDCC:       has1PSIDCC,
+		HasSID:           hasSID,
+		HasSAPISID:       hasSAPISID,
+		HasLabsSession:   hasLabs,
+		SNlM0eReady:      acct.SNlM0eReady,
+		SNlM0eSyncedAt:   acct.SNlM0eSyncedAt,
+		BLPresent:        acct.BLPresent,
+		FSIDPresent:      acct.FSIDPresent,
 	}
 	if acct.ProfileMeta != "" {
 		var prev geminiProfileMetaPayload
@@ -445,7 +517,25 @@ func buildGeminiProfileMeta(source string, acct *geminiAccount) string {
 				meta.StickyProxy = prev.StickyProxy
 			}
 			meta.PSIDTSRotatedAt = prev.PSIDTSRotatedAt
+			if source == "" && prev.SyncedAt != "" {
+				meta.SyncedAt = prev.SyncedAt
+			}
+			if !meta.SNlM0eReady && prev.SNlM0eReady {
+				meta.SNlM0eReady = true
+			}
+			if meta.SNlM0eSyncedAt == "" {
+				meta.SNlM0eSyncedAt = prev.SNlM0eSyncedAt
+			}
+			if !meta.BLPresent && prev.BLPresent {
+				meta.BLPresent = true
+			}
+			if !meta.FSIDPresent && prev.FSIDPresent {
+				meta.FSIDPresent = true
+			}
 		}
+	}
+	if meta.SyncedAt == "" {
+		meta.SyncedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
@@ -667,13 +757,20 @@ func (p *GeminiProvider) ListAccounts(typeFilter, statusFilter, search string) [
 		if !a.LastChecked.IsZero() {
 			lastChecked = a.LastChecked.Format(time.RFC3339)
 		}
+		createdAt := ""
+		if !a.CreatedAt.IsZero() {
+			createdAt = a.CreatedAt.Format(time.RFC3339)
+		}
+
+		caps := geminiAccountCapabilities(a)
+		enrichedMeta := buildGeminiProfileMeta("", a)
 
 		out = append(out, accounts.AccountSnapshot{
 			ID:                 a.ID,
 			Email:              a.Email,
 			AccountName:        a.AccountName,
 			ExternalUserID:     a.ExternalUserID,
-			ProfileMeta:        a.ProfileMeta,
+			ProfileMeta:        enrichedMeta,
 			Remark:             a.Remark,
 			Type:               acctType,
 			Status:             st,
@@ -687,9 +784,102 @@ func (p *GeminiProvider) ListAccounts(typeFilter, statusFilter, search string) [
 			TotalCalls:         a.TotalCalls,
 			FailedCalls:        a.FailedCalls,
 			LastChecked:        lastChecked,
+			CreatedAt:          createdAt,
+			Capabilities:       caps,
 		})
 	}
 	return out
+}
+
+func geminiAccountCapabilities(a *geminiAccount) []string {
+	caps := []string{"chat", "image_generation", "image_edit"}
+	if a == nil {
+		return caps
+	}
+	tierLower := strings.ToLower(strings.TrimSpace(a.Tier))
+	if a.FlowAccess || tierLower == "pro" || tierLower == "advanced" || tierLower == "ultra" {
+		caps = append(caps, "video_generation")
+	}
+	return caps
+}
+
+func geminiPlanTypeLabel(a *geminiAccount) string {
+	if a == nil {
+		return "gemini_free"
+	}
+	plan := "gemini_free"
+	switch strings.ToLower(a.Tier) {
+	case "ultra":
+		plan = "ai_ultra"
+	case "pro", "advanced":
+		plan = "ai_pro"
+	}
+	if a.FlowAccess {
+		plan += "+flow"
+	}
+	return plan
+}
+
+type geminiCookieEditorItem struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Domain   string `json:"domain"`
+	Path     string `json:"path"`
+	Secure   bool   `json:"secure"`
+	HttpOnly bool   `json:"httpOnly"`
+	HostOnly bool   `json:"hostOnly"`
+	SameSite string `json:"sameSite,omitempty"`
+}
+
+func buildGeminiCookieEditorItems(cookieStr string, maskValues bool) []geminiCookieEditorItem {
+	m := parseCookieMap(cookieStr)
+	if len(m) == 0 {
+		return []geminiCookieEditorItem{}
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	items := make([]geminiCookieEditorItem, 0, len(keys))
+	for _, name := range keys {
+		val := m[name]
+		if maskValues {
+			val = maskCookiePreview(val)
+		}
+		domain := ".google.com"
+		if strings.Contains(name, "next-auth") {
+			domain = ".labs.google"
+		}
+		isHTTPOnly := strings.HasPrefix(name, "__Secure-") ||
+			strings.HasPrefix(name, "__Host-") ||
+			strings.Contains(name, "PSID") ||
+			strings.Contains(name, "next-auth") ||
+			name == "SID" ||
+			name == "HSID" ||
+			name == "SSID"
+		items = append(items, geminiCookieEditorItem{
+			Name:     name,
+			Value:    val,
+			Domain:   domain,
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: isHTTPOnly,
+			HostOnly: false,
+			SameSite: "no_restriction",
+		})
+	}
+	return items
+}
+
+func buildGeminiCookieEditorJSON(cookieStr string, maskValues bool) string {
+	items := buildGeminiCookieEditorItems(cookieStr, maskValues)
+	raw, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
 }
 
 func maskCookiePreview(raw string) string {
@@ -1157,6 +1347,8 @@ func (p *GeminiProvider) ExecuteAccountActionWithOpts(id, action string, headles
 	switch action {
 	case "browser_login":
 		return p.executeBrowserLoginAction(id)
+	case "extract_chrome", "sync_chrome":
+		return p.executeExtractChromeAction(id)
 	case "open_web":
 		return p.openAccountWeb(id, "")
 	case "open_flow":
@@ -1165,7 +1357,7 @@ func (p *GeminiProvider) ExecuteAccountActionWithOpts(id, action string, headles
 		return p.syncAccountProfile(id)
 	case "probe", "test":
 		return p.probeAccount(id)
-	case "get_cookie":
+	case "get_cookie", "get_auth_info":
 		p.loadFromDatabase()
 		p.mu.RLock()
 		defer p.mu.RUnlock()
@@ -1174,10 +1366,22 @@ func (p *GeminiProvider) ExecuteAccountActionWithOpts(id, action string, headles
 			return nil, fmt.Errorf("未找到账号: %s", id)
 		}
 		return map[string]interface{}{
-			"id":     acct.ID,
-			"email":  acct.Email,
-			"ok":     true,
-			"cookie": acct.Cookie,
+			"id":                 acct.ID,
+			"email":              acct.Email,
+			"account_name":       acct.AccountName,
+			"external_user_id":   acct.ExternalUserID,
+			"plan_type":          geminiPlanTypeLabel(acct),
+			"tier":               acct.Tier,
+			"flow_access":        acct.FlowAccess,
+			"flow_credits":       acct.FlowCredits,
+			"proxy":              acct.Proxy,
+			"tls_profile":        acct.TLSProfile,
+			"profile_dir":        acct.ProfileDir,
+			"profile_meta":       buildGeminiProfileMeta("", acct),
+			"token_preview":      maskCookiePreview(acct.Cookie),
+			"ok":                 true,
+			"cookie":             acct.Cookie,
+			"cookie_editor_json": buildGeminiCookieEditorJSON(acct.Cookie, false),
 		}, nil
 	case "enable", "activate":
 		p.loadFromDatabase()
@@ -1630,4 +1834,137 @@ func removeGeminiProfileDir(accountID string) {
 		return
 	}
 	_ = os.RemoveAll(geminiProfileDir(accountID))
+}
+
+// ExportPool 按指定格式导出 Gemini 号池凭据（默认脱敏，仅 includeSecrets=true 时包含明文 Cookie）。
+func (p *GeminiProvider) ExportPool(format string, includeSecrets bool) (filename string, contentType string, body []byte, redacted bool, err error) {
+	p.loadFromDatabase()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	fmtKey := strings.ToLower(strings.TrimSpace(format))
+	if fmtKey == "" {
+		fmtKey = "gemini_json"
+	}
+	redacted = !includeSecrets
+
+	switch fmtKey {
+	case "gemini_json", "sub2api_json":
+		type geminiExportAccount struct {
+			ID               string                   `json:"id"`
+			Email            string                   `json:"email"`
+			AccountName      string                   `json:"account_name,omitempty"`
+			ExternalUserID   string                   `json:"external_user_id,omitempty"`
+			Status           string                   `json:"status"`
+			PlanType         string                   `json:"plan_type"`
+			Tier             string                   `json:"tier,omitempty"`
+			FlowAccess       bool                     `json:"flow_access"`
+			FlowCredits      int                      `json:"flow_credits,omitempty"`
+			Proxy            string                   `json:"proxy,omitempty"`
+			TLSProfile       string                   `json:"tls_profile,omitempty"`
+			ProfileDir       string                   `json:"profile_dir,omitempty"`
+			Remark           string                   `json:"remark,omitempty"`
+			CookiePreview    string                   `json:"cookie_preview"`
+			Cookie           string                   `json:"cookie,omitempty"`
+			CookieEditorJSON []geminiCookieEditorItem `json:"cookie_editor_items,omitempty"`
+			ProfileMeta      geminiProfileMetaPayload `json:"profile_meta"`
+		}
+		items := make([]geminiExportAccount, 0, len(p.accounts))
+		for _, a := range p.accounts {
+			if a == nil {
+				continue
+			}
+			var meta geminiProfileMetaPayload
+			_ = json.Unmarshal([]byte(buildGeminiProfileMeta("", a)), &meta)
+			item := geminiExportAccount{
+				ID:             a.ID,
+				Email:          a.Email,
+				AccountName:    a.AccountName,
+				ExternalUserID: a.ExternalUserID,
+				Status:         a.Status,
+				PlanType:       geminiPlanTypeLabel(a),
+				Tier:           a.Tier,
+				FlowAccess:     a.FlowAccess,
+				FlowCredits:    a.FlowCredits,
+				Proxy:          a.Proxy,
+				TLSProfile:     a.TLSProfile,
+				ProfileDir:     a.ProfileDir,
+				Remark:         a.Remark,
+				CookiePreview:  maskCookiePreview(a.Cookie),
+				ProfileMeta:    meta,
+			}
+			if includeSecrets {
+				item.Cookie = a.Cookie
+				item.CookieEditorJSON = buildGeminiCookieEditorItems(a.Cookie, false)
+			}
+			items = append(items, item)
+		}
+		bundle := map[string]interface{}{
+			"provider":    "gemini",
+			"exported_at": time.Now().UTC().Format(time.RFC3339),
+			"redacted":    redacted,
+			"count":       len(items),
+			"accounts":    items,
+		}
+		raw, mErr := json.MarshalIndent(bundle, "", "  ")
+		if mErr != nil {
+			return "", "", nil, redacted, mErr
+		}
+		return "gemini_pool_accounts.json", "application/json; charset=utf-8", raw, redacted, nil
+
+	case "cookie_editor_json":
+		type geminiCookieEditorBundleEntry struct {
+			ID      string                   `json:"id"`
+			Email   string                   `json:"email"`
+			Proxy   string                   `json:"proxy,omitempty"`
+			Remark  string                   `json:"remark,omitempty"`
+			Cookies []geminiCookieEditorItem `json:"cookies"`
+		}
+		entries := make([]geminiCookieEditorBundleEntry, 0, len(p.accounts))
+		for _, a := range p.accounts {
+			if a == nil || strings.TrimSpace(a.Cookie) == "" {
+				continue
+			}
+			entries = append(entries, geminiCookieEditorBundleEntry{
+				ID:      a.ID,
+				Email:   a.Email,
+				Proxy:   a.Proxy,
+				Remark:  a.Remark,
+				Cookies: buildGeminiCookieEditorItems(a.Cookie, !includeSecrets),
+			})
+		}
+		raw, mErr := json.MarshalIndent(entries, "", "  ")
+		if mErr != nil {
+			return "", "", nil, redacted, mErr
+		}
+		return "gemini_cookie_editor.json", "application/json; charset=utf-8", raw, redacted, nil
+
+	case "cookie_txt":
+		var b strings.Builder
+		for _, a := range p.accounts {
+			if a == nil || strings.TrimSpace(a.Cookie) == "" {
+				continue
+			}
+			cookieOut := maskCookiePreview(a.Cookie)
+			if includeSecrets {
+				cookieOut = a.Cookie
+			}
+			b.WriteString(a.Email)
+			b.WriteString("----")
+			b.WriteString(cookieOut)
+			if a.Proxy != "" || a.Remark != "" {
+				b.WriteString("----")
+				b.WriteString(a.Proxy)
+				if a.Remark != "" {
+					b.WriteString("----")
+					b.WriteString(a.Remark)
+				}
+			}
+			b.WriteByte('\n')
+		}
+		return "gemini_cookies.txt", "text/plain; charset=utf-8", []byte(b.String()), redacted, nil
+
+	default:
+		return "", "", nil, redacted, fmt.Errorf("不支持的 Gemini 导出格式: %s（支持 gemini_json / cookie_editor_json / cookie_txt）", format)
+	}
 }

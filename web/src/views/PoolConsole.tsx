@@ -9,12 +9,16 @@ import {
   Clock,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Loader2,
   LogIn,
   MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
+  Terminal,
   X,
   KeyRound,
   ExternalLink,
@@ -32,20 +36,25 @@ import {
   cleanBannedAccounts,
   dismissAdminTask,
   executeAccountAction,
+  extractFromChromeCDP,
   bulkUpdateAccountProxy,
   bulkAccountAction,
   fetchAccounts,
+  fetchChromeProfiles,
   fetchOverview,
   fetchProxies,
   importAccounts,
   loginKamiAccounts,
+  parseGeminiProfileMeta,
   probeAllAccounts,
   updateAccountRemark,
   type AccountActionType,
   type AccountView,
   type BulkActionTask,
+  type GeminiProfileMeta,
   type KamiWorkerStats,
   type KamiLoginTask,
+  type LocalChromeProfile,
   type PoolStats,
   type ProbeTask,
   type ProviderSummary,
@@ -200,6 +209,24 @@ export const PoolConsole: React.FC<{
   const [oauthSubmitting, setOauthSubmitting] = useState(false);
   const [extractingChrome, setExtractingChrome] = useState(false);
   const [browserLoggingIn, setBrowserLoggingIn] = useState(false);
+  const [chromeDebugUrl, setChromeDebugUrl] = useState("http://127.0.0.1:9222");
+  const [chromeProfiles, setChromeProfiles] = useState<LocalChromeProfile[]>([]);
+  const [chromeLaunchCommand, setChromeLaunchCommand] = useState("");
+  const [loadingChromeProfiles, setLoadingChromeProfiles] = useState(false);
+  const [extractingCdpKey, setExtractingCdpKey] = useState<string | null>(null);
+  const [cdpExtractError, setCdpExtractError] = useState<{
+    error: string;
+    hint?: string;
+    launchCommand?: string;
+  } | null>(null);
+  const [authInfoAccount, setAuthInfoAccount] = useState<AccountView | null>(null);
+  const [revealedAuthSecrets, setRevealedAuthSecrets] = useState<{
+    cookie: string;
+    cookieEditorJson: string;
+  } | null>(null);
+  const [loadingAuthSecrets, setLoadingAuthSecrets] = useState(false);
+  const [authSecretsVisible, setAuthSecretsVisible] = useState(false);
+  const [authCopiedKind, setAuthCopiedKind] = useState<string | null>(null);
   const [editingCookieAccount, setEditingCookieAccount] = useState<AccountView | null>(null);
   const [editCookieValue, setEditCookieValue] = useState("");
   const [loadingEditCookie, setLoadingEditCookie] = useState(false);
@@ -380,14 +407,38 @@ export const PoolConsole: React.FC<{
   }, [activeProvider, statusFilter, typeFilter]);
 
   useEffect(() => {
+    setTypeFilter("");
     setImportFormat(
       activeProvider === "grok"
         ? "auto"
-        : activeProvider === "meta_muse"
+        : activeProvider === "meta_muse" || activeProvider === "gemini"
           ? "cookie"
           : "kami"
     );
   }, [activeProvider]);
+
+  const loadLocalChromeProfiles = useCallback(async () => {
+    if (activeProvider !== "gemini") return;
+    setLoadingChromeProfiles(true);
+    try {
+      const res = await fetchChromeProfiles("gemini");
+      setChromeProfiles(res.profiles || []);
+      if (res.launch_command) {
+        setChromeLaunchCommand(res.launch_command);
+      }
+    } catch {
+      // ignore non-fatal scan failure
+    } finally {
+      setLoadingChromeProfiles(false);
+    }
+  }, [activeProvider]);
+
+  useEffect(() => {
+    if (showOAuthGuide && activeProvider === "gemini") {
+      setCdpExtractError(null);
+      void loadLocalChromeProfiles();
+    }
+  }, [showOAuthGuide, activeProvider, loadLocalChromeProfiles]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1296,6 +1347,124 @@ export const PoolConsole: React.FC<{
     }
   };
 
+  const handleOpenAuthInfo = (acc: AccountView) => {
+    setAuthInfoAccount(acc);
+    setRevealedAuthSecrets(null);
+    setAuthSecretsVisible(false);
+    setAuthCopiedKind(null);
+  };
+
+  const fetchAccountSecretsOnDemand = async (acc: AccountView) => {
+    if (revealedAuthSecrets) {
+      return revealedAuthSecrets;
+    }
+    setLoadingAuthSecrets(true);
+    try {
+      const res = await executeAccountAction(activeProvider, acc.id, "get_cookie");
+      const next = {
+        cookie: res.result?.cookie || "",
+        cookieEditorJson: res.result?.cookie_editor_json || "[]",
+      };
+      setRevealedAuthSecrets(next);
+      return next;
+    } finally {
+      setLoadingAuthSecrets(false);
+    }
+  };
+
+  const handleToggleRevealAuthSecrets = async () => {
+    if (!authInfoAccount) return;
+    if (authSecretsVisible) {
+      setAuthSecretsVisible(false);
+      return;
+    }
+    try {
+      await fetchAccountSecretsOnDemand(authInfoAccount);
+      setAuthSecretsVisible(true);
+    } catch (e: any) {
+      setNotice({
+        type: "error",
+        text: `获取明文认证凭据失败: ${e?.message || "未知错误"}`,
+      });
+    }
+  };
+
+  const handleCopyAuthSecret = async (kind: "header" | "json") => {
+    if (!authInfoAccount) return;
+    try {
+      const secrets = await fetchAccountSecretsOnDemand(authInfoAccount);
+      const text = kind === "json" ? secrets.cookieEditorJson : secrets.cookie;
+      if (!text) {
+        setNotice({ type: "error", text: "当前账号无可用 Cookie 内容" });
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setAuthCopiedKind(kind);
+      window.setTimeout(() => setAuthCopiedKind(null), 1600);
+      setNotice({
+        type: "success",
+        text:
+          kind === "json"
+            ? "已复制 Cookie-Editor JSON 数组到剪贴板"
+            : "已复制完整 Cookie Header 字符串到剪贴板",
+      });
+    } catch (e: any) {
+      setNotice({
+        type: "error",
+        text: `复制凭据失败: ${e?.message || "未知错误"}`,
+      });
+    }
+  };
+
+  const handleExtractGeminiCDP = async (opts: {
+    key: string;
+    debugUrl?: string;
+    profile?: LocalChromeProfile;
+  }) => {
+    setExtractingCdpKey(opts.key);
+    setCdpExtractError(null);
+    try {
+      const res = await extractFromChromeCDP("gemini", {
+        debug_url: opts.debugUrl,
+        browser: opts.profile?.browser,
+        user_data_dir: opts.profile?.user_data_dir,
+        profile_dir: opts.profile?.profile_dir,
+        target_id: oauthTargetAccountId || undefined,
+        remark: oauthRemarkInput.trim() || undefined,
+      });
+      if (res.result?.ok) {
+        setShowOAuthGuide(false);
+        setOauthTargetAccountId("");
+        setOauthTargetEmail("");
+        setOauthAccountName("");
+        setOauthExternalUserId("");
+        setOauthProfileMeta("");
+        setOauthRemarkInput("");
+        setOauthCookieInput("");
+        setNotice({
+          type: "success",
+          text:
+            res.result.message ||
+            `成功从本机 Chrome 提取并激活 ${res.result.email || res.result.id || "Gemini 账号"}`,
+        });
+        await loadData(false);
+      } else {
+        setCdpExtractError({
+          error: res.result?.error || "提取 Chrome 认证信息失败",
+          hint: res.result?.hint,
+          launchCommand: res.result?.launch_command || chromeLaunchCommand,
+        });
+      }
+    } catch (e: any) {
+      setCdpExtractError({
+        error: e?.message || "连接本机 Chrome 失败",
+        launchCommand: chromeLaunchCommand,
+      });
+    } finally {
+      setExtractingCdpKey(null);
+    }
+  };
+
   const handleOpenEditCookie = async (acc: AccountView) => {
     setEditingCookieAccount(acc);
     setEditCookieValue("");
@@ -1452,7 +1621,7 @@ export const PoolConsole: React.FC<{
                   : "全池测活"}
             </span>
           </button>
-          {activeProvider !== "meta_muse" && (
+          {activeProvider !== "meta_muse" && activeProvider !== "gemini" && (
             <>
               <button
                 type="button"
@@ -2176,12 +2345,19 @@ export const PoolConsole: React.FC<{
               </div>
 
               <div className="p-surface p-1 rounded-xl inline-flex gap-0.5">
-                {[
-                  { k: "", label: "全部类型" },
-                  { k: "free", label: "Free" },
-                  { k: "noauth", label: "NoAuth" },
-                  { k: "puid", label: "PUID" },
-                ].map((t) => (
+                {(activeProvider === "gemini"
+                  ? [
+                      { k: "", label: "全部类型" },
+                      { k: "cookie", label: "Cookie" },
+                      { k: "local_profile", label: "本地 Profile" },
+                    ]
+                  : [
+                      { k: "", label: "全部类型" },
+                      { k: "free", label: "Free" },
+                      { k: "noauth", label: "NoAuth" },
+                      { k: "puid", label: "PUID" },
+                    ]
+                ).map((t) => (
                   <button
                     key={t.k}
                     type="button"
@@ -2560,7 +2736,15 @@ export const PoolConsole: React.FC<{
                       const openingWeb = actionLoadingKey === `${acc.id}:open_web`;
                       const openingFlow = actionLoadingKey === `${acc.id}:open_flow`;
                       const syncingProfile = actionLoadingKey === `${acc.id}:sync_profile`;
+                      const syncingChrome = actionLoadingKey === `${acc.id}:sync_chrome`;
                       credentialMenuItems.push(
+                        {
+                          key: "auth_info",
+                          label: "认证信息详情",
+                          icon: <ShieldCheck size={12} />,
+                          onClick: () => handleOpenAuthInfo(acc),
+                          title: "查看脱敏凭据体检、Flow/Profile 状态，或按需显露与复制 Cookie",
+                        },
                         {
                           key: "open_web",
                           label: openingWeb ? "正在打开..." : "打开 Gemini 网页",
@@ -2587,6 +2771,15 @@ export const PoolConsole: React.FC<{
                           loading: syncingProfile,
                           onClick: () => handleAction(acc, "sync_profile"),
                           title: "校验 Gemini Tier / Flow 权限并轮换 __Secure-1PSIDTS",
+                        },
+                        {
+                          key: "sync_chrome",
+                          label: syncingChrome ? "从调试端口同步..." : "从本机同步",
+                          icon: <Sparkles size={12} />,
+                          disabled: syncingChrome,
+                          loading: syncingChrome,
+                          onClick: () => handleAction(acc, "sync_chrome"),
+                          title: "连接本机 Chrome 调试端口 (127.0.0.1:9222) 同步最新 Google Cookie",
                         }
                       );
                     }
@@ -2690,6 +2883,10 @@ export const PoolConsole: React.FC<{
                       section.items.some((item) => item.loading)
                     );
                     const ttlBar = getTtlBar(acc.remaining_days);
+                    const geminiMeta: GeminiProfileMeta | null =
+                      activeProvider === "gemini"
+                        ? parseGeminiProfileMeta(acc.profile_meta)
+                        : null;
                     const primaryIdentity =
                       isWebCookieProvider &&
                       isPlaceholderWebEmail(acc.email) &&
@@ -2777,6 +2974,46 @@ export const PoolConsole: React.FC<{
                               {subMeta && (
                                 <div className="font-mono-num z-text-muted mt-0.5 truncate max-w-[260px]">
                                   {subMeta}
+                                </div>
+                              )}
+                              {geminiMeta && (
+                                <div className="flex flex-wrap items-center gap-1 mt-1">
+                                  <span
+                                    className={`px-1.5 py-0.25 rounded text-[10px] font-mono-num border ${
+                                      geminiMeta.has_1psid
+                                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                                        : "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                                    }`}
+                                    title="__Secure-1PSID 状态"
+                                  >
+                                    {geminiMeta.has_1psid ? "1PSID ✓" : "缺 1PSID"}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.25 rounded text-[10px] font-mono-num border ${
+                                      geminiMeta.snlm0e_ready
+                                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                                        : "border-zinc-500/20 z-muted z-text-muted"
+                                    }`}
+                                    title="SNlM0e 会话令牌就绪状态"
+                                  >
+                                    {geminiMeta.snlm0e_ready ? "SNlM0e ✓" : "SNlM0e 待测"}
+                                  </span>
+                                  {geminiMeta.flow_access && (
+                                    <span
+                                      className="px-1.5 py-0.25 rounded text-[10px] font-mono-num border border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-400"
+                                      title="Labs Flow / Veo 已开通"
+                                    >
+                                      Flow ✓{geminiMeta.flow_credits ? ` (${geminiMeta.flow_credits})` : ""}
+                                    </span>
+                                  )}
+                                  {geminiMeta.profile_dir_exists && (
+                                    <span
+                                      className="px-1.5 py-0.25 rounded text-[10px] font-mono-num border border-cyan-500/30 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400"
+                                      title={geminiMeta.profile_dir || "本地持久化 Profile 已就绪"}
+                                    >
+                                      Profile 就绪
+                                    </span>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -2969,6 +3206,17 @@ export const PoolConsole: React.FC<{
                               )}
                               <span>{isProbing ? "测活中" : "测活"}</span>
                             </button>
+                            {activeProvider === "gemini" && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAuthInfo(acc)}
+                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-0.5 text-xs"
+                                title="查看认证信息、Cookie 键体检与按需显露/复制"
+                              >
+                                <ShieldCheck size={11} />
+                                <span>认证信息</span>
+                              </button>
+                            )}
                             {showPrimaryWebAuth && (
                               <button
                                 type="button"
@@ -3163,7 +3411,11 @@ export const PoolConsole: React.FC<{
                     className="inline-flex items-center gap-1 text-[11px] text-blue-500 hover:underline cursor-pointer"
                   >
                     <KeyRound size={12} />
-                    <span>改用 Web 授权向导一键提取</span>
+                    <span>
+                      {activeProvider === "gemini"
+                        ? "从本机 Chrome 导入 / Web 授权向导"
+                        : "改用 Web 授权向导一键提取"}
+                    </span>
                   </button>
                 </div>
                 <div className="p-2.5 rounded-xl border border-blue-500/20 bg-blue-500/5 text-xs text-blue-600 dark:text-blue-400">
@@ -3797,6 +4049,181 @@ export const PoolConsole: React.FC<{
 
             {/* 步骤向导 */}
             <div className="space-y-3 text-xs">
+              {activeProvider === "gemini" && (
+                <div className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <Sparkles size={13} />
+                      <span>方式 A：从本机已登录 Chrome 直接接入（绕过 Windows v20 加密）</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingChromeProfiles}
+                      onClick={() => void loadLocalChromeProfiles()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-surface z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw size={11} className={loadingChromeProfiles ? "animate-spin" : ""} />
+                      <span>重新扫描 Profile</span>
+                    </button>
+                  </div>
+
+                  {/* 子区 1：连接本机 Chrome 调试端口 */}
+                  <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2">
+                    <div className="font-medium z-text flex items-center gap-1.5">
+                      <Terminal size={12} className="text-emerald-600 dark:text-emerald-400" />
+                      <span>1) 连接本机 Chrome 远程调试端口</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={chromeDebugUrl}
+                        onChange={(e) => setChromeDebugUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:9222"
+                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg p-code-box font-mono-num text-xs focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={Boolean(extractingCdpKey)}
+                        onClick={() =>
+                          void handleExtractGeminiCDP({
+                            key: "debug_port",
+                            debugUrl: chromeDebugUrl,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {extractingCdpKey === "debug_port" ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        <span>
+                          {extractingCdpKey === "debug_port"
+                            ? "正在提取..."
+                            : "连接调试端口并入池"}
+                        </span>
+                      </button>
+                    </div>
+                    {chromeLaunchCommand && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] z-text-muted">
+                          <span>未开启调试端口时，可先复制命令拉起带调试端口的 Chrome：</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText("chrome_cmd", chromeLaunchCommand)}
+                            className="inline-flex items-center gap-1 text-blue-500 hover:underline cursor-pointer"
+                          >
+                            {copiedId === "chrome_cmd" ? <Check size={11} /> : <Copy size={11} />}
+                            <span>{copiedId === "chrome_cmd" ? "已复制命令" : "复制启动命令"}</span>
+                          </button>
+                        </div>
+                        <pre className="p-2 rounded-lg p-code-box font-mono-num text-[11px] overflow-x-auto whitespace-pre-wrap break-all">
+                          {chromeLaunchCommand}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 子区 2：扫描本机 Chrome/Edge Profiles */}
+                  <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2">
+                    <div className="font-medium z-text">
+                      2) 扫描本机 Chrome / Edge Profiles（不解密磁盘 SQLite）
+                    </div>
+                    {loadingChromeProfiles ? (
+                      <div className="flex items-center gap-1.5 z-text-muted py-1">
+                        <Loader2 size={12} className="animate-spin" />
+                        <span>正在扫描本机 Local State 配置目录...</span>
+                      </div>
+                    ) : chromeProfiles.length === 0 ? (
+                      <div className="z-text-muted text-[11px]">
+                        未在本机默认目录检测到 Chrome / Edge Profile，可使用上方「连接调试端口」或下方「启动授权浏览器登录」。
+                      </div>
+                    ) : (
+                      <div className="max-h-40 overflow-y-auto divide-y z-border rounded-lg border z-border">
+                        {chromeProfiles.map((prof) => {
+                          const rowKey = `prof:${prof.browser}:${prof.profile_dir}`;
+                          const busy = extractingCdpKey === rowKey;
+                          return (
+                            <div
+                              key={`${prof.user_data_dir}:${prof.profile_dir}`}
+                              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 font-medium z-text">
+                                  <span className="truncate">
+                                    {prof.display_name || prof.profile_dir}
+                                  </span>
+                                  <span className="px-1.5 py-0.25 rounded border z-border z-muted font-mono-num text-[10px]">
+                                    {prof.browser_label} · {prof.profile_dir}
+                                  </span>
+                                  {prof.is_active && (
+                                    <span className="px-1 py-0.25 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px]">
+                                      最近使用
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="z-text-muted font-mono-num truncate">
+                                  {prof.email || "未记录登录邮箱"}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={Boolean(extractingCdpKey)}
+                                onClick={() =>
+                                  void handleExtractGeminiCDP({
+                                    key: rowKey,
+                                    profile: prof,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                              >
+                                {busy ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <LogIn size={11} />
+                                )}
+                                <span>{busy ? "提取中..." : "从此 Profile 提取"}</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {cdpExtractError && (
+                    <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1.5 text-[11px]">
+                      <div className="font-medium">{cdpExtractError.error}</div>
+                      {cdpExtractError.hint && (
+                        <div className="opacity-90 leading-relaxed">{cdpExtractError.hint}</div>
+                      )}
+                      {cdpExtractError.launchCommand && (
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyText(
+                                "cdp_err_cmd",
+                                cdpExtractError.launchCommand || ""
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            {copiedId === "cdp_err_cmd" ? <Check size={11} /> : <Copy size={11} />}
+                            <span>
+                              {copiedId === "cdp_err_cmd" ? "已复制调试命令" : "复制调试启动命令"}
+                            </span>
+                          </button>
+                          <pre className="p-2 rounded bg-black/10 dark:bg-black/30 font-mono-num text-[10px] overflow-x-auto whitespace-pre-wrap break-all">
+                            {cdpExtractError.launchCommand}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="p-3 rounded-xl border border-blue-500/20 bg-blue-500/5 space-y-2">
                 <div className="flex items-center justify-between font-medium text-blue-600 dark:text-blue-400">
                   <span>步骤 1：打开官方登录页面完成认证</span>
@@ -4096,6 +4523,267 @@ export const PoolConsole: React.FC<{
           </div>
         </div>
       )}
+
+      {/* Gemini 已登录账号认证信息详情弹窗（默认脱敏，点击显露/复制才按需调用 get_cookie） */}
+      {authInfoAccount && (() => {
+        const liveAuthAcc =
+          accounts.find((item) => item.id === authInfoAccount.id) || authInfoAccount;
+        const meta = parseGeminiProfileMeta(liveAuthAcc.profile_meta);
+        const cookieChecks = [
+          { label: "__Secure-1PSID", ok: Boolean(meta?.has_1psid), required: true },
+          { label: "__Secure-1PSIDTS", ok: Boolean(meta?.has_1psidts), required: false },
+          { label: "__Secure-1PSIDCC", ok: Boolean(meta?.has_1psidcc), required: false },
+          { label: "SID", ok: Boolean(meta?.has_sid), required: false },
+          { label: "SAPISID", ok: Boolean(meta?.has_sapisid), required: false },
+          { label: "labs.google session", ok: Boolean(meta?.has_labs_session), required: false },
+        ];
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setAuthInfoAccount(null)}
+          >
+            <div
+              className="p-surface z-text rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4 text-xs"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 pb-3 border-b z-border">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <ShieldCheck size={18} />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold truncate">
+                      Gemini 账号认证信息 · {liveAuthAcc.email || liveAuthAcc.id}
+                    </h3>
+                    <p className="text-[11px] z-text-muted font-mono-num truncate">
+                      ID: {liveAuthAcc.id} · 类型: {liveAuthAcc.type} · 状态: {liveAuthAcc.status}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuthInfoAccount(null)}
+                  className="p-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer"
+                  aria-label="关闭认证信息弹窗"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              {/* 基础身份与套餐能力 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="p-3 rounded-xl border z-border bg-muted/20 space-y-1.5">
+                  <div className="font-semibold z-text-sec">账号与订阅状态</div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">邮箱 / 昵称</span>
+                    <span className="font-mono-num text-right truncate">
+                      {liveAuthAcc.email || "-"}
+                      {liveAuthAcc.account_name ? ` (${liveAuthAcc.account_name})` : ""}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">套餐 Tier / Plan</span>
+                    <span className="font-mono-num">
+                      {meta?.tier || "free"} · {liveAuthAcc.plan_type || "gemini_free"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">Labs Flow / Veo</span>
+                    <span className={meta?.flow_access ? "text-emerald-600 dark:text-emerald-400 font-medium" : "z-text-muted"}>
+                      {meta?.flow_access
+                        ? `已开通${meta.flow_credits ? ` · ${meta.flow_credits} credits` : ""}`
+                        : "未检测到 Flow 权限"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">导入来源</span>
+                    <span className="font-mono-num">{meta?.source || "manual"}</span>
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-xl border z-border bg-muted/20 space-y-1.5">
+                  <div className="font-semibold z-text-sec">运行态与粘性隔离</div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">粘性代理 / TLS</span>
+                    <span className="font-mono-num truncate max-w-[200px]" title={liveAuthAcc.proxy || "直连"}>
+                      {liveAuthAcc.proxy || "直连"} · {meta?.tls_profile || liveAuthAcc.tls_profile || "-"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">SNlM0e / BL / FSID</span>
+                    <span className="font-mono-num">
+                      {meta?.snlm0e_ready ? "SNlM0e ✓" : "SNlM0e ✗"} ·{" "}
+                      {meta?.bl_present ? "BL ✓" : "BL ✗"} ·{" "}
+                      {meta?.fsid_present ? "FSID ✓" : "FSID ✗"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">PSIDTS 上次轮换</span>
+                    <span className="font-mono-num">
+                      {meta?.psidts_rotated_at
+                        ? formatRelativeTimeAgo(meta.psidts_rotated_at, nowMs) || meta.psidts_rotated_at
+                        : "尚未轮换"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="z-text-muted">持久化 Profile 目录</span>
+                    <span
+                      className={`font-mono-num truncate max-w-[200px] ${
+                        meta?.profile_dir_exists
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "z-text-muted"
+                      }`}
+                      title={meta?.profile_dir || "未创建本地 Profile 目录"}
+                    >
+                      {meta?.profile_dir_exists ? "磁盘就绪" : "未创建"}
+                      {meta?.profile_dir ? ` (${meta.profile_dir})` : ""}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 关键 Cookie 键体检矩阵 */}
+              <div className="p-3 rounded-xl border z-border space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold z-text-sec">Google 关键鉴权 Cookie 体检清单</span>
+                  <span className="text-[11px] z-text-muted font-mono-num">
+                    {cookieChecks.filter((c) => c.ok).length}/{cookieChecks.length} 项就绪
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {cookieChecks.map((item) => (
+                    <div
+                      key={item.label}
+                      className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border font-mono-num text-[11px] ${
+                        item.ok
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : item.required
+                            ? "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                            : "z-border z-muted z-text-muted"
+                      }`}
+                    >
+                      <span className="truncate">{item.label}</span>
+                      <span className="shrink-0 ml-1">{item.ok ? "✓" : "✗"}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 默认脱敏凭据预览 + 按需显露/复制 */}
+              <div className="p-3 rounded-xl border z-border space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold z-text-sec">凭据预览与按需导出</div>
+                    <div className="text-[11px] z-text-muted">
+                      默认仅展示脱敏摘要，点击下方按钮才会通过管理员鉴权接口按需拉取明文 Cookie。
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={loadingAuthSecrets}
+                      onClick={() => void handleToggleRevealAuthSecrets()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {loadingAuthSecrets ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : authSecretsVisible ? (
+                        <EyeOff size={12} />
+                      ) : (
+                        <Eye size={12} />
+                      )}
+                      <span>{authSecretsVisible ? "隐藏明文" : "显露明文 Cookie"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingAuthSecrets}
+                      onClick={() => void handleCopyAuthSecret("header")}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {authCopiedKind === "header" ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{authCopiedKind === "header" ? "已复制 Header" : "复制 Cookie Header"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingAuthSecrets}
+                      onClick={() => void handleCopyAuthSecret("json")}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {authCopiedKind === "json" ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{authCopiedKind === "json" ? "已复制 JSON" : "复制 Cookie-Editor JSON"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {authSecretsVisible && revealedAuthSecrets ? (
+                  <pre className="p-2.5 rounded-xl p-code-box font-mono-num text-[11px] max-h-40 overflow-auto whitespace-pre-wrap break-all">
+                    {revealedAuthSecrets.cookie || "（空 Cookie）"}
+                  </pre>
+                ) : (
+                  <div className="px-3 py-2 rounded-xl p-code-box font-mono-num text-[11px] z-text-muted">
+                    脱敏摘要：{liveAuthAcc.token_preview || "（未配置 Cookie）"}
+                  </div>
+                )}
+              </div>
+
+              {/* 快捷联动操作 */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t z-border">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={actionLoadingKey === `${liveAuthAcc.id}:sync_profile`}
+                    onClick={() => void handleAction(liveAuthAcc, "sync_profile")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={actionLoadingKey === `${liveAuthAcc.id}:sync_profile` ? "animate-spin" : ""}
+                    />
+                    <span>同步资料与 Flow</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionLoadingKey === `${liveAuthAcc.id}:open_web`}
+                    onClick={() => void handleAction(liveAuthAcc, "open_web")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer disabled:opacity-50"
+                  >
+                    <ExternalLink size={12} />
+                    <span>打开 Gemini 网页</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionLoadingKey === `${liveAuthAcc.id}:open_flow`}
+                    onClick={() => void handleAction(liveAuthAcc, "open_flow")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer disabled:opacity-50"
+                  >
+                    <ExternalLink size={12} />
+                    <span>打开 Labs Flow</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = liveAuthAcc;
+                      setAuthInfoAccount(null);
+                      void handleOpenEditCookie(target);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer"
+                  >
+                    <Pencil size={12} />
+                    <span>更新 Cookie</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuthInfoAccount(null)}
+                  className="px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Delete Confirmation Modal */}
       {deleteTarget && (

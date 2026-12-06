@@ -319,3 +319,115 @@ func TestGeminiEndToEndGatewayRoutingAndNoMockFallback(t *testing.T) {
 		t.Fatalf("expected veo-3-flow task SUCCEEDED, got %+v", veoTask)
 	}
 }
+
+func TestGeminiAdminAuthInfoExportAndChromeCDPEndpoints(t *testing.T) {
+	tmpRoot := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpRoot, DataRoot: tmpRoot, Source: "test"})
+	t.Cleanup(func() { config.SetRuntimePaths(prevPaths) })
+
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	t.Cleanup(func() { db.SetDB(nil) })
+	db.SetDB(testDB)
+
+	pool := accounts.NewPool(nil)
+	proxyPool := proxy.NewPool([]string{"http://127.0.0.1:7890"})
+	cfg := &config.Config{AdminToken: "adm-secret-gemini"}
+	reg := provider.NewRegistry()
+	cg := provider.NewChatGPTProvider(pool, proxyPool, cfg, nil)
+	provider.RegisterDefaultProviders(reg, cg)
+
+	gemAny, _ := reg.Get("gemini")
+	gem := gemAny.(*provider.GeminiProvider)
+	secretVal := "gemini_admin_secret_cookie_xyz"
+	_, impErr := gem.ImportCredentials(provider.ImportRequest{
+		CredentialType: "cookie",
+		RawText:        "admin-gem@gmail.com----__Secure-1PSID=" + secretVal + "; SID=s1; SAPISID=sp1----http://127.0.0.1:7890----管理台号",
+	})
+	if impErr != nil {
+		t.Fatalf("import failed: %v", impErr)
+	}
+
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: pool,
+		ProxyPool:   proxyPool,
+		Registry:    reg,
+		Config:      cfg,
+	})
+
+	// 1. Unauthenticated get_cookie & chrome-profiles blocked by AdminToken
+	wUnauth := httptest.NewRecorder()
+	router.ServeHTTP(wUnauth, httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/chrome-profiles", nil))
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin token, got %d", wUnauth.Code)
+	}
+
+	// 2. Authorized accounts list never leaks plaintext secret
+	reqList := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/accounts", nil)
+	reqList.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wList := httptest.NewRecorder()
+	router.ServeHTTP(wList, reqList)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("expected 200 on list accounts, got %d: %s", wList.Code, wList.Body.String())
+	}
+	if strings.Contains(wList.Body.String(), secretVal) {
+		t.Fatalf("accounts list leaked plaintext cookie: %s", wList.Body.String())
+	}
+
+	var listBody struct {
+		Accounts []accounts.AccountSnapshot `json:"accounts"`
+	}
+	_ = json.Unmarshal(wList.Body.Bytes(), &listBody)
+	if len(listBody.Accounts) != 1 || listBody.Accounts[0].CreatedAt == "" {
+		t.Fatalf("unexpected accounts list payload: %+v", listBody)
+	}
+	acctID := listBody.Accounts[0].ID
+
+	// 3. Explicit admin get_cookie returns plaintext + Cookie-Editor JSON
+	reqCookie := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/gemini/accounts/"+acctID+"/action", strings.NewReader(`{"action":"get_cookie"}`))
+	reqCookie.Header.Set("Content-Type", "application/json")
+	reqCookie.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wCookie := httptest.NewRecorder()
+	router.ServeHTTP(wCookie, reqCookie)
+	if wCookie.Code != http.StatusOK || !strings.Contains(wCookie.Body.String(), secretVal) || !strings.Contains(wCookie.Body.String(), "cookie_editor_json") {
+		t.Fatalf("unexpected get_cookie response: %d %s", wCookie.Code, wCookie.Body.String())
+	}
+
+	// 4. Export endpoint supports gemini (redacted by default, plaintext with include_secrets=true)
+	reqExpMasked := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/export?format=gemini_json&include_secrets=false", nil)
+	reqExpMasked.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wExpMasked := httptest.NewRecorder()
+	router.ServeHTTP(wExpMasked, reqExpMasked)
+	if wExpMasked.Code != http.StatusOK || wExpMasked.Header().Get("X-Secrets-Redacted") != "true" || strings.Contains(wExpMasked.Body.String(), secretVal) {
+		t.Fatalf("unexpected masked gemini export: code=%d redacted=%q body=%s", wExpMasked.Code, wExpMasked.Header().Get("X-Secrets-Redacted"), wExpMasked.Body.String())
+	}
+
+	reqExpPlain := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/export?format=cookie_txt&include_secrets=true", nil)
+	reqExpPlain.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wExpPlain := httptest.NewRecorder()
+	router.ServeHTTP(wExpPlain, reqExpPlain)
+	if wExpPlain.Code != http.StatusOK || !strings.Contains(wExpPlain.Body.String(), secretVal) {
+		t.Fatalf("unexpected plaintext gemini export: code=%d body=%s", wExpPlain.Code, wExpPlain.Body.String())
+	}
+
+	// 5. chrome-profiles & extract-cdp endpoints respond cleanly
+	reqProf := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/chrome-profiles", nil)
+	reqProf.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wProf := httptest.NewRecorder()
+	router.ServeHTTP(wProf, reqProf)
+	if wProf.Code != http.StatusOK || !strings.Contains(wProf.Body.String(), "launch_command") {
+		t.Fatalf("unexpected chrome-profiles response: %d %s", wProf.Code, wProf.Body.String())
+	}
+
+	reqExtract := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/gemini/extract-cdp", strings.NewReader(`{"debug_url":"http://127.0.0.1:1"}`))
+	reqExtract.Header.Set("Content-Type", "application/json")
+	reqExtract.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wExtract := httptest.NewRecorder()
+	router.ServeHTTP(wExtract, reqExtract)
+	if wExtract.Code != http.StatusOK || !strings.Contains(wExtract.Body.String(), `"ok":false`) || !strings.Contains(wExtract.Body.String(), "launch_command") {
+		t.Fatalf("unexpected extract-cdp failure payload: %d %s", wExtract.Code, wExtract.Body.String())
+	}
+}

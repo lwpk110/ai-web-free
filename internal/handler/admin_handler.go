@@ -1799,11 +1799,103 @@ func (h *AdminHandler) ClearOpsLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"cleared": true})
 }
 
-// ExportAccounts 导出指定供应商账号池（支持 sub2api_json / access_tokens / kami，默认脱敏密钥）。
+// ListChromeProfiles 扫描本机 Chrome/Edge 已存在的 Profile 列表（不解密磁盘 Cookies）。
+func (h *AdminHandler) ListChromeProfiles(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type chromeProfileLister interface {
+		ListChromeProfiles() []provider.LocalChromeProfile
+	}
+	lister, ok := p.(chromeProfileLister)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持扫描本机 Chrome Profile", providerID)}})
+		return
+	}
+	profiles := lister.ListChromeProfiles()
+	c.JSON(http.StatusOK, gin.H{
+		"provider":       providerID,
+		"profiles":       profiles,
+		"launch_command": provider.BuildChromeDebugLaunchCommand("chrome", ""),
+	})
+}
+
+// ExtractFromChromeCDP 通过本机 Chrome 远程调试端口或选定 Profile 提取登录态并入池。
+func (h *AdminHandler) ExtractFromChromeCDP(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type chromeCDPExtractor interface {
+		ExtractFromChromeCDP(req provider.GeminiCDPExtractRequest) (map[string]interface{}, error)
+	}
+	extractor, ok := p.(chromeCDPExtractor)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持 CDP 浏览器提取", providerID)}})
+		return
+	}
+	var req provider.GeminiCDPExtractRequest
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+	result, err := extractor.ExtractFromChromeCDP(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		email, _ := result["email"].(string)
+		note := "chrome_cdp_extract"
+		if okFlag, _ := result["ok"].(bool); !okFlag {
+			note = "chrome_cdp_extract_failed"
+		}
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+"/extract-cdp", email, "", note, "")
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"provider": providerID,
+		"result":   result,
+		"stats":    p.Stats(),
+	})
+}
+
+// ExportAccounts 导出指定供应商账号池（支持 chatgpt 与实现了 PoolExporter 接口的供应商，默认脱敏密钥）。
 func (h *AdminHandler) ExportAccounts(c *gin.Context) {
 	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "sub2api_json")))
+	includeSecrets := c.Query("include_secrets") == "true" || c.Query("include_secrets") == "1"
+	download := c.Query("download") == "true" || c.Query("download") == "1"
+
 	if providerID != "chatgpt" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "当前仅支持导出 chatgpt 供应商号池"}})
+		p, ok := h.registry.Get(providerID)
+		if !ok {
+			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+			return
+		}
+		exporter, ok := p.(provider.PoolExporter)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("当前不支持导出 %s 供应商号池", providerID)}})
+			return
+		}
+		filename, contentType, body, redacted, err := exporter.ExportPool(format, includeSecrets)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		if redacted {
+			c.Header("X-Secrets-Redacted", "true")
+		}
+		if download && filename != "" {
+			c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		}
+		c.Data(http.StatusOK, contentType, body)
 		return
 	}
 	pool := h.accountPool()
@@ -1811,10 +1903,6 @@ func (h *AdminHandler) ExportAccounts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "号池运行时未初始化"}})
 		return
 	}
-
-	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "sub2api_json")))
-	includeSecrets := c.Query("include_secrets") == "true" || c.Query("include_secrets") == "1"
-	download := c.Query("download") == "true" || c.Query("download") == "1"
 
 	switch format {
 	case "sub2api_json":
