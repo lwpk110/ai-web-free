@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -413,13 +414,50 @@ func TestGeminiAdminAuthInfoExportAndChromeCDPEndpoints(t *testing.T) {
 		t.Fatalf("unexpected plaintext gemini export: code=%d body=%s", wExpPlain.Code, wExpPlain.Body.String())
 	}
 
-	// 5. chrome-profiles & extract-cdp endpoints respond cleanly
+	// 5. chrome-profiles, launch-debug-chrome & extract-cdp endpoints respond cleanly
 	reqProf := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/gemini/chrome-profiles", nil)
 	reqProf.Header.Set("X-Admin-Token", "adm-secret-gemini")
 	wProf := httptest.NewRecorder()
 	router.ServeHTTP(wProf, reqProf)
-	if wProf.Code != http.StatusOK || !strings.Contains(wProf.Body.String(), "launch_command") {
+	if wProf.Code != http.StatusOK ||
+		!strings.Contains(wProf.Body.String(), "launch_command") ||
+		!strings.Contains(wProf.Body.String(), "launch_command_powershell") ||
+		strings.Contains(wProf.Body.String(), "%TEMP%") {
 		t.Fatalf("unexpected chrome-profiles response: %d %s", wProf.Code, wProf.Body.String())
+	}
+
+	reqLaunchUnauth := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/gemini/launch-debug-chrome", strings.NewReader(`{}`))
+	wLaunchUnauth := httptest.NewRecorder()
+	router.ServeHTTP(wLaunchUnauth, reqLaunchUnauth)
+	if wLaunchUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin token on launch-debug-chrome, got %d", wLaunchUnauth.Code)
+	}
+
+	mockCDPSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			_, _ = w.Write([]byte(`{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/handler-mock"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockCDPSrv.Close()
+	mockPort, pErr := strconv.Atoi(strings.TrimPrefix(mockCDPSrv.URL, "http://127.0.0.1:"))
+	if pErr != nil {
+		t.Fatalf("parse mock CDP port failed: %v", pErr)
+	}
+	reqLaunch := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/gemini/launch-debug-chrome",
+		strings.NewReader(`{"port":`+strconv.Itoa(mockPort)+`}`),
+	)
+	reqLaunch.Header.Set("Content-Type", "application/json")
+	reqLaunch.Header.Set("X-Admin-Token", "adm-secret-gemini")
+	wLaunch := httptest.NewRecorder()
+	router.ServeHTTP(wLaunch, reqLaunch)
+	if wLaunch.Code != http.StatusOK ||
+		!strings.Contains(wLaunch.Body.String(), `"ok":true`) ||
+		!strings.Contains(wLaunch.Body.String(), `"already_running":true`) {
+		t.Fatalf("unexpected launch-debug-chrome response: %d %s", wLaunch.Code, wLaunch.Body.String())
 	}
 
 	reqExtract := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/gemini/extract-cdp", strings.NewReader(`{"debug_url":"http://127.0.0.1:1"}`))
@@ -427,7 +465,10 @@ func TestGeminiAdminAuthInfoExportAndChromeCDPEndpoints(t *testing.T) {
 	reqExtract.Header.Set("X-Admin-Token", "adm-secret-gemini")
 	wExtract := httptest.NewRecorder()
 	router.ServeHTTP(wExtract, reqExtract)
-	if wExtract.Code != http.StatusOK || !strings.Contains(wExtract.Body.String(), `"ok":false`) || !strings.Contains(wExtract.Body.String(), "launch_command") {
+	if wExtract.Code != http.StatusOK ||
+		!strings.Contains(wExtract.Body.String(), `"ok":false`) ||
+		!strings.Contains(wExtract.Body.String(), "launch_command") ||
+		!strings.Contains(wExtract.Body.String(), "launch_command_powershell") {
 		t.Fatalf("unexpected extract-cdp failure payload: %d %s", wExtract.Code, wExtract.Body.String())
 	}
 }

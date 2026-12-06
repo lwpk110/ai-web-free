@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -728,7 +731,109 @@ func TestChromeLocalStateScannerAndCDPOnboarding(t *testing.T) {
 		UserDataDir: chromeUD,
 		ProfileDir:  "Profile 1",
 	})
-	if err != nil || errRes["ok"] != false || errRes["launch_command"] == "" || errRes["hint"] == "" {
-		t.Fatalf("expected structured error with launch_command & hint, got res=%+v err=%v", errRes, err)
+	if err != nil || errRes["ok"] != false || errRes["launch_command"] == "" || errRes["launch_command_powershell"] == "" || errRes["hint"] == "" {
+		t.Fatalf("expected structured error with launch_command, launch_command_powershell & hint, got res=%+v err=%v", errRes, err)
+	}
+}
+
+func TestBuildChromeDebugLaunchCommandsAndLaunchDebugChrome(t *testing.T) {
+	cmds := BuildChromeDebugLaunchCommands("chrome", "Profile 1")
+	if cmds.CMD == "" || cmds.PowerShell == "" {
+		t.Fatalf("expected both cmd and powershell commands, got %+v", cmds)
+	}
+	if strings.Contains(cmds.CMD, "%TEMP%") || strings.Contains(cmds.PowerShell, "%TEMP%") {
+		t.Fatalf("expected resolved temp dir without literal %%TEMP%%, got cmd=%q ps=%q", cmds.CMD, cmds.PowerShell)
+	}
+	if !strings.HasPrefix(cmds.CMD, `"`) || !strings.Contains(cmds.CMD, "--remote-debugging-port=9222") || !strings.Contains(cmds.CMD, "ai-web-free-chrome-debug") {
+		t.Fatalf("unexpected cmd command: %q", cmds.CMD)
+	}
+	if !strings.HasPrefix(cmds.PowerShell, `& "`) || !strings.Contains(cmds.PowerShell, "--remote-debugging-port=9222") || !strings.Contains(cmds.PowerShell, "ai-web-free-chrome-debug") {
+		t.Fatalf("unexpected powershell command: %q", cmds.PowerShell)
+	}
+	if runtime.GOOS == "windows" {
+		if psExe, lookErr := exec.LookPath("powershell"); lookErr == nil {
+			checkScript := `$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseInput($env:AIF_PS_CMD, [ref]$null, [ref]$errors); if ($errors) { $errors | ForEach-Object { $_.Message }; exit 1 }`
+			psCmd := exec.Command(psExe, "-NoProfile", "-Command", checkScript)
+			psCmd.Env = append(os.Environ(), "AIF_PS_CMD="+cmds.PowerShell)
+			if out, psErr := psCmd.CombinedOutput(); psErr != nil {
+				t.Fatalf("PowerShell AST validation failed for %q: %v (%s)", cmds.PowerShell, psErr, string(out))
+			}
+		}
+	}
+
+	tmpRoot := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpRoot, DataRoot: tmpRoot, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	gp := NewGeminiProvider(proxy.NewPool([]string{"http://127.0.0.1:7890"}))
+	gp.skipDB = true
+
+	// 1. Already listening port should be detected and reused without spawning Chrome
+	cdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			_, _ = w.Write([]byte(`{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/mock"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cdpSrv.Close()
+
+	portStr := strings.TrimPrefix(cdpSrv.URL, "http://127.0.0.1:")
+	listenPort, pErr := strconv.Atoi(portStr)
+	if pErr != nil {
+		t.Fatalf("parse mock server port %q: %v", portStr, pErr)
+	}
+	reuseRes, err := gp.LaunchDebugChrome(GeminiLaunchDebugChromeRequest{Port: listenPort})
+	if err != nil {
+		t.Fatalf("LaunchDebugChrome reuse failed: %v", err)
+	}
+	if reuseRes["ok"] != true || reuseRes["already_running"] != true || reuseRes["debug_url"] != cdpSrv.URL {
+		t.Fatalf("unexpected reuse result: %+v", reuseRes)
+	}
+
+	// 2. Cold launch should invoke startDebugBrowserFn with isolated user-data-dir and proxy
+	var capturedExe string
+	var capturedArgs []string
+	var capturedPort int
+	gp.probeDebugPortFn = func(ctx context.Context, debugURL string) bool { return false }
+	gp.findBrowserExeFn = func(browser string) (string, error) { return "/mock/chrome", nil }
+	gp.startDebugBrowserFn = func(ctx context.Context, exePath string, args []string, port int) error {
+		capturedExe = exePath
+		capturedArgs = append([]string(nil), args...)
+		capturedPort = port
+		return nil
+	}
+
+	launchRes, err := gp.LaunchDebugChrome(GeminiLaunchDebugChromeRequest{
+		Proxy: "http://127.0.0.1:7890",
+	})
+	if err != nil {
+		t.Fatalf("LaunchDebugChrome cold launch failed: %v", err)
+	}
+	if launchRes["ok"] != true || launchRes["already_running"] != false || launchRes["debug_url"] != "http://127.0.0.1:9222" {
+		t.Fatalf("unexpected cold launch result: %+v", launchRes)
+	}
+	if capturedExe != "/mock/chrome" || capturedPort != 9222 {
+		t.Fatalf("unexpected browser launch invocation: exe=%q port=%d", capturedExe, capturedPort)
+	}
+	joinedArgs := strings.Join(capturedArgs, " ")
+	if !strings.Contains(joinedArgs, "--remote-debugging-port=9222") ||
+		!strings.Contains(joinedArgs, "_debug_9222") ||
+		!strings.Contains(joinedArgs, "--proxy-server=http://127.0.0.1:7890") ||
+		!strings.Contains(joinedArgs, "https://gemini.google.com/app") {
+		t.Fatalf("unexpected launched args: %+v", capturedArgs)
+	}
+
+	// 3. Failure path returns both cmd and powershell fallback commands
+	gp.startDebugBrowserFn = func(ctx context.Context, exePath string, args []string, port int) error {
+		return errors.New("mock launch error")
+	}
+	failRes, err := gp.LaunchDebugChrome(GeminiLaunchDebugChromeRequest{})
+	if err != nil {
+		t.Fatalf("unexpected error on LaunchDebugChrome failure payload: %v", err)
+	}
+	if failRes["ok"] != false || failRes["launch_command"] == "" || failRes["launch_command_powershell"] == "" {
+		t.Fatalf("expected structured failure payload with cmd & powershell commands, got %+v", failRes)
 	}
 }
