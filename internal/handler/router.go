@@ -317,6 +317,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/providers/:provider/accounts/:id/action", adminHandler.AccountAction)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/sessions", adminHandler.MuseChatListSessions)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/messages", adminHandler.MuseChatFetchMessages)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/anchor-context", adminHandler.MuseChatAnchorContext)
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/send", adminHandler.MuseChatSendMessage)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/tasks/:taskID", adminHandler.MuseChatGetTask)
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/video", adminHandler.MuseChatMaterializeVideo)

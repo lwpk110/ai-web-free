@@ -2535,6 +2535,48 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 		ext = ".bin"
 	}
 
+	// 支持站内相对媒体路径（跨账号续调附带本地原片 /v1/videos/files/... 或参考素材 /storage/...）
+	if strings.HasPrefix(trimmed, "/v1/videos/files/") {
+		pathPart := trimmed
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		cleanID := strings.TrimSuffix(strings.TrimPrefix(pathPart, "/v1/videos/files/"), ".mp4")
+		if cleanID == "" || strings.Contains(cleanID, "..") || strings.ContainsAny(cleanID, "/\\") {
+			return "", nil, fmt.Errorf("invalid local video path")
+		}
+		for _, cand := range []string{
+			config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "storage", "videos", cleanID+".mp4")),
+			config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", cleanID+".mp4")),
+		} {
+			if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Size() > 0 {
+				return cand, func() {}, nil
+			}
+		}
+		return "", nil, fmt.Errorf("local video file not found: %s", cleanID)
+	}
+	if strings.HasPrefix(trimmed, "/storage/") {
+		pathPart := trimmed
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		rel := strings.TrimPrefix(pathPart, "/storage/")
+		rel = strings.ReplaceAll(strings.TrimLeft(rel, "/"), "\\", "/")
+		if rel == "" {
+			return "", nil, fmt.Errorf("invalid local storage path")
+		}
+		for _, seg := range strings.Split(rel, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", nil, fmt.Errorf("invalid local storage segment")
+			}
+		}
+		cand := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "storage", filepath.FromSlash(rel)))
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Size() > 0 {
+			return cand, func() {}, nil
+		}
+		return "", nil, fmt.Errorf("local storage asset not found: %s", rel)
+	}
+
 	if strings.HasPrefix(trimmed, "data:") {
 		commaIdx := strings.Index(trimmed, ",")
 		if commaIdx <= 0 {
@@ -2550,6 +2592,12 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 			ext = ".gif"
 		case strings.Contains(meta, "image/png"):
 			ext = ".png"
+		case strings.Contains(meta, "video/mp4"):
+			ext = ".mp4"
+		case strings.Contains(meta, "video/webm"):
+			ext = ".webm"
+		case strings.Contains(meta, "video/quicktime"):
+			ext = ".mov"
 		case strings.Contains(meta, "audio/wav"), strings.Contains(meta, "audio/x-wav"):
 			ext = ".wav"
 		case strings.Contains(meta, "audio/mpeg"), strings.Contains(meta, "audio/mp3"):
@@ -2563,7 +2611,7 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 		}
 		mediaBytes = decoded
 	} else if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-		dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		dlCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, trimmed, nil)
 		if err != nil {
@@ -2578,6 +2626,7 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 			return "", nil, fmt.Errorf("download reference media HTTP %d", resp.StatusCode)
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		var maxBytes int64 = 20 << 20
 		switch {
 		case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):
 			ext = ".jpg"
@@ -2585,6 +2634,15 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 			ext = ".webp"
 		case strings.Contains(ct, "png"):
 			ext = ".png"
+		case strings.Contains(ct, "video/mp4"):
+			ext = ".mp4"
+			maxBytes = 64 << 20
+		case strings.Contains(ct, "video/webm"):
+			ext = ".webm"
+			maxBytes = 64 << 20
+		case strings.Contains(ct, "video/quicktime"):
+			ext = ".mov"
+			maxBytes = 64 << 20
 		case strings.Contains(ct, "wav"):
 			ext = ".wav"
 		case strings.Contains(ct, "mpeg"), strings.Contains(ct, "mp3"):
@@ -2592,7 +2650,10 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 		case strings.Contains(ct, "ogg"):
 			ext = ".ogg"
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+		if strings.EqualFold(defaultExt, ".mp4") && maxBytes < 64<<20 {
+			maxBytes = 64 << 20
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 		if err != nil {
 			return "", nil, err
 		}
