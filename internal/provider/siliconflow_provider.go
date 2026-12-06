@@ -372,6 +372,84 @@ func (p *SiliconFlowProvider) ChatCompletionText(ctx context.Context, systemProm
 	return parsed.Choices[0].Message.Content, nil
 }
 
+// ChatCompletionVision 调用硅基流动 OpenAI 兼容多模态视觉接口（如 Qwen/Qwen2.5-VL-72B-Instruct）。
+func (p *SiliconFlowProvider) ChatCompletionVision(ctx context.Context, systemPrompt, userPrompt, model, imageDataURL string) (string, string, error) {
+	key, keyIdx, err := p.nextKey()
+	if err != nil {
+		return "", "", err
+	}
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "auto") {
+		model = "Qwen/Qwen2.5-VL-72B-Instruct"
+	}
+	messages := make([]map[string]interface{}, 0, 2)
+	if strings.TrimSpace(systemPrompt) != "" {
+		messages = append(messages, map[string]interface{}{"role": "system", "content": systemPrompt})
+	}
+	userParts := []map[string]interface{}{
+		{"type": "text", "text": userPrompt},
+	}
+	if strings.TrimSpace(imageDataURL) != "" {
+		userParts = append(userParts, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": imageDataURL},
+		})
+	}
+	messages = append(messages, map[string]interface{}{"role": "user", "content": userParts})
+	bodyBytes, err := json.Marshal(map[string]interface{}{
+		"model":      model,
+		"messages":   messages,
+		"stream":     false,
+		"max_tokens": 4096,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		p.reportStatus(keyIdx, false, true)
+		return "", "", errors.New("siliconflow vision rate limit (429)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", fmt.Errorf("siliconflow vision failed (status %d): %s", resp.StatusCode, string(data))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", errors.New("empty siliconflow vision response")
+	}
+	p.reportStatus(keyIdx, true, false)
+	return parsed.Choices[0].Message.Content, strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent), nil
+}
+
 // GenerateImage 使用 FLUX.1-schnell 极速文生图
 func (p *SiliconFlowProvider) GenerateImage(ctx context.Context, prompt, model, size string) (string, error) {
 	key, keyIdx, err := p.nextKey()

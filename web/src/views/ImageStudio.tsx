@@ -1428,7 +1428,7 @@ export const ImageStudio: React.FC = () => {
   };
 
   const applyUserAssetToImageStudio = useCallback(
-    async (asset: UserAsset) => {
+    async (asset: UserAsset, action?: string) => {
       const meta = parseAssetMeta(asset);
       const modelId = typeof meta.model === "string" ? meta.model : "";
       if (modelId) {
@@ -1467,8 +1467,9 @@ export const ImageStudio: React.FC = () => {
         } catch {
           // ignore fetch error
         }
-        if (asset.content && !prompt.trim()) {
-          setPrompt(asset.content);
+        const promptSource = asset.parent_asset?.content || asset.content || "";
+        if (promptSource && !prompt.trim()) {
+          setPrompt(promptSource);
         }
         if (addedCount > 0) {
           setNotice({
@@ -1499,12 +1500,31 @@ export const ImageStudio: React.FC = () => {
           setPrompt(textVal);
         }
       }
-      if (meta.mode === "edits" || meta.mode === "generations") {
+      const attachRefUrl =
+        action === "bundle" ? asset.cover_url || asset.attachments?.[0]?.url || asset.url : "";
+      if (attachRefUrl) {
+        try {
+          const res = await fetch(attachRefUrl);
+          if (res.ok) {
+            const blob = await res.blob();
+            const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
+            const file = new File([blob], `${asset.id}-ref.${ext}`, {
+              type: blob.type || "image/png",
+            });
+            appendFiles([file]);
+            setMode("edits");
+          }
+        } catch {
+          // ignore fetch error
+        }
+      } else if (meta.mode === "edits" || meta.mode === "generations") {
         setMode(meta.mode);
       }
       setNotice({
         type: "success",
-        text: `已从资产库引用「${asset.title}」`,
+        text: attachRefUrl
+          ? `已从资产库引用「${asset.title}」及封面参考图`
+          : `已从资产库引用「${asset.title}」`,
       });
     },
     [appendFiles, imageChannels, imageProviderId, prompt]
@@ -1513,13 +1533,13 @@ export const ImageStudio: React.FC = () => {
   useEffect(() => {
     const pending = consumePendingAssetDispatch("image");
     if (pending?.asset) {
-      void applyUserAssetToImageStudio(pending.asset);
+      void applyUserAssetToImageStudio(pending.asset, pending.action);
     }
     const onDispatch = (ev: Event) => {
       const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
       if (payload?.target === "image" && payload.asset) {
         consumePendingAssetDispatch("image");
-        void applyUserAssetToImageStudio(payload.asset);
+        void applyUserAssetToImageStudio(payload.asset, payload.action);
       }
     };
     window.addEventListener(ASSET_DISPATCH_EVENT, onDispatch);

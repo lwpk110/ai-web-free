@@ -2,6 +2,8 @@ package handler
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -14,6 +16,7 @@ import (
 
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/promptplaza"
+	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
 
 	"github.com/gin-gonic/gin"
@@ -57,6 +60,11 @@ func setupAssetVaultRouter(t *testing.T, gdb *gorm.DB, eng storage.StorageEngine
 		admin.DELETE("/asset-collections/:id", h.DeleteCollection)
 		admin.GET("/assets", h.ListAssets)
 		admin.POST("/assets", h.CreateAsset)
+		admin.POST("/assets/bundle", h.CreateAssetBundle)
+		admin.GET("/assets/ai-models", h.ListAIModels)
+		admin.POST("/assets/ai-parse", h.AIParseAsset)
+		admin.POST("/assets/extract-url", h.ExtractURLAsset)
+		admin.POST("/assets/reverse-prompt", h.ReversePromptAsset)
 		admin.POST("/assets/upload", h.UploadAsset)
 		admin.POST("/assets/fetch-url", h.FetchURLAsset)
 		admin.POST("/assets/sync-existing", h.SyncExistingAssets)
@@ -397,5 +405,311 @@ func TestAssetVaultExportImportAndSyncExisting(t *testing.T) {
 	_ = json.Unmarshal(recImp.Body.Bytes(), &impResp)
 	if impResp.Imported != 1 || impResp.Deduplicated != 4 {
 		t.Fatalf("expected 1 imported & 4 deduplicated, got %+v", impResp)
+	}
+}
+
+func TestAssetVaultCompositeBundleAndBidirectionalLinks(t *testing.T) {
+	gdb := openAssetTestDB(t)
+	eng, err := storage.NewLocalStorageEngine(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStorageEngine: %v", err)
+	}
+	r, h := setupAssetVaultRouter(t, gdb, eng, nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nremote-effect-image-bytes-001"))
+	}))
+	defer srv.Close()
+	h.SetFetchOptions(srv.Client(), true)
+
+	b64Img := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nlocal-cover-image-bytes-002"))
+	bundlePayload := map[string]interface{}{
+		"primary": map[string]interface{}{
+			"type":            "prompt",
+			"sub_type":        "image",
+			"title":           "赛博朋克复合资产",
+			"content":         "Cyberpunk [subject] under neon rain",
+			"content_zh":      "赛博朋克 [subject] 站在霓虹雨夜中",
+			"negative_prompt": "blurry, watermark",
+			"tags":            []string{"cyberpunk", "bundle"},
+		},
+		"attachments": []map[string]interface{}{
+			{
+				"title":     "封面效果图",
+				"data_url":  "data:image/png;base64," + b64Img,
+				"mime_type": "image/png",
+				"is_cover":  true,
+			},
+			{
+				"title":      "远端候选图",
+				"remote_url": srv.URL + "/effect.png",
+			},
+		},
+	}
+	rawBundle, _ := json.Marshal(bundlePayload)
+	rec := postJSON(r, "/admin/api/v1/assets/bundle", string(rawBundle))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bundle expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var bundleResp struct {
+		Asset                   UserAssetResponse `json:"asset"`
+		CreatedAttachments      int               `json:"created_attachments"`
+		DeduplicatedAttachments int               `json:"deduplicated_attachments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bundleResp); err != nil {
+		t.Fatalf("unmarshal bundleResp: %v", err)
+	}
+	if bundleResp.CreatedAttachments != 2 || bundleResp.Asset.AttachmentCount != 2 || bundleResp.Asset.CoverURL == "" {
+		t.Fatalf("unexpected bundle response: %+v", bundleResp)
+	}
+
+	// Verify child images have parent_asset summary in GET /assets?type=image
+	recImgs := httptest.NewRecorder()
+	r.ServeHTTP(recImgs, httptest.NewRequest(http.MethodGet, "/admin/api/v1/assets?type=image", nil))
+	if recImgs.Code != http.StatusOK {
+		t.Fatalf("list images expected 200, got %d", recImgs.Code)
+	}
+	var imgList struct {
+		Items []UserAssetResponse `json:"items"`
+	}
+	_ = json.Unmarshal(recImgs.Body.Bytes(), &imgList)
+	if len(imgList.Items) != 2 {
+		t.Fatalf("expected 2 child images, got %d", len(imgList.Items))
+	}
+	for _, img := range imgList.Items {
+		if img.ParentAssetID != bundleResp.Asset.ID || img.Source != "bundle_attachment" {
+			t.Fatalf("unexpected child link fields: %+v", img)
+		}
+		if img.ParentAsset == nil || img.ParentAsset.Title != "赛博朋克复合资产" || img.ParentAsset.ContentZH == "" {
+			t.Fatalf("expected parent_asset summary, got %+v", img.ParentAsset)
+		}
+	}
+
+	// Deduplicate remote image on second bundle creation
+	bundle2Payload := map[string]interface{}{
+		"primary": map[string]interface{}{
+			"type":    "prompt",
+			"title":   "第二个提示词",
+			"content": "Another unique prompt for dedup check",
+		},
+		"attachments": []map[string]interface{}{
+			{
+				"remote_url": srv.URL + "/effect.png",
+			},
+		},
+	}
+	rawBundle2, _ := json.Marshal(bundle2Payload)
+	rec2 := postJSON(r, "/admin/api/v1/assets/bundle", string(rawBundle2))
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("second bundle expected 201, got %d", rec2.Code)
+	}
+	var bundle2Resp struct {
+		DeduplicatedAttachments int `json:"deduplicated_attachments"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &bundle2Resp)
+	if bundle2Resp.DeduplicatedAttachments != 1 {
+		t.Fatalf("expected 1 deduplicated attachment, got %+v", bundle2Resp)
+	}
+
+	// Default delete unlinks children without deleting them
+	recDel := httptest.NewRecorder()
+	r.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/admin/api/v1/assets/"+bundleResp.Asset.ID, nil))
+	if recDel.Code != http.StatusOK || !strings.Contains(recDel.Body.String(), `"unlinked_count":2`) {
+		t.Fatalf("expected unlinked_count=2 on default delete, got %d: %s", recDel.Code, recDel.Body.String())
+	}
+
+	// Delete with delete_children=true deletes children as well
+	bundle3Payload := map[string]interface{}{
+		"primary": map[string]interface{}{
+			"type":    "character",
+			"title":   "待级联删除角色",
+			"content": "Character sheet",
+		},
+		"attachments": []map[string]interface{}{
+			{
+				"data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\ncascade-img-bytes")),
+			},
+		},
+	}
+	rawBundle3, _ := json.Marshal(bundle3Payload)
+	rec3 := postJSON(r, "/admin/api/v1/assets/bundle", string(rawBundle3))
+	var bundle3Resp struct {
+		Asset UserAssetResponse `json:"asset"`
+	}
+	_ = json.Unmarshal(rec3.Body.Bytes(), &bundle3Resp)
+	recDelCascade := httptest.NewRecorder()
+	r.ServeHTTP(recDelCascade, httptest.NewRequest(http.MethodDelete, "/admin/api/v1/assets/"+bundle3Resp.Asset.ID+"?delete_children=true", nil))
+	if recDelCascade.Code != http.StatusOK || !strings.Contains(recDelCascade.Body.String(), `"deleted_children":1`) {
+		t.Fatalf("expected deleted_children=1, got %d: %s", recDelCascade.Code, recDelCascade.Body.String())
+	}
+}
+
+func TestAssetVaultExtractURLThreeLayersAndSSRF(t *testing.T) {
+	eng := storage.NewMemoryStorageEngine()
+	r, h := setupAssetVaultRouter(t, nil, eng, nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/direct.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\ndirect-png"))
+		case "/article.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head>
+				<title>霓虹都市提示词分享</title>
+				<meta property="og:image" content="/hero.png" />
+			</head><body>
+				<article><h1>霓虹都市提示词</h1><p>A cinematic neon cyberpunk alley in pouring rain, volumetric fog, 8k octane render. Negative prompt: blurry, lowres.</p></article>
+				<img src="/gallery-1.jpg" width="1024" height="1024" alt="效果图1" />
+				<img src="/favicon.ico" width="16" height="16" alt="icon" />
+			</body></html>`)
+		case "/spa.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<!doctype html><html><head><title>SPA App</title></head><body><div id="root"></div></body></html>`)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. SSRF rejection when allowPrivateFetch is false
+	recSSRF := postJSON(r, "/admin/api/v1/assets/extract-url", `{"url":"`+srv.URL+`/article.html"}`)
+	if recSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 SSRF block, got %d: %s", recSSRF.Code, recSSRF.Body.String())
+	}
+
+	h.SetFetchOptions(srv.Client(), true)
+	h.SetAIExecutors(func(ctx context.Context, model, sysPrompt, userPrompt string) (string, string, error) {
+		return `{"type":"prompt","sub_type":"image","title":"AI提炼霓虹都市","content":"cinematic neon cyberpunk alley [weather]","content_zh":"电影感赛博霓虹雨巷","negative_prompt":"blurry","tags":["cyberpunk","neon"],"variables":[{"key":"weather","label":"天气","default_value":"pouring rain"}],"meta":{"model":"flux-schnell","size":"1024x1024"}}`, "mock-gpt-5", nil
+	}, nil)
+
+	// 2. Layer 1 direct media
+	recDirect := postJSON(r, "/admin/api/v1/assets/extract-url", `{"url":"`+srv.URL+`/direct.png"}`)
+	if recDirect.Code != http.StatusOK {
+		t.Fatalf("direct media extract expected 200, got %d: %s", recDirect.Code, recDirect.Body.String())
+	}
+	if !strings.Contains(recDirect.Body.String(), `"layer":"direct_media"`) {
+		t.Fatalf("expected direct_media layer, got %s", recDirect.Body.String())
+	}
+
+	// 3. Layer 2 static HTML + junk image filter + AI structuring
+	recHTML := postJSON(r, "/admin/api/v1/assets/extract-url", `{"url":"`+srv.URL+`/article.html"}`)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("html extract expected 200, got %d: %s", recHTML.Code, recHTML.Body.String())
+	}
+	var htmlResp struct {
+		Layer           string                     `json:"layer"`
+		CandidateImages []ExtractURLCandidateImage `json:"candidate_images"`
+		Draft           AssetAIDraft               `json:"draft"`
+		UsedModel       string                     `json:"used_model"`
+	}
+	_ = json.Unmarshal(recHTML.Body.Bytes(), &htmlResp)
+	if htmlResp.Layer != "static_html" || htmlResp.Draft.Title != "AI提炼霓虹都市" || htmlResp.UsedModel != "mock-gpt-5" {
+		t.Fatalf("unexpected static_html extract response: %+v", htmlResp)
+	}
+	if len(htmlResp.CandidateImages) != 2 {
+		t.Fatalf("expected 2 filtered candidate images (og:image + gallery-1.jpg, excluding 16px favicon), got %+v", htmlResp.CandidateImages)
+	}
+
+	// 4. Layer 3 SPA fallback via SetBrowserFetchFunc
+	h.SetBrowserFetchFunc(func(ctx context.Context, targetURL string) (string, string, string, []string, error) {
+		return `<html><head><title>渲染后SPA标题</title></head><body><main>Rendered dynamic prompt content with detailed description for cybernetic samurai character.</main></body></html>`,
+			"渲染后SPA标题",
+			targetURL,
+			[]string{srv.URL + "/rendered-shot.png"},
+			nil
+	})
+	recSPA := postJSON(r, "/admin/api/v1/assets/extract-url", `{"url":"`+srv.URL+`/spa.html"}`)
+	if recSPA.Code != http.StatusOK {
+		t.Fatalf("spa extract expected 200, got %d: %s", recSPA.Code, recSPA.Body.String())
+	}
+	var spaResp struct {
+		Layer           string                     `json:"layer"`
+		BrowserUsed     bool                       `json:"browser_used"`
+		CandidateImages []ExtractURLCandidateImage `json:"candidate_images"`
+	}
+	_ = json.Unmarshal(recSPA.Body.Bytes(), &spaResp)
+	if spaResp.Layer != "browser_spa" || !spaResp.BrowserUsed || len(spaResp.CandidateImages) == 0 {
+		t.Fatalf("expected browser_spa fallback with images, got %+v", spaResp)
+	}
+}
+
+func TestAssetVaultAIModelsParseAndReversePrompt(t *testing.T) {
+	eng := storage.NewMemoryStorageEngine()
+	r, h := setupAssetVaultRouter(t, nil, eng, nil)
+
+	// 1. Register mock providers with active accounts for ai-models discovery
+	reg := provider.NewRegistry()
+	ds := provider.NewDashScopeProvider([]string{"test-ds-key"}, "")
+	sf := provider.NewSiliconFlowProvider([]string{"test-sf-key"}, "")
+	reg.Register(ds)
+	reg.Register(sf)
+	h.SetGatewayDeps(nil, nil, nil, reg)
+
+	recModels := httptest.NewRecorder()
+	r.ServeHTTP(recModels, httptest.NewRequest(http.MethodGet, "/admin/api/v1/assets/ai-models", nil))
+	if recModels.Code != http.StatusOK {
+		t.Fatalf("ai-models expected 200, got %d", recModels.Code)
+	}
+	var modelsResp struct {
+		Models             []AssetAIModelInfo `json:"models"`
+		DefaultVisionModel string             `json:"default_vision_model"`
+	}
+	_ = json.Unmarshal(recModels.Body.Bytes(), &modelsResp)
+	if len(modelsResp.Models) == 0 || modelsResp.DefaultVisionModel == "" {
+		t.Fatalf("expected discovered vision models, got %+v", modelsResp)
+	}
+
+	// 2. AI parse fallback when no LLM executor/pool is available
+	recFallback := postJSON(r, "/admin/api/v1/assets/ai-parse", `{
+		"raw_text": "Masterpiece portrait of [character] in misty bamboo forest\nNegative prompt: blurry, bad hands"
+	}`)
+	if recFallback.Code != http.StatusOK {
+		t.Fatalf("ai-parse fallback expected 200, got %d: %s", recFallback.Code, recFallback.Body.String())
+	}
+	var fbResp struct {
+		UsedFallback bool         `json:"used_fallback"`
+		Draft        AssetAIDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(recFallback.Body.Bytes(), &fbResp)
+	if !fbResp.UsedFallback || fbResp.Draft.NegativePrompt != "blurry, bad hands" || len(fbResp.Draft.Variables) != 1 {
+		t.Fatalf("unexpected heuristic fallback parse: %+v", fbResp)
+	}
+
+	// 3. Reverse prompt with mock multimodal reasoning executor
+	h.SetAIExecutors(nil, func(ctx context.Context, model, sysPrompt, userPrompt string, imgBytes []byte, mimeType, filename string) (string, string, string, string, error) {
+		out := `<thinking>分析主体为银发机甲少女，逆光霓虹，浅景深85mm镜头。</thinking>
+` + "```json" + `
+{
+  "title": "银发霓虹机甲少女",
+  "prompt_en": "Silver-haired cybernetic girl [pose], neon rim light, 85mm f/1.4",
+  "prompt_zh": "银发机甲少女 [pose]，霓虹轮廓光，85mm大光圈",
+  "negative_prompt": "lowres, extra fingers",
+  "tags": ["mecha", "neon", "portrait"],
+  "variables": [{"key": "pose", "label": "动作姿态", "default_value": "standing in rain"}],
+  "recommended_model": "flux-schnell",
+  "recommended_size": "1024x1536",
+  "style_notes": "高对比冷暖霓虹轮廓光"
+}
+` + "```"
+		return out, "原生推理链补充：色彩对比度高", "gemini", "gemini-2.5-pro", nil
+	})
+
+	imgB64 := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\nreverse-test-img"))
+	recRev := postJSON(r, "/admin/api/v1/assets/reverse-prompt", `{
+		"image_data_url": "data:image/png;base64,`+imgB64+`",
+		"model": "gemini-2.5-pro",
+		"focus": "image_generation"
+	}`)
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("reverse-prompt expected 200, got %d: %s", recRev.Code, recRev.Body.String())
+	}
+	var revResp reversePromptResult
+	_ = json.Unmarshal(recRev.Body.Bytes(), &revResp)
+	if revResp.UsedProvider != "gemini" || revResp.UsedModel != "gemini-2.5-pro" ||
+		!strings.Contains(revResp.Reasoning, "银发机甲少女") ||
+		!strings.Contains(revResp.Reasoning, "原生推理链补充") ||
+		revResp.PromptEN == "" || revResp.PromptZH == "" || len(revResp.Variables) != 1 {
+		t.Fatalf("unexpected reverse-prompt result: %+v", revResp)
 	}
 }

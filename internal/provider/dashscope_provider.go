@@ -384,6 +384,84 @@ func (p *DashScopeProvider) ChatCompletionText(ctx context.Context, systemPrompt
 	return parsed.Choices[0].Message.Content, nil
 }
 
+// ChatCompletionVision 调用百炼 OpenAI 兼容多模态视觉接口（如 qwen-vl-max / qwen-vl-plus）。
+func (p *DashScopeProvider) ChatCompletionVision(ctx context.Context, systemPrompt, userPrompt, model, imageDataURL string) (string, string, error) {
+	key, keyIdx, err := p.nextKey()
+	if err != nil {
+		return "", "", err
+	}
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "auto") {
+		model = "qwen-vl-max"
+	}
+	messages := make([]map[string]interface{}, 0, 2)
+	if strings.TrimSpace(systemPrompt) != "" {
+		messages = append(messages, map[string]interface{}{"role": "system", "content": systemPrompt})
+	}
+	userParts := []map[string]interface{}{
+		{"type": "text", "text": userPrompt},
+	}
+	if strings.TrimSpace(imageDataURL) != "" {
+		userParts = append(userParts, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": imageDataURL},
+		})
+	}
+	messages = append(messages, map[string]interface{}{"role": "user", "content": userParts})
+	bodyBytes, err := json.Marshal(map[string]interface{}{"model": model, "messages": messages, "stream": false, "max_tokens": 4096})
+	if err != nil {
+		return "", "", err
+	}
+	baseURL := strings.TrimRight(p.baseURL, "/")
+	if strings.HasSuffix(baseURL, "/api/v1") {
+		baseURL = strings.TrimSuffix(baseURL, "/api/v1") + "/compatible-mode/v1"
+	} else if !strings.Contains(baseURL, "/compatible-mode") {
+		baseURL += "/compatible-mode/v1"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key.Key)
+	req.Header.Set("Content-Type", "application/json")
+	if key.WorkspaceID != "" {
+		req.Header.Set("DashScope-Workspace", key.WorkspaceID)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		p.reportStatus(keyIdx, false, resp.StatusCode == http.StatusTooManyRequests)
+		return "", "", fmt.Errorf("dashscope vision failed (status %d): %s", resp.StatusCode, string(data))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", errors.New("empty dashscope vision response")
+	}
+	p.reportStatus(keyIdx, true, false)
+	return parsed.Choices[0].Message.Content, strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent), nil
+}
+
 // GenerateImage 使用通义万相异步提交并轮询出图
 func (p *DashScopeProvider) GenerateImage(ctx context.Context, prompt, model, size string) (string, error) {
 	k, keyIdx, err := p.nextKey()

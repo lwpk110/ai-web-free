@@ -51,11 +51,15 @@
   - `sub_type` (`varchar(48)`, index)
   - `title` (`varchar(255)`, not null, index)
   - `description` (`text`)
-  - `content` (`text`)
+  - `content` (`text`) — 主正文（Prompt 类型下优先存放英文正向提示词）
+  - `content_zh` (`text`) — 中文提示词 / 双语对照正文
   - `negative_prompt` (`text`)
   - `variables_json` (`text`)
   - `meta_json` (`text`)
   - `collection_id` (`varchar(64)`, index)
+  - `parent_asset_id` (`varchar(64)`, index) — 复合资产父节点 ID（例如效果图关联所属 `prompt` / `character`）
+  - `group_id` (`varchar(64)`, index) — 复合资产分组 ID
+  - `cover_url` (`text`) — 主资产封面图 URL（用于 `prompt` / `character` 卡片封面与轮播首选）
   - `tags` (`text`, JSON string array)
   - `is_pinned` (`bool`, index)
   - `is_favorite` (`bool`, index)
@@ -85,16 +89,21 @@
   - `PUT /admin/api/v1/asset-collections/:id`：编辑合集名称、描述、颜色、图标与排序。
   - `DELETE /admin/api/v1/asset-collections/:id`：删除合集，并将所属资产 `collection_id` 置空（不删除资产本体）。
 - **资产 CRUD 与采集/同步/备份**：
-  - `GET /admin/api/v1/assets`：多维分页检索（`type`、`sub_type`、`collection_id`、`source`、`tag`、`pinned`、`favorite`、`q`、`page`、`page_size`），返回 `items`、`total`、`type_counts`、`collections`。
-  - `GET /admin/api/v1/assets/:id`：获取单条资产详情。
+  - `GET /admin/api/v1/assets`：多维分页检索（`type`、`sub_type`、`collection_id`、`parent_asset_id`、`group_id`、`source`、`tag`、`pinned`、`favorite`、`q`、`page`、`page_size`），返回 `items`（含复合资产 `attachments` / `attachment_count` 与子资产 `parent_asset` 双向摘要）、`total`、`type_counts`、`collections`。
+  - `GET /admin/api/v1/assets/:id`：获取单条资产详情（含 `attachments` 与 `parent_asset` 关联摘要）。
   - `POST /admin/api/v1/assets`：创建结构化资产（如 `prompt` / `character` / `text` 或带 `b64_json` / `data_url` 的媒体资产），自动计算 SHA-256 并去重。
-  - `PUT /admin/api/v1/assets/:id`：更新资产元数据、提示词、变量槽位、参数、合集、标签、`is_pinned`、`is_favorite`。
+  - `POST /admin/api/v1/assets/bundle`：一次创建复合资产（「主提示词/角色卡 + 一批效果图/上传文件/远程候选图」），并发通过 SSRF 校验下载远程候选图经 `StorageEngine` 落盘与 SHA-256 去重，以 `parent_asset_id = primary.ID`、`source = "bundle_attachment"` 建库并回写主资产 `cover_url`。
+  - `PUT /admin/api/v1/assets/:id`：更新资产元数据、双语提示词、变量槽位、参数、合集、`cover_url`、`parent_asset_id`、标签、`is_pinned`、`is_favorite`。
   - `POST /admin/api/v1/assets/:id/use`：记录引用次数（`use_count++`、`last_used_at`）。
-  - `DELETE /admin/api/v1/assets/:id`：删除资产（同时清理物理存储对象）。
-  - `POST /admin/api/v1/assets/upload`：支持 `multipart/form-data`（字段 `file`、`type`、`sub_type`、`title`、`collection_id`、`tags` 等）上传任意图片/视频/音频/文本/文件并完成存储与去重。
+  - `DELETE /admin/api/v1/assets/:id`：删除资产（同时清理无其他引用的物理存储对象）；默认仅解除子资产 `parent_asset_id` 关联而保留独立图片，传入 `?delete_children=true` 时连带删除子资产。
+  - `POST /admin/api/v1/assets/upload`：支持 `multipart/form-data`（字段 `file`、`type`、`sub_type`、`title`、`collection_id`、`parent_asset_id`、`group_id`、`tags` 等）上传任意图片/视频/音频/文本/文件并完成存储与去重。
   - `POST /admin/api/v1/assets/fetch-url`：执行 SSRF 安全校验后抓取远端 URL 并落库存储与去重。
+  - `GET /admin/api/v1/assets/ai-models`：探测当前网关号池内已启用且健康的文本解析与多模态视觉推理模型（按视觉与思考能力排序推荐默认模型，标注 `supports_vision` 与 `supports_reasoning`）。
+  - `POST /admin/api/v1/assets/ai-parse`：将剪贴板纯文本、富文本 HTML（含内联或外链图片）或混排内容交由可用 LLM 提炼为结构化草稿（`type`、`sub_type`、`title`、`content`、`content_zh`、`negative_prompt`、`variables`、`tags`、`meta`），号池不可用时自动降级为本地启发式规则解析。
+  - `POST /admin/api/v1/assets/extract-url`：分层智能 URL 抓取与表单预填（SSRF 校验 + 重定向检查；Layer 1 媒体直链快速识别；Layer 2 代理池静态 HTML 元数据/OpenGraph/JSON-LD/正文与高质候选图抽取；Layer 3 可选本机 Chrome/Chromium SPA 动态渲染兜底；结合 AI 结构化提炼草稿与 `candidate_images[]`）。
+  - `POST /admin/api/v1/assets/reverse-prompt`：支持 `multipart/form-data` 或 JSON（`image_data_url` / `b64_json` / `asset_id` / `image_url`），路由到选定或自动择优的高级多模态推理模型（Gemini Web Thinking/Pro、ChatGPT Vision/Thinking、DashScope Qwen-VL、SiliconFlow VL），返回可折叠思考链 `reasoning` 与双语提示词、负向词、变量槽位及推荐参数。
   - `POST /admin/api/v1/assets/sync-existing`：扫描既有 `GalleryWork`（收藏或全部可选）、`PromptFavorite`（联动 `PromptPlaza`）、`VideoTaskRecord`（成功作品）、`CustomVoiceModelRecord`（克隆音色），幂等转存至 `user_assets`。
-  - `GET /admin/api/v1/assets/export?format=json|markdown`：导出资产包为结构化 JSON 或 Markdown（含 YAML/区块元信息、正负向提示词、变量槽位与媒体引用）。
+  - `GET /admin/api/v1/assets/export?format=json|markdown`：导出资产包为结构化 JSON 或 Markdown（含 YAML/区块元信息、双语正负向提示词、变量槽位与媒体引用）。
   - `POST /admin/api/v1/assets/import`：支持 JSON 资产包或 Markdown 提示词文档批量导入，自动 SHA-256 去重。
   - `GET|HEAD /admin/api/v1/assets/:id/content`：统一读取资产二进制内容（优先本地磁盘/分层存储，退回 `BlobData`），支持 HTTP Range。
 
@@ -102,6 +111,11 @@
 - 受 `GatewayKeyAuth` + `LegacyAuthorization` 保护：
   - `GET /v1/assets`
   - `POST /v1/assets`
+  - `POST /v1/assets/bundle`
+  - `GET /v1/assets/ai-models`
+  - `POST /v1/assets/ai-parse`
+  - `POST /v1/assets/extract-url`
+  - `POST /v1/assets/reverse-prompt`
   - `GET /v1/assets/:id`
   - `PUT /v1/assets/:id`
   - `DELETE /v1/assets/:id`
@@ -130,7 +144,11 @@
    - `web/src/components/ui.tsx`：`RouteKey` 新增 `"assets"`，`NAV_ITEMS` 在 `group: "studio"` 下新增 `{ id: "assets", group: "studio", label: "收藏与资产库", hash: "#/assets", ... }`。
    - `web/src/App.tsx`：识别 `#/assets` 并懒加载渲染 `AssetsVaultView`。
 2. **统一跨工坊桥接（`web/src/lib/assetBridge.ts`）**：
-   - 定义 `AssetDispatchTarget = "image" | "video" | "tts" | "drama" | "chat"` 与事件 `ai-web-free:asset-dispatch`，使用 `sessionStorage` + `CustomEvent` 递送，支持跳转后消费与已挂载页面实时消费。
+   - 定义 `AssetDispatchTarget = "image" | "video" | "tts" | "drama" | "chat"` 与事件 `ai-web-free:asset-dispatch`，使用 `sessionStorage` + `CustomEvent` 递送，支持跳转后消费与已挂载页面实时消费；支持 `action = "bundle"` 同时带入提示词模板与封面参考图。
    - 配套通用轻量弹窗组件（`web/src/components/AssetVaultPickerModal.tsx` 与 `QuickSaveAssetButton` / API），供 `ImageStudio`、`VideoStudio`、`TTSStudio`、`ShortDramaStudio`、`ChatWorkspace` 复用：
      - **⭐ 收藏入库**：保存当前提示词、参数、生成图片/视频/音频或角色设定到 `user_assets`。
      - **从资产库引用**：按目标工坊适配的资产类型过滤选择，一键填充提示词/变量/参考图/音色/角色设定/系统提示词。
+3. **v2 智能收纳与全类型差异化表单（`AssetSmartIntakeModal.tsx` & `AssetTypeFormFields.tsx`）**：
+   - 统一智能收纳弹窗取代割裂的新建/上传/URL抓存弹窗，页面全局 `Ctrl+V` 与文件拖拽自动拉起弹窗并按内容类型触发 AI 解析、3 层 URL 抓取或图片深度反推。
+   - 全 7 类资产（`prompt`、`image`、`video`、`audio`、`character`、`text`、`file`）均渲染专属表单字段与交互面板（双语分栏、变量槽位编辑、效果画廊挂载与设封面、可折叠视觉推理链 `Reasoning Trace`、Markdown 编辑/预览切换等）。
+   - 卡片与详情抽屉双向联动：`prompt` / `character` 显示封面与 `+N 图` 角标及画廊轮播；`image` 子资产显示所属父提示词快捷跳转与「带提示词发送到生图工坊」按钮。
