@@ -148,6 +148,7 @@ type PoolAccountRecord struct {
 	ChatGPTAccountID   string     `gorm:"column:chatgpt_account_id;size:128;index" json:"chatgpt_account_id,omitempty"`
 	PlanType           string     `gorm:"size:64" json:"plan_type,omitempty"`
 	Proxy              string     `gorm:"size:255" json:"proxy,omitempty"`
+	Remark             string     `gorm:"type:text" json:"remark,omitempty"`
 	Status             string     `gorm:"size:32;index" json:"status"` // active, standby, rate_limited, expired, banned, disabled, pending
 	LastError          string     `gorm:"type:text" json:"last_error,omitempty"`
 	RenewState         string     `gorm:"size:32" json:"renew_state,omitempty"`
@@ -274,20 +275,25 @@ type AudioGenerationRecord struct {
 	CreatedAt time.Time `gorm:"index" json:"created_at"`
 }
 
-// ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理与会话 Cookie 持久化
+// ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理、身份资料、备注与会话 Cookie 持久化
 type ProviderAccountRecord struct {
-	ID          string    `gorm:"primaryKey;size:128" json:"id"`
-	Provider    string    `gorm:"size:64;index" json:"provider"` // meta_muse, jimeng, etc.
-	Email       string    `gorm:"size:128;index" json:"email"`
-	Password    string    `gorm:"type:text" json:"password,omitempty"`
-	Cookie      string    `gorm:"type:text" json:"cookie,omitempty"`
-	Proxy       string    `gorm:"size:255" json:"proxy,omitempty"`
-	Status      string    `gorm:"size:32;index" json:"status"` // active, pending_login, failed, rate_limited
-	LastError   string    `gorm:"type:text" json:"last_error,omitempty"`
-	TotalCalls  int64     `gorm:"default:0" json:"total_calls"`
-	FailedCalls int64     `gorm:"default:0" json:"failed_calls"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
-	UpdatedAt   time.Time `gorm:"index" json:"updated_at"`
+	ID             string     `gorm:"primaryKey;size:128" json:"id"`
+	Provider       string     `gorm:"size:64;index" json:"provider"` // meta_muse, jimeng, etc.
+	Email          string     `gorm:"size:128;index" json:"email"`
+	AccountName    string     `gorm:"size:128" json:"account_name,omitempty"`
+	ExternalUserID string     `gorm:"size:128;index" json:"external_user_id,omitempty"`
+	ProfileMeta    string     `gorm:"type:text" json:"profile_meta,omitempty"`
+	Remark         string     `gorm:"type:text" json:"remark,omitempty"`
+	Password       string     `gorm:"type:text" json:"password,omitempty"`
+	Cookie         string     `gorm:"type:text" json:"cookie,omitempty"`
+	Proxy          string     `gorm:"size:255" json:"proxy,omitempty"`
+	Status         string     `gorm:"size:32;index" json:"status"` // active, pending_login, failed, rate_limited
+	LastError      string     `gorm:"type:text" json:"last_error,omitempty"`
+	TotalCalls     int64      `gorm:"default:0" json:"total_calls"`
+	FailedCalls    int64      `gorm:"default:0" json:"failed_calls"`
+	LastChecked    *time.Time `json:"last_checked,omitempty"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
 }
 
 // DramaProjectRecord 短剧工坊无限画布多工程持久化模型

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -47,15 +48,60 @@ type museVideoTask struct {
 }
 
 type metaMuseSession struct {
-	SessionID     string
-	Cookie        string
-	Email         string
-	Proxy         string // 绑定的独立出口代理
-	Status        string // "active" | "disabled" | "rate_limited" | "error"
-	LastError     string
-	CooldownUntil time.Time
-	TotalCalls    int64
-	FailedCalls   int64
+	SessionID      string
+	Cookie         string
+	Email          string
+	AccountName    string
+	ExternalUserID string
+	ProfileMeta    string
+	Remark         string
+	Proxy          string // 绑定的独立出口代理
+	Status         string // "active" | "disabled" | "rate_limited" | "error"
+	LastError      string
+	CooldownUntil  time.Time
+	TotalCalls     int64
+	FailedCalls    int64
+	LastChecked    time.Time
+	CreatedAt      time.Time
+}
+
+type museProfileInfo struct {
+	Email          string
+	AccountName    string
+	ExternalUserID string
+	ProfileMeta    string
+}
+
+type museBrowserLoginResult struct {
+	Cookie  string
+	Count   int
+	Profile museProfileInfo
+}
+
+var placeholderMuseEmailRe = regexp.MustCompile(`^muse-\d+@meta\.local$`)
+
+func newMuseAccountID() string {
+	return "muse_acct_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+}
+
+func isPlaceholderMuseEmail(email string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(email))
+	return trimmed == "" || placeholderMuseEmailRe.MatchString(trimmed)
+}
+
+func nextPlaceholderMuseEmail(sessions []*metaMuseSession) string {
+	used := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		if s != nil && s.Email != "" {
+			used[strings.ToLower(strings.TrimSpace(s.Email))] = true
+		}
+	}
+	for n := 1; ; n++ {
+		cand := fmt.Sprintf("muse-%d@meta.local", n)
+		if !used[cand] {
+			return cand
+		}
+	}
 }
 
 // MetaMuseProvider Meta AI Muse 视频生成与数字人口型同步号池插件
@@ -76,6 +122,7 @@ type MetaMuseProvider struct {
 	claimedVideoHashes map[string]string
 	sessionLocksMu     sync.Mutex
 	sessionLocks       map[string]*sync.Mutex
+	syncProfileFn      func(ctx context.Context, sess *metaMuseSession) (museProfileInfo, error)
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
@@ -123,30 +170,42 @@ func (p *MetaMuseProvider) loadFromDatabase() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	existing := make(map[string]bool)
+	existingIDs := make(map[string]bool)
+	existingEmails := make(map[string]bool)
 	for _, s := range p.sessions {
-		existing[s.SessionID] = true
+		existingIDs[s.SessionID] = true
 		if s.Email != "" {
-			existing[s.Email] = true
+			existingEmails[strings.ToLower(strings.TrimSpace(s.Email))] = true
 		}
 	}
 
 	for _, r := range records {
-		if !existing[r.ID] && !existing[r.Email] {
-			p.sessions = append(p.sessions, &metaMuseSession{
-				SessionID:   r.ID,
-				Email:       r.Email,
-				Cookie:      r.Cookie,
-				Proxy:       r.Proxy,
-				Status:      r.Status,
-				LastError:   r.LastError,
-				TotalCalls:  r.TotalCalls,
-				FailedCalls: r.FailedCalls,
-			})
-			existing[r.ID] = true
-			if r.Email != "" {
-				existing[r.Email] = true
-			}
+		emailKey := strings.ToLower(strings.TrimSpace(r.Email))
+		if existingIDs[r.ID] || (emailKey != "" && existingEmails[emailKey]) {
+			continue
+		}
+		sess := &metaMuseSession{
+			SessionID:      r.ID,
+			Email:          r.Email,
+			AccountName:    r.AccountName,
+			ExternalUserID: r.ExternalUserID,
+			ProfileMeta:    r.ProfileMeta,
+			Remark:         r.Remark,
+			Cookie:         r.Cookie,
+			Proxy:          r.Proxy,
+			Status:         r.Status,
+			LastError:      r.LastError,
+			TotalCalls:     r.TotalCalls,
+			FailedCalls:    r.FailedCalls,
+			CreatedAt:      r.CreatedAt,
+		}
+		if r.LastChecked != nil {
+			sess.LastChecked = *r.LastChecked
+		}
+		p.sessions = append(p.sessions, sess)
+		existingIDs[r.ID] = true
+		if emailKey != "" {
+			existingEmails[emailKey] = true
 		}
 	}
 }
@@ -159,17 +218,30 @@ func (p *MetaMuseProvider) saveSessionToDB(s *metaMuseSession) {
 	if database == nil || s == nil {
 		return
 	}
+	now := time.Now()
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
 	rec := db.ProviderAccountRecord{
-		ID:          s.SessionID,
-		Provider:    "meta_muse",
-		Email:       s.Email,
-		Cookie:      s.Cookie,
-		Proxy:       s.Proxy,
-		Status:      s.Status,
-		LastError:   s.LastError,
-		TotalCalls:  s.TotalCalls,
-		FailedCalls: s.FailedCalls,
-		UpdatedAt:   time.Now(),
+		ID:             s.SessionID,
+		Provider:       "meta_muse",
+		Email:          s.Email,
+		AccountName:    s.AccountName,
+		ExternalUserID: s.ExternalUserID,
+		ProfileMeta:    s.ProfileMeta,
+		Remark:         s.Remark,
+		Cookie:         s.Cookie,
+		Proxy:          s.Proxy,
+		Status:         s.Status,
+		LastError:      s.LastError,
+		TotalCalls:     s.TotalCalls,
+		FailedCalls:    s.FailedCalls,
+		CreatedAt:      s.CreatedAt,
+		UpdatedAt:      now,
+	}
+	if !s.LastChecked.IsZero() {
+		t := s.LastChecked
+		rec.LastChecked = &t
 	}
 	_ = database.Save(&rec).Error
 }
@@ -197,14 +269,16 @@ func (p *MetaMuseProvider) AddSessions(tokens []string) int {
 		}
 	}
 
+	now := time.Now()
 	added := 0
 	for _, raw := range tokens {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed != "" && !existing[trimmed] {
 			p.sessions = append(p.sessions, &metaMuseSession{
-				SessionID: fmt.Sprintf("muse_session_%d", len(p.sessions)+1),
+				SessionID: newMuseAccountID(),
 				Cookie:    trimmed,
 				Status:    "active",
+				CreatedAt: now,
 			})
 			existing[trimmed] = true
 			added++
@@ -332,6 +406,10 @@ func (p *MetaMuseProvider) ListAccounts(typeFilter, statusFilter, search string)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.sessions))
 	now := time.Now()
 	for i, s := range p.sessions {
@@ -359,9 +437,23 @@ func (p *MetaMuseProvider) ListAccounts(typeFilter, statusFilter, search string)
 			email = fmt.Sprintf("muse-%d@meta.local", i+1)
 		}
 
-		out = append(out, accounts.AccountSnapshot{
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "cookie" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, s.SessionID, email, s.AccountName, s.ExternalUserID, s.Remark, s.Proxy, preview) {
+			continue
+		}
+
+		snap := accounts.AccountSnapshot{
 			ID:                 s.SessionID,
 			Email:              email,
+			AccountName:        s.AccountName,
+			ExternalUserID:     s.ExternalUserID,
+			ProfileMeta:        s.ProfileMeta,
+			Remark:             s.Remark,
 			Type:               "cookie",
 			Status:             st,
 			PlanType:           "permanent_free",
@@ -372,12 +464,28 @@ func (p *MetaMuseProvider) ListAccounts(typeFilter, statusFilter, search string)
 			CooldownUntil:      cooldown,
 			LastRenewError:     s.LastError,
 			HasKamiCredentials: false,
-		})
+		}
+		if !s.LastChecked.IsZero() {
+			snap.LastChecked = s.LastChecked.Format(time.RFC3339)
+		}
+		if !s.CreatedAt.IsZero() {
+			snap.CreatedAt = s.CreatedAt.Format(time.RFC3339)
+		}
+		out = append(out, snap)
 	}
 	return out
 }
 
 func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, error) {
+	defaultRemark, err := normalizeAccountRemark(req.Remark)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defaultAccountName := strings.TrimSpace(req.AccountName)
+	defaultExtUID := strings.TrimSpace(req.ExternalUserID)
+	defaultProfileMeta := strings.TrimSpace(req.ProfileMeta)
+	targetID := strings.TrimSpace(req.TargetID)
+
 	lines := req.Tokens
 	if req.RawText != "" {
 		for _, l := range strings.Split(req.RawText, "\n") {
@@ -388,11 +496,13 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 		}
 	}
 
+	p.loadFromDatabase()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	added := 0
 	var messages []string
+	now := time.Now()
 
 	for _, l := range lines {
 		trimmed := strings.TrimSpace(l)
@@ -403,9 +513,10 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 		var email string
 		var cookieVal string
 		var proxyURL string
+		var lineRemark string
 
 		if strings.Contains(trimmed, "----") {
-			parts := strings.Split(trimmed, "----")
+			parts := strings.SplitN(trimmed, "----", 4)
 			email = strings.TrimSpace(parts[0])
 			if len(parts) > 1 {
 				cookieVal = strings.TrimSpace(parts[1])
@@ -413,8 +524,22 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 			if len(parts) > 2 {
 				proxyURL = strings.TrimSpace(parts[2])
 			}
+			if len(parts) > 3 {
+				lineRemark = strings.TrimSpace(parts[3])
+			}
 		} else {
 			cookieVal = trimmed
+		}
+
+		if lineRemark == "" {
+			lineRemark = defaultRemark
+		} else {
+			var rErr error
+			lineRemark, rErr = normalizeAccountRemark(lineRemark)
+			if rErr != nil {
+				messages = append(messages, fmt.Sprintf("跳过无效备注 (%s): %v", email, rErr))
+				continue
+			}
 		}
 
 		// 严格校验 Cookie 格式：必须包含 '=' 且具备基本的 key=value 特征，彻底移除失效的账号密码卡密格式
@@ -423,9 +548,17 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 			continue
 		}
 
-		// 匹配已有账号（按 Email 或 SessionID）
+		// 匹配已有账号（优先 TargetID，其次 Email 或 SessionID）
 		var matched *metaMuseSession
-		if email != "" {
+		if targetID != "" && len(lines) == 1 {
+			for _, s := range p.sessions {
+				if s.SessionID == targetID || strings.EqualFold(s.Email, targetID) {
+					matched = s
+					break
+				}
+			}
+		}
+		if matched == nil && email != "" {
 			for _, s := range p.sessions {
 				if strings.EqualFold(s.Email, email) || s.SessionID == email {
 					matched = s
@@ -436,23 +569,43 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 
 		if matched != nil {
 			matched.Cookie = cookieVal
+			if !isPlaceholderMuseEmail(email) && isPlaceholderMuseEmail(matched.Email) {
+				matched.Email = email
+			}
 			if proxyURL != "" {
 				matched.Proxy = proxyURL
+			}
+			if defaultAccountName != "" {
+				matched.AccountName = defaultAccountName
+			}
+			if defaultExtUID != "" {
+				matched.ExternalUserID = defaultExtUID
+			}
+			if defaultProfileMeta != "" {
+				matched.ProfileMeta = defaultProfileMeta
+			}
+			if lineRemark != "" {
+				matched.Remark = lineRemark
 			}
 			matched.Status = "active"
 			matched.LastError = ""
 			p.saveSessionToDB(matched)
 		} else {
-			sessID := fmt.Sprintf("muse_acct_%d", len(p.sessions)+1)
+			sessID := newMuseAccountID()
 			if email == "" {
-				email = fmt.Sprintf("muse-%d@meta.local", len(p.sessions)+1)
+				email = nextPlaceholderMuseEmail(p.sessions)
 			}
 			newSess := &metaMuseSession{
-				SessionID: sessID,
-				Email:     email,
-				Cookie:    cookieVal,
-				Proxy:     proxyURL,
-				Status:    "active",
+				SessionID:      sessID,
+				Email:          email,
+				AccountName:    defaultAccountName,
+				ExternalUserID: defaultExtUID,
+				ProfileMeta:    defaultProfileMeta,
+				Remark:         lineRemark,
+				Cookie:         cookieVal,
+				Proxy:          proxyURL,
+				Status:         "active",
+				CreatedAt:      now,
 			}
 			p.sessions = append(p.sessions, newSess)
 			p.saveSessionToDB(newSess)
@@ -527,6 +680,32 @@ func (p *MetaMuseProvider) UpdateAccountCookie(id, cookie string) (map[string]in
 	return nil, fmt.Errorf("未找到账号: %s", id)
 }
 
+// UpdateAccountRemark 更新 Meta Muse 账号的备注信息并持久化到数据库。
+func (p *MetaMuseProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for _, s := range p.sessions {
+		if s.SessionID == id || strings.EqualFold(s.Email, id) {
+			s.Remark = trimmed
+			p.saveSessionToDB(s)
+			return map[string]interface{}{
+				"id":      s.SessionID,
+				"ok":      true,
+				"remark":  trimmed,
+				"message": "账号备注已更新",
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("未找到账号: %s", id)
+}
+
 func (p *MetaMuseProvider) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
 	return p.ExecuteAccountActionWithOpts(id, action, false)
 }
@@ -549,19 +728,36 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 	}
 
 	if action == "browser_login" {
-		cookieStr, count, err := launchBrowserMuseLogin()
+		res, err := launchBrowserMuseLogin()
 		if err != nil {
 			return map[string]interface{}{
 				"ok":    false,
 				"error": "浏览器授权登录失败: " + err.Error(),
 			}, nil
 		}
-		return map[string]interface{}{
+		out := map[string]interface{}{
 			"ok":      true,
-			"cookie":  cookieStr,
-			"count":   count,
-			"message": fmt.Sprintf("已通过内置浏览器捕获 %d 个真实会话 Cookie（含 HttpOnly）", count),
-		}, nil
+			"cookie":  res.Cookie,
+			"count":   res.Count,
+			"message": fmt.Sprintf("已通过内置浏览器捕获 %d 个真实会话 Cookie（含 HttpOnly）", res.Count),
+		}
+		if res.Profile.Email != "" {
+			out["email"] = res.Profile.Email
+		}
+		if res.Profile.AccountName != "" {
+			out["account_name"] = res.Profile.AccountName
+		}
+		if res.Profile.ExternalUserID != "" {
+			out["external_user_id"] = res.Profile.ExternalUserID
+		}
+		if res.Profile.ProfileMeta != "" {
+			out["profile_meta"] = res.Profile.ProfileMeta
+		}
+		return out, nil
+	}
+
+	if action == "sync_profile" {
+		return p.syncAccountProfile(id)
 	}
 
 	if action == "get_cookie" {
@@ -740,22 +936,398 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 	return nil, fmt.Errorf("unsupported action: %s", action)
 }
 
-// launchBrowserMuseLogin 启动可见 Chrome 窗口供用户登录 muse.ai，登录完成后自动通过 CDP 提取完整 Cookie（含 HttpOnly）。
-func launchBrowserMuseLogin() (string, int, error) {
+// syncAccountProfile 通过无头 CDP（或测试注入钩子）从 muse.ai 同步账号身份信息，绝不覆盖已有 Remark。
+func (p *MetaMuseProvider) syncAccountProfile(id string) (map[string]interface{}, error) {
+	p.loadFromDatabase()
+	p.mu.RLock()
+	var targetCopy *metaMuseSession
+	for _, s := range p.sessions {
+		if s.SessionID == id || strings.EqualFold(s.Email, id) {
+			cp := *s
+			targetCopy = &cp
+			break
+		}
+	}
+	syncFn := p.syncProfileFn
+	p.mu.RUnlock()
+
+	if targetCopy == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if targetCopy.Status == "disabled" {
+		return map[string]interface{}{
+			"id":     targetCopy.SessionID,
+			"ok":     false,
+			"status": "disabled",
+			"error":  "该账号已被手动停用，无法同步资料",
+		}, nil
+	}
+	if targetCopy.Cookie == "" || !strings.Contains(targetCopy.Cookie, "hatch_sess=") {
+		return map[string]interface{}{
+			"id":     targetCopy.SessionID,
+			"ok":     false,
+			"status": "error",
+			"error":  "账号缺少包含 hatch_sess 的有效 Cookie，请先完成授权",
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var info museProfileInfo
+	var syncErr error
+	if syncFn != nil {
+		info, syncErr = syncFn(ctx, targetCopy)
+	} else {
+		info, syncErr = syncMuseProfileViaCDP(ctx, targetCopy)
+	}
+
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var target *metaMuseSession
+	for _, s := range p.sessions {
+		if s.SessionID == targetCopy.SessionID {
+			target = s
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("账号已被移出号池: %s", id)
+	}
+
+	target.LastChecked = now
+	if syncErr != nil {
+		target.LastError = syncErr.Error()
+		p.saveSessionToDB(target)
+		return map[string]interface{}{
+			"id":           target.SessionID,
+			"ok":           false,
+			"status":       target.Status,
+			"error":        syncErr.Error(),
+			"last_checked": now.Format(time.RFC3339),
+		}, nil
+	}
+
+	if info.AccountName != "" {
+		target.AccountName = info.AccountName
+	}
+	if info.ExternalUserID != "" {
+		target.ExternalUserID = info.ExternalUserID
+	}
+	if info.ProfileMeta != "" {
+		target.ProfileMeta = info.ProfileMeta
+	}
+	if info.Email != "" && isPlaceholderMuseEmail(target.Email) {
+		target.Email = info.Email
+	}
+	target.LastError = ""
+	p.saveSessionToDB(target)
+
+	summaryParts := make([]string, 0, 3)
+	if target.AccountName != "" {
+		summaryParts = append(summaryParts, "昵称 "+target.AccountName)
+	}
+	if !isPlaceholderMuseEmail(target.Email) {
+		summaryParts = append(summaryParts, "邮箱 "+target.Email)
+	}
+	if target.ExternalUserID != "" {
+		summaryParts = append(summaryParts, "UID "+target.ExternalUserID)
+	}
+	msg := "已校验会话并更新最近检测时间"
+	if len(summaryParts) > 0 {
+		msg = "同步账号资料成功：" + strings.Join(summaryParts, " · ")
+	}
+
+	return map[string]interface{}{
+		"id":               target.SessionID,
+		"ok":               true,
+		"status":           target.Status,
+		"email":            target.Email,
+		"account_name":     target.AccountName,
+		"external_user_id": target.ExternalUserID,
+		"profile_meta":     target.ProfileMeta,
+		"last_checked":     now.Format(time.RFC3339),
+		"message":          msg,
+	}, nil
+}
+
+func injectMuseCookiesToCDP(ctx context.Context, cookieStr string) {
+	parts := strings.Split(cookieStr, ";")
+	for _, part := range parts {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		name := strings.TrimSpace(kv[0])
+		val := strings.TrimSpace(kv[1])
+		if name == "" || val == "" {
+			continue
+		}
+		isSecure := true
+		params := network.SetCookieParams{
+			Name:   name,
+			Value:  val,
+			URL:    "https://muse.ai/",
+			Path:   "/",
+			Secure: &isSecure,
+		}
+		// __Host- Cookie 规范禁止设置 Domain 字段，否则 CDP 会拒绝写入
+		if !strings.HasPrefix(name, "__Host-") && name != "hatch_native_auth_device" {
+			params.Domain = ".muse.ai"
+		}
+		_, _ = chromedp.Call(ctx, network.SetCookie, params)
+	}
+}
+
+func extractMuseUIDFromCookies(ctx context.Context) string {
+	cookieRes, err := chromedp.Call(ctx, network.GetCookies, network.GetCookiesParams{
+		URLs: []string{"https://muse.ai/", "https://www.muse.ai/", "https://meta.ai/", "https://www.meta.ai/", "https://www.facebook.com/"},
+	})
+	if err != nil {
+		return ""
+	}
+	var cUser, iUser string
+	for _, c := range cookieRes.Cookies {
+		if c == nil || c.Value == "" {
+			continue
+		}
+		switch c.Name {
+		case "c_user":
+			if cUser == "" {
+				cUser = strings.TrimSpace(c.Value)
+			}
+		case "i_user":
+			if iUser == "" {
+				iUser = strings.TrimSpace(c.Value)
+			}
+		}
+	}
+	if iUser != "" {
+		return iUser
+	}
+	return cUser
+}
+
+func extractMuseProfileFromPage(ctx context.Context, source string) museProfileInfo {
+	var info museProfileInfo
+	cookieUID := extractMuseUIDFromCookies(ctx)
+
+	const extractProfileJS = `(() => {
+		const emailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+		let email = '';
+		let accountName = '';
+		let externalUserID = '';
+
+		const isNoiseEmail = (e) => !e || e.endsWith('@meta.local') || e.includes('example.com') || e.includes('sentry.io');
+		const pickEmail = (v) => {
+			if (typeof v !== 'string') return '';
+			const m = v.match(emailRe);
+			if (m && !isNoiseEmail(m[0])) return m[0];
+			return '';
+		};
+
+		// 1. 扫描常见全局状态与存储对象中的安全身份字段
+		const tryInspectObj = (root, depth) => {
+			if (!root || typeof root !== 'object' || depth > 3) return;
+			if (Array.isArray(root)) {
+				for (let i = 0; i < Math.min(root.length, 10); i++) tryInspectObj(root[i], depth + 1);
+				return;
+			}
+			for (const [k, v] of Object.entries(root)) {
+				const lk = k.toLowerCase();
+				if (typeof v === 'string') {
+					if (!email && (lk.includes('email') || lk === 'mail')) {
+						const e = pickEmail(v);
+						if (e) email = e;
+					}
+					if (!accountName && (lk === 'name' || lk === 'display_name' || lk === 'displayname' || lk === 'full_name' || lk === 'fullname' || lk === 'username')) {
+						const t = v.trim();
+						if (t && t.length <= 64 && !t.includes('http')) accountName = t;
+					}
+					if (!externalUserID && (lk === 'user_id' || lk === 'userid' || lk === 'uid' || lk === 'fbid' || lk === 'actor_id')) {
+						const t = v.trim();
+						if (t && t.length <= 64) externalUserID = t;
+					}
+				} else if (typeof v === 'number' && !externalUserID && (lk === 'user_id' || lk === 'uid' || lk === 'fbid')) {
+					externalUserID = String(v);
+				} else if (v && typeof v === 'object' && (lk.includes('user') || lk.includes('profile') || lk.includes('viewer') || lk.includes('account') || lk.includes('auth'))) {
+					tryInspectObj(v, depth + 1);
+				}
+			}
+		};
+
+		for (const key of ['__INITIAL_STATE__', '__NEXT_DATA__', '__NUXT__', '__APP_DATA__']) {
+			try { if (window[key]) tryInspectObj(window[key], 0); } catch (_) {}
+		}
+
+		for (const store of [window.localStorage, window.sessionStorage]) {
+			if (!store) continue;
+			try {
+				for (let i = 0; i < Math.min(store.length, 40); i++) {
+					const k = store.key(i) || '';
+					if (!/user|profile|account|auth|viewer|me/i.test(k)) continue;
+					const raw = store.getItem(k) || '';
+					if (!raw || raw.length > 16384) continue;
+					if (raw.startsWith('{') || raw.startsWith('[')) {
+						try { tryInspectObj(JSON.parse(raw), 0); } catch (_) {}
+					} else if (!email) {
+						const e = pickEmail(raw);
+						if (e) email = e;
+					}
+				}
+			} catch (_) {}
+		}
+
+		// 2. 扫描页面 DOM（侧栏/顶栏/用户头像按钮等可见区域）
+		const profileSelectors = [
+			'aside [aria-label]',
+			'header [aria-label]',
+			'[data-testid*="user"]',
+			'[data-testid*="profile"]',
+			'[data-testid*="account"]',
+			'button[aria-haspopup="menu"]',
+			'aside button',
+		];
+		for (const sel of profileSelectors) {
+			if (email && accountName) break;
+			try {
+				const nodes = document.querySelectorAll(sel);
+				for (const el of nodes) {
+					const candidates = [
+						el.getAttribute('aria-label') || '',
+						el.getAttribute('title') || '',
+						(el.innerText || '').trim(),
+					];
+					for (const c of candidates) {
+						const clean = c.trim();
+						if (!clean || clean.length > 120) continue;
+						if (!email) {
+							const e = pickEmail(clean);
+							if (e) email = e;
+						}
+						if (!accountName && !clean.includes('@') && clean.length >= 2 && clean.length <= 40 && !/^(发送|Send|New|新建|Settings|设置|Login|登录|Muse|Menu|菜单)$/i.test(clean)) {
+							const img = el.querySelector('img[alt]');
+							if (img || el.closest('aside')) {
+								accountName = clean.split('\n')[0].trim();
+							}
+						}
+					}
+				}
+			} catch (_) {}
+		}
+
+		return JSON.stringify({
+			email,
+			account_name: accountName,
+			external_user_id: externalUserID,
+		});
+	})()`
+
+	if raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](extractProfileJS)); err == nil && raw != "" {
+		var parsed struct {
+			Email          string `json:"email"`
+			AccountName    string `json:"account_name"`
+			ExternalUserID string `json:"external_user_id"`
+		}
+		if json.Unmarshal([]byte(raw), &parsed) == nil {
+			info.Email = strings.TrimSpace(parsed.Email)
+			info.AccountName = strings.TrimSpace(parsed.AccountName)
+			info.ExternalUserID = strings.TrimSpace(parsed.ExternalUserID)
+		}
+	}
+	if info.ExternalUserID == "" && cookieUID != "" {
+		info.ExternalUserID = cookieUID
+	}
+
+	metaMap := map[string]string{
+		"source":     source,
+		"synced_at":  time.Now().Format(time.RFC3339),
+	}
+	if cookieUID != "" {
+		metaMap["c_user"] = cookieUID
+	}
+	if info.Email != "" || info.AccountName != "" || info.ExternalUserID != "" || cookieUID != "" {
+		if rawMeta, mErr := json.Marshal(metaMap); mErr == nil {
+			info.ProfileMeta = string(rawMeta)
+		}
+	}
+	return info
+}
+
+func syncMuseProfileViaCDP(ctx context.Context, sess *metaMuseSession) (museProfileInfo, error) {
 	chromePath, err := resolveChromeExecutable()
 	if err != nil {
-		return "", 0, fmt.Errorf("未检测到系统 Chrome 浏览器: %w", err)
+		return museProfileInfo{}, fmt.Errorf("未检测到系统 Chrome 浏览器: %w", err)
+	}
+
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(chromePath),
+		chromedp.NoFirstRun,
+		chromedp.NoDefaultBrowserCheck,
+		chromedp.Flag("incognito", true),
+		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("lang", "zh-CN"),
+		chromedp.Flag("headless", "new"),
+		chromedp.WindowSize(1280, 800),
+	)
+	if sess.Proxy != "" {
+		opts = append(opts, chromedp.ProxyServer(sess.Proxy))
+	}
+
+	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
+	defer allocCancel()
+
+	bCtx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+
+	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/about")); err != nil {
+		return museProfileInfo{}, fmt.Errorf("初始化 Muse 页面失败: %w", err)
+	}
+	injectMuseCookiesToCDP(bCtx, sess.Cookie)
+
+	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/")); err != nil {
+		return museProfileInfo{}, fmt.Errorf("加载 Muse 主页失败: %w", err)
+	}
+
+	inputSelector := `textarea[aria-label="消息"], textarea[aria-label="Message"], textarea[placeholder], main textarea, textarea`
+	ready := false
+	for w := 0; w < 12; w++ {
+		time.Sleep(1 * time.Second)
+		curURL, _ := chromedp.Run(bCtx, chromedp.Location())
+		if strings.Contains(curURL, "/login") || strings.Contains(curURL, "facebook.com/login") {
+			return museProfileInfo{}, errors.New("Muse 会话 Cookie 已失效（跳转至登录页），请重新授权")
+		}
+		if found, _ := chromedp.Run(bCtx, chromedp.Evaluate[bool](fmt.Sprintf(`document.querySelector(%q) !== null`, inputSelector))); found {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		return museProfileInfo{}, errors.New("Muse 页面未就绪，请检查 Cookie 或代理连通性")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	return extractMuseProfileFromPage(bCtx, "sync_profile"), nil
+}
+
+// launchBrowserMuseLogin 启动可见 Chrome 窗口供用户登录 muse.ai，登录完成后自动通过 CDP 提取完整 Cookie（含 HttpOnly）与账号资料。
+func launchBrowserMuseLogin() (museBrowserLoginResult, error) {
+	chromePath, err := resolveChromeExecutable()
+	if err != nil {
+		return museBrowserLoginResult{}, fmt.Errorf("未检测到系统 Chrome 浏览器: %w", err)
 	}
 
 	profileDir, err := os.MkdirTemp("", "ai-web-free-muse-login-*")
 	if err != nil {
-		return "", 0, fmt.Errorf("创建临时浏览器配置目录失败: %w", err)
+		return museBrowserLoginResult{}, fmt.Errorf("创建临时浏览器配置目录失败: %w", err)
 	}
 	defer os.RemoveAll(profileDir)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", 0, fmt.Errorf("分配调试端口失败: %w", err)
+		return museBrowserLoginResult{}, fmt.Errorf("分配调试端口失败: %w", err)
 	}
 	debugPort := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
@@ -771,7 +1343,7 @@ func launchBrowserMuseLogin() (string, int, error) {
 		"https://muse.ai/",
 	})
 	if err != nil {
-		return "", 0, fmt.Errorf("启动 Chrome 浏览器失败: %w", err)
+		return museBrowserLoginResult{}, fmt.Errorf("启动 Chrome 浏览器失败: %w", err)
 	}
 	defer cleanupChrome()
 
@@ -795,7 +1367,7 @@ func launchBrowserMuseLogin() (string, int, error) {
 		time.Sleep(250 * time.Millisecond)
 	}
 	if wsURL == "" {
-		return "", 0, errors.New("Chrome 已启动但调试端口未就绪，请检查本机 Chrome 是否正常")
+		return museBrowserLoginResult{}, errors.New("Chrome 已启动但调试端口未就绪，请检查本机 Chrome 是否正常")
 	}
 
 	allocCtx, allocCancel := remote.NewAllocator(context.Background(), wsURL)
@@ -809,7 +1381,7 @@ func launchBrowserMuseLogin() (string, int, error) {
 
 	// 确保 chromedp 上下文已绑定浏览器目标，再开始轮询 Cookie
 	if _, err := chromedp.Run(ctx, chromedp.Evaluate[string]("document.readyState")); err != nil {
-		return "", 0, fmt.Errorf("连接 Chrome 调试会话失败: %w", err)
+		return museBrowserLoginResult{}, fmt.Errorf("连接 Chrome 调试会话失败: %w", err)
 	}
 
 	ticker := time.NewTicker(1500 * time.Millisecond)
@@ -818,7 +1390,7 @@ func launchBrowserMuseLogin() (string, int, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return "", 0, errors.New("等待浏览器登录超时或窗口已关闭")
+			return museBrowserLoginResult{}, errors.New("等待浏览器登录超时或窗口已关闭")
 		case <-ticker.C:
 			cookieRes, err := chromedp.Call(ctx, network.GetCookies, network.GetCookiesParams{
 				URLs: []string{"https://muse.ai/", "https://www.muse.ai/"},
@@ -852,7 +1424,13 @@ func launchBrowserMuseLogin() (string, int, error) {
 				parts = append(parts, fmt.Sprintf("%s=%s", name, seen[name]))
 			}
 			if len(parts) > 0 {
-				return strings.Join(parts, "; "), len(parts), nil
+				time.Sleep(1200 * time.Millisecond)
+				profile := extractMuseProfileFromPage(ctx, "browser_login")
+				return museBrowserLoginResult{
+					Cookie:  strings.Join(parts, "; "),
+					Count:   len(parts),
+					Profile: profile,
+				}, nil
 			}
 		}
 	}
@@ -1380,30 +1958,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 
 	// 2. 注入所有会话 Cookie（兼容 __Host- 前缀与 Secure 属性）
 	p.updateCDPTask(taskID, "RUNNING", 30, "", "")
-	parts := strings.Split(sess.Cookie, ";")
-	for _, part := range parts {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) == 2 {
-			name := strings.TrimSpace(kv[0])
-			val := strings.TrimSpace(kv[1])
-			if name == "" || val == "" {
-				continue
-			}
-			isSecure := true
-			params := network.SetCookieParams{
-				Name:   name,
-				Value:  val,
-				URL:    "https://muse.ai/",
-				Path:   "/",
-				Secure: &isSecure,
-			}
-			// __Host- Cookie 规范禁止设置 Domain 字段，否则 CDP 会拒绝写入
-			if !strings.HasPrefix(name, "__Host-") && name != "hatch_native_auth_device" {
-				params.Domain = ".muse.ai"
-			}
-			_, _ = chromedp.Call(ctx, network.SetCookie, params)
-		}
-	}
+	injectMuseCookiesToCDP(ctx, sess.Cookie)
 
 	// 3. 载入已认证页面（提前注入协议级 Hook 拦截 Noise-XX 解密事件与 Blob 分配）
 	installMuseProtoHook(ctx)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/db"
 )
 
@@ -273,5 +274,102 @@ func TestToMuseUpstreamMetaAndGetTaskFullMeta(t *testing.T) {
 	got := p.GetTaskFullMeta("t1")
 	if got.UpstreamSeq != 194 || got.ExpectedBytes != 2165681 || got.UpstreamAssetPath != res.Asset.Path {
 		t.Fatalf("unexpected GetTaskFullMeta: %+v", got)
+	}
+}
+
+func TestMetaMuseProvider_RemarkImportAndProfileSync(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	p := NewMetaMuseProvider(nil, "https://api.muse.test")
+
+	// 1. 4 段式导入 (email----cookie----proxy----remark) 与匿名 4 段式导入
+	res, err := p.ImportCredentials(ImportRequest{
+		RawText: strings.Join([]string{
+			"fixed@example.com----hatch_sess=sess_fixed; datr=d1----http://127.0.0.1:7890----固定主号",
+			"----hatch_sess=sess_anon; datr=d2--------匿名备号",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("ImportCredentials failed: %v", err)
+	}
+	if res.Added != 2 {
+		t.Fatalf("expected 2 added, got %d", res.Added)
+	}
+
+	// 2. 重导入不带备注的同邮箱账号，不应抹除已有 Remark
+	_, err = p.ImportCredentials(ImportRequest{
+		RawText: "fixed@example.com----hatch_sess=sess_fixed_v2; datr=d1",
+	})
+	if err != nil {
+		t.Fatalf("re-import failed: %v", err)
+	}
+
+	// 3. 验证搜索过滤（支持按备注搜索）
+	byRemark := p.ListAccounts("", "", "固定主号")
+	if len(byRemark) != 1 || byRemark[0].Email != "fixed@example.com" || byRemark[0].Remark != "固定主号" {
+		t.Fatalf("expected remark search hit fixed@example.com, got %+v", byRemark)
+	}
+	byAnonRemark := p.ListAccounts("", "", "匿名备号")
+	if len(byAnonRemark) != 1 || !isPlaceholderMuseEmail(byAnonRemark[0].Email) {
+		t.Fatalf("expected placeholder email with remark 匿名备号, got %+v", byAnonRemark)
+	}
+	anonID := byAnonRemark[0].ID
+	fixedID := byRemark[0].ID
+
+	// 4. 验证 sync_profile: 占位邮箱自动覆写为真实邮箱，真实邮箱保持不变，两者均保留 Remark
+	p.syncProfileFn = func(_ context.Context, sess *metaMuseSession) (museProfileInfo, error) {
+		if sess.SessionID == anonID {
+			return museProfileInfo{
+				Email:          "discovered@meta.ai",
+				AccountName:    "Muse Creator",
+				ExternalUserID: "uid_9001",
+				ProfileMeta:    `{"source":"test"}`,
+			}, nil
+		}
+		return museProfileInfo{
+			Email:          "other-ignored@meta.ai",
+			AccountName:    "Fixed User",
+			ExternalUserID: "uid_1001",
+			ProfileMeta:    `{"source":"test"}`,
+		}, nil
+	}
+
+	syncAnonRes, err := p.ExecuteAccountAction(anonID, "sync_profile")
+	if err != nil || syncAnonRes["ok"] != true {
+		t.Fatalf("sync_profile anon failed: res=%+v err=%v", syncAnonRes, err)
+	}
+	syncFixedRes, err := p.ExecuteAccountAction(fixedID, "sync_profile")
+	if err != nil || syncFixedRes["ok"] != true {
+		t.Fatalf("sync_profile fixed failed: res=%+v err=%v", syncFixedRes, err)
+	}
+
+	// 5. 验证 UpdateAccountRemark 与重启恢复（CreatedAt、Remark、AccountName、ExternalUserID）
+	if _, err := p.UpdateAccountRemark(fixedID, "更新后备注"); err != nil {
+		t.Fatalf("UpdateAccountRemark failed: %v", err)
+	}
+	if _, err := p.UpdateAccountRemark(fixedID, strings.Repeat("a", 501)); err == nil {
+		t.Fatalf("expected error for oversized remark")
+	}
+
+	pReloaded := NewMetaMuseProvider(nil, "https://api.muse.test")
+	snaps := pReloaded.ListAccounts("", "", "")
+	var gotAnon, gotFixed *accounts.AccountSnapshot
+	for i := range snaps {
+		switch snaps[i].ID {
+		case anonID:
+			gotAnon = &snaps[i]
+		case fixedID:
+			gotFixed = &snaps[i]
+		}
+	}
+	if gotAnon == nil || gotAnon.Email != "discovered@meta.ai" || gotAnon.AccountName != "Muse Creator" || gotAnon.ExternalUserID != "uid_9001" || gotAnon.Remark != "匿名备号" || gotAnon.LastChecked == "" {
+		t.Fatalf("unexpected reloaded anon snapshot: %+v", gotAnon)
+	}
+	if gotFixed == nil || gotFixed.Email != "fixed@example.com" || gotFixed.AccountName != "Fixed User" || gotFixed.ExternalUserID != "uid_1001" || gotFixed.Remark != "更新后备注" || gotFixed.CreatedAt == "" {
+		t.Fatalf("unexpected reloaded fixed snapshot: %+v", gotFixed)
 	}
 }

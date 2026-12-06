@@ -1318,3 +1318,83 @@ func TestAdminSystemSettingsLifecycleAndHotReload(t *testing.T) {
 		t.Fatalf("expected PROXY_URL reverted to empty after deleting override, got %q", os.Getenv("PROXY_URL"))
 	}
 }
+
+func TestAdminUpdateRemarkAcrossProviders(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	router, _, _, _ := setupTestAdminRouter(t, "", nil)
+
+	// 导入各供应商测试账号
+	imports := []struct {
+		provider       string
+		credentialType string
+		rawText        string
+		remark         string
+	}{
+		{"chatgpt", "", "", "ChatGPT 主号"},
+		{"grok", "cookie", "grok-admin@example.com----sso=s1; sso-rw=s1", "Grok 主号"},
+		{"meta_muse", "cookie", "muse-admin@example.com----hatch_sess=ms1; datr=d1", "Muse 主号"},
+		{"jimeng", "cookie", "sessionid=jm-admin-1", "即梦主号"},
+		{"siliconflow", "apikey", "sk-sf-admin-1", "硅基主号"},
+		{"dashscope", "apikey", "dsk-admin-1", "百炼主号"},
+	}
+
+	for _, item := range imports {
+		if item.provider != "chatgpt" {
+			bodyBytes, _ := json.Marshal(map[string]any{
+				"credential_type": item.credentialType,
+				"raw_text":        item.rawText,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/"+item.provider+"/accounts/import", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("import %s failed: status=%d body=%s", item.provider, w.Code, w.Body.String())
+			}
+		}
+
+		// 获取账号列表并更新备注
+		reqList := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/"+item.provider+"/accounts", nil)
+		wList := httptest.NewRecorder()
+		router.ServeHTTP(wList, reqList)
+		if wList.Code != http.StatusOK {
+			t.Fatalf("list %s failed: status=%d", item.provider, wList.Code)
+		}
+		var listResp struct {
+			Accounts []accounts.AccountSnapshot `json:"accounts"`
+		}
+		if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil || len(listResp.Accounts) == 0 {
+			t.Fatalf("expected non-empty accounts for %s, err=%v body=%s", item.provider, err, wList.Body.String())
+		}
+
+		acctID := listResp.Accounts[0].ID
+		actionBody, _ := json.Marshal(map[string]any{
+			"action": "update_remark",
+			"remark": item.remark,
+		})
+		reqAct := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/"+item.provider+"/accounts/"+url.PathEscape(acctID)+"/action", bytes.NewReader(actionBody))
+		reqAct.Header.Set("Content-Type", "application/json")
+		wAct := httptest.NewRecorder()
+		router.ServeHTTP(wAct, reqAct)
+		if wAct.Code != http.StatusOK {
+			t.Fatalf("update_remark %s failed: status=%d body=%s", item.provider, wAct.Code, wAct.Body.String())
+		}
+
+		// 验证列表回显更新后的备注
+		reqList2 := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/"+item.provider+"/accounts", nil)
+		wList2 := httptest.NewRecorder()
+		router.ServeHTTP(wList2, reqList2)
+		var listResp2 struct {
+			Accounts []accounts.AccountSnapshot `json:"accounts"`
+		}
+		_ = json.Unmarshal(wList2.Body.Bytes(), &listResp2)
+		if len(listResp2.Accounts) == 0 || listResp2.Accounts[0].Remark != item.remark {
+			t.Fatalf("expected remark %q for %s, got %+v", item.remark, item.provider, listResp2.Accounts)
+		}
+	}
+}
