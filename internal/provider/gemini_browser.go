@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -76,6 +77,22 @@ func (p *GeminiProvider) executeBrowserLoginAction(id string) (map[string]interf
 		res.AccountID = accountID
 	}
 
+	// 真实浏览器登录后立即补充探测 SNlM0e 与 Flow 权限，确保 profile_meta 一次完整
+	if loginFn == nil && res.Cookie != "" {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		probeAcct := &geminiAccount{
+			ID:         res.AccountID,
+			Email:      res.Profile.Email,
+			Cookie:     res.Cookie,
+			Proxy:      proxyURL,
+			TLSProfile: pickGeminiTLSProfile(res.AccountID),
+			Tier:       res.Profile.Tier,
+			ProfileDir: res.ProfileDir,
+		}
+		p.enrichGeminiProfileFromNetwork(probeCtx, probeAcct, &res.Profile)
+		probeCancel()
+	}
+
 	// 若为已存在账号触发重登，立即回写更新凭据与 Profile 元数据
 	if existing != nil {
 		p.mu.Lock()
@@ -95,6 +112,16 @@ func (p *GeminiProvider) executeBrowserLoginAction(id string) (map[string]interf
 			if res.Profile.FlowAccess {
 				cur.FlowAccess = true
 			}
+			if res.Profile.SNlM0eReady {
+				cur.SNlM0eReady = true
+				cur.SNlM0eSyncedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			if res.Profile.BLPresent {
+				cur.BLPresent = true
+			}
+			if res.Profile.FSIDPresent {
+				cur.FSIDPresent = true
+			}
 			if res.ProfileDir != "" {
 				cur.ProfileDir = res.ProfileDir
 			}
@@ -104,10 +131,32 @@ func (p *GeminiProvider) executeBrowserLoginAction(id string) (map[string]interf
 			cur.Status = "active"
 			cur.LastError = ""
 			cur.LastChecked = time.Now()
+			cur.ProfileMeta = buildGeminiProfileMeta("browser_login", cur)
 			p.saveAccountToDB(cur)
 			p.ensureModelsCacheLoaded()
+			res.Profile.ProfileMeta = cur.ProfileMeta
 		}
 		p.mu.Unlock()
+	}
+
+	if res.Profile.ProfileMeta == "" {
+		tempAcct := &geminiAccount{
+			ID:             res.AccountID,
+			Email:          res.Profile.Email,
+			Cookie:         res.Cookie,
+			Tier:           res.Profile.Tier,
+			FlowAccess:     res.Profile.FlowAccess,
+			ProfileDir:     res.ProfileDir,
+			Proxy:          proxyURL,
+			TLSProfile:     pickGeminiTLSProfile(res.AccountID),
+			SNlM0eReady:    res.Profile.SNlM0eReady,
+			BLPresent:      res.Profile.BLPresent,
+			FSIDPresent:    res.Profile.FSIDPresent,
+		}
+		if tempAcct.SNlM0eReady {
+			tempAcct.SNlM0eSyncedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+		res.Profile.ProfileMeta = buildGeminiProfileMeta("browser_login", tempAcct)
 	}
 
 	out := map[string]interface{}{
@@ -516,7 +565,19 @@ func extractGeminiProfileFromPage(ctx context.Context, cookieStr string) geminiP
 		} else if (/gemini\s*advanced|ai\s*pro|google\s*one\s*ai/i.test(bodyText)) {
 			tier = 'pro';
 		}
-		return JSON.stringify({ email, account_name: accountName, tier });
+		const wiz = (typeof window.WIZ_global_data === 'object' && window.WIZ_global_data) ? window.WIZ_global_data : {};
+		const html = (document.documentElement && document.documentElement.innerHTML) ? document.documentElement.innerHTML : '';
+		const snlm0eReady = Boolean(wiz.SNlM0e) || /"SNlM0e"\s*:\s*"[^"]+"/.test(html);
+		const blPresent = Boolean(wiz.cfb2h) || /"cfb2h"\s*:\s*"[^"]+"/.test(html);
+		const fsidPresent = Boolean(wiz.FdrFJe) || /"FdrFJe"\s*:\s*"[^"]+"/.test(html);
+		return JSON.stringify({
+			email,
+			account_name: accountName,
+			tier,
+			snlm0e_ready: snlm0eReady,
+			bl_present: blPresent,
+			fsid_present: fsidPresent,
+		});
 	})()`
 
 	if raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](js)); err == nil && raw != "" {
@@ -524,6 +585,9 @@ func extractGeminiProfileFromPage(ctx context.Context, cookieStr string) geminiP
 			Email       string `json:"email"`
 			AccountName string `json:"account_name"`
 			Tier        string `json:"tier"`
+			SNlM0eReady bool   `json:"snlm0e_ready"`
+			BLPresent   bool   `json:"bl_present"`
+			FSIDPresent bool   `json:"fsid_present"`
 		}
 		if json.Unmarshal([]byte(raw), &parsed) == nil {
 			info.Email = strings.TrimSpace(parsed.Email)
@@ -531,6 +595,9 @@ func extractGeminiProfileFromPage(ctx context.Context, cookieStr string) geminiP
 			if parsed.Tier != "" {
 				info.Tier = parsed.Tier
 			}
+			info.SNlM0eReady = parsed.SNlM0eReady
+			info.BLPresent = parsed.BLPresent
+			info.FSIDPresent = parsed.FSIDPresent
 		}
 	}
 	return info
@@ -699,4 +766,518 @@ func syncGeminiProfileViaCDP(ctx context.Context, acct *geminiAccount) (geminiPr
 
 	info := extractGeminiProfileFromPage(bCtx, cookieStr)
 	return info, nil
+}
+
+// GeminiCDPExtractRequest 描述从本机已登录 Chrome 调试端口或指定 Profile 目录提取 Gemini 认证信息的请求参数。
+type GeminiCDPExtractRequest struct {
+	DebugURL    string `json:"debug_url,omitempty"`
+	Browser     string `json:"browser,omitempty"`
+	UserDataDir string `json:"user_data_dir,omitempty"`
+	ProfileDir  string `json:"profile_dir,omitempty"`
+	TargetID    string `json:"target_id,omitempty"`
+	Remark      string `json:"remark,omitempty"`
+}
+
+// ListChromeProfiles 列出本机 Chrome / Edge 中可用的 Profile（不解密磁盘 Cookies）。
+func (p *GeminiProvider) ListChromeProfiles() []LocalChromeProfile {
+	p.mu.RLock()
+	fn := p.listChromeProfilesFn
+	p.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return ListLocalChromeProfiles()
+}
+
+func (p *GeminiProvider) enrichGeminiProfileFromNetwork(ctx context.Context, acct *geminiAccount, prof *geminiProfileInfo) {
+	if acct == nil || prof == nil || strings.TrimSpace(acct.Cookie) == "" {
+		return
+	}
+	if pg, _, err := p.fetchGeminiPageContext(ctx, acct); err == nil {
+		if pg.SNlM0e != "" {
+			prof.SNlM0eReady = true
+		}
+		if pg.BL != "" {
+			prof.BLPresent = true
+		}
+		if pg.FSID != "" {
+			prof.FSIDPresent = true
+		}
+		if pg.Tier != "" {
+			prof.Tier = pg.Tier
+		}
+		if pg.Email != "" && isPlaceholderGeminiEmail(prof.Email) {
+			prof.Email = pg.Email
+		}
+	}
+	if flowSess, fErr := p.fetchFlowSession(ctx, acct); fErr == nil && flowSess.AccessToken != "" {
+		prof.FlowAccess = true
+		if flowSess.UserEmail != "" && isPlaceholderGeminiEmail(prof.Email) {
+			prof.Email = flowSess.UserEmail
+		}
+		if flowSess.UserName != "" && prof.AccountName == "" {
+			prof.AccountName = flowSess.UserName
+		}
+	}
+}
+
+func (p *GeminiProvider) executeExtractChromeAction(id string) (map[string]interface{}, error) {
+	targetID := strings.TrimSpace(id)
+	if targetID == "" || targetID == "current" {
+		targetID = ""
+	}
+	return p.ExtractFromChromeCDP(GeminiCDPExtractRequest{
+		DebugURL: "http://127.0.0.1:9222",
+		TargetID: targetID,
+	})
+}
+
+// ExtractFromChromeCDP 通过本机 Chrome 远程调试端口或选定的 Chrome/Edge Profile 启动 CDP 会话，
+// 绕过 Windows v20 App-Bound SQLite 加密直接提取完整 Google Cookie（含 HttpOnly），
+// 探测 Tier/Flow/SNlM0e 并建立/更新带独立持久化 Profile 与粘性代理的 Gemini 号池账号。
+func (p *GeminiProvider) ExtractFromChromeCDP(req GeminiCDPExtractRequest) (map[string]interface{}, error) {
+	remark, rErr := normalizeAccountRemark(req.Remark)
+	if rErr != nil {
+		return map[string]interface{}{
+			"ok":    false,
+			"error": rErr.Error(),
+		}, nil
+	}
+
+	useProfileMode := strings.TrimSpace(req.UserDataDir) != "" && strings.TrimSpace(req.DebugURL) == ""
+	debugURL := strings.TrimSpace(req.DebugURL)
+	if !useProfileMode && debugURL == "" {
+		debugURL = "http://127.0.0.1:9222"
+	}
+
+	p.loadFromDatabase()
+	p.mu.RLock()
+	extractCDPFn := p.extractCDPFn
+	extractProfileFn := p.extractProfileCDPFn
+	hasCustomClient := p.httpClientFn != nil
+	p.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var res geminiBrowserLoginResult
+	var err error
+	source := "cdp_debug_port"
+	if useProfileMode {
+		source = "chrome_profile_cdp"
+		if extractProfileFn != nil {
+			res, err = extractProfileFn(ctx, req.Browser, req.UserDataDir, req.ProfileDir)
+		} else {
+			res, err = extractFromLocalChromeProfile(ctx, req.Browser, req.UserDataDir, req.ProfileDir)
+		}
+	} else {
+		if extractCDPFn != nil {
+			res, err = extractCDPFn(ctx, debugURL)
+		} else {
+			res, err = extractFromChromeDebugPort(ctx, debugURL)
+		}
+	}
+
+	if err != nil {
+		launchCmd := BuildChromeDebugLaunchCommand(req.Browser, req.ProfileDir)
+		return map[string]interface{}{
+			"ok":             false,
+			"error":          err.Error(),
+			"launch_command": launchCmd,
+			"hint":           "若本机 Chrome 已开启且占用目录，或 Chrome 136+ 拦截默认 User Data 调试端口，请先使用下方命令启动带 --remote-debugging-port=9222 的 Chrome 窗口并在其中登录 Gemini 后，再点击「连接调试端口提取」。",
+		}, nil
+	}
+
+	if !hasValidGoogleSessionCookie(res.Cookie) {
+		return map[string]interface{}{
+			"ok":    false,
+			"error": "已连接 Chrome，但未检测到有效的 Google/Gemini 登录 Cookie（缺少 __Secure-1PSID / SID+SAPISID）。请先在对应浏览器窗口登录 gemini.google.com 后重试。",
+		}, nil
+	}
+
+	p.mu.Lock()
+	var matched *geminiAccount
+	if tid := strings.TrimSpace(req.TargetID); tid != "" {
+		matched, _ = p.findAccountLocked(tid)
+	}
+	if matched == nil && strings.TrimSpace(res.Profile.Email) != "" && !isPlaceholderGeminiEmail(res.Profile.Email) {
+		matched, _ = p.findAccountLocked(res.Profile.Email)
+	}
+
+	var acct *geminiAccount
+	created := false
+	if matched != nil {
+		acct = matched
+	} else {
+		acctID := strings.TrimSpace(req.TargetID)
+		if acctID == "" || acctID == "current" {
+			acctID = newGeminiAccountID()
+		}
+		email := strings.TrimSpace(res.Profile.Email)
+		if email == "" {
+			email = nextPlaceholderGeminiEmail(p.accounts)
+		}
+		acct = &geminiAccount{
+			ID:         acctID,
+			Email:      email,
+			TLSProfile: pickGeminiTLSProfile(acctID),
+			Status:     "active",
+			CreatedAt:  time.Now(),
+		}
+		p.accounts = append(p.accounts, acct)
+		created = true
+	}
+
+	acct.Cookie = mergeCookieStrings(acct.Cookie, res.Cookie)
+	if res.Profile.Email != "" && !isPlaceholderGeminiEmail(res.Profile.Email) && isPlaceholderGeminiEmail(acct.Email) {
+		acct.Email = res.Profile.Email
+	} else if res.Profile.Email != "" && !isPlaceholderGeminiEmail(res.Profile.Email) {
+		acct.Email = res.Profile.Email
+	}
+	if res.Profile.AccountName != "" {
+		acct.AccountName = res.Profile.AccountName
+	}
+	if res.Profile.Tier != "" {
+		acct.Tier = res.Profile.Tier
+	}
+	if res.Profile.FlowAccess {
+		acct.FlowAccess = true
+	}
+	if res.Profile.SNlM0eReady {
+		acct.SNlM0eReady = true
+		acct.SNlM0eSyncedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if res.Profile.BLPresent {
+		acct.BLPresent = true
+	}
+	if res.Profile.FSIDPresent {
+		acct.FSIDPresent = true
+	}
+	if remark != "" {
+		acct.Remark = remark
+	}
+	p.assignStickyProxyIfNeeded(acct)
+	acct.Status = "active"
+	acct.LastError = ""
+	acct.CooldownUntil = time.Time{}
+	acct.ImageCooldownUntil = time.Time{}
+	acct.LastChecked = time.Now()
+	acctCopy := *acct
+	p.mu.Unlock()
+
+	// 在真实提取场景或注入了 mock httpClient 时补充探测 Tier / Flow / SNlM0e
+	if (extractCDPFn == nil && extractProfileFn == nil) || hasCustomClient {
+		netCtx, netCancel := context.WithTimeout(context.Background(), 12*time.Second)
+		prof := res.Profile
+		p.enrichGeminiProfileFromNetwork(netCtx, &acctCopy, &prof)
+		netCancel()
+
+		p.mu.Lock()
+		if cur, _ := p.findAccountLocked(acctCopy.ID); cur != nil {
+			if prof.Email != "" && !isPlaceholderGeminiEmail(prof.Email) && isPlaceholderGeminiEmail(cur.Email) {
+				cur.Email = prof.Email
+			}
+			if prof.AccountName != "" && cur.AccountName == "" {
+				cur.AccountName = prof.AccountName
+			}
+			if prof.Tier != "" {
+				cur.Tier = prof.Tier
+			}
+			if prof.FlowAccess {
+				cur.FlowAccess = true
+			}
+			if prof.SNlM0eReady {
+				cur.SNlM0eReady = true
+				cur.SNlM0eSyncedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			if prof.BLPresent {
+				cur.BLPresent = true
+			}
+			if prof.FSIDPresent {
+				cur.FSIDPresent = true
+			}
+			acctCopy = *cur
+		}
+		p.mu.Unlock()
+	}
+
+	// 将提取到的 Cookie 写入该账号独立的持久化 Chrome Profile 目录，确保后续 open_web/open_flow/reCAPTCHA 独立隔离运行
+	if extractCDPFn == nil && extractProfileFn == nil {
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if seededDir, seedErr := seedGeminiIsolatedProfile(seedCtx, acctCopy.ID, acctCopy.Proxy, acctCopy.Cookie); seedErr == nil && seededDir != "" {
+			acctCopy.ProfileDir = seededDir
+		}
+		seedCancel()
+	}
+
+	p.mu.Lock()
+	if cur, _ := p.findAccountLocked(acctCopy.ID); cur != nil {
+		if acctCopy.ProfileDir != "" {
+			cur.ProfileDir = acctCopy.ProfileDir
+		}
+		cur.ProfileMeta = buildGeminiProfileMeta(source, cur)
+		p.saveAccountToDB(cur)
+		p.ensureModelsCacheLoaded()
+		acctCopy = *cur
+	}
+	p.mu.Unlock()
+
+	actionLabel := "已更新现有账号"
+	if created {
+		actionLabel = "已导入新账号"
+	}
+	return map[string]interface{}{
+		"ok":            true,
+		"id":            acctCopy.ID,
+		"target_id":     acctCopy.ID,
+		"created":       created,
+		"email":         acctCopy.Email,
+		"account_name":  acctCopy.AccountName,
+		"plan_type":     geminiPlanTypeLabel(&acctCopy),
+		"tier":          acctCopy.Tier,
+		"flow_access":   acctCopy.FlowAccess,
+		"proxy":         acctCopy.Proxy,
+		"tls_profile":   acctCopy.TLSProfile,
+		"profile_dir":   acctCopy.ProfileDir,
+		"profile_meta":  acctCopy.ProfileMeta,
+		"token_preview": maskCookiePreview(acctCopy.Cookie),
+		"count":         res.Count,
+		"message":       fmt.Sprintf("通过本机 Chrome CDP 捕获 %d 个 Google Cookie，%s %s", res.Count, actionLabel, acctCopy.Email),
+	}, nil
+}
+
+func normalizeChromeDebugURL(raw string) (httpBase string, wsDirect string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "http://127.0.0.1:9222", "", nil
+	}
+	if strings.HasPrefix(trimmed, "ws://") || strings.HasPrefix(trimmed, "wss://") {
+		return "", trimmed, nil
+	}
+	if !strings.Contains(trimmed, "://") {
+		if strings.HasPrefix(trimmed, ":") {
+			trimmed = "127.0.0.1" + trimmed
+		} else if isDigitsOnly(trimmed) {
+			trimmed = "127.0.0.1:" + trimmed
+		}
+		trimmed = "http://" + trimmed
+	}
+	u, parseErr := url.Parse(trimmed)
+	if parseErr != nil || u.Host == "" {
+		return "", "", fmt.Errorf("无效的 Chrome 调试地址: %s", raw)
+	}
+	u.Path = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), "", nil
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func fetchChromeDebugTargets(ctx context.Context, httpBase string) (wsURL string, geminiTabID string, err error) {
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/version", nil)
+	if err != nil {
+		return "", "", err
+	}
+	verResp, err := client.Do(verReq)
+	if err != nil {
+		return "", "", fmt.Errorf("无法连接 Chrome 调试端口 %s（请确认 Chrome 已带 --remote-debugging-port 启动）: %w", httpBase, err)
+	}
+	var ver struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	_ = json.NewDecoder(verResp.Body).Decode(&ver)
+	_ = verResp.Body.Close()
+	wsURL = strings.TrimSpace(ver.WebSocketDebuggerURL)
+	if wsURL == "" {
+		return "", "", fmt.Errorf("Chrome 调试端口 %s 未返回 webSocketDebuggerUrl", httpBase)
+	}
+
+	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/list", nil)
+	if err == nil {
+		if listResp, lErr := client.Do(listReq); lErr == nil {
+			var tabs []struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+				URL  string `json:"url"`
+			}
+			if json.NewDecoder(listResp.Body).Decode(&tabs) == nil {
+				for _, t := range tabs {
+					if t.Type == "page" && strings.Contains(strings.ToLower(t.URL), "gemini.google.com") {
+						geminiTabID = strings.TrimSpace(t.ID)
+						break
+					}
+				}
+			}
+			_ = listResp.Body.Close()
+		}
+	}
+	return wsURL, geminiTabID, nil
+}
+
+func extractFromChromeDebugPort(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error) {
+	httpBase, wsDirect, err := normalizeChromeDebugURL(debugURL)
+	if err != nil {
+		return geminiBrowserLoginResult{}, err
+	}
+
+	wsURL := wsDirect
+	var geminiTabID string
+	if wsURL == "" {
+		wsURL, geminiTabID, err = fetchChromeDebugTargets(ctx, httpBase)
+		if err != nil {
+			return geminiBrowserLoginResult{}, err
+		}
+	}
+
+	allocCtx, allocCancel := remote.NewAllocator(ctx, wsURL)
+	defer allocCancel()
+
+	// 先创建一个临时标签页读取浏览器 Cookie，退出时只关闭该临时标签，绝不关闭用户现有标签或进程
+	tabCtx, tabCancel := chromedp.NewContext(allocCtx)
+	defer tabCancel()
+
+	if _, err := chromedp.Run(tabCtx, chromedp.Evaluate[string]("document.readyState")); err != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("连接 Chrome CDP 会话失败: %w", err)
+	}
+
+	cookieRes, err := chromedp.Call(tabCtx, network.GetCookies, network.GetCookiesParams{
+		URLs: []string{
+			"https://gemini.google.com/",
+			"https://accounts.google.com/",
+			"https://labs.google/",
+		},
+	})
+	if err != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("读取 Chrome Cookie 失败: %w", err)
+	}
+	cookieStr, count := formatGoogleCookies(cookieRes.Cookies)
+
+	var profile geminiProfileInfo
+	profile.Cookie = cookieStr
+	profile.Tier = "free"
+
+	// 若用户已打开 gemini.google.com 标签页，以只读附着方式提取页面账号邮箱与 Tier（WithDetachOnCancel 不关闭原标签）
+	if geminiTabID != "" {
+		attachCtx, attachCancel := chromedp.NewContext(allocCtx,
+			chromedp.WithTargetID(target.ID(geminiTabID)),
+			chromedp.WithDetachOnCancel(),
+		)
+		profile = extractGeminiProfileFromPage(attachCtx, cookieStr)
+		attachCancel()
+	} else if hasValidGoogleSessionCookie(cookieStr) {
+		if _, navErr := chromedp.Run(tabCtx, chromedp.Navigate(defaultGeminiAppURL)); navErr == nil {
+			time.Sleep(1500 * time.Millisecond)
+			profile = extractGeminiProfileFromPage(tabCtx, cookieStr)
+		}
+	}
+
+	return geminiBrowserLoginResult{
+		Cookie:  cookieStr,
+		Count:   count,
+		Profile: profile,
+	}, nil
+}
+
+func extractFromLocalChromeProfile(ctx context.Context, browser, userDataDir, profileDir string) (geminiBrowserLoginResult, error) {
+	ud := strings.TrimSpace(userDataDir)
+	if ud == "" {
+		return geminiBrowserLoginResult{}, errors.New("未指定本机 Chrome/Edge User Data 目录")
+	}
+	if st, err := os.Stat(ud); err != nil || !st.IsDir() {
+		return geminiBrowserLoginResult{}, fmt.Errorf("指定的浏览器数据目录不存在: %s", ud)
+	}
+	prof := strings.TrimSpace(profileDir)
+	if prof == "" {
+		prof = "Default"
+	}
+
+	exePath, err := FindBrowserExecutable(browser)
+	if err != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("未检测到系统 Chrome/Edge 浏览器: %w", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("分配调试端口失败: %w", err)
+	}
+	debugPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	args := []string{
+		fmt.Sprintf("--user-data-dir=%s", ud),
+		fmt.Sprintf("--profile-directory=%s", prof),
+		fmt.Sprintf("--remote-debugging-port=%d", debugPort),
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--new-window",
+		defaultGeminiAppURL,
+	}
+
+	log.Printf("[gemini-chrome-profile] launching exe=%s port=%d user_data=%s profile=%s", exePath, debugPort, ud, prof)
+	cleanupChrome, err := startVisibleChromeProcess(exePath, args)
+	if err != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("启动本机浏览器失败: %w", err)
+	}
+	defer cleanupChrome()
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	wsURL, _, wsErr := waitChromeDebugWS(waitCtx, debugPort)
+	if wsErr != nil {
+		return geminiBrowserLoginResult{}, fmt.Errorf("未能从所选浏览器 Profile (%s) 开启调试端口：可能该浏览器正在运行占用数据目录，或 Chrome 136+ 已限制默认 User Data 目录开启远程调试", prof)
+	}
+
+	return extractFromChromeDebugPort(ctx, wsURL)
+}
+
+func seedGeminiIsolatedProfile(ctx context.Context, accountID, proxyURL, cookieStr string) (string, error) {
+	if isTemporaryProfileID(accountID) || strings.TrimSpace(cookieStr) == "" {
+		return "", nil
+	}
+	chromePath, err := resolveChromeExecutable()
+	if err != nil {
+		return "", err
+	}
+	profileDir := geminiProfileDir(accountID)
+	if err := os.MkdirAll(profileDir, 0755); err != nil {
+		return "", err
+	}
+
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(chromePath),
+		chromedp.Flag("user-data-dir", profileDir),
+		chromedp.NoFirstRun,
+		chromedp.NoDefaultBrowserCheck,
+		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("headless", "new"),
+	)
+	if strings.TrimSpace(proxyURL) != "" {
+		opts = append(opts, chromedp.ProxyServer(strings.TrimSpace(proxyURL)))
+	}
+
+	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
+	defer allocCancel()
+	bCtx, cancel := chromedp.NewContext(allocCtx)
+	defer cancel()
+
+	if _, err := chromedp.Run(bCtx, chromedp.Navigate("about:blank")); err != nil {
+		return profileDir, err
+	}
+	injectGoogleCookiesToCDP(bCtx, cookieStr)
+	return profileDir, nil
 }

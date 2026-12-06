@@ -127,6 +127,12 @@ type MetaMuseProvider struct {
 	sessionLocks       map[string]*sync.Mutex
 	syncProfileFn      func(ctx context.Context, sess *metaMuseSession) (museProfileInfo, error)
 	openBrowserFn      func(ctx context.Context, sess *metaMuseSession, targetURL string) (string, error)
+
+	chatSessionsMu sync.Mutex
+	chatSessions   map[string]*museChatBrowserSession
+	chatTasksMu    sync.RWMutex
+	chatTasks      map[string]*MuseChatSendTask
+	chatTransport  museChatTransport
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
@@ -635,20 +641,24 @@ func (p *MetaMuseProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 
 func (p *MetaMuseProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL string) (int, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	targetSet := make(map[string]bool, len(accountIDs))
 	for _, id := range accountIDs {
 		targetSet[id] = true
 	}
 
 	updated := 0
+	var updatedIDs []string
 	for _, s := range p.sessions {
 		if targetSet[s.SessionID] || targetSet[s.Email] {
 			s.Proxy = proxyURL
 			p.saveSessionToDB(s)
+			updatedIDs = append(updatedIDs, s.SessionID)
 			updated++
 		}
+	}
+	p.mu.Unlock()
+	for _, id := range updatedIDs {
+		_ = p.CloseMuseChatSession(id)
 	}
 	return updated, nil
 }
@@ -664,8 +674,8 @@ func (p *MetaMuseProvider) UpdateAccountCookie(id, cookie string) (map[string]in
 
 	p.loadFromDatabase()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	var matchedID string
+	var matchedResp map[string]interface{}
 	for _, s := range p.sessions {
 		if s.SessionID == id || strings.EqualFold(s.Email, id) {
 			s.Cookie = trimmed
@@ -673,13 +683,20 @@ func (p *MetaMuseProvider) UpdateAccountCookie(id, cookie string) (map[string]in
 			s.LastError = ""
 			s.CooldownUntil = time.Time{}
 			p.saveSessionToDB(s)
-			return map[string]interface{}{
+			matchedID = s.SessionID
+			matchedResp = map[string]interface{}{
 				"id":      s.SessionID,
 				"ok":      true,
 				"status":  "active",
 				"message": fmt.Sprintf("Cookie 已更新并激活 (%d 字符)", len(trimmed)),
-			}, nil
+			}
+			break
 		}
+	}
+	p.mu.Unlock()
+	if matchedResp != nil {
+		_ = p.CloseMuseChatSession(matchedID)
+		return matchedResp, nil
 	}
 	return nil, fmt.Errorf("未找到账号: %s", id)
 }
@@ -905,13 +922,19 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 
 	if action == "disable" {
 		p.mu.Lock()
-		defer p.mu.Unlock()
+		var disabledID string
 		for _, s := range p.sessions {
 			if s.SessionID == id || s.Email == id {
 				s.Status = "disabled"
 				p.saveSessionToDB(s)
-				return map[string]interface{}{"id": s.SessionID, "ok": true, "status": "disabled", "message": "账号已停用"}, nil
+				disabledID = s.SessionID
+				break
 			}
+		}
+		p.mu.Unlock()
+		if disabledID != "" {
+			_ = p.CloseMuseChatSession(disabledID)
+			return map[string]interface{}{"id": disabledID, "ok": true, "status": "disabled", "message": "账号已停用"}, nil
 		}
 		return nil, fmt.Errorf("未找到账号: %s", id)
 	}
@@ -925,7 +948,7 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 
 	if action == "delete" {
 		p.mu.Lock()
-		defer p.mu.Unlock()
+		var deletedID string
 		for i, s := range p.sessions {
 			if s.SessionID == id || s.Email == id {
 				sessID := s.SessionID
@@ -935,8 +958,14 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 				if email != "" && email != sessID {
 					p.deleteSessionFromDB(email)
 				}
-				return map[string]interface{}{"id": id, "ok": true, "status": "deleted", "message": "账号已成功移出号池"}, nil
+				deletedID = sessID
+				break
 			}
+		}
+		p.mu.Unlock()
+		if deletedID != "" {
+			_ = p.CloseMuseChatSession(deletedID)
+			return map[string]interface{}{"id": id, "ok": true, "status": "deleted", "message": "账号已成功移出号池"}, nil
 		}
 		return nil, fmt.Errorf("未找到账号: %s", id)
 	}

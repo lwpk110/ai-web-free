@@ -104,6 +104,11 @@ type BannedDataCleaner interface {
 	PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error)
 }
 
+// PoolExporter 支持按指定格式导出脱敏或明文号池凭据的供应商插件接口。
+type PoolExporter interface {
+	ExportPool(format string, includeSecrets bool) (filename string, contentType string, body []byte, redacted bool, err error)
+}
+
 // Registry 供应商插件注册中心
 type Registry struct {
 	mu        sync.RWMutex
