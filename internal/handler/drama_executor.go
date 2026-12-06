@@ -13,11 +13,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
 	"ai-web-free/internal/promptplaza"
@@ -892,6 +894,15 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 		if dur > 10 {
 			dur = 10
 		}
+		aspectRatio := strings.TrimSpace(proj.Script.AspectRatio)
+		if info, ok := findVideoModelInfo(model); ok {
+			if info.MaxDuration > 0 && dur > info.MaxDuration {
+				dur = info.MaxDuration
+			}
+			if aspectRatio != "" && !modelSupportsAspectRatio(info, aspectRatio) {
+				aspectRatio = ""
+			}
+		}
 		prompt := strings.TrimSpace(shot.PolishedVideoPrompt)
 		if prompt == "" {
 			prompt = fmt.Sprintf("%s, %s, %s", shot.CameraMove, shot.Action, proj.Script.Style)
@@ -902,7 +913,7 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 			ImageURL:       imageURL,
 			AudioURL:       audioURL,
 			Duration:       dur,
-			AspectRatio:    proj.Script.AspectRatio,
+			AspectRatio:    aspectRatio,
 			NoMockFallback: true,
 		})
 		if err != nil {
@@ -1001,6 +1012,15 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 				localURL = savedURL
 			}
 		}
+		if localURL == "" {
+			outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
+			if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
+				outPath := filepath.Join(outDir, idHint+".mp4")
+				if wErr := os.WriteFile(outPath, mp4Bytes, 0644); wErr == nil {
+					localURL = "/v1/videos/files/" + idHint
+				}
+			}
+		}
 		sum := sha256.Sum256(mp4Bytes)
 		return drama.AssetSpec{
 			ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -1018,10 +1038,33 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 	if err := json.NewDecoder(resp.Body).Decode(&jsonResp); err != nil || jsonResp.URL == "" {
 		return drama.AssetSpec{}, false, "", fmt.Errorf("invalid render service response")
 	}
+	finalURL := strings.TrimSpace(jsonResp.URL)
+	var shaHex string
+	if strings.HasPrefix(finalURL, "http://") || strings.HasPrefix(finalURL, "https://") {
+		if dlReq, dlErr := http.NewRequestWithContext(ctx, http.MethodGet, finalURL, nil); dlErr == nil {
+			if dlResp, dlDoErr := client.Do(dlReq); dlDoErr == nil {
+				func() {
+					defer dlResp.Body.Close()
+					if dlResp.StatusCode >= 200 && dlResp.StatusCode < 300 {
+						if mp4Bytes, rErr := io.ReadAll(io.LimitReader(dlResp.Body, 200<<20)); rErr == nil && len(mp4Bytes) > 0 {
+							if me, ok := e.storageEngine.(storage.MediaStorageEngine); ok {
+								if savedURL, _, sErr := me.SaveInCategory(ctx, "videos", idHint, mp4Bytes, "video/mp4"); sErr == nil && savedURL != "" {
+									finalURL = savedURL
+								}
+							}
+							sum := sha256.Sum256(mp4Bytes)
+							shaHex = hex.EncodeToString(sum[:])
+						}
+					}
+				}()
+			}
+		}
+	}
 	return drama.AssetSpec{
 		ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		Kind:      "video",
-		URL:       jsonResp.URL,
+		URL:       finalURL,
+		SHA256:    shaHex,
 		Model:     "ffmpeg-render-service",
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}, false, "外部 FFmpeg 服务端渲染完成", nil

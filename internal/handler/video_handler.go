@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
+	"ai-web-free/web"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,103 +31,121 @@ type VideoModelInfo struct {
 	Description  string   `json:"description"`
 	MaxDuration  int      `json:"max_duration"`
 	Resolutions  []string `json:"resolutions"`
+	AspectRatios []string `json:"aspect_ratios,omitempty"`
 	SupportsI2V  bool     `json:"supports_i2v"`
 	SupportsA2V  bool     `json:"supports_a2v"`
 	IsFreeTier   bool     `json:"is_free_tier"`
+	Available    bool     `json:"available"`
 	Tag          string   `json:"tag"`
 }
 
 // SupportedVideoModels 预置支持的免费视频大模型清单
 var SupportedVideoModels = []VideoModelInfo{
 	{
-		ID:          "THUDM/CogVideoX-5b",
-		Name:        "CogVideoX-5B (硅基流动 / 智谱)",
-		Provider:    "siliconflow",
-		Description: "清华 & 智谱开源 50 亿参数商业级视频大模型，高动作流畅度与 3D 深度物理表现",
-		MaxDuration: 10,
-		Resolutions: []string{"720x480", "1024x1024"},
-		SupportsI2V: true,
-		SupportsA2V: false,
-		IsFreeTier:  true,
-		Tag:         "官方SLA · 免费额度",
+		ID:           "THUDM/CogVideoX-5b",
+		Name:         "CogVideoX-5B (硅基流动 / 智谱)",
+		Provider:     "siliconflow",
+		Description:  "清华 & 智谱开源 50 亿参数商业级视频大模型，高动作流畅度与 3D 深度物理表现",
+		MaxDuration:  10,
+		Resolutions:  []string{"720x480", "1024x1024", "1280x720", "720x1280"},
+		AspectRatios: []string{"16:9", "9:16", "1:1", "3:2"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "官方SLA · 免费额度",
 	},
 	{
-		ID:          "THUDM/CogVideoX-2b",
-		Name:        "CogVideoX-2B 极速版",
-		Provider:    "siliconflow",
-		Description: "轻量版极速文生视频模型，快速生成 5 秒创意镜头与原型预览",
-		MaxDuration: 5,
-		Resolutions: []string{"720x480"},
-		SupportsI2V: true,
-		SupportsA2V: false,
-		IsFreeTier:  true,
-		Tag:         "轻量极速 · 极低延迟",
+		ID:           "THUDM/CogVideoX-2b",
+		Name:         "CogVideoX-2B 极速版",
+		Provider:     "siliconflow",
+		Description:  "轻量版极速文生视频模型，快速生成 5 秒创意镜头与原型预览",
+		MaxDuration:  5,
+		Resolutions:  []string{"720x480"},
+		AspectRatios: []string{"3:2"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "轻量极速 · 极低延迟",
 	},
 	{
-		ID:          "muse-video",
-		Name:        "Meta AI Muse (音画一体协同)",
-		Provider:    "meta_muse",
-		Description: "Meta Superintelligence 原生多模态音视频协同大模型，自带环境音效与动态背景配乐",
-		MaxDuration: 10,
-		Resolutions: []string{"720x1280 (9:16)", "1280x720 (16:9)"},
-		SupportsI2V: true,
-		SupportsA2V: true,
-		IsFreeTier:  true,
-		Tag:         "原生音视频 · 免算力逆向",
+		ID:           "muse-video",
+		Name:         "Meta AI Muse (音画一体协同)",
+		Provider:     "meta_muse",
+		Description:  "Meta Superintelligence 原生多模态音视频协同大模型，自带环境音效与动态背景配乐",
+		MaxDuration:  10,
+		Resolutions:  []string{"720x1280 (9:16)", "1280x720 (16:9)"},
+		AspectRatios: []string{"9:16", "16:9", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  true,
+		IsFreeTier:   true,
+		Tag:          "原生音视频 · 免算力逆向",
 	},
 	{
-		ID:          "muse-talk",
-		Name:        "Meta MuseTalk (角色数字人口型同步)",
-		Provider:    "meta_muse",
-		Description: "短剧短视频主力驱动：将角色正脸定妆图与 TTS 语音精确对齐口型，生成自然说话视频",
-		MaxDuration: 15,
-		Resolutions: []string{"720x1280 (9:16)", "1080x1920 (9:16)"},
-		SupportsI2V: true,
-		SupportsA2V: true,
-		IsFreeTier:  true,
-		Tag:         "数字人对白 · 短剧主力",
+		ID:           "muse-talk",
+		Name:         "Meta MuseTalk (角色数字人口型同步)",
+		Provider:     "meta_muse",
+		Description:  "短剧短视频主力驱动：将角色正脸定妆图与 TTS 语音精确对齐口型，生成自然说话视频",
+		MaxDuration:  15,
+		Resolutions:  []string{"720x1280 (9:16)", "1080x1920 (9:16)"},
+		AspectRatios: []string{"9:16"},
+		SupportsI2V:  true,
+		SupportsA2V:  true,
+		IsFreeTier:   true,
+		Tag:          "数字人对白 · 短剧主力",
 	},
 	{
-		ID:          "jimeng-video-2.0",
-		Name:        "字节即梦 2.0 (电影级运镜)",
-		Provider:    "jimeng",
-		Description: "字节跳动自研高质量文生视频，专业级镜头运动（推拉摇移）与超清光影",
-		MaxDuration: 5,
-		Resolutions: []string{"1080p", "720p"},
-		SupportsI2V: true,
-		SupportsA2V: false,
-		IsFreeTier:  true,
-		Tag:         "每日免费积分",
+		ID:           "jimeng-video-2.0",
+		Name:         "字节即梦 2.0 (电影级运镜)",
+		Provider:     "jimeng",
+		Description:  "字节跳动自研高质量文生视频，专业级镜头运动（推拉摇移）与超清光影",
+		MaxDuration:  5,
+		Resolutions:  []string{"1080p", "720p"},
+		AspectRatios: []string{"16:9", "9:16", "1:1", "4:3", "3:4"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "每日免费积分",
 	},
 	{
-		ID:          "wan-video-v1",
-		Name:        "通义万相 Wanx 2.1 (文生/首帧图生视频)",
-		Provider:    "dashscope",
-		Description: "阿里云百炼通义万相 Wan2.1，支持文本与参考首帧图生视频，人物景别与运动过渡稳定",
-		MaxDuration: 5,
-		Resolutions: []string{"1280x720", "720x1280"},
-		SupportsI2V: true,
-		SupportsA2V: false,
-		IsFreeTier:  true,
-		Tag:         "百炼 API · 图生视频",
+		ID:           "wan-video-v1",
+		Name:         "通义万相 Wanx 2.1 (文生/首帧图生视频)",
+		Provider:     "dashscope",
+		Description:  "阿里云百炼通义万相 Wan2.1，支持文本与参考首帧图生视频，人物景别与运动过渡稳定",
+		MaxDuration:  5,
+		Resolutions:  []string{"1280x720", "720x1280", "960x960"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "百炼 API · 图生视频",
 	},
 }
 
 // VideoTask 视频生成任务模型（内存态与 API 响应）
 type VideoTask struct {
-	TaskID       string    `json:"task_id"`
-	VidID        string    `json:"vid_id,omitempty"`
-	AccountEmail string    `json:"account_email,omitempty"`
-	Provider     string    `json:"provider"`
-	Model       string    `json:"model"`
-	Prompt      string    `json:"prompt"`
-	ImageURL    string    `json:"image_url,omitempty"`
-	AudioURL    string    `json:"audio_url,omitempty"`
-	Duration    int       `json:"duration"`
-	Status      string    `json:"status"` // "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED"
-	Progress    int       `json:"progress"`
+	TaskID            string    `json:"task_id"`
+	VidID             string    `json:"vid_id,omitempty"`
+	AccountEmail      string    `json:"account_email,omitempty"`
+	Provider          string    `json:"provider"`
+	Model             string    `json:"model"`
+	Prompt            string    `json:"prompt"`
+	ImageURL          string    `json:"image_url,omitempty"`
+	AudioURL          string    `json:"audio_url,omitempty"`
+	Duration          int       `json:"duration"`
+	AspectRatio       string    `json:"aspect_ratio,omitempty"`
+	Resolution        string    `json:"resolution,omitempty"`
+	Status            string    `json:"status"` // "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED"
+	Progress          int       `json:"progress"`
 	VideoURL          string    `json:"video_url,omitempty"`
 	LocalURL          string    `json:"local_url,omitempty"`
+	LocalFilePath     string    `json:"local_file_path,omitempty"`
+	LocalExists       bool      `json:"local_exists,omitempty"`
+	StorageURL        string    `json:"storage_url,omitempty"`
+	FileSize          int64     `json:"file_size,omitempty"`
+	Width             int       `json:"width,omitempty"`
+	Height            int       `json:"height,omitempty"`
+	DurationSec       float64   `json:"duration_sec,omitempty"`
+	CoverPath         string    `json:"cover_path,omitempty"`
 	ErrorMsg          string    `json:"error_msg,omitempty"`
 	UpstreamSessionID string    `json:"upstream_session_id,omitempty"`
 	UpstreamMsgID     string    `json:"upstream_msg_id,omitempty"`
@@ -136,6 +156,23 @@ type VideoTask struct {
 	UpstreamMeta      string    `json:"upstream_meta,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	CompletedAt       time.Time `json:"completed_at,omitempty"`
+}
+
+// LocalVideoArtifact 表示已落地本地磁盘的视频文件及其纯 Go 解析元数据。
+type LocalVideoArtifact struct {
+	TaskID        string  `json:"task_id"`
+	LocalFilePath string  `json:"local_file_path"`
+	LocalExists   bool    `json:"local_exists"`
+	LocalURL      string  `json:"local_url"`
+	StorageURL    string  `json:"storage_url,omitempty"`
+	MimeType      string  `json:"mime_type"`
+	FileSize      int64   `json:"file_size"`
+	Width         int     `json:"width,omitempty"`
+	Height        int     `json:"height,omitempty"`
+	Resolution    string  `json:"resolution,omitempty"`
+	AspectRatio   string  `json:"aspect_ratio,omitempty"`
+	DurationSec   float64 `json:"duration_sec,omitempty"`
+	CoverPath     string  `json:"cover_path,omitempty"`
 }
 
 // VideoHandler 处理 /v1/videos/* 视频生成、模型列表与任务轮询
@@ -168,35 +205,7 @@ func NewVideoHandler(reg *provider.Registry, auditLog *audit.RingBuffer) *VideoH
 		if err := gormDB.Order("created_at desc").Limit(200).Find(&records).Error; err == nil {
 			for i := len(records) - 1; i >= 0; i-- {
 				r := records[i]
-				task := &VideoTask{
-					TaskID:       r.TaskID,
-					VidID:        r.VidID,
-					AccountEmail: r.AccountEmail,
-					Provider:     r.Provider,
-					Model:        r.Model,
-					Prompt:    r.Prompt,
-					ImageURL:  r.ImageURL,
-					AudioURL:  r.AudioURL,
-					Duration:  r.Duration,
-					Status:    r.Status,
-					Progress:  r.Progress,
-					VideoURL:          r.VideoURL,
-					ErrorMsg:          r.ErrorMsg,
-					UpstreamSessionID: r.UpstreamSessionID,
-					UpstreamMsgID:     r.UpstreamMsgID,
-					UpstreamSeq:       r.UpstreamSeq,
-					UpstreamAssetPath: r.UpstreamAssetPath,
-					UpstreamAssetURL:  r.UpstreamAssetURL,
-					ExpectedBytes:     r.ExpectedBytes,
-					UpstreamMeta:      r.UpstreamMeta,
-					CreatedAt:         r.CreatedAt,
-				}
-				if r.CompletedAt != nil {
-					task.CompletedAt = *r.CompletedAt
-				}
-				if r.Status == "SUCCEEDED" && r.VideoURL != "" {
-					task.LocalURL = "/v1/videos/files/" + r.TaskID
-				}
+				task := videoTaskFromRecord(r)
 				// 服务重启前遗留的 RUNNING/PENDING 任务无法继续后台执行，转为 FAILED 以便界面显示并支持「抢救拉取」
 				if r.Status == "RUNNING" || r.Status == "PENDING" {
 					task.Status = "FAILED"
@@ -229,15 +238,102 @@ type VideoGenerationRequest struct {
 	AudioURL       string `json:"audio_url,omitempty"`
 	Duration       int    `json:"duration,omitempty"`
 	AspectRatio    string `json:"aspect_ratio,omitempty"`
+	Resolution     string `json:"resolution,omitempty"`
 	Wait           bool   `json:"wait,omitempty"`
 	NoMockFallback bool   `json:"no_mock_fallback,omitempty"`
+}
+
+func findVideoModelInfo(model string) (VideoModelInfo, bool) {
+	trimmed := strings.TrimSpace(model)
+	for _, m := range SupportedVideoModels {
+		if strings.EqualFold(m.ID, trimmed) {
+			return m, true
+		}
+	}
+	return VideoModelInfo{}, false
+}
+
+func modelSupportsAspectRatio(m VideoModelInfo, ar string) bool {
+	if len(m.AspectRatios) == 0 {
+		return true
+	}
+	for _, cand := range m.AspectRatios {
+		if strings.EqualFold(cand, ar) {
+			return true
+		}
+	}
+	return false
+}
+
+func modelSupportsResolution(m VideoModelInfo, res string) bool {
+	if len(m.Resolutions) == 0 {
+		return true
+	}
+	norm := provider.NormalizeVideoResolution(res)
+	for _, cand := range m.Resolutions {
+		if strings.EqualFold(cand, res) || strings.EqualFold(provider.NormalizeVideoResolution(cand), norm) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAndNormalizeVideoRequest(req *VideoGenerationRequest) (string, string, error) {
+	if req == nil {
+		return "", "prompt", fmt.Errorf("empty video generation request")
+	}
+	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.ImageURL) == "" {
+		return "", "prompt", fmt.Errorf("Either prompt or image_url must be provided for video generation")
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = "THUDM/CogVideoX-5b"
+	} else {
+		req.Model = strings.TrimSpace(req.Model)
+	}
+	if req.Duration < 0 {
+		return "", "duration", fmt.Errorf("duration must be positive")
+	}
+	if req.Duration == 0 {
+		req.Duration = 5
+	}
+	req.AspectRatio = provider.NormalizeVideoAspectRatio(req.AspectRatio)
+	req.Resolution = provider.NormalizeVideoResolution(req.Resolution)
+
+	if info, ok := findVideoModelInfo(req.Model); ok {
+		if info.MaxDuration > 0 && req.Duration > info.MaxDuration {
+			return "", "duration", fmt.Errorf("duration %d exceeds max_duration %d for model %s", req.Duration, info.MaxDuration, info.ID)
+		}
+		if strings.TrimSpace(req.ImageURL) != "" && !info.SupportsI2V {
+			return "", "image_url", fmt.Errorf("model %s does not support image_url (image-to-video)", info.ID)
+		}
+		if strings.TrimSpace(req.AudioURL) != "" && !info.SupportsA2V {
+			return "", "audio_url", fmt.Errorf("model %s does not support audio_url (audio-to-video)", info.ID)
+		}
+		if req.AspectRatio != "" && !modelSupportsAspectRatio(info, req.AspectRatio) {
+			return "", "aspect_ratio", fmt.Errorf("unsupported aspect_ratio %q for model %s (supported: %s)", req.AspectRatio, info.ID, strings.Join(info.AspectRatios, ", "))
+		}
+		if req.Resolution != "" && !modelSupportsResolution(info, req.Resolution) {
+			return "", "resolution", fmt.Errorf("unsupported resolution %q for model %s (supported: %s)", req.Resolution, info.ID, strings.Join(info.Resolutions, ", "))
+		}
+	}
+	return resolveVideoProviderName(req.Model), "", nil
+}
+
+// BuildVideoModelsList 返回携带实时渠道可用状态的视频模型列表。
+func (h *VideoHandler) BuildVideoModelsList() []VideoModelInfo {
+	out := make([]VideoModelInfo, len(SupportedVideoModels))
+	for i, m := range SupportedVideoModels {
+		m.Available = h.hasActiveCredentials(m.Provider)
+		out[i] = m
+	}
+	return out
 }
 
 // ListModels 获取支持的视频模型列表: GET /v1/videos/models
 func (h *VideoHandler) ListModels(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
-		"data":   SupportedVideoModels,
+		"data":   h.BuildVideoModelsList(),
 	})
 }
 
@@ -252,33 +348,17 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 		return
 	}
 
-	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.ImageURL) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Either prompt or image_url must be provided for video generation",
+	providerName, badParam, valErr := validateAndNormalizeVideoRequest(&req)
+	if valErr != nil {
+		errObj := gin.H{
+			"message": valErr.Error(),
 			"type":    "invalid_request_error",
-			"param":   "prompt",
-		}})
+		}
+		if badParam != "" {
+			errObj["param"] = badParam
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": errObj})
 		return
-	}
-
-	if req.Model == "" {
-		req.Model = "THUDM/CogVideoX-5b"
-	}
-	if req.Duration <= 0 {
-		req.Duration = 5
-	}
-
-	// 解析供应商标识
-	providerName := "siliconflow"
-	lowerModel := strings.ToLower(req.Model)
-	if strings.Contains(lowerModel, "muse") || strings.Contains(lowerModel, "meta") {
-		providerName = "meta_muse"
-	} else if strings.Contains(lowerModel, "jimeng") || strings.Contains(lowerModel, "dreamina") {
-		providerName = "jimeng"
-	} else if strings.Contains(lowerModel, "wan") || strings.Contains(lowerModel, "dashscope") {
-		providerName = "dashscope"
-	} else if strings.Contains(lowerModel, "cog") || strings.Contains(lowerModel, "thudm") {
-		providerName = "siliconflow"
 	}
 
 	if req.NoMockFallback && !h.hasActiveCredentials(providerName) {
@@ -294,16 +374,18 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 
 	taskID := "vtask_" + uuid.New().String()[:12]
 	task := &VideoTask{
-		TaskID:    taskID,
-		Provider:  providerName,
-		Model:     req.Model,
-		Prompt:    req.Prompt,
-		ImageURL:  req.ImageURL,
-		AudioURL:  req.AudioURL,
-		Duration:  req.Duration,
-		Status:    "PENDING",
-		Progress:  10,
-		CreatedAt: time.Now(),
+		TaskID:      taskID,
+		Provider:    providerName,
+		Model:       req.Model,
+		Prompt:      req.Prompt,
+		ImageURL:    req.ImageURL,
+		AudioURL:    req.AudioURL,
+		Duration:    req.Duration,
+		AspectRatio: req.AspectRatio,
+		Resolution:  req.Resolution,
+		Status:      "PENDING",
+		Progress:    10,
+		CreatedAt:   time.Now(),
 	}
 
 	h.mu.Lock()
@@ -320,17 +402,19 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 	gormDB := db.GetDB()
 	if gormDB != nil {
 		rec := db.VideoTaskRecord{
-			ID:        taskID,
-			TaskID:    taskID,
-			Provider:  providerName,
-			Model:     req.Model,
-			Prompt:    req.Prompt,
-			ImageURL:  req.ImageURL,
-			AudioURL:  req.AudioURL,
-			Duration:  req.Duration,
-			Status:    "PENDING",
-			Progress:  10,
-			CreatedAt: task.CreatedAt,
+			ID:          taskID,
+			TaskID:      taskID,
+			Provider:    providerName,
+			Model:       req.Model,
+			Prompt:      req.Prompt,
+			ImageURL:    req.ImageURL,
+			AudioURL:    req.AudioURL,
+			Duration:    req.Duration,
+			AspectRatio: req.AspectRatio,
+			Resolution:  req.Resolution,
+			Status:      "PENDING",
+			Progress:    10,
+			CreatedAt:   task.CreatedAt,
 		}
 		_ = gormDB.Create(&rec).Error
 	}
@@ -372,15 +456,15 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 			select {
 			case <-timeoutCtx.Done():
 				c.JSON(http.StatusGatewayTimeout, gin.H{"error": gin.H{
-					"message": "Video generation wait timed out (180s)",
+					"message": "Video generation wait timed out (300s)",
 					"task_id": taskID,
 				}})
 				return
 			case <-ticker.C:
-				h.mu.RLock()
-				curTask := h.tasks[taskID]
-				h.mu.RUnlock()
-
+				curTask, ok := h.GetVideoTaskEnriched(taskID)
+				if !ok || curTask == nil {
+					continue
+				}
 				if curTask.Status == "SUCCEEDED" {
 					c.JSON(http.StatusOK, curTask)
 					return
@@ -397,66 +481,31 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusAccepted, gin.H{
-		"task_id":     taskID,
-		"id":          taskID,
-		"model":       req.Model,
-		"provider":    providerName,
-		"status":      "PENDING",
-		"local_url":   "/v1/videos/files/" + taskID,
-		"created_at":  task.CreatedAt.Unix(),
-		"eta_seconds": 60,
+		"task_id":      taskID,
+		"id":           taskID,
+		"model":        req.Model,
+		"provider":     providerName,
+		"aspect_ratio": req.AspectRatio,
+		"resolution":   req.Resolution,
+		"duration":     req.Duration,
+		"status":       "PENDING",
+		"local_url":    "/v1/videos/files/" + taskID,
+		"created_at":   task.CreatedAt.Unix(),
+		"eta_seconds":  60,
 	})
 }
 
 // GetTask 查询任务状态: GET /v1/videos/tasks/:id 与 GET /v1/videos/:id
 func (h *VideoHandler) GetTask(c *gin.Context) {
 	taskID := c.Param("id")
-	h.mu.RLock()
-	task, exists := h.tasks[taskID]
-	h.mu.RUnlock()
-
-	if !exists {
-		// 查 DB 兜底
-		gormDB := db.GetDB()
-		if gormDB != nil {
-			var rec db.VideoTaskRecord
-			if err := gormDB.Where("task_id = ? OR id = ?", taskID, taskID).First(&rec).Error; err == nil {
-				task = &VideoTask{
-					TaskID:    rec.TaskID,
-					Provider:  rec.Provider,
-					Model:     rec.Model,
-					Prompt:    rec.Prompt,
-					ImageURL:  rec.ImageURL,
-					AudioURL:  rec.AudioURL,
-					Duration:  rec.Duration,
-					Status:    rec.Status,
-					Progress:  rec.Progress,
-					VideoURL:  rec.VideoURL,
-					ErrorMsg:  rec.ErrorMsg,
-					CreatedAt: rec.CreatedAt,
-				}
-				if rec.CompletedAt != nil {
-					task.CompletedAt = *rec.CompletedAt
-				}
-				if rec.Status == "SUCCEEDED" && rec.VideoURL != "" {
-					task.LocalURL = "/v1/videos/files/" + rec.TaskID
-				}
-				h.mu.Lock()
-				h.tasks[taskID] = task
-				h.mu.Unlock()
-				exists = true
-			}
-		}
-	}
-
-	if !exists {
+	task, exists := h.GetVideoTaskEnriched(taskID)
+	if !exists || task == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
 			"message": fmt.Sprintf("Video task %s not found", taskID),
 			"type":    "not_found_error",
 		}})
 		return
 	}
-
 	c.JSON(http.StatusOK, task)
 }
 
@@ -504,7 +553,7 @@ func (h *VideoHandler) DeleteTask(c *gin.Context) {
 	if gormDB := db.GetDB(); gormDB != nil {
 		_ = gormDB.Where("task_id = ?", id).Delete(&db.VideoTaskRecord{}).Error
 	}
-	_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
+	h.deleteLocalVideoFiles(context.Background(), id)
 
 	if !existed {
 		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
@@ -539,7 +588,7 @@ func (h *VideoHandler) ClearTasks(c *gin.Context) {
 		_ = gormDB.Where("status = ?", targetStatus).Delete(&db.VideoTaskRecord{}).Error
 	}
 	for _, id := range removedIDs {
-		_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4")))
+		h.deleteLocalVideoFiles(context.Background(), id)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -628,10 +677,15 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	resolvedImageURL := ResolveMediaURLToDataURI(task.ImageURL, h.storageEngine, gormDB)
 	resolvedAudioURL := ResolveMediaURLToDataURI(task.AudioURL, h.storageEngine, gormDB)
 
+	submitOpts := provider.VideoSubmitOptions{
+		AspectRatio: task.AspectRatio,
+		Resolution:  task.Resolution,
+	}
+
 	// 1. 尝试通过硅基流动 CogVideoX
 	if task.Provider == "siliconflow" {
 		if sf := h.getSiliconFlowProvider(); sf != nil {
-			reqID, err := sf.SubmitVideoTask(ctx, task.Model, task.Prompt, resolvedImageURL, task.Duration)
+			reqID, err := sf.SubmitVideoTaskWithOptions(ctx, task.Model, task.Prompt, resolvedImageURL, task.Duration, submitOpts)
 			if err != nil {
 				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("SiliconFlow 上游调用失败: %v", err))
 				return
@@ -658,6 +712,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 						}
 						if st == "SUCCEEDED" && vURL != "" {
 							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
+							h.populateExistingLocalMetadata(task.TaskID)
 							return
 						}
 						if st == "FAILED" {
@@ -674,7 +729,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	// 2. 尝试通过 Meta Muse
 	if task.Provider == "meta_muse" {
 		if muse := h.getMetaMuseProvider(); muse != nil {
-			reqID, err := muse.SubmitVideoTask(ctx, task.Model, task.Prompt, resolvedImageURL, resolvedAudioURL, task.Duration)
+			reqID, err := muse.SubmitVideoTaskWithOptions(ctx, task.Model, task.Prompt, resolvedImageURL, resolvedAudioURL, task.Duration, submitOpts)
 			if err != nil {
 				// 真实账号调用失败：如实报告错误，绝不静默伪装成功回退静态视频！
 				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("Meta Muse 上游调用失败: %v", err))
@@ -718,6 +773,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 						}
 						if st == "SUCCEEDED" && vURL != "" {
 							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
+							h.populateExistingLocalMetadata(task.TaskID)
 							return
 						}
 						if st == "FAILED" {
@@ -734,13 +790,14 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	// 3. 尝试通过 即梦 Jimeng
 	if task.Provider == "jimeng" {
 		if jm := h.getJimengProvider(); jm != nil {
-			upstreamTID, err := jm.SubmitVideoTask(ctx, task.Prompt, resolvedImageURL, task.Duration)
+			upstreamTID, err := jm.SubmitVideoTaskWithOptions(ctx, task.Prompt, resolvedImageURL, task.Duration, submitOpts)
 			if err != nil {
 				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("即梦上游调用失败: %v", err))
 				return
 			}
 			if upstreamTID != "" {
 				h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, fmt.Sprintf("https://lf-dreamina.bytegoofy.com/obj/dreamina-videos/%s.mp4", upstreamTID), "")
+				h.populateExistingLocalMetadata(task.TaskID)
 				return
 			}
 		}
@@ -749,7 +806,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	// 3.5 尝试通过 阿里云百炼 通义万相 Wanx 2.1
 	if task.Provider == "dashscope" {
 		if ds := h.getDashScopeProvider(); ds != nil && ds.Stats().Active > 0 {
-			reqID, err := ds.SubmitVideoTask(ctx, task.Model, task.Prompt, resolvedImageURL, task.Duration)
+			reqID, err := ds.SubmitVideoTaskWithOptions(ctx, task.Model, task.Prompt, resolvedImageURL, task.Duration, submitOpts)
 			if err != nil {
 				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("通义万相上游调用失败: %v", err))
 				return
@@ -776,6 +833,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 						}
 						if st == "SUCCEEDED" && vURL != "" {
 							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
+							h.populateExistingLocalMetadata(task.TaskID)
 							return
 						}
 						if st == "FAILED" {
@@ -800,6 +858,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	demoURL := matchSemanticDemoVideo(task.Prompt, task.Model)
 
 	h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, demoURL, "")
+	h.populateExistingLocalMetadata(task.TaskID)
 }
 
 // matchSemanticDemoVideo 根据 Prompt 关键词多维分析，精准匹配切题的高清视频资产，避免演示时画不对题
@@ -1259,34 +1318,30 @@ func resolveVideoProviderName(model string) string {
 	}
 }
 
-// SubmitVideoTaskInternal 供短剧 DAG 引擎直接提交异步视频生成任务。
+// SubmitVideoTaskInternal 供短剧 DAG 引擎及 MCP 工具直接提交异步视频生成任务。
 func (h *VideoHandler) SubmitVideoTaskInternal(req VideoGenerationRequest) (*VideoTask, error) {
-	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.ImageURL) == "" {
-		return nil, fmt.Errorf("prompt or image_url is required")
+	providerName, _, valErr := validateAndNormalizeVideoRequest(&req)
+	if valErr != nil {
+		return nil, valErr
 	}
-	if req.Model == "" {
-		req.Model = "THUDM/CogVideoX-5b"
-	}
-	if req.Duration <= 0 {
-		req.Duration = 5
-	}
-	providerName := resolveVideoProviderName(req.Model)
 	if req.NoMockFallback && !h.hasActiveCredentials(providerName) {
 		return nil, ErrNoVideoProvider
 	}
 
 	taskID := "vtask_" + uuid.New().String()[:12]
 	task := &VideoTask{
-		TaskID:    taskID,
-		Provider:  providerName,
-		Model:     req.Model,
-		Prompt:    req.Prompt,
-		ImageURL:  req.ImageURL,
-		AudioURL:  req.AudioURL,
-		Duration:  req.Duration,
-		Status:    "PENDING",
-		Progress:  10,
-		CreatedAt: time.Now(),
+		TaskID:      taskID,
+		Provider:    providerName,
+		Model:       req.Model,
+		Prompt:      req.Prompt,
+		ImageURL:    req.ImageURL,
+		AudioURL:    req.AudioURL,
+		Duration:    req.Duration,
+		AspectRatio: req.AspectRatio,
+		Resolution:  req.Resolution,
+		Status:      "PENDING",
+		Progress:    10,
+		CreatedAt:   time.Now(),
 	}
 
 	h.mu.Lock()
@@ -1301,23 +1356,67 @@ func (h *VideoHandler) SubmitVideoTaskInternal(req VideoGenerationRequest) (*Vid
 
 	if gormDB := db.GetDB(); gormDB != nil {
 		_ = gormDB.Create(&db.VideoTaskRecord{
-			ID:        taskID,
-			TaskID:    taskID,
-			Provider:  providerName,
-			Model:     req.Model,
-			Prompt:    req.Prompt,
-			ImageURL:  req.ImageURL,
-			AudioURL:  req.AudioURL,
-			Duration:  req.Duration,
-			Status:    "PENDING",
-			Progress:  10,
-			CreatedAt: task.CreatedAt,
+			ID:          taskID,
+			TaskID:      taskID,
+			Provider:    providerName,
+			Model:       req.Model,
+			Prompt:      req.Prompt,
+			ImageURL:    req.ImageURL,
+			AudioURL:    req.AudioURL,
+			Duration:    req.Duration,
+			AspectRatio: req.AspectRatio,
+			Resolution:  req.Resolution,
+			Status:      "PENDING",
+			Progress:    10,
+			CreatedAt:   task.CreatedAt,
 		}).Error
 	}
 
 	go h.executeVideoTask(task)
 	snap := *task
 	return &snap, nil
+}
+
+func videoTaskFromRecord(r db.VideoTaskRecord) *VideoTask {
+	task := &VideoTask{
+		TaskID:            r.TaskID,
+		VidID:             r.VidID,
+		AccountEmail:      r.AccountEmail,
+		Provider:          r.Provider,
+		Model:             r.Model,
+		Prompt:            r.Prompt,
+		ImageURL:          r.ImageURL,
+		AudioURL:          r.AudioURL,
+		Duration:          r.Duration,
+		AspectRatio:       r.AspectRatio,
+		Resolution:        r.Resolution,
+		Status:            r.Status,
+		Progress:          r.Progress,
+		VideoURL:          r.VideoURL,
+		LocalFilePath:     r.LocalFilePath,
+		StorageURL:        r.StorageURL,
+		FileSize:          r.FileSize,
+		Width:             r.Width,
+		Height:            r.Height,
+		DurationSec:       r.DurationSec,
+		CoverPath:         r.CoverPath,
+		ErrorMsg:          r.ErrorMsg,
+		UpstreamSessionID: r.UpstreamSessionID,
+		UpstreamMsgID:     r.UpstreamMsgID,
+		UpstreamSeq:       r.UpstreamSeq,
+		UpstreamAssetPath: r.UpstreamAssetPath,
+		UpstreamAssetURL:  r.UpstreamAssetURL,
+		ExpectedBytes:     r.ExpectedBytes,
+		UpstreamMeta:      r.UpstreamMeta,
+		CreatedAt:         r.CreatedAt,
+	}
+	if r.CompletedAt != nil {
+		task.CompletedAt = *r.CompletedAt
+	}
+	if r.Status == "SUCCEEDED" && r.VideoURL != "" {
+		task.LocalURL = "/v1/videos/files/" + r.TaskID
+	}
+	return task
 }
 
 // GetVideoTaskInternal 供短剧 DAG 引擎查询视频任务最新状态（内存优先，兜底查库）。
@@ -1333,21 +1432,373 @@ func (h *VideoHandler) GetVideoTaskInternal(taskID string) (*VideoTask, bool) {
 	if gormDB := db.GetDB(); gormDB != nil {
 		var rec db.VideoTaskRecord
 		if err := gormDB.First(&rec, "task_id = ? OR id = ?", taskID, taskID).Error; err == nil {
-			return &VideoTask{
-				TaskID:    rec.TaskID,
-				Provider:  rec.Provider,
-				Model:     rec.Model,
-				Prompt:    rec.Prompt,
-				ImageURL:  rec.ImageURL,
-				AudioURL:  rec.AudioURL,
-				Duration:  rec.Duration,
-				Status:    rec.Status,
-				Progress:  rec.Progress,
-				VideoURL:  rec.VideoURL,
-				ErrorMsg:  rec.ErrorMsg,
-				CreatedAt: rec.CreatedAt,
-			}, true
+			task := videoTaskFromRecord(rec)
+			h.mu.Lock()
+			h.tasks[taskID] = task
+			h.mu.Unlock()
+			snap := *task
+			return &snap, true
 		}
 	}
 	return nil, false
+}
+
+// GetVideoTaskEnriched 查询任务快照并附带最新本地文件存在性、绝对路径、封面路径与 MP4 元数据。
+func (h *VideoHandler) GetVideoTaskEnriched(taskID string) (*VideoTask, bool) {
+	task, ok := h.GetVideoTaskInternal(taskID)
+	if !ok || task == nil {
+		return nil, false
+	}
+	h.refreshTaskLocalMetadata(task)
+	return task, true
+}
+
+func (h *VideoHandler) deleteLocalVideoFiles(ctx context.Context, id string) {
+	cleanID := strings.TrimSuffix(strings.TrimSpace(id), ".mp4")
+	if cleanID == "" || strings.Contains(cleanID, "..") || strings.ContainsAny(cleanID, "/\\") {
+		return
+	}
+	_ = os.Remove(config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", cleanID+".mp4")))
+	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+		_ = mse.Delete(ctx, "videos/"+cleanID+".mp4")
+	}
+}
+
+func (h *VideoHandler) findExistingLocalVideoPath(id string, videoURL string) (absPath string, storageURL string, ok bool) {
+	candidates := []string{id}
+	if strings.Contains(videoURL, "/v1/videos/files/") {
+		parts := strings.Split(videoURL, "/v1/videos/files/")
+		if len(parts) == 2 {
+			subID := strings.TrimSuffix(strings.TrimSpace(parts[1]), ".mp4")
+			if subID != "" && subID != id {
+				candidates = append(candidates, subID)
+			}
+		}
+	}
+	for _, cid := range candidates {
+		if cid == "" || strings.Contains(cid, "..") || strings.ContainsAny(cid, "/\\") {
+			continue
+		}
+		if lpr, okLPR := h.storageEngine.(storage.LocalPathResolver); okLPR && lpr != nil {
+			if fp, exists := lpr.LocalFilePath("videos/" + cid + ".mp4"); exists {
+				if abs, err := filepath.Abs(fp); err == nil {
+					return filepath.Clean(abs), "/storage/videos/" + cid + ".mp4", true
+				}
+			}
+		}
+		directFile := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", cid+".mp4"))
+		if info, err := os.Stat(directFile); err == nil && !info.IsDir() && info.Size() > 0 {
+			if abs, err := filepath.Abs(directFile); err == nil {
+				return filepath.Clean(abs), "", true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (h *VideoHandler) resolveTaskCoverPath(task *VideoTask) string {
+	if task == nil {
+		return ""
+	}
+	// 1. 优先检查任务同级封面图 (<task_id>.jpg/.png/.webp)
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+		cand := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", task.TaskID+ext))
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Size() > 0 {
+			if abs, err := filepath.Abs(cand); err == nil {
+				return filepath.Clean(abs)
+			}
+		}
+	}
+	// 2. 图生视频任务若引用了站内 /storage/images/... 资源，解析其真实本地文件路径作为封面
+	if relPath, ok := extractLocalStorageRelPath(task.ImageURL); ok {
+		if lpr, okLPR := h.storageEngine.(storage.LocalPathResolver); okLPR && lpr != nil {
+			if fp, exists := lpr.LocalFilePath(relPath); exists {
+				if abs, err := filepath.Abs(fp); err == nil {
+					return filepath.Clean(abs)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (h *VideoHandler) persistLocalArtifactToTask(taskID string, art *LocalVideoArtifact) {
+	if art == nil {
+		return
+	}
+	updates := map[string]interface{}{
+		"local_file_path": art.LocalFilePath,
+		"storage_url":     art.StorageURL,
+		"file_size":       art.FileSize,
+		"width":           art.Width,
+		"height":          art.Height,
+		"duration_sec":    art.DurationSec,
+		"cover_path":      art.CoverPath,
+	}
+	if art.Resolution != "" {
+		updates["resolution"] = art.Resolution
+	}
+	h.mu.Lock()
+	if cur, ok := h.tasks[taskID]; ok && cur != nil {
+		cur.LocalFilePath = art.LocalFilePath
+		cur.LocalExists = art.LocalExists
+		if art.LocalURL != "" {
+			cur.LocalURL = art.LocalURL
+		}
+		if art.StorageURL != "" {
+			cur.StorageURL = art.StorageURL
+		}
+		cur.FileSize = art.FileSize
+		if art.Width > 0 {
+			cur.Width = art.Width
+		}
+		if art.Height > 0 {
+			cur.Height = art.Height
+		}
+		if art.Resolution != "" {
+			cur.Resolution = art.Resolution
+		}
+		if art.DurationSec > 0 {
+			cur.DurationSec = art.DurationSec
+		}
+		if art.CoverPath != "" {
+			cur.CoverPath = art.CoverPath
+		}
+	}
+	h.mu.Unlock()
+
+	if gormDB := db.GetDB(); gormDB != nil {
+		_ = gormDB.Model(&db.VideoTaskRecord{}).Where("task_id = ? OR id = ?", taskID, taskID).Updates(updates).Error
+	}
+}
+
+func (h *VideoHandler) refreshTaskLocalMetadata(task *VideoTask) {
+	if task == nil {
+		return
+	}
+	if task.CoverPath == "" {
+		task.CoverPath = h.resolveTaskCoverPath(task)
+	}
+	if absPath, sURL, ok := h.findExistingLocalVideoPath(task.TaskID, task.VideoURL); ok {
+		task.LocalFilePath = absPath
+		task.LocalExists = true
+		if sURL != "" && task.StorageURL == "" {
+			task.StorageURL = sURL
+		}
+		if task.LocalURL == "" {
+			task.LocalURL = "/v1/videos/files/" + task.TaskID
+		}
+		if meta, err := InspectMP4File(absPath); err == nil {
+			if meta.FileSize > 0 {
+				task.FileSize = meta.FileSize
+			}
+			if meta.Width > 0 {
+				task.Width = meta.Width
+			}
+			if meta.Height > 0 {
+				task.Height = meta.Height
+			}
+			if meta.Resolution != "" {
+				task.Resolution = meta.Resolution
+			}
+			if meta.DurationSec > 0 {
+				task.DurationSec = meta.DurationSec
+			}
+		}
+		return
+	}
+	if task.LocalFilePath != "" {
+		if info, err := os.Stat(task.LocalFilePath); err == nil && !info.IsDir() && info.Size() > 0 {
+			task.LocalExists = true
+			if task.FileSize <= 0 {
+				task.FileSize = info.Size()
+			}
+			return
+		}
+	}
+	task.LocalExists = false
+	task.LocalFilePath = ""
+}
+
+func (h *VideoHandler) populateExistingLocalMetadata(taskID string) {
+	task, ok := h.GetVideoTaskInternal(taskID)
+	if !ok || task == nil {
+		return
+	}
+	if strings.HasPrefix(task.VideoURL, "/samples/") {
+		_, _ = h.EnsureVideoLocal(context.Background(), taskID)
+		return
+	}
+	h.refreshTaskLocalMetadata(task)
+	if task.LocalExists {
+		h.persistLocalArtifactToTask(taskID, &LocalVideoArtifact{
+			TaskID:        task.TaskID,
+			LocalFilePath: task.LocalFilePath,
+			LocalExists:   true,
+			LocalURL:      task.LocalURL,
+			StorageURL:    task.StorageURL,
+			MimeType:      "video/mp4",
+			FileSize:      task.FileSize,
+			Width:         task.Width,
+			Height:        task.Height,
+			Resolution:    task.Resolution,
+			AspectRatio:   task.AspectRatio,
+			DurationSec:   task.DurationSec,
+			CoverPath:     task.CoverPath,
+		})
+	}
+}
+
+func (h *VideoHandler) saveVideoBytesLocally(ctx context.Context, id string, data []byte) (absPath string, storageURL string, err error) {
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("empty video bytes")
+	}
+	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+		if savedURL, relPath, saveErr := mse.SaveInCategory(ctx, "videos", id, data, "video/mp4"); saveErr == nil {
+			storageURL = savedURL
+			if lpr, okLPR := h.storageEngine.(storage.LocalPathResolver); okLPR && lpr != nil {
+				if fp, exists := lpr.LocalFilePath(relPath); exists {
+					if abs, absErr := filepath.Abs(fp); absErr == nil {
+						return filepath.Clean(abs), storageURL, nil
+					}
+				}
+			}
+		}
+	}
+
+	outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
+	if mkErr := os.MkdirAll(outDir, 0755); mkErr != nil {
+		return "", storageURL, mkErr
+	}
+	outPath := filepath.Join(outDir, id+".mp4")
+	if wErr := os.WriteFile(outPath, data, 0644); wErr != nil {
+		return "", storageURL, wErr
+	}
+	abs, absErr := filepath.Abs(outPath)
+	if absErr != nil {
+		return filepath.Clean(outPath), storageURL, nil
+	}
+	return filepath.Clean(abs), storageURL, nil
+}
+
+// EnsureVideoLocal 确保任务对应的 .mp4 产物已落盘并返回已校验的本地绝对路径与 MP4 元数据。
+func (h *VideoHandler) EnsureVideoLocal(ctx context.Context, taskID string) (*LocalVideoArtifact, error) {
+	cleanID := strings.TrimSuffix(strings.TrimSpace(taskID), ".mp4")
+	if cleanID == "" || strings.Contains(cleanID, "..") || strings.ContainsAny(cleanID, "/\\") {
+		return nil, fmt.Errorf("invalid task_id: %q", taskID)
+	}
+
+	task, exists := h.GetVideoTaskInternal(cleanID)
+	if !exists || task == nil {
+		return nil, fmt.Errorf("video task not found: %s", cleanID)
+	}
+	if task.Status != "SUCCEEDED" {
+		return nil, fmt.Errorf("video task %s status is %s, artifact not ready", cleanID, task.Status)
+	}
+
+	absPath, storageURL, found := h.findExistingLocalVideoPath(cleanID, task.VideoURL)
+	if !found {
+		// 1. 从存储引擎（含内存缓存或七牛云 L2 回填）读取并落盘
+		if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+			candidates := []string{"videos/" + cleanID + ".mp4"}
+			if strings.Contains(task.VideoURL, "/v1/videos/files/") {
+				parts := strings.Split(task.VideoURL, "/v1/videos/files/")
+				if len(parts) == 2 {
+					subID := strings.TrimSuffix(strings.TrimSpace(parts[1]), ".mp4")
+					if subID != "" && subID != cleanID {
+						candidates = append(candidates, "videos/"+subID+".mp4")
+					}
+				}
+			}
+			for _, rel := range candidates {
+				if data, readErr := mse.Read(ctx, rel); readErr == nil && len(data) > 0 {
+					absPath, storageURL, _ = h.saveVideoBytesLocally(ctx, cleanID, data)
+					found = absPath != ""
+					break
+				}
+			}
+		}
+	}
+
+	if !found && strings.HasPrefix(task.VideoURL, "/storage/") {
+		rel := strings.TrimPrefix(task.VideoURL, "/storage/")
+		if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+			if data, readErr := mse.Read(ctx, rel); readErr == nil && len(data) > 0 {
+				absPath, storageURL, _ = h.saveVideoBytesLocally(ctx, cleanID, data)
+				found = absPath != ""
+			}
+		}
+	}
+
+	if !found && strings.HasPrefix(task.VideoURL, "/samples/") {
+		sampleRel := "dist" + task.VideoURL
+		if data, readErr := fs.ReadFile(web.StaticFS, sampleRel); readErr == nil && len(data) > 0 {
+			var saveErr error
+			absPath, storageURL, saveErr = h.saveVideoBytesLocally(ctx, cleanID, data)
+			if saveErr != nil {
+				return nil, fmt.Errorf("materialize embedded sample failed: %w", saveErr)
+			}
+			found = absPath != ""
+		}
+	}
+
+	if !found && (strings.HasPrefix(task.VideoURL, "http://") || strings.HasPrefix(task.VideoURL, "https://")) {
+		fetchCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		req, reqErr := http.NewRequestWithContext(fetchCtx, http.MethodGet, task.VideoURL, nil)
+		if reqErr != nil {
+			return nil, fmt.Errorf("build video download request: %w", reqErr)
+		}
+		client := &http.Client{Timeout: 90 * time.Second}
+		resp, respErr := client.Do(req)
+		if respErr != nil {
+			return nil, fmt.Errorf("download upstream video failed: %w", respErr)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("download upstream video HTTP %d", resp.StatusCode)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+		if readErr != nil || len(data) == 0 {
+			return nil, fmt.Errorf("read upstream video failed: %v", readErr)
+		}
+		var saveErr error
+		absPath, storageURL, saveErr = h.saveVideoBytesLocally(ctx, cleanID, data)
+		if saveErr != nil {
+			return nil, fmt.Errorf("save downloaded video failed: %w", saveErr)
+		}
+		found = absPath != ""
+	}
+
+	if !found || absPath == "" {
+		return nil, fmt.Errorf("video artifact for task %s could not be materialized locally (video_url=%q)", cleanID, task.VideoURL)
+	}
+
+	info, statErr := os.Stat(absPath)
+	if statErr != nil || info.IsDir() || info.Size() <= 0 {
+		return nil, fmt.Errorf("local video artifact missing or empty at %q", absPath)
+	}
+
+	meta, _ := InspectMP4File(absPath)
+	resStr := meta.Resolution
+	if resStr == "" {
+		resStr = task.Resolution
+	}
+	art := &LocalVideoArtifact{
+		TaskID:        cleanID,
+		LocalFilePath: absPath,
+		LocalExists:   true,
+		LocalURL:      "/v1/videos/files/" + cleanID,
+		StorageURL:    storageURL,
+		MimeType:      "video/mp4",
+		FileSize:      info.Size(),
+		Width:         meta.Width,
+		Height:        meta.Height,
+		Resolution:    resStr,
+		AspectRatio:   task.AspectRatio,
+		DurationSec:   meta.DurationSec,
+		CoverPath:     h.resolveTaskCoverPath(task),
+	}
+	h.persistLocalArtifactToTask(cleanID, art)
+	return art, nil
 }

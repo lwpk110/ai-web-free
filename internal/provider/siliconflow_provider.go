@@ -583,6 +583,11 @@ func (p *SiliconFlowProvider) SynthesizeSpeechWithSpeed(ctx context.Context, tex
 
 // SubmitVideoTask 使用 CogVideoX 异步生成视频
 func (p *SiliconFlowProvider) SubmitVideoTask(ctx context.Context, model, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, model, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 使用 CogVideoX 异步生成视频，支持画幅与分辨率参数映射。
+func (p *SiliconFlowProvider) SubmitVideoTaskWithOptions(ctx context.Context, model, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	if model == "" {
 		model = "THUDM/CogVideoX-5b"
 	}
@@ -594,10 +599,11 @@ func (p *SiliconFlowProvider) SubmitVideoTask(ctx context.Context, model, prompt
 		return mockID, nil
 	}
 
+	imageSize := resolveSiliconFlowImageSize(opts)
 	reqBody := map[string]interface{}{
 		"model":      model,
 		"prompt":     prompt,
-		"image_size": "720x480",
+		"image_size": imageSize,
 	}
 	if imageURL != "" {
 		reqBody["image"] = imageURL

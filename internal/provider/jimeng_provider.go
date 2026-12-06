@@ -381,6 +381,11 @@ func (p *JimengProvider) GenerateImage(ctx context.Context, prompt, model, size 
 
 // SubmitVideoTask 提交即梦 AI 视频生成任务
 func (p *JimengProvider) SubmitVideoTask(ctx context.Context, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 提交即梦 AI 视频生成任务，支持画幅与分辨率参数。
+func (p *JimengProvider) SubmitVideoTaskWithOptions(ctx context.Context, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	acct, acctIdx, err := p.nextAccount()
 	if err != nil {
 		return "", err
@@ -395,6 +400,12 @@ func (p *JimengProvider) SubmitVideoTask(ctx context.Context, prompt, imageURL s
 		"image_url": imageURL,
 		"duration":  duration,
 		"model":     "jimeng-video-2.0",
+	}
+	if ar := NormalizeVideoAspectRatio(opts.AspectRatio); ar != "" {
+		reqBody["aspect_ratio"] = ar
+	}
+	if res := NormalizeVideoResolution(opts.Resolution); res != "" {
+		reqBody["resolution"] = res
 	}
 	bodyBytes, _ := json.Marshal(reqBody)
 

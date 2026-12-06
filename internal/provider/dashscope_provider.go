@@ -968,6 +968,11 @@ func (p *DashScopeProvider) synthesizeSpeechHTTP(ctx context.Context, k *dashSco
 
 // SubmitVideoTask 提交阿里云百炼通义万相异步视频生成任务（支持文生视频与首帧图生视频）
 func (p *DashScopeProvider) SubmitVideoTask(ctx context.Context, model, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, model, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 提交阿里云百炼通义万相异步视频生成任务，支持画幅与分辨率参数。
+func (p *DashScopeProvider) SubmitVideoTaskWithOptions(ctx context.Context, model, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	k, keyIdx, err := p.nextKey()
 	if err != nil {
 		return "", err
@@ -996,6 +1001,9 @@ func (p *DashScopeProvider) SubmitVideoTask(ctx context.Context, model, prompt, 
 	}
 	if duration > 0 {
 		params["duration"] = duration
+	}
+	if size := resolveDashScopeVideoSize(opts); size != "" {
+		params["size"] = size
 	}
 
 	reqBody := map[string]interface{}{

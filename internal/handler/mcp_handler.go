@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"time"
 
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
@@ -611,6 +612,11 @@ func (h *MCPHandler) registerDramaTools() {
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
 			}
+			if proj != nil && proj.Timeline.RenderedMP4 != "" {
+				if localPath, ok := dh.ResolveRenderedMP4LocalPath(proj.Timeline.RenderedMP4); ok {
+					proj.Timeline.RenderedMP4LocalPath = localPath
+				}
+			}
 			return proj, nil
 		},
 	})
@@ -803,6 +809,47 @@ func (h *MCPHandler) registerDramaTools() {
 			}
 			params := gin.Params{{Key: "id", Value: p.ProjectID}}
 			return invokeGinJSON(ctx, dh.DeleteProject, http.MethodDelete, "/admin/api/v1/drama/projects/"+p.ProjectID, params, nil, nil)
+		},
+	})
+
+	r.RegisterTool(mcp.ToolDef{
+		Name:        "drama_export_mp4",
+		Description: "导出短剧工程最终 MP4 成片：若已渲染则校验并落盘返回 local_file_path 与视频元数据；若未渲染且配置了 RENDER_SERVICE_URL 可同步渲染；未配置渲染器时返回明确提示",
+		Scope:       mcp.ScopeDrama,
+		ReadOnly:    false,
+		Annotations: &mcp.ToolAnnotations{Title: "Export Drama MP4", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},
+		InputSchema: map[string]interface{}{
+			"type":     "object",
+			"required": []string{"project_id"},
+			"properties": map[string]interface{}{
+				"project_id":        map[string]interface{}{"type": "string"},
+				"render_if_missing": map[string]interface{}{"type": "boolean", "default": true},
+			},
+		},
+		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
+			if dh == nil || dh.engine == nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
+			}
+			var p struct {
+				ProjectID       string `json:"project_id"`
+				RenderIfMissing *bool  `json:"render_if_missing"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
+			}
+			pid := strings.TrimSpace(p.ProjectID)
+			if pid == "" {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "project_id is required")
+			}
+			renderIfMissing := true
+			if p.RenderIfMissing != nil {
+				renderIfMissing = *p.RenderIfMissing
+			}
+			res, err := dh.ExportProjectMP4(ctx, pid, renderIfMissing)
+			if err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+			}
+			return res, nil
 		},
 	})
 
@@ -1035,7 +1082,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_video_tasks",
-		Description: "多模态视频生成与任务管理：generate（异步返回 task_id）/ get_task / list / rescue / delete / clear（delete 与 clear 需 confirm=true）",
+		Description: "多模态视频生成与任务管理：generate / get_task / wait_task / export_artifact / list / list_models / rescue / delete / clear（delete 与 clear 需 confirm=true）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Video Generation & Tasks", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -1043,13 +1090,21 @@ func (h *MCPHandler) registerStudioTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action":  map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "list", "rescue", "delete", "clear"}},
-				"task_id": map[string]interface{}{"type": "string"},
-				"prompt":  map[string]interface{}{"type": "string"},
-				"model":   map[string]interface{}{"type": "string"},
-				"query":   map[string]interface{}{"type": "string"},
-				"limit":   map[string]interface{}{"type": "integer", "default": 20},
-				"confirm": map[string]interface{}{"type": "boolean"},
+				"action":           map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "wait_task", "export_artifact", "list", "list_models", "rescue", "delete", "clear"}},
+				"task_id":          map[string]interface{}{"type": "string"},
+				"prompt":           map[string]interface{}{"type": "string"},
+				"model":            map[string]interface{}{"type": "string"},
+				"image_url":        map[string]interface{}{"type": "string"},
+				"audio_url":        map[string]interface{}{"type": "string"},
+				"duration":         map[string]interface{}{"type": "integer"},
+				"aspect_ratio":     map[string]interface{}{"type": "string", "description": "如 9:16、16:9、1:1"},
+				"resolution":       map[string]interface{}{"type": "string", "description": "如 720x1280、1280x720、1024x1024"},
+				"no_mock_fallback": map[string]interface{}{"type": "boolean"},
+				"timeout_sec":      map[string]interface{}{"type": "integer", "default": 120},
+				"ensure_local":     map[string]interface{}{"type": "boolean", "default": false},
+				"query":            map[string]interface{}{"type": "string"},
+				"limit":            map[string]interface{}{"type": "integer", "default": 20},
+				"confirm":          map[string]interface{}{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -1057,39 +1112,112 @@ func (h *MCPHandler) registerStudioTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "video handler not initialized")
 			}
 			var p struct {
-				Action  string `json:"action"`
-				TaskID  string `json:"task_id"`
-				Prompt  string `json:"prompt"`
-				Model   string `json:"model"`
-				Query   string `json:"query"`
-				Limit   int    `json:"limit"`
-				Confirm bool   `json:"confirm"`
+				Action         string `json:"action"`
+				TaskID         string `json:"task_id"`
+				Prompt         string `json:"prompt"`
+				Model          string `json:"model"`
+				ImageURL       string `json:"image_url"`
+				AudioURL       string `json:"audio_url"`
+				Duration       int    `json:"duration"`
+				AspectRatio    string `json:"aspect_ratio"`
+				Resolution     string `json:"resolution"`
+				NoMockFallback bool   `json:"no_mock_fallback"`
+				TimeoutSec     int    `json:"timeout_sec"`
+				EnsureLocal    bool   `json:"ensure_local"`
+				Query          string `json:"query"`
+				Limit          int    `json:"limit"`
+				Confirm        bool   `json:"confirm"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
 			switch p.Action {
 			case "generate":
-				if strings.TrimSpace(p.Prompt) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "prompt is required")
+				if strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.ImageURL) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "prompt or image_url is required")
 				}
 				task, err := video.SubmitVideoTaskInternal(VideoGenerationRequest{
-					Prompt: p.Prompt,
-					Model:  p.Model,
+					Prompt:         p.Prompt,
+					Model:          p.Model,
+					ImageURL:       p.ImageURL,
+					AudioURL:       p.AudioURL,
+					Duration:       p.Duration,
+					AspectRatio:    p.AspectRatio,
+					Resolution:     p.Resolution,
+					NoMockFallback: p.NoMockFallback,
 				})
 				if err != nil {
-					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+					if errors.Is(err, ErrNoVideoProvider) {
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+					}
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 				}
 				return task, nil
 			case "get_task":
 				if p.TaskID == "" {
 					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
 				}
-				task, ok := video.GetVideoTaskInternal(p.TaskID)
+				task, ok := video.GetVideoTaskEnriched(p.TaskID)
 				if !ok {
 					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task not found: %s", p.TaskID)
 				}
 				return task, nil
+			case "wait_task":
+				if p.TaskID == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
+				}
+				timeoutSec := p.TimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = 120
+				}
+				if timeoutSec > 300 {
+					timeoutSec = 300
+				}
+				waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+				defer cancel()
+				ticker := time.NewTicker(500 * time.Millisecond)
+				defer ticker.Stop()
+
+				for {
+					task, ok := video.GetVideoTaskEnriched(p.TaskID)
+					if !ok {
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task not found: %s", p.TaskID)
+					}
+					switch task.Status {
+					case "SUCCEEDED":
+						if p.EnsureLocal {
+							if _, err := video.EnsureVideoLocal(waitCtx, p.TaskID); err != nil {
+								return nil, mcp.ErrorWithCode(mcp.CodeToolError, "ensure local artifact failed: %v", err)
+							}
+							task, _ = video.GetVideoTaskEnriched(p.TaskID)
+						}
+						return task, nil
+					case "FAILED":
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task failed: %s", task.ErrorMsg)
+					}
+					select {
+					case <-waitCtx.Done():
+						if ctx.Err() != nil {
+							return nil, mcp.ErrorWithCode(mcp.CodeToolError, "wait_task cancelled: %v", ctx.Err())
+						}
+						return map[string]interface{}{
+							"timed_out": true,
+							"task":      task,
+						}, nil
+					case <-ticker.C:
+					}
+				}
+			case "export_artifact":
+				if p.TaskID == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
+				}
+				art, err := video.EnsureVideoLocal(ctx, p.TaskID)
+				if err != nil {
+					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+				}
+				return art, nil
+			case "list_models":
+				return map[string]interface{}{"models": video.BuildVideoModelsList()}, nil
 			case "list":
 				limit := p.Limit
 				if limit <= 0 {
