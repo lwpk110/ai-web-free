@@ -198,6 +198,9 @@ func MergePoolAccountRecords(group []PoolAccountRecord, bannedReasons, disabledR
 		if canonical.Proxy == "" && strings.TrimSpace(r.Proxy) != "" {
 			canonical.Proxy = strings.TrimSpace(r.Proxy)
 		}
+		if canonical.Remark == "" && strings.TrimSpace(r.Remark) != "" {
+			canonical.Remark = strings.TrimSpace(r.Remark)
+		}
 		if canonical.PUID == "" && strings.TrimSpace(r.PUID) != "" {
 			canonical.PUID = strings.TrimSpace(r.PUID)
 		}
@@ -565,6 +568,9 @@ func mergePoolAccountConflictOnSync(existing, incoming PoolAccountRecord) (merge
 	}
 	if strings.TrimSpace(merged.Proxy) == "" {
 		merged.Proxy = strings.TrimSpace(older.Proxy)
+	}
+	if strings.TrimSpace(merged.Remark) == "" {
+		merged.Remark = strings.TrimSpace(older.Remark)
 	}
 	if strings.TrimSpace(merged.PUID) == "" {
 		merged.PUID = strings.TrimSpace(older.PUID)

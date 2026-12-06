@@ -248,3 +248,59 @@ func TestLoadAccountsFromDB_DefensiveDedup(t *testing.T) {
 		t.Fatalf("unexpected merged loaded account: %+v", loaded[0])
 	}
 }
+
+func TestDBStore_RemarkPreservationAndExplicitClear(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	profiles := DefaultProfiles
+	acct := CreateAccount("tok-remark-1", TypeFree, profiles)
+	acct.Email = "remark@example.com"
+	acct.Status = StatusActive
+	acct.Remark = "主力测试账号"
+
+	if err := SaveAccountToDB(testDB, acct); err != nil {
+		t.Fatalf("SaveAccountToDB failed: %v", err)
+	}
+
+	// 模拟无 Remark 的重导入/刷新合并，不得覆盖已有备注
+	reimport := CreateAccount("tok-remark-2", TypeFree, profiles)
+	reimport.Email = "remark@example.com"
+	reimport.Status = StatusActive
+	if err := SaveAccountToDB(testDB, reimport); err != nil {
+		t.Fatalf("SaveAccountToDB merge failed: %v", err)
+	}
+	if reimport.Remark != "主力测试账号" {
+		t.Fatalf("expected Remark to be preserved on merge, got %q", reimport.Remark)
+	}
+
+	// 通过 Pool.SetRemark + UpdateAccountRemarkInDB 显式更新与清空
+	pool := NewPool([]*Account{reimport})
+	if updated, ok := pool.SetRemark(reimport.ID, "更新后的备注"); !ok || updated.Remark != "更新后的备注" {
+		t.Fatalf("Pool.SetRemark failed")
+	}
+	if err := UpdateAccountRemarkInDB(testDB, reimport); err != nil {
+		t.Fatalf("UpdateAccountRemarkInDB update failed: %v", err)
+	}
+
+	// 验证 ListSnapshots 搜索可命中备注
+	snaps := pool.ListSnapshots("", "", "更新后")
+	if len(snaps) != 1 || snaps[0].Remark != "更新后的备注" {
+		t.Fatalf("expected ListSnapshots search to match remark, got %+v", snaps)
+	}
+
+	// 显式清空备注
+	pool.SetRemark(reimport.ID, "")
+	if err := UpdateAccountRemarkInDB(testDB, reimport); err != nil {
+		t.Fatalf("UpdateAccountRemarkInDB clear failed: %v", err)
+	}
+	loaded, err := LoadAccountsFromDB(testDB, profiles)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadAccountsFromDB failed: len=%d err=%v", len(loaded), err)
+	}
+	if loaded[0].Remark != "" {
+		t.Fatalf("expected cleared Remark in DB, got %q", loaded[0].Remark)
+	}
+}

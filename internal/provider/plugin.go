@@ -49,6 +49,11 @@ type ImportRequest struct {
 	GenerateCount  int      `json:"generate_count"`  // 仅当 credential_type == "free_uuid" 且自动生成时使用
 	AutoLogin      bool     `json:"auto_login"`      // 仅当 credential_type == "kami" 时，导入后自动调用 Playwright 登录提取 Token
 	Headless       bool     `json:"headless"`        // Playwright 是否以无头模式运行
+	TargetID       string   `json:"target_id,omitempty"`
+	AccountName    string   `json:"account_name,omitempty"`
+	ExternalUserID string   `json:"external_user_id,omitempty"`
+	ProfileMeta    string   `json:"profile_meta,omitempty"`
+	Remark         string   `json:"remark,omitempty"`
 }
 
 // ImportResult 批量导入结果统计
@@ -69,6 +74,11 @@ type ProviderPlugin interface {
 	ListAccounts(typeFilter, statusFilter, search string) []accounts.AccountSnapshot
 	ImportCredentials(req ImportRequest) (ImportResult, error)
 	ExecuteAccountAction(id, action string) (map[string]interface{}, error)
+}
+
+// RemarkUpdater 支持在线编辑账号备注的供应商插件统一接口。
+type RemarkUpdater interface {
+	UpdateAccountRemark(id, remark string) (map[string]interface{}, error)
 }
 
 // ModelCatalogProvider 支持实时发现并缓存上游模型目录的供应商。

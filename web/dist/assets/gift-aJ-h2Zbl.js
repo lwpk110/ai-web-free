@@ -1,6 +1,0 @@
-import{c as t}from"./GenerativeWorkbench-Cxh0JWuV.js";import"./react-vendor-BBvRZFXu.js";import"./index-BToJf931.js";import"./storage-BDIfrk77.js";import"./MarkdownContent-B-re-zlH.js";import"./mediaUrl-BdB9HA1J.js";import"./triangle-alert-dYK_wR73.js";import"./external-link-B4_3O2-G.js";import"./maximize-2-BUOeH--1.js";import"./zoom-out-8TUrkUoh.js";import"./d3-interpolate-CzWHa-yA.js";import"./dramaCanvasBridge-DopH0ajP.js";import"./play-CN4mPRoP.js";import"./models-BAr_0LGf.js";import"./activity-BMswLUn5.js";import"./refresh-cw-uaQTbsMi.js";import"./shield-alert-Dbn0kfj6.js";import"./trash-2-Bfk2bVDv.js";import"./plus-BHw0Mihk.js";import"./upload-bMCt2tuX.js";import"./rotate-ccw-DMWeJrqR.js";import"./layers-2nHX96fZ.js";import"./square-B47TQSus.js";import"./chevron-down-DTVm-t1z.js";import"./clapperboard-9YefV7q2.js";import"./file-text-CHPZranV.js";/**
- * @license lucide-react v0.562.0 - ISC
- *
- * This source code is licensed under the ISC license.
- * See the LICENSE file in the root directory of this source tree.
- */const i=[["rect",{x:"3",y:"8",width:"18",height:"4",rx:"1",key:"bkv52"}],["path",{d:"M12 8v13",key:"1c76mn"}],["path",{d:"M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7",key:"6wjy6b"}],["path",{d:"M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5",key:"1ihvrl"}]],H=t("gift",i);export{i as __iconNode,H as default};

@@ -132,6 +132,9 @@ func mergeAccountIntoExisting(dst, src *Account) {
 	if dst.Proxy == "" && src.Proxy != "" {
 		dst.Proxy = src.Proxy
 	}
+	if dst.Remark == "" && src.Remark != "" {
+		dst.Remark = src.Remark
+	}
 	if dst.PUID == "" && src.PUID != "" {
 		dst.PUID = src.PUID
 	}
@@ -711,6 +714,10 @@ type AccountSnapshot struct {
 	Type               string   `json:"type"`
 	Status             string   `json:"status"`
 	Email              string   `json:"email"`
+	AccountName        string   `json:"account_name,omitempty"`
+	ExternalUserID     string   `json:"external_user_id,omitempty"`
+	ProfileMeta        string   `json:"profile_meta,omitempty"`
+	Remark             string   `json:"remark,omitempty"`
 	PlanType           string   `json:"plan_type"`
 	ChatGPTAccountID   string   `json:"chatgpt_account_id"`
 	TeamUserID         string   `json:"team_user_id,omitempty"`
@@ -780,6 +787,7 @@ func toSnapshot(a *Account) AccountSnapshot {
 		Type:               a.Type.String(),
 		Status:             a.Status.String(),
 		Email:              a.Email,
+		Remark:             a.Remark,
 		PlanType:           a.PlanType,
 		ChatGPTAccountID:   a.ChatGPTAccountID,
 		TeamUserID:         a.TeamUserID,
@@ -914,7 +922,7 @@ func (p *Pool) ListSnapshots(typeFilter, statusFilter, search string) []AccountS
 				continue
 			}
 			if search != "" {
-				haystack := strings.ToLower(snap.ID + " " + snap.Email + " " + snap.ChatGPTAccountID + " " + snap.Proxy + " " + snap.TokenPreview)
+				haystack := strings.ToLower(snap.ID + " " + snap.Email + " " + snap.AccountName + " " + snap.ExternalUserID + " " + snap.Remark + " " + snap.ChatGPTAccountID + " " + snap.Proxy + " " + snap.TokenPreview)
 				if !strings.Contains(haystack, search) {
 					continue
 				}
@@ -961,6 +969,20 @@ func (p *Pool) SetStatus(id string, status AccountStatus) bool {
 		return true
 	}
 	return false
+}
+
+// SetRemark 线程安全地更新指定账号的备注信息。
+func (p *Pool) SetRemark(id, remark string) (*Account, bool) {
+	if p == nil || id == "" {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a := p.findAccountLocked(id); a != nil {
+		a.Remark = strings.TrimSpace(remark)
+		return a, true
+	}
+	return nil, false
 }
 
 // SetAccountRenewState 线程安全地更新账号续期状态标记。
@@ -1595,6 +1617,7 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 					cur.Password != inc.Password ||
 					cur.TOTPSecret != inc.TOTPSecret ||
 					cur.Proxy != inc.Proxy ||
+					cur.Remark != inc.Remark ||
 					cur.Status != inc.Status ||
 					cur.LastError != inc.LastError ||
 					!cur.ExpiresAt.Equal(inc.ExpiresAt) ||
@@ -1616,6 +1639,7 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 				cur.Password = inc.Password
 				cur.TOTPSecret = inc.TOTPSecret
 				cur.Proxy = inc.Proxy
+				cur.Remark = inc.Remark
 				cur.Status = inc.Status
 				cur.LastError = inc.LastError
 				cur.ExpiresAt = inc.ExpiresAt

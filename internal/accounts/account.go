@@ -86,6 +86,7 @@ type Account struct {
 	Password         string // 卡密账号密码（用于 Playwright 登录提取/续期）
 	TOTPSecret       string // 卡密账号 2FA TOTP Base32 密钥
 	PlanType         string // 来自 JWT: chatgpt_plan_type (如 free / plus / team)
+	Remark           string // 管理员自定义备注
 
 	// 隔离单元（每个账号独立）
 	clientMu    sync.Mutex

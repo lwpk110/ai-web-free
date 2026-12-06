@@ -482,6 +482,27 @@ func (p *ChatGPTProvider) ExecuteAccountAction(id, action string) (map[string]in
 	return p.ExecuteAccountActionWithOpts(id, action, false)
 }
 
+// UpdateAccountRemark 更新 ChatGPT 号池账号的备注信息并持久化到数据库。
+func (p *ChatGPTProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+	acct, ok := p.pool.SetRemark(id, trimmed)
+	if !ok || acct == nil {
+		return nil, errors.New("未找到对应账号")
+	}
+	if err := accounts.UpdateAccountRemarkInDB(db.GetDB(), acct); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      acct.ID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
+}
+
 // ExecuteAccountActionWithOpts 对单个账号执行运维操作，支持透传 headless 等扩展参数。
 func (p *ChatGPTProvider) ExecuteAccountActionWithOpts(id, action string, headless bool) (map[string]interface{}, error) {
 	action = strings.ToLower(strings.TrimSpace(action))

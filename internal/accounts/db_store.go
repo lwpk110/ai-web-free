@@ -68,6 +68,7 @@ func AccountToRecord(a *Account) *db.PoolAccountRecord {
 		ChatGPTAccountID: a.ChatGPTAccountID,
 		PlanType:         a.PlanType,
 		Proxy:            a.Proxy,
+		Remark:           a.Remark,
 		Status:           a.Status.String(),
 		LastError:        a.LastError,
 		RenewState:       a.RenewState,
@@ -118,6 +119,7 @@ func RecordToAccount(r *db.PoolAccountRecord, profilePool []FingerprintProfile) 
 	acct.ChatGPTAccountID = r.ChatGPTAccountID
 	acct.PlanType = r.PlanType
 	acct.Proxy = r.Proxy
+	acct.Remark = r.Remark
 	acct.Status = parseAccountStatus(r.Status)
 	acct.LastError = r.LastError
 	acct.RenewState = r.RenewState
@@ -205,6 +207,10 @@ func mergeExistingRecordCredentials(rec *db.PoolAccountRecord, a *Account, exist
 	if rec.Proxy == "" && existing.Proxy != "" {
 		rec.Proxy = existing.Proxy
 		a.Proxy = existing.Proxy
+	}
+	if rec.Remark == "" && existing.Remark != "" {
+		rec.Remark = existing.Remark
+		a.Remark = existing.Remark
 	}
 }
 
@@ -328,6 +334,28 @@ func BatchSaveAccountsToDB(database *gorm.DB, accs []*Account) error {
 	return database.Clauses(clause.OnConflict{
 		UpdateAll: true,
 	}).CreateInBatches(recordsToSave, 100).Error
+}
+
+// UpdateAccountRemarkInDB 显式更新账号备注（支持清空为 ""），若记录尚未入库则自动执行 SaveAccountToDB。
+func UpdateAccountRemarkInDB(database *gorm.DB, a *Account) error {
+	if database == nil || a == nil || a.IsTemporary {
+		return nil
+	}
+	trimmed := strings.TrimSpace(a.Remark)
+	a.Remark = trimmed
+	res := database.Model(&db.PoolAccountRecord{}).
+		Where("id = ?", a.ID).
+		Updates(map[string]any{
+			"remark":     trimmed,
+			"updated_at": time.Now(),
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return SaveAccountToDB(database, a)
+	}
+	return nil
 }
 
 // LoadAccountsFromDB 从数据库读取全部号池账号（含防御性内存去重）

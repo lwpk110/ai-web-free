@@ -521,6 +521,10 @@ export interface OverviewResponse {
 export interface AccountView {
   id: string;
   email?: string;
+  account_name?: string;
+  external_user_id?: string;
+  profile_meta?: string;
+  remark?: string;
   chatgpt_account_id?: string;
   type: string;
   status: string;
@@ -794,13 +798,15 @@ export type AccountActionType =
   | "browser_login"
   | "get_cookie"
   | "update_cookie"
+  | "update_remark"
+  | "sync_profile"
   | "login";
 
 export async function executeAccountAction(
   provider: string,
   accountId: string,
   action: AccountActionType,
-  options?: { headless?: boolean; cookie?: string }
+  options?: { headless?: boolean; cookie?: string; remark?: string }
 ): Promise<{
   provider: string;
   stats: PoolStats;
@@ -814,6 +820,11 @@ export async function executeAccountAction(
     error?: string;
     message?: string;
     email?: string;
+    account_name?: string;
+    external_user_id?: string;
+    profile_meta?: string;
+    remark?: string;
+    last_checked?: string;
     totp_code?: string;
     remaining_seconds?: number;
     expires_at?: string;
@@ -832,6 +843,9 @@ export async function executeAccountAction(
   if (typeof options?.cookie === "string") {
     payload.cookie = options.cookie;
   }
+  if (typeof options?.remark === "string") {
+    payload.remark = options.remark;
+  }
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/action`,
     {
@@ -845,6 +859,14 @@ export async function executeAccountAction(
     throw new Error(data?.error?.message || `Action failed: HTTP ${res.status}`);
   }
   return data;
+}
+
+export async function updateAccountRemark(
+  provider: string,
+  accountId: string,
+  remark: string
+) {
+  return executeAccountAction(provider, accountId, "update_remark", { remark });
 }
 
 export async function probeAllAccounts(
@@ -965,6 +987,11 @@ export async function importAccounts(params: {
   autoLogin?: boolean;
   headless?: boolean;
   generateCount?: number;
+  targetId?: string;
+  accountName?: string;
+  externalUserId?: string;
+  profileMeta?: string;
+  remark?: string;
 }): Promise<{
   provider: string;
   stats: PoolStats;
@@ -990,6 +1017,11 @@ export async function importAccounts(params: {
         auto_login: params.autoLogin ?? false,
         headless: params.headless ?? false,
         generate_count: params.generateCount ?? 0,
+        ...(params.targetId ? { target_id: params.targetId } : {}),
+        ...(params.accountName ? { account_name: params.accountName } : {}),
+        ...(params.externalUserId ? { external_user_id: params.externalUserId } : {}),
+        ...(params.profileMeta ? { profile_meta: params.profileMeta } : {}),
+        ...(params.remark ? { remark: params.remark } : {}),
       }),
     }
   );

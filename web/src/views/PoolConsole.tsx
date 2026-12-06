@@ -38,6 +38,7 @@ import {
   importAccounts,
   loginKamiAccounts,
   probeAllAccounts,
+  updateAccountRemark,
   type AccountActionType,
   type AccountView,
   type BulkActionTask,
@@ -62,7 +63,7 @@ import { seedModelsCatalogFromSlugs } from "../lib/models";
 
 const IMPORT_PLACEHOLDERS: Record<string, string> = {
   cookie:
-    "每行一个账号凭据，支持纯 Cookie 内容：\ndatr=...; hatch_sess=...; ps_l=0\n\n或附带账号标识（邮箱/备注）：\nuser@example.com----datr=...; hatch_sess=...\n\n导入后将直接激活号池并持久化。",
+    "每行一个账号凭据，支持纯 Cookie 内容：\ndatr=...; hatch_sess=...; ps_l=0\n\n或附带账号标识 / 代理 / 备注（---- 分隔）：\nuser@example.com----datr=...; hatch_sess=...\nuser@example.com----datr=...; hatch_sess=...----http://127.0.0.1:7890----主号1\n\n导入后将直接激活号池并持久化。",
   kami: "每行一条卡密，支持 ---- / | / 空格 / Tab 分隔，自动识别 邮箱、密码、2FA密钥、Access Token (eyJ...) 与 Refresh Token (rt_...)，不限字段顺序\n例如: user@example.com----MyPassword123----JBSWY3DPEHPK3PXP\n或带 at: user@example.com----eyJhbGci...----MyPassword123----JBSWY3DPEHPK3PXP",
   sub2api_json:
     '粘贴 Sub2API 标准导出 JSON（包含 "type": "sub2api-data" 与 "accounts" 数组）',
@@ -81,10 +82,21 @@ const GROK_KAMI_PLACEHOLDER =
 const GROK_COOKIE_PLACEHOLDER =
   "每行一条已有 SSO Cookie：sso=...; sso-rw=...\n也可附带邮箱标识：user@example.com----sso=...; sso-rw=...";
 
+function isPlaceholderMuseEmail(email?: string): boolean {
+  const clean = (email || "").trim().toLowerCase();
+  return !clean || /^muse-\d+@meta\.local$/.test(clean);
+}
+
 function getAvatarInitial(acc: AccountView): string {
-  const src = (acc.email || acc.chatgpt_account_id || acc.id || "A").trim();
+  const src = (
+    acc.account_name ||
+    acc.email ||
+    acc.chatgpt_account_id ||
+    acc.id ||
+    "A"
+  ).trim();
   const ch = src.charAt(0).toUpperCase();
-  return /[A-Z0-9]/.test(ch) ? ch : "A";
+  return /[A-Z0-9\u4e00-\u9fa5]/.test(ch) ? ch : "A";
 }
 
 function proxyOptionLabel(node: ProxyNodeStatus, index: number): string {
@@ -166,7 +178,12 @@ export const PoolConsole: React.FC<{
   const [loadingBannedPreview, setLoadingBannedPreview] = useState(false);
   const [bulkEditTab, setBulkEditTab] = useState<"state" | "proxy" | "danger">("state");
   const [showOAuthGuide, setShowOAuthGuide] = useState(false);
+  const [oauthTargetAccountId, setOauthTargetAccountId] = useState("");
   const [oauthTargetEmail, setOauthTargetEmail] = useState("");
+  const [oauthAccountName, setOauthAccountName] = useState("");
+  const [oauthExternalUserId, setOauthExternalUserId] = useState("");
+  const [oauthProfileMeta, setOauthProfileMeta] = useState("");
+  const [oauthRemarkInput, setOauthRemarkInput] = useState("");
   const [oauthCookieInput, setOauthCookieInput] = useState("");
   const [oauthSubmitting, setOauthSubmitting] = useState(false);
   const [extractingChrome, setExtractingChrome] = useState(false);
@@ -175,8 +192,13 @@ export const PoolConsole: React.FC<{
   const [editCookieValue, setEditCookieValue] = useState("");
   const [loadingEditCookie, setLoadingEditCookie] = useState(false);
   const [savingEditCookie, setSavingEditCookie] = useState(false);
+  const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
+  const [editingRemarkValue, setEditingRemarkValue] = useState("");
+  const [savingRemarkId, setSavingRemarkId] = useState<string | null>(null);
+  const [remarkError, setRemarkError] = useState<string | null>(null);
   const [importFormat, setImportFormat] = useState("kami");
   const [importText, setImportText] = useState("");
+  const [importRemark, setImportRemark] = useState("");
   const [generateCount, setGenerateCount] = useState(10);
   const [importing, setImporting] = useState(false);
   const importCredentialCount = importText
@@ -461,6 +483,9 @@ export const PoolConsole: React.FC<{
       return (
         a.id.toLowerCase().includes(q) ||
         (a.email || "").toLowerCase().includes(q) ||
+        (a.account_name || "").toLowerCase().includes(q) ||
+        (a.external_user_id || "").toLowerCase().includes(q) ||
+        (a.remark || "").toLowerCase().includes(q) ||
         (a.chatgpt_account_id || "").toLowerCase().includes(q) ||
         (a.proxy || "").toLowerCase().includes(q)
       );
@@ -518,10 +543,14 @@ export const PoolConsole: React.FC<{
             ? res.result?.ok
               ? `账号 ${acc.email || acc.id} 测活通过 (${res.result?.latency_ms ?? 0}ms, 可用模型 ${res.result?.models_count ?? 0} 个)`
               : `账号 ${acc.email || acc.id} 测活异常: ${res.result?.error || "未知错误"}`
-            : `操作 ${action} 执行成功`);
+            : res.result?.ok === false
+              ? res.result?.error || `操作 ${action} 失败`
+              : `操作 ${action} 执行成功`);
         setNotice({
           type:
-            action === "probe" && res.result?.ok === false ? "error" : "success",
+            (action === "probe" || action === "sync_profile") && res.result?.ok === false
+              ? "error"
+              : "success",
           text: msg,
         });
       }
@@ -1043,6 +1072,7 @@ export const PoolConsole: React.FC<{
         headless: headlessLogin,
         generateCount:
           importFormat === "free_uuid" && !trimmed ? generateCount : 0,
+        remark: importRemark.trim() || undefined,
       });
       const r = res.result;
       const extraMsg = r.messages?.length ? `（${r.messages.join("；")}）` : "";
@@ -1053,6 +1083,7 @@ export const PoolConsole: React.FC<{
 
       setShowImport(false);
       setImportText("");
+      setImportRemark("");
 
       if (r.login_task) {
         trackedLoginIdRef.current = r.login_task.id;
@@ -1091,19 +1122,30 @@ export const PoolConsole: React.FC<{
     setOauthSubmitting(true);
     try {
       const payload = oauthTargetEmail ? `${oauthTargetEmail}----${trimmed}` : trimmed;
-      const res = await importAccounts({
+      await importAccounts({
         provider: activeProvider,
         credentialType: "cookie",
         rawText: payload,
         persist: true,
         autoLogin: false,
         headless: true,
+        targetId: oauthTargetAccountId || undefined,
+        accountName: oauthAccountName.trim() || undefined,
+        externalUserId: oauthExternalUserId.trim() || undefined,
+        profileMeta: oauthProfileMeta.trim() || undefined,
+        remark: oauthRemarkInput.trim() || undefined,
       });
       setShowOAuthGuide(false);
+      setOauthTargetAccountId("");
+      setOauthTargetEmail("");
+      setOauthAccountName("");
+      setOauthExternalUserId("");
+      setOauthProfileMeta("");
+      setOauthRemarkInput("");
       setOauthCookieInput("");
       setNotice({
         type: "success",
-        text: `🎉 OAuth2 / 网页授权成功！已为 ${oauthTargetEmail || "账号"} 录入完整凭据并点亮为 active 状态`,
+        text: `🎉 OAuth2 / 网页授权成功！已为 ${oauthAccountName || oauthTargetEmail || "账号"} 录入完整凭据并点亮为 active 状态`,
       });
       await loadData();
     } catch (e: any) {
@@ -1157,14 +1199,35 @@ export const PoolConsole: React.FC<{
       const res = await executeAccountAction("meta_muse", "current", "browser_login");
       if (res.result?.ok && res.result.cookie) {
         setOauthCookieInput(res.result.cookie);
+        if (res.result.email && (!oauthTargetEmail || isPlaceholderMuseEmail(oauthTargetEmail) || oauthTargetEmail === oauthTargetAccountId)) {
+          setOauthTargetEmail(res.result.email);
+        }
+        if (res.result.account_name) {
+          setOauthAccountName(res.result.account_name);
+        }
+        if (res.result.external_user_id) {
+          setOauthExternalUserId(res.result.external_user_id);
+        }
+        if (res.result.profile_meta) {
+          setOauthProfileMeta(res.result.profile_meta);
+        }
         try {
           await navigator.clipboard.writeText(res.result.cookie);
         } catch {
           // 剪贴板权限受限时忽略
         }
+        const capturedDesc = [
+          res.result.account_name,
+          res.result.email,
+          res.result.external_user_id ? `UID ${res.result.external_user_id}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
         setNotice({
           type: "success",
-          text: `🎉 已通过授权浏览器捕获 ${res.result.count || ""} 个真实会话 Cookie（含 HttpOnly），已自动填入并复制到剪贴板！`,
+          text: capturedDesc
+            ? `🎉 已通过授权浏览器捕获 ${res.result.count || ""} 个会话 Cookie，并识别账号：${capturedDesc}`
+            : `🎉 已通过授权浏览器捕获 ${res.result.count || ""} 个真实会话 Cookie（含 HttpOnly），已自动填入并复制到剪贴板！`,
         });
       } else {
         setNotice({
@@ -1241,6 +1304,50 @@ export const PoolConsole: React.FC<{
       });
     } finally {
       setSavingEditCookie(false);
+    }
+  };
+
+  const handleOpenEditRemark = (acc: AccountView) => {
+    setEditingRemarkId(acc.id);
+    setEditingRemarkValue(acc.remark || "");
+    setRemarkError(null);
+  };
+
+  const handleCancelEditRemark = () => {
+    if (savingRemarkId) return;
+    setEditingRemarkId(null);
+    setEditingRemarkValue("");
+    setRemarkError(null);
+  };
+
+  const handleSaveRemark = async (acc: AccountView) => {
+    const trimmed = editingRemarkValue.trim();
+    setSavingRemarkId(acc.id);
+    setRemarkError(null);
+    try {
+      await updateAccountRemark(activeProvider, acc.id, trimmed);
+      setAccounts((prev) =>
+        prev.map((item) =>
+          item.id === acc.id ? { ...item, remark: trimmed } : item
+        )
+      );
+      setEditingRemarkId(null);
+      setEditingRemarkValue("");
+      setNotice({
+        type: "success",
+        text: trimmed
+          ? `已更新 ${acc.account_name || acc.email || acc.id} 的备注`
+          : `已清空 ${acc.account_name || acc.email || acc.id} 的备注`,
+      });
+    } catch (e: any) {
+      const msg = e?.message || "未知错误";
+      setRemarkError(msg);
+      setNotice({
+        type: "error",
+        text: `保存备注失败: ${msg}`,
+      });
+    } finally {
+      setSavingRemarkId(null);
     }
   };
 
@@ -1345,7 +1452,12 @@ export const PoolConsole: React.FC<{
             <button
               type="button"
               onClick={() => {
+                setOauthTargetAccountId("");
                 setOauthTargetEmail("");
+                setOauthAccountName("");
+                setOauthExternalUserId("");
+                setOauthProfileMeta("");
+                setOauthRemarkInput("");
                 setOauthCookieInput("");
                 setShowOAuthGuide(true);
               }}
@@ -2057,7 +2169,7 @@ export const PoolConsole: React.FC<{
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索邮箱 / 代理节点..."
+                  placeholder="搜索邮箱 / 身份 / 备注 / 代理..."
                   className="pl-8 pr-3 py-1.5 rounded-xl p-input w-56"
                 />
               </div>
@@ -2234,6 +2346,7 @@ export const PoolConsole: React.FC<{
                     <th className="py-3 px-3 font-medium">粘性出口代理</th>
                     <th className="py-3 px-3 font-medium">Token 剩余寿命</th>
                     <th className="py-3 px-3 font-medium">调用 / 失败</th>
+                    <th className="py-3 px-3 font-medium">备注</th>
                     <th className="py-3 px-4 font-medium text-right">
                       快捷操作
                     </th>
@@ -2293,7 +2406,17 @@ export const PoolConsole: React.FC<{
                       actionLoadingKey === `${acc.id}:refresh`;
                     const isBanned = acc.status === "banned";
                     const ttlBar = getTtlBar(acc.remaining_days);
+                    const primaryIdentity =
+                      activeProvider === "meta_muse" &&
+                      isPlaceholderMuseEmail(acc.email) &&
+                      acc.account_name
+                        ? acc.account_name
+                        : acc.email || acc.chatgpt_account_id || acc.id;
                     const subMeta = [
+                      acc.account_name && acc.account_name !== primaryIdentity
+                        ? acc.account_name
+                        : "",
+                      acc.external_user_id ? `UID ${acc.external_user_id}` : "",
                       acc.token_preview || "",
                       acc.tls_profile ? `TLS ${acc.tls_profile}` : "",
                     ]
@@ -2339,9 +2462,7 @@ export const PoolConsole: React.FC<{
                                       : ""
                                   }`}
                                 >
-                                  {acc.email ||
-                                    acc.chatgpt_account_id ||
-                                    acc.id}
+                                  {primaryIdentity}
                                 </span>
                                 <span className="px-1.5 py-0.25 rounded-md border z-border z-muted font-mono-num uppercase text-[11px]">
                                   {acc.type}
@@ -2351,9 +2472,7 @@ export const PoolConsole: React.FC<{
                                   onClick={() =>
                                     handleCopyText(
                                       acc.id,
-                                      acc.email ||
-                                        acc.chatgpt_account_id ||
-                                        acc.id
+                                      primaryIdentity
                                     )
                                   }
                                   className="p-0.5 rounded z-text-muted hover-reveal cursor-pointer"
@@ -2429,28 +2548,117 @@ export const PoolConsole: React.FC<{
                         </td>
 
                         <td className="py-3 px-3">
-                          <div className="w-24 space-y-1">
-                            <div className="font-mono-num">
-                              {acc.remaining_days !== undefined
-                                ? `${acc.remaining_days.toFixed(1)} 天`
-                                : "免登会话"}
+                          {activeProvider === "meta_muse" ? (
+                            <div className="space-y-0.5">
+                              <div className="font-mono-num z-text-sec">
+                                Web 会话
+                              </div>
+                              <div className="text-[11px] z-text-muted">
+                                {acc.last_checked
+                                  ? `${formatRelativeTimeAgo(acc.last_checked, nowMs) || "刚刚"}同步`
+                                  : "持久 Cookie"}
+                              </div>
                             </div>
-                            <div className="h-1 w-full rounded-full overflow-hidden z-muted">
-                              <div
-                                className="h-full rounded-full"
-                                style={{
-                                  width: `${ttlBar.pct}%`,
-                                  background: isBanned
-                                    ? "var(--text-muted)"
-                                    : ttlBar.color,
-                                }}
-                              />
+                          ) : (
+                            <div className="w-24 space-y-1">
+                              <div className="font-mono-num">
+                                {acc.remaining_days !== undefined
+                                  ? `${acc.remaining_days.toFixed(1)} 天`
+                                  : "免登会话"}
+                              </div>
+                              <div className="h-1 w-full rounded-full overflow-hidden z-muted">
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{
+                                    width: `${ttlBar.pct}%`,
+                                    background: isBanned
+                                      ? "var(--text-muted)"
+                                      : ttlBar.color,
+                                  }}
+                                />
+                              </div>
                             </div>
-                          </div>
+                          )}
                         </td>
 
                         <td className="py-3 px-3 font-mono-num whitespace-nowrap z-text-sec">
                           {acc.total_calls ?? 0} / {acc.failed_calls ?? 0}
+                        </td>
+
+                        <td className="py-3 px-3 max-w-[220px]">
+                          {editingRemarkId === acc.id ? (
+                            <div className="space-y-1 min-w-[170px]">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  maxLength={500}
+                                  value={editingRemarkValue}
+                                  onChange={(e) => setEditingRemarkValue(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void handleSaveRemark(acc);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      handleCancelEditRemark();
+                                    }
+                                  }}
+                                  disabled={savingRemarkId === acc.id}
+                                  placeholder="输入备注（留空清空）"
+                                  className="w-full px-2 py-1 rounded-lg p-input text-xs focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={savingRemarkId === acc.id}
+                                  onClick={() => void handleSaveRemark(acc)}
+                                  className="p-1 rounded-lg z-primary-btn cursor-pointer disabled:opacity-50 shrink-0"
+                                  title="保存备注 (Enter)"
+                                >
+                                  {savingRemarkId === acc.id ? (
+                                    <Loader2 size={11} className="animate-spin" />
+                                  ) : (
+                                    <Check size={11} />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingRemarkId === acc.id}
+                                  onClick={handleCancelEditRemark}
+                                  className="p-1 rounded-lg border z-border z-ghost-btn cursor-pointer disabled:opacity-50 shrink-0"
+                                  title="取消 (Esc)"
+                                >
+                                  <X size={11} />
+                                </button>
+                              </div>
+                              {remarkError && (
+                                <div className="text-[11px] text-rose-500 truncate" title={remarkError}>
+                                  {remarkError}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditRemark(acc)}
+                              className="group/remark inline-flex items-center gap-1.5 max-w-full text-left cursor-pointer rounded px-1.5 py-0.5 -mx-1.5 hover:bg-zinc-500/10 transition-colors"
+                              title={acc.remark ? `${acc.remark}（点击编辑备注）` : "点击添加备注"}
+                            >
+                              <span
+                                className={`truncate max-w-[160px] ${
+                                  acc.remark ? "z-text-sec" : "z-text-muted italic"
+                                }`}
+                              >
+                                {acc.remark || "添加备注"}
+                              </span>
+                              <Pencil
+                                size={11}
+                                className={`shrink-0 z-text-muted ${
+                                  acc.remark ? "opacity-60 group-hover/remark:opacity-100" : "hover-reveal"
+                                }`}
+                              />
+                            </button>
+                          )}
                         </td>
 
                         <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -2469,22 +2677,40 @@ export const PoolConsole: React.FC<{
                               <span>{isProbing ? "测活中" : "测活"}</span>
                             </button>
                             {activeProvider === "meta_muse" && (
-                              <button
-                                type="button"
-                                disabled={actionLoadingKey === `${acc.id}:sync_chrome`}
-                                onClick={() => handleAction(acc, "sync_chrome")}
-                                className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 text-xs"
-                                title="从本机已登录 Chrome 自动提取并同步更新凭据"
-                              >
-                                {actionLoadingKey === `${acc.id}:sync_chrome` && (
-                                  <Loader2 size={11} className="animate-spin" />
-                                )}
-                                <span>
-                                  {actionLoadingKey === `${acc.id}:sync_chrome`
-                                    ? "同步中"
-                                    : "从本机同步"}
-                                </span>
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={actionLoadingKey === `${acc.id}:sync_profile`}
+                                  onClick={() => handleAction(acc, "sync_profile")}
+                                  className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 text-xs"
+                                  title="使用当前 Cookie 无头同步该账号的昵称/邮箱/UID"
+                                >
+                                  {actionLoadingKey === `${acc.id}:sync_profile` && (
+                                    <Loader2 size={11} className="animate-spin" />
+                                  )}
+                                  <span>
+                                    {actionLoadingKey === `${acc.id}:sync_profile`
+                                      ? "同步中"
+                                      : "同步资料"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={actionLoadingKey === `${acc.id}:sync_chrome`}
+                                  onClick={() => handleAction(acc, "sync_chrome")}
+                                  className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 text-xs"
+                                  title="从本机已登录 Chrome 自动提取并同步更新凭据"
+                                >
+                                  {actionLoadingKey === `${acc.id}:sync_chrome` && (
+                                    <Loader2 size={11} className="animate-spin" />
+                                  )}
+                                  <span>
+                                    {actionLoadingKey === `${acc.id}:sync_chrome`
+                                      ? "同步中"
+                                      : "从本机同步"}
+                                  </span>
+                                </button>
+                              </>
                             )}
                             {(acc.type === "cookie" || acc.type === "sso_cookie" || activeProvider === "grok" || activeProvider === "meta_muse") && (
                               <button
@@ -2501,7 +2727,12 @@ export const PoolConsole: React.FC<{
                               <button
                                 type="button"
                                 onClick={() => {
+                                  setOauthTargetAccountId(acc.id);
                                   setOauthTargetEmail(acc.email || acc.id);
+                                  setOauthAccountName(acc.account_name || "");
+                                  setOauthExternalUserId(acc.external_user_id || "");
+                                  setOauthProfileMeta(acc.profile_meta || "");
+                                  setOauthRemarkInput(acc.remark || "");
                                   setOauthCookieInput("");
                                   setShowOAuthGuide(true);
                                 }}
@@ -2642,7 +2873,7 @@ export const PoolConsole: React.FC<{
                   {filteredAccounts.length === 0 && (
                     <tr>
                       <td
-                        colSpan={7}
+                        colSpan={8}
                         className="py-10 text-center z-text-muted"
                       >
                         当前号池无匹配账号，可点击右上角「导入卡密 / JSON」添加账号。
@@ -2805,9 +3036,24 @@ export const PoolConsole: React.FC<{
               </div>
             )}
             {activeProvider === "meta_muse" && (
-              <div className="px-3 py-2.5 rounded-lg border border-blue-500/20 bg-blue-500/5 text-xs text-blue-600 dark:text-blue-400">
-                支持直接粘贴 Cookie（如 datr=...; hatch_sess=...），导入后将立即以 active 状态入池并持久化。
-              </div>
+              <>
+                <div className="space-y-1.5">
+                  <label className="font-medium z-text-sec block">
+                    默认备注（可选，行内第四段 ----remark 优先级更高）
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    value={importRemark}
+                    onChange={(e) => setImportRemark(e.target.value)}
+                    placeholder="例如：主号 / 注册批次 A / 日常短剧测试"
+                    className="w-full px-3 py-2 rounded-xl p-input text-xs focus:outline-none"
+                  />
+                </div>
+                <div className="px-3 py-2.5 rounded-lg border border-blue-500/20 bg-blue-500/5 text-xs text-blue-600 dark:text-blue-400">
+                  支持直接粘贴 Cookie（如 datr=...; hatch_sess=...），或使用 4 段式 <code className="px-1 py-0.5 rounded bg-muted font-mono">邮箱----Cookie----代理----备注</code> 批量导入。
+                </div>
+              </>
             )}
 
             <div className="flex justify-end gap-2 pt-2 border-t z-border">
@@ -3366,7 +3612,7 @@ export const PoolConsole: React.FC<{
                 </p>
               </div>
 
-              {/* 目标账号 */}
+              {/* 目标账号与识别信息 */}
               <div className="space-y-1.5">
                 <label className="font-medium z-text-sec block">
                   目标账号邮箱 / 身份标识
@@ -3377,6 +3623,29 @@ export const PoolConsole: React.FC<{
                   onChange={(e) => setOauthTargetEmail(e.target.value)}
                   placeholder="例如：amyreed374923@outlook.com（留空则自动建新凭据）"
                   className="w-full px-3 py-2 rounded-xl p-code-box font-mono-num text-xs focus:outline-none"
+                />
+                {(oauthAccountName || oauthExternalUserId) && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-emerald-600 dark:text-emerald-400">
+                    {oauthAccountName && <span>识别昵称：{oauthAccountName}</span>}
+                    {oauthExternalUserId && (
+                      <span className="font-mono-num">UID：{oauthExternalUserId}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 账号备注（可选） */}
+              <div className="space-y-1.5">
+                <label className="font-medium z-text-sec block">
+                  账号备注（可选）
+                </label>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={oauthRemarkInput}
+                  onChange={(e) => setOauthRemarkInput(e.target.value)}
+                  placeholder="例如：Google 主号 / 备用测试号 / 注册日期"
+                  className="w-full px-3 py-2 rounded-xl p-input text-xs focus:outline-none"
                 />
               </div>
 
