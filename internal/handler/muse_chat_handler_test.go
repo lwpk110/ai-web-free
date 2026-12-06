@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -472,5 +474,114 @@ func TestAdminMuseChatAnchorContextAndProvenanceChain(t *testing.T) {
 	}
 	if listResp.Total != 3 || listResp.Tasks[0].TaskID != confV3Resp.RegisteredTaskID || listResp.Tasks[2].TaskID != "vtask_orig_v1" {
 		t.Fatalf("expected 3 tasks ordered v3 -> v2 -> v1, got %+v", listResp.Tasks)
+	}
+
+	// 验证子代任务溯源字段在拉取 anchor-context 时注入 Lineage*
+	wChildAnchor := httptest.NewRecorder()
+	router.ServeHTTP(wChildAnchor, httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/meta_muse/accounts/muse_1/muse-chat/anchor-context?video_task_id=vtask_orig_v1&before_count=1&after_limit=6", nil))
+	if wChildAnchor.Code != http.StatusOK {
+		t.Fatalf("expected 200 on child lineage anchor-context, got %d", wChildAnchor.Code)
+	}
+	if len(stub.lastAnchorQ.LineageTaskIDs) < 3 {
+		t.Fatalf("expected >=3 lineage task IDs hydrated for v1->v2->v3, got %+v", stub.lastAnchorQ.LineageTaskIDs)
+	}
+}
+
+func TestAdminMuseChatVideoHandlerThreeTierMaterialize(t *testing.T) {
+	tmpHome := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpHome, DataRoot: tmpHome, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	vidDir := filepath.Join(tmpHome, "data", "videos")
+	if err := os.MkdirAll(vidDir, 0755); err != nil {
+		t.Fatalf("mkdir videos: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vidDir, "vtask_handler_local.mp4"), []byte("LOCAL-HANDLER-MP4"), 0644); err != nil {
+		t.Fatalf("write local mp4: %v", err)
+	}
+
+	qiniuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("QINIU-HANDLER-MP4"))
+	}))
+	defer qiniuSrv.Close()
+
+	if err := testDB.Create(&db.VideoTaskRecord{
+		ID:                "vtask_handler_local",
+		TaskID:            "vtask_handler_local",
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            "本地视频",
+		Status:            "SUCCEEDED",
+		VideoURL:          "/v1/videos/files/vtask_handler_local",
+		UpstreamAssetPath: "/workspace/muse video/handler_local.mp4",
+		CreatedAt:         time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create local db record: %v", err)
+	}
+	if err := testDB.Create(&db.VideoTaskRecord{
+		ID:                "vtask_handler_qiniu",
+		TaskID:            "vtask_handler_qiniu",
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            "七牛视频",
+		Status:            "SUCCEEDED",
+		VideoURL:          "/v1/videos/files/vtask_handler_qiniu",
+		StorageURL:        qiniuSrv.URL + "/storage/videos/vtask_handler_qiniu.mp4",
+		UpstreamAssetPath: "/workspace/muse video/handler_qiniu.mp4",
+		CreatedAt:         time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create qiniu db record: %v", err)
+	}
+
+	pool := accounts.NewPool(nil)
+	proxyPool := proxy.NewPool(nil)
+	cfg := &config.Config{}
+	reg := provider.NewRegistry()
+	provider.RegisterDefaultProviders(reg, provider.NewChatGPTProvider(pool, proxyPool, cfg, nil))
+
+	museProv := provider.NewMetaMuseProvider(nil, "")
+	_, _ = museProv.ImportCredentials(provider.ImportRequest{
+		CredentialType: "cookie",
+		Tokens:         []string{"tier@example.com----hatch_sess=sess_ok"},
+	})
+	reg.Register(museProv)
+
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: pool,
+		ProxyPool:   proxyPool,
+		Registry:    reg,
+		Config:      cfg,
+	})
+
+	// 1. 本地缓存命中
+	bodyLocal, _ := json.Marshal(map[string]any{
+		"path": "sandbox://workspace/muse video/handler_local.mp4",
+	})
+	reqLocal := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/tier@example.com/muse-chat/video", bytes.NewReader(bodyLocal))
+	reqLocal.Header.Set("Content-Type", "application/json")
+	wLocal := httptest.NewRecorder()
+	router.ServeHTTP(wLocal, reqLocal)
+	if wLocal.Code != http.StatusOK || !strings.Contains(wLocal.Body.String(), `"source":"local"`) || !strings.Contains(wLocal.Body.String(), "/v1/videos/files/vtask_handler_local") {
+		t.Fatalf("expected 200 local source, got %d: %s", wLocal.Code, wLocal.Body.String())
+	}
+
+	// 2. 本地缺失、七牛云命中（无需启动 Muse 浏览器）
+	bodyQiniu, _ := json.Marshal(map[string]any{
+		"path": "/workspace/muse video/handler_qiniu.mp4",
+	})
+	reqQiniu := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/tier@example.com/muse-chat/video", bytes.NewReader(bodyQiniu))
+	reqQiniu.Header.Set("Content-Type", "application/json")
+	wQiniu := httptest.NewRecorder()
+	router.ServeHTTP(wQiniu, reqQiniu)
+	if wQiniu.Code != http.StatusOK || !strings.Contains(wQiniu.Body.String(), `"source":"qiniu"`) || !strings.Contains(wQiniu.Body.String(), "/v1/videos/files/vtask_handler_qiniu") {
+		t.Fatalf("expected 200 qiniu source, got %d: %s", wQiniu.Code, wQiniu.Body.String())
 	}
 }

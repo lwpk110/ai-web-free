@@ -74,6 +74,43 @@ func (t *TieredStorageEngine) GetQiniuClient() *QiniuClient {
 	return t.qiniu
 }
 
+// QiniuObjectURL 检查对象是否存在于七牛云并返回对应的云端 URL（优先复用 listedSet 缓存以避开逐条 STAT 请求）。
+func (t *TieredStorageEngine) QiniuObjectURL(ctx context.Context, relPath string, listedSet map[string]bool) (string, bool) {
+	if t == nil || t.qiniu == nil {
+		return "", false
+	}
+	normalized := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"), "/")
+	if normalized == "" {
+		return "", false
+	}
+	keysToTry := []string{normalized}
+	if !strings.HasPrefix(normalized, "storage/") {
+		keysToTry = append(keysToTry, "storage/"+normalized)
+	} else {
+		keysToTry = append(keysToTry, strings.TrimPrefix(normalized, "storage/"))
+	}
+	if len(listedSet) > 0 {
+		for _, k := range keysToTry {
+			norm := strings.TrimPrefix(k, "storage/")
+			if listedSet[k] || listedSet[norm] {
+				if u := t.qiniu.DownloadURL(k); u != "" {
+					return u, true
+				}
+				return "/storage/" + norm, true
+			}
+		}
+	}
+	for _, k := range keysToTry {
+		if t.qiniu.Exists(ctx, k) {
+			if u := t.qiniu.DownloadURL(k); u != "" {
+				return u, true
+			}
+			return "/storage/" + strings.TrimPrefix(k, "storage/"), true
+		}
+	}
+	return "", false
+}
+
 func (t *TieredStorageEngine) LocalFilePath(path string) (string, bool) {
 	if t == nil || t.local == nil {
 		return "", false

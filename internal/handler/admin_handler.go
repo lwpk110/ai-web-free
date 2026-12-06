@@ -18,6 +18,7 @@ import (
 	"ai-web-free/internal/opslog"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/proxy"
+	"ai-web-free/internal/storage"
 	"ai-web-free/middlewares"
 
 	"github.com/gin-gonic/gin"
@@ -50,14 +51,43 @@ func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.
 	}
 }
 
+type museVideoResolverTarget interface {
+	SetStorageEngine(storage.StorageEngine)
+	SetVideoTaskLookup(func() []provider.MuseVideoTaskHint)
+}
+
+func (h *AdminHandler) syncMuseVideoResolver() {
+	if h == nil || h.registry == nil {
+		return
+	}
+	p, ok := h.registry.Get("meta_muse")
+	if !ok || p == nil {
+		return
+	}
+	target, ok := p.(museVideoResolverTarget)
+	if !ok || target == nil {
+		return
+	}
+	if h.runtime != nil && h.runtime.StorageEngine != nil {
+		target.SetStorageEngine(h.runtime.StorageEngine)
+	} else if h.videoHandler != nil && h.videoHandler.storageEngine != nil {
+		target.SetStorageEngine(h.videoHandler.storageEngine)
+	}
+	if h.videoHandler != nil {
+		target.SetVideoTaskLookup(h.videoHandler.LookupMuseVideoHints)
+	}
+}
+
 // SetRuntime 注入运维句柄所需的号池、队列与审计运行态。
 func (h *AdminHandler) SetRuntime(rt *GatewayRuntime) {
 	h.runtime = rt
+	h.syncMuseVideoResolver()
 }
 
 // SetVideoHandler 注入视频处理器，以便 Muse Chat 确认成片后自动登记到视频库。
 func (h *AdminHandler) SetVideoHandler(vh *VideoHandler) {
 	h.videoHandler = vh
+	h.syncMuseVideoResolver()
 }
 
 func (h *AdminHandler) accountPool() *accounts.Pool {

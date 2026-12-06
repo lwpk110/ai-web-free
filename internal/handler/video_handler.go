@@ -1273,12 +1273,24 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 					}
 				}
 				task = &VideoTask{
-					TaskID:   rec.TaskID,
-					VideoURL: targetURL,
-					Status:   rec.Status,
+					TaskID:        rec.TaskID,
+					VideoURL:      targetURL,
+					LocalFilePath: rec.LocalFilePath,
+					StorageURL:    rec.StorageURL,
+					Status:        rec.Status,
 				}
 				exists = true
 			}
+		}
+	}
+
+	// 1.2 若任务记录了有效本地文件路径，直接本地输出
+	if exists && task != nil && strings.TrimSpace(task.LocalFilePath) != "" {
+		if info, statErr := os.Stat(strings.TrimSpace(task.LocalFilePath)); statErr == nil && !info.IsDir() && info.Size() > 0 {
+			c.Header("Cache-Control", "public, max-age=604800")
+			c.Header("Cross-Origin-Resource-Policy", "cross-origin")
+			c.File(strings.TrimSpace(task.LocalFilePath))
+			return
 		}
 	}
 
@@ -1298,6 +1310,38 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 		if data, err := mse.Read(c.Request.Context(), "videos/"+id+".mp4"); err == nil && len(data) > 0 {
 			serveVideoBytes(c, id+".mp4", data)
 			return
+		}
+	}
+
+	// 2.5 若任务关联了七牛云 storage_url，优先从七牛存储拉取/回填，避免无效外部地址
+	if exists && task != nil && strings.TrimSpace(task.StorageURL) != "" {
+		sURL := strings.TrimSpace(task.StorageURL)
+		if strings.HasPrefix(sURL, "/storage/") {
+			if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+				if data, err := mse.Read(c.Request.Context(), strings.TrimPrefix(sURL, "/storage/")); err == nil && len(data) > 0 {
+					serveVideoBytes(c, id+".mp4", data)
+					return
+				}
+			}
+		} else if strings.HasPrefix(sURL, "http://") || strings.HasPrefix(sURL, "https://") {
+			if te, ok := h.storageEngine.(*storage.TieredStorageEngine); ok && te != nil && te.GetQiniuClient() != nil {
+				sURL = te.GetQiniuClient().SignURLIfMatching(sURL)
+			}
+			fetchCtx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+			req, reqErr := http.NewRequestWithContext(fetchCtx, http.MethodGet, sURL, nil)
+			if reqErr == nil {
+				if resp, respErr := (&http.Client{Timeout: 60 * time.Second}).Do(req); respErr == nil {
+					data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+					resp.Body.Close()
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 && readErr == nil && len(data) > 0 {
+						_, _, _ = h.saveVideoBytesLocally(context.Background(), id, data)
+						cancel()
+						serveVideoBytes(c, id+".mp4", data)
+						return
+					}
+				}
+			}
+			cancel()
 		}
 	}
 
@@ -1772,6 +1816,86 @@ func videoTaskFromRecord(r db.VideoTaskRecord) *VideoTask {
 		task.LocalURL = "/v1/videos/files/" + r.TaskID
 	}
 	return task
+}
+
+// LookupMuseVideoHints 返回视频工坊内存态任务线索列表，供 Muse Chat 三级缓存解析使用。
+func (h *VideoHandler) LookupMuseVideoHints() []provider.MuseVideoTaskHint {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]provider.MuseVideoTaskHint, 0, len(h.order))
+	for i := len(h.order) - 1; i >= 0; i-- {
+		t, ok := h.tasks[h.order[i]]
+		if !ok || t == nil {
+			continue
+		}
+		out = append(out, provider.MuseVideoTaskHint{
+			TaskID:            t.TaskID,
+			VidID:             t.VidID,
+			AccountEmail:      t.AccountEmail,
+			VideoURL:          t.VideoURL,
+			LocalURL:          t.LocalURL,
+			LocalFilePath:     t.LocalFilePath,
+			StorageURL:        t.StorageURL,
+			UpstreamSessionID: t.UpstreamSessionID,
+			UpstreamMsgID:     t.UpstreamMsgID,
+			UpstreamSeq:       t.UpstreamSeq,
+			UpstreamAssetPath: t.UpstreamAssetPath,
+			UpstreamAssetURL:  t.UpstreamAssetURL,
+			Status:            t.Status,
+		})
+	}
+	return out
+}
+
+// GetVideoLineageTasks 返回与指定任务处于同一祖先/派生溯源链（root_task_id / parent_task_id）的所有任务快照。
+func (h *VideoHandler) GetVideoLineageTasks(taskID string) []*VideoTask {
+	if h == nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	anchor, ok := h.GetVideoTaskInternal(strings.TrimSpace(taskID))
+	if !ok || anchor == nil {
+		return nil
+	}
+	rootID := strings.TrimSpace(anchor.RootTaskID)
+	if rootID == "" {
+		rootID = anchor.TaskID
+	}
+
+	seen := make(map[string]bool)
+	var out []*VideoTask
+	addTask := func(t *VideoTask) {
+		if t == nil || t.TaskID == "" || seen[t.TaskID] {
+			return
+		}
+		seen[t.TaskID] = true
+		cp := *t
+		out = append(out, &cp)
+	}
+	addTask(anchor)
+
+	h.mu.RLock()
+	for _, t := range h.tasks {
+		if t == nil {
+			continue
+		}
+		if t.TaskID == rootID || t.RootTaskID == rootID || t.ParentTaskID == anchor.TaskID || t.TaskID == anchor.ParentTaskID {
+			addTask(t)
+		}
+	}
+	h.mu.RUnlock()
+
+	if gormDB := db.GetDB(); gormDB != nil {
+		var records []db.VideoTaskRecord
+		if err := gormDB.Where("task_id = ? OR root_task_id = ? OR parent_task_id = ?", rootID, rootID, anchor.TaskID).Find(&records).Error; err == nil {
+			for _, r := range records {
+				addTask(videoTaskFromRecord(r))
+			}
+		}
+	}
+	return out
 }
 
 // GetVideoTaskInternal 供短剧 DAG 引擎查询视频任务最新状态（内存优先，兜底查库）。

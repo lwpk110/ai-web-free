@@ -83,8 +83,58 @@ function matchMethodLabel(method?: string): string {
 }
 
 function normalizeVideoKey(v: MuseChatVideo): string {
-  const raw = (v.path || v.original_url || v.local_url || v.label || "").trim();
+  const raw = (v.path || v.original_url || v.local_url || v.storage_url || v.label || "").trim();
   return raw.replace(/^sandbox:\/\//, "").replace(/^\/+/, "");
+}
+
+function getVideoPlayableURL(v?: MuseChatVideo | null): string {
+  if (!v) return "";
+  return (v.local_url || v.storage_url || "").trim();
+}
+
+function getVideoSourceBadge(
+  v?: MuseChatVideo | null
+): { label: string; className: string } | null {
+  if (!v) return null;
+  const playable = getVideoPlayableURL(v);
+  if (!playable) return null;
+  const src = (v.source || "").toLowerCase();
+  if (src === "local") {
+    return {
+      label: "本地缓存",
+      className:
+        "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+    };
+  }
+  if (src === "qiniu") {
+    return {
+      label: "七牛云",
+      className:
+        "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30",
+    };
+  }
+  if (src === "muse") {
+    return {
+      label: "Muse",
+      className:
+        "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30",
+    };
+  }
+  if (playable.startsWith("/v1/videos/files/")) {
+    return {
+      label: "本地缓存",
+      className:
+        "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+    };
+  }
+  if (v.storage_url) {
+    return {
+      label: "七牛云",
+      className:
+        "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30",
+    };
+  }
+  return null;
 }
 
 function formatBytes(bytes?: number): string {
@@ -251,7 +301,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       seq: anchorTask.upstream_seq || 0,
       path: anchorTask.upstream_asset_path,
       originalUrl: anchorTask.upstream_asset_url,
-      localUrl: anchorTask.local_url || anchorTask.video_url,
+      localUrl: anchorTask.local_url || anchorTask.storage_url || anchorTask.video_url,
       byteLen: anchorTask.expected_bytes,
       prompt: anchorTask.prompt,
       vidId: anchorTask.vid_id,
@@ -317,7 +367,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     seq?: number;
     video: MuseChatVideo;
   } | null>(() =>
-    anchorTask && (anchorTask.local_url || anchorTask.video_url)
+    anchorTask && (anchorTask.local_url || anchorTask.storage_url || anchorTask.video_url)
       ? {
           messageId: anchorTask.upstream_msg_id || "",
           seq: anchorTask.upstream_seq || 0,
@@ -325,7 +375,10 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             label: anchorTask.vid_id || "原片",
             path: anchorTask.upstream_asset_path,
             original_url: anchorTask.upstream_asset_url,
-            local_url: anchorTask.local_url || anchorTask.video_url,
+            local_url: anchorTask.local_url || anchorTask.storage_url || anchorTask.video_url,
+            storage_url: anchorTask.storage_url,
+            task_id: anchorTask.task_id,
+            source: anchorTask.local_url ? "local" : anchorTask.storage_url ? "qiniu" : undefined,
             byte_len: anchorTask.expected_bytes,
           },
         }
@@ -353,7 +406,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       const m = msgs[i];
       if (m.videos && m.videos.length > 0) {
         const preferred =
-          m.videos.find((v) => Boolean(v.local_url)) || m.videos[m.videos.length - 1];
+          m.videos.find((v) => Boolean(getVideoPlayableURL(v))) || m.videos[m.videos.length - 1];
         setSelectedVideo({ messageId: m.message_id, seq: m.seq, video: preferred });
         return;
       }
@@ -379,7 +432,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           anchorAssetPath: anchorTask.upstream_asset_path,
           anchorAssetUrl: anchorTask.upstream_asset_url,
           anchorPrompt: anchorTask.prompt,
-          beforeCount: 3,
+          beforeCount: 1,
           afterLimit: targetAfter,
           includeSessions: true,
         });
@@ -535,8 +588,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     setMaterializingKey(key);
     setErrorMsg(null);
     try {
-      const res = await materializeMuseChatVideo(accountId, video);
+      const res = await materializeMuseChatVideo(accountId, video, "meta_muse", {
+        messageId,
+        anchorTaskId: anchorTask?.task_id,
+      });
       const updated = res.video;
+      const updatedPlayable = getVideoPlayableURL(updated);
       setMessages((prev) =>
         prev.map((m) => {
           if (!m.videos || m.videos.length === 0) return m;
@@ -552,7 +609,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       setAnchorCandidates((prev) =>
         prev.map((c) =>
           normalizeVideoKey({ path: c.path, original_url: c.originalUrl, local_url: c.localUrl }) === key
-            ? { ...c, localUrl: updated.local_url || c.localUrl, byteLen: updated.byte_len || c.byteLen }
+            ? { ...c, localUrl: updatedPlayable || c.localUrl, byteLen: updated.byte_len || c.byteLen }
             : c
         )
       );
@@ -1108,7 +1165,9 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] z-text-muted">
               <span className="inline-flex items-center gap-1">
                 <History size={11} className="text-blue-500" />
-                双段窗口：锚点前 {anchorMeta.before_count} 条 + 锚点消息 + 后续最新 {anchorMeta.after_limit} 条
+                {anchorMeta.before_count <= 1
+                  ? `精准锚定：触发指令 + 锚点视频 + 后续本片微调（最多 ${anchorMeta.after_limit} 条）`
+                  : `双段窗口：锚点前 ${anchorMeta.before_count} 条 + 锚点消息 + 后续最新 ${anchorMeta.after_limit} 条`}
                 {anchorMeta.filtered_noise_count > 0
                   ? `（已自动屏蔽 ${anchorMeta.filtered_noise_count} 条无关短片噪音）`
                   : ""}
@@ -1227,6 +1286,8 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                         {msg.videos.map((vid, vIdx) => {
                           const vKey = normalizeVideoKey(vid);
                           const isMat = materializingKey === vKey;
+                          const playableUrl = getVideoPlayableURL(vid);
+                          const sourceBadge = getVideoSourceBadge(vid);
                           const isSelected =
                             selectedVideo &&
                             normalizeVideoKey(selectedVideo.video) === vKey;
@@ -1245,6 +1306,13 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                   <span className="font-medium truncate">
                                     {vid.label || vid.path?.split("/").pop() || "Muse 生成视频"}
                                   </span>
+                                  {sourceBadge && (
+                                    <span
+                                      className={`px-1.5 py-0.25 rounded border text-[10px] font-medium shrink-0 ${sourceBadge.className}`}
+                                    >
+                                      {sourceBadge.label}
+                                    </span>
+                                  )}
                                   {vid.byte_len ? (
                                     <span className="text-[10px] z-text-muted font-mono-num shrink-0">
                                       ({formatBytes(vid.byte_len)})
@@ -1252,7 +1320,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                   ) : null}
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
-                                  {vid.local_url ? (
+                                  {playableUrl ? (
                                     <>
                                       <button
                                         type="button"
@@ -1286,7 +1354,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                         <span>{isSelected ? "已选定成片" : "选为成片"}</span>
                                       </button>
                                       <a
-                                        href={vid.local_url}
+                                        href={playableUrl}
                                         download
                                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md border z-border z-ghost-btn text-[11px]"
                                         title="下载 MP4 视频"
@@ -1314,12 +1382,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                 </div>
                               </div>
 
-                              {vid.local_url && (
+                              {playableUrl && (
                                 <video
                                   controls
                                   playsInline
                                   preload="metadata"
-                                  src={vid.local_url}
+                                  src={playableUrl}
                                   className="w-full max-h-64 rounded-lg bg-black"
                                 />
                               )}
