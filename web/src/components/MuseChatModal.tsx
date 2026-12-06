@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  Anchor,
   Check,
   CheckCircle2,
   ChevronUp,
   Clapperboard,
   Download,
+  Eye,
   Film,
+  History,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -15,13 +19,17 @@ import {
 } from "lucide-react";
 import {
   AccountView,
+  MuseAnchorContextResponse,
   MuseChatConfirmResponse,
   MuseChatMessage,
   MuseChatSendTask,
   MuseChatSession,
   MuseChatVideo,
+  VideoTask,
   closeMuseChatSession,
   confirmMuseChat,
+  fetchAccounts,
+  fetchMuseChatAnchorContext,
   fetchMuseChatMessages,
   getMuseChatTask,
   materializeMuseChatVideo,
@@ -29,9 +37,49 @@ import {
 } from "../api/client";
 
 interface MuseChatModalProps {
-  account: AccountView;
+  account?: AccountView | null;
+  anchorTask?: VideoTask | null;
+  accounts?: AccountView[];
   onClose: () => void;
   onConfirmed?: (res: MuseChatConfirmResponse, account: AccountView) => void;
+}
+
+interface AnchorVersionCandidate {
+  key: string;
+  versionLabel: string;
+  messageId: string;
+  seq: number;
+  path?: string;
+  originalUrl?: string;
+  localUrl?: string;
+  byteLen?: number;
+  prompt?: string;
+  vidId?: string;
+  belongsToActiveSession: boolean;
+}
+
+function isMuseAccountUsable(acc?: AccountView | null): acc is AccountView {
+  if (!acc) return false;
+  return acc.status === "active" || acc.status === "standby";
+}
+
+function matchMethodLabel(method?: string): string {
+  switch (method) {
+    case "asset_path":
+      return "文件路径精准锚定";
+    case "seq":
+      return "消息序号精准锚定";
+    case "msg_id":
+      return "消息 ID 精准锚定";
+    case "vid_id":
+      return "VID 标识锚定";
+    case "fuzzy_prompt_time":
+      return "老数据 Prompt + 时间智能匹配";
+    case "fallback_latest":
+      return "未命中精确锚点，展示最新会话";
+    default:
+      return "锚点聚焦";
+  }
 }
 
 function normalizeVideoKey(v: MuseChatVideo): string {
@@ -81,12 +129,171 @@ function mergeMessagesUnique(
 }
 
 export const MuseChatModal: React.FC<MuseChatModalProps> = ({
-  account,
+  account: initialAccount,
+  anchorTask,
+  accounts: providedAccounts,
   onClose,
   onConfirmed,
 }) => {
+  const isAnchorMode = Boolean(anchorTask);
+
+  const [museAccounts, setMuseAccounts] = useState<AccountView[]>(providedAccounts || []);
+  const [accountsLoaded, setAccountsLoaded] = useState<boolean>(
+    Boolean(providedAccounts && providedAccounts.length > 0) || !anchorTask
+  );
+
+  // 解析原账号状态与跨账号兜底选择（情形 B）
+  const origMatchedAccount = useMemo(() => {
+    if (!anchorTask) return initialAccount || null;
+    const target = (anchorTask.account_email || "").trim().toLowerCase();
+    if (target) {
+      const found = museAccounts.find(
+        (a) =>
+          (a.email && a.email.toLowerCase() === target) ||
+          a.id.toLowerCase() === target
+      );
+      if (found) return found;
+    }
+    if (initialAccount) return initialAccount;
+    return null;
+  }, [anchorTask, initialAccount, museAccounts]);
+
+  const activeFallbackAccounts = useMemo(
+    () => museAccounts.filter((a) => isMuseAccountUsable(a)),
+    [museAccounts]
+  );
+
+  const origAccountUnavailable = useMemo(() => {
+    if (!anchorTask) return false;
+    if (!accountsLoaded) return false;
+    return !isMuseAccountUsable(origMatchedAccount);
+  }, [anchorTask, accountsLoaded, origMatchedAccount]);
+
+  const [fallbackAccountId, setFallbackAccountId] = useState<string>("");
+
+  useEffect(() => {
+    if (!origAccountUnavailable) return;
+    if (
+      fallbackAccountId &&
+      activeFallbackAccounts.some((a) => a.id === fallbackAccountId)
+    ) {
+      return;
+    }
+    if (activeFallbackAccounts.length > 0) {
+      setFallbackAccountId(activeFallbackAccounts[0].id);
+    } else {
+      setFallbackAccountId("");
+    }
+  }, [origAccountUnavailable, activeFallbackAccounts, fallbackAccountId]);
+
+  const activeAccount: AccountView | null = useMemo(() => {
+    if (!anchorTask) return initialAccount || null;
+    if (!origAccountUnavailable && origMatchedAccount) {
+      return origMatchedAccount;
+    }
+    if (fallbackAccountId) {
+      return (
+        activeFallbackAccounts.find((a) => a.id === fallbackAccountId) ||
+        activeFallbackAccounts[0] ||
+        null
+      );
+    }
+    return activeFallbackAccounts[0] || origMatchedAccount || initialAccount || null;
+  }, [
+    anchorTask,
+    initialAccount,
+    origAccountUnavailable,
+    origMatchedAccount,
+    fallbackAccountId,
+    activeFallbackAccounts,
+  ]);
+
+  const accountId = activeAccount?.id || "";
+
+  useEffect(() => {
+    if (providedAccounts && providedAccounts.length > 0) {
+      setMuseAccounts(providedAccounts);
+      setAccountsLoaded(true);
+      return;
+    }
+    if (!anchorTask) return;
+    let cancelled = false;
+    void fetchAccounts("meta_muse")
+      .then((res) => {
+        if (!cancelled) {
+          setMuseAccounts(res.accounts || []);
+          setAccountsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAccountsLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [anchorTask, providedAccounts]);
+
+  const [contextMode, setContextMode] = useState<"anchor" | "full">(
+    anchorTask ? "anchor" : "full"
+  );
+  const [afterLimit, setAfterLimit] = useState<number>(6);
+  const [anchorMeta, setAnchorMeta] = useState<MuseAnchorContextResponse | null>(null);
+
+  const initialCandidate = useMemo<AnchorVersionCandidate | null>(() => {
+    if (!anchorTask) return null;
+    const rev = anchorTask.revision && anchorTask.revision > 1 ? anchorTask.revision : 1;
+    return {
+      key: `orig:${anchorTask.task_id}`,
+      versionLabel: rev > 1 ? `基准版 v${rev}` : "原片 v1",
+      messageId: anchorTask.upstream_msg_id || "",
+      seq: anchorTask.upstream_seq || 0,
+      path: anchorTask.upstream_asset_path,
+      originalUrl: anchorTask.upstream_asset_url,
+      localUrl: anchorTask.local_url || anchorTask.video_url,
+      byteLen: anchorTask.expected_bytes,
+      prompt: anchorTask.prompt,
+      vidId: anchorTask.vid_id,
+      belongsToActiveSession: !origAccountUnavailable,
+    };
+  }, [anchorTask, origAccountUnavailable]);
+
+  const [anchorCandidates, setAnchorCandidates] = useState<AnchorVersionCandidate[]>(() =>
+    initialCandidate ? [initialCandidate] : []
+  );
+  const [activeAnchorKey, setActiveAnchorKey] = useState<string>(
+    initialCandidate ? initialCandidate.key : ""
+  );
+
+  useEffect(() => {
+    if (!initialCandidate) return;
+    setAnchorCandidates((prev) => {
+      const existingIdx = prev.findIndex((c) => c.key === initialCandidate.key);
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        next[existingIdx] = {
+          ...next[existingIdx],
+          belongsToActiveSession: !origAccountUnavailable,
+        };
+        return next;
+      }
+      return [initialCandidate, ...prev];
+    });
+  }, [initialCandidate, origAccountUnavailable]);
+
+  const activeAnchor = useMemo(() => {
+    if (anchorCandidates.length === 0) return null;
+    return (
+      anchorCandidates.find((c) => c.key === activeAnchorKey) ||
+      anchorCandidates[anchorCandidates.length - 1]
+    );
+  }, [anchorCandidates, activeAnchorKey]);
+
   const [sessions, setSessions] = useState<MuseChatSession[]>([]);
-  const [selectedSessionId, setSelectedSessionId] = useState<string>("");
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(
+    anchorTask?.upstream_session_id || ""
+  );
   const [limitInput, setLimitInput] = useState<number>(20);
   const [messages, setMessages] = useState<MuseChatMessage[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -98,17 +305,32 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const [promptInput, setPromptInput] = useState("");
-  const [duration, setDuration] = useState<number>(0);
-  const [aspectRatio, setAspectRatio] = useState<string>("");
-  const [resolution, setResolution] = useState<string>("");
+  const [duration, setDuration] = useState<number>(anchorTask?.duration || 0);
+  const [aspectRatio, setAspectRatio] = useState<string>(anchorTask?.aspect_ratio || "");
+  const [resolution, setResolution] = useState<string>(anchorTask?.resolution || "");
 
   const [activeTask, setActiveTask] = useState<MuseChatSendTask | null>(null);
   const [sending, setSending] = useState(false);
   const [materializingKey, setMaterializingKey] = useState<string | null>(null);
   const [selectedVideo, setSelectedVideo] = useState<{
     messageId: string;
+    seq?: number;
     video: MuseChatVideo;
-  } | null>(null);
+  } | null>(() =>
+    anchorTask && (anchorTask.local_url || anchorTask.video_url)
+      ? {
+          messageId: anchorTask.upstream_msg_id || "",
+          seq: anchorTask.upstream_seq || 0,
+          video: {
+            label: anchorTask.vid_id || "原片",
+            path: anchorTask.upstream_asset_path,
+            original_url: anchorTask.upstream_asset_url,
+            local_url: anchorTask.local_url || anchorTask.video_url,
+            byte_len: anchorTask.expected_bytes,
+          },
+        }
+      : null
+  );
   const [confirming, setConfirming] = useState(false);
   const [closingSession, setClosingSession] = useState(false);
 
@@ -132,21 +354,109 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       if (m.videos && m.videos.length > 0) {
         const preferred =
           m.videos.find((v) => Boolean(v.local_url)) || m.videos[m.videos.length - 1];
-        setSelectedVideo({ messageId: m.message_id, video: preferred });
+        setSelectedVideo({ messageId: m.message_id, seq: m.seq, video: preferred });
         return;
       }
     }
   }, []);
 
+  const loadAnchorContext = useCallback(
+    async (opts?: { sessionId?: string; afterLim?: number; targetAccountId?: string }) => {
+      const targetAcc = opts?.targetAccountId ?? accountId;
+      if (!targetAcc || !anchorTask) return;
+      const targetAfter = Math.max(1, Math.min(50, opts?.afterLim ?? afterLimit));
+      const targetSession =
+        opts?.sessionId !== undefined ? opts.sessionId : selectedSessionId;
+      setLoadingMessages(true);
+      setErrorMsg(null);
+      try {
+        const res = await fetchMuseChatAnchorContext(targetAcc, {
+          videoTaskId: anchorTask.task_id,
+          sessionId: targetSession || anchorTask.upstream_session_id || undefined,
+          vidId: anchorTask.vid_id,
+          anchorMsgId: anchorTask.upstream_msg_id,
+          anchorSeq: anchorTask.upstream_seq,
+          anchorAssetPath: anchorTask.upstream_asset_path,
+          anchorAssetUrl: anchorTask.upstream_asset_url,
+          anchorPrompt: anchorTask.prompt,
+          beforeCount: 3,
+          afterLimit: targetAfter,
+          includeSessions: true,
+        });
+        setAnchorMeta(res);
+        if (Array.isArray(res.sessions) && res.sessions.length > 0) {
+          setSessions(res.sessions);
+        }
+        if (res.session_id) {
+          setSelectedSessionId(res.session_id);
+        }
+        setMessages(res.messages || []);
+        setHasMore(res.has_more_before);
+        setNextCursor(
+          res.messages && res.messages.length > 0 ? res.messages[0].seq || 0 : 0
+        );
+
+        // 若服务端（含情形 A 模糊匹配）解析出更完整的锚点元数据，同步补齐到原片候选条目
+        if (res.anchor_found) {
+          setAnchorCandidates((prev) =>
+            prev.map((c) => {
+              if (c.key !== `orig:${anchorTask.task_id}`) return c;
+              return {
+                ...c,
+                messageId: c.messageId || res.anchor_message_id || "",
+                seq: c.seq || res.anchor_seq || 0,
+                path: c.path || res.anchor_video?.path,
+                originalUrl: c.originalUrl || res.anchor_video?.original_url,
+                localUrl: c.localUrl || res.anchor_video?.local_url,
+                byteLen: c.byteLen || res.anchor_video?.byte_len,
+              };
+            })
+          );
+          if (res.anchor_video && (!selectedVideo || !selectedVideo.video.path)) {
+            setSelectedVideo((prev) => ({
+              messageId: res.anchor_message_id || prev?.messageId || "",
+              seq: res.anchor_seq || prev?.seq,
+              video: {
+                ...prev?.video,
+                ...res.anchor_video,
+                local_url: res.anchor_video?.local_url || prev?.video.local_url,
+              },
+            }));
+          }
+        }
+
+        setStatusNotice(
+          `已加载锚点上下文共 ${(res.messages || []).length} 条消息（${matchMethodLabel(res.match_method)}${
+            res.filtered_noise_count > 0
+              ? `，已过滤 ${res.filtered_noise_count} 条无关短片噪音`
+              : ""
+          }）`
+        );
+      } catch (e: any) {
+        setErrorMsg(e?.message || "拉取 Muse 锚点上下文失败");
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [accountId, anchorTask, afterLimit, selectedSessionId, selectedVideo]
+  );
+
   const loadMessages = useCallback(
-    async (opts?: { sessionId?: string; limit?: number; includeSessions?: boolean }) => {
+    async (opts?: {
+      sessionId?: string;
+      limit?: number;
+      includeSessions?: boolean;
+      targetAccountId?: string;
+    }) => {
+      const targetAcc = opts?.targetAccountId ?? accountId;
+      if (!targetAcc) return;
       const targetLimit = Math.max(1, Math.min(200, opts?.limit ?? limitInput));
       const targetSession =
         opts?.sessionId !== undefined ? opts.sessionId : selectedSessionId;
       setLoadingMessages(true);
       setErrorMsg(null);
       try {
-        const res = await fetchMuseChatMessages(account.id, {
+        const res = await fetchMuseChatMessages(targetAcc, {
           sessionId: targetSession || undefined,
           limit: targetLimit,
           includeSessions: opts?.includeSessions ?? true,
@@ -161,7 +471,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
         setHasMore(Boolean(res.has_more));
         setNextCursor(res.next_cursor || 0);
         setStatusNotice(
-          `已拉取最近 ${(res.messages || []).length} 条消息${res.has_more ? "（仍有更早历史可加载）" : ""}`
+          `已拉取最近 ${(res.messages || []).length} 条完整会话消息${res.has_more ? "（仍有更早历史可加载）" : ""}`
         );
         if (!selectedVideo && res.messages && res.messages.length > 0) {
           applySelectedLatestVideo(res.messages);
@@ -175,20 +485,35 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
         setLoadingMessages(false);
       }
     },
-    [account.id, limitInput, selectedSessionId, selectedVideo, applySelectedLatestVideo]
+    [accountId, limitInput, selectedSessionId, selectedVideo, applySelectedLatestVideo]
   );
 
   useEffect(() => {
-    void loadMessages({ sessionId: "", limit: 20, includeSessions: true });
+    if (!accountsLoaded) return;
+    if (!accountId) return;
+    if (anchorTask && !origAccountUnavailable && contextMode === "anchor") {
+      void loadAnchorContext({ targetAccountId: accountId });
+    } else if (anchorTask && origAccountUnavailable) {
+      // 情形 B：跨账号兜底模式下加载新选定活跃账号的会话列表，不强行拉取原账号历史
+      setMessages([]);
+      setAnchorMeta(null);
+      setSelectedSessionId("");
+      setStatusNotice(
+        `已切换至活跃账号 ${activeAccount?.email || activeAccount?.id}，可直接输入微调指令（发送时将自动附带本地原片作为参考素材）`
+      );
+      void loadMessages({ sessionId: "", limit: 10, includeSessions: true, targetAccountId: accountId });
+    } else {
+      void loadMessages({ sessionId: selectedSessionId || "", limit: 20, includeSessions: true, targetAccountId: accountId });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account.id]);
+  }, [accountId, accountsLoaded, origAccountUnavailable]);
 
   const handleLoadOlder = async () => {
-    if (!hasMore || nextCursor <= 0 || loadingOlder) return;
+    if (!accountId || !hasMore || nextCursor <= 0 || loadingOlder) return;
     setLoadingOlder(true);
     setErrorMsg(null);
     try {
-      const res = await fetchMuseChatMessages(account.id, {
+      const res = await fetchMuseChatMessages(accountId, {
         sessionId: selectedSessionId || undefined,
         limit: Math.max(1, Math.min(200, limitInput)),
         beforeSeq: nextCursor,
@@ -204,12 +529,13 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     }
   };
 
-  const handleMaterializeVideo = async (messageId: string, video: MuseChatVideo) => {
+  const handleMaterializeVideo = async (messageId: string, seq: number | undefined, video: MuseChatVideo) => {
+    if (!accountId) return;
     const key = normalizeVideoKey(video);
     setMaterializingKey(key);
     setErrorMsg(null);
     try {
-      const res = await materializeMuseChatVideo(account.id, video);
+      const res = await materializeMuseChatVideo(accountId, video);
       const updated = res.video;
       setMessages((prev) =>
         prev.map((m) => {
@@ -222,7 +548,14 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           };
         })
       );
-      setSelectedVideo({ messageId, video: updated });
+      setSelectedVideo({ messageId, seq, video: updated });
+      setAnchorCandidates((prev) =>
+        prev.map((c) =>
+          normalizeVideoKey({ path: c.path, original_url: c.originalUrl, local_url: c.localUrl }) === key
+            ? { ...c, localUrl: updated.local_url || c.localUrl, byteLen: updated.byte_len || c.byteLen }
+            : c
+        )
+      );
     } catch (e: any) {
       setErrorMsg(e?.message || "加载视频预览失败");
     } finally {
@@ -230,21 +563,57 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     }
   };
 
+  const handleSelectAnchorCandidate = (cand: AnchorVersionCandidate) => {
+    setActiveAnchorKey(cand.key);
+    if (cand.localUrl || cand.path || cand.originalUrl) {
+      setSelectedVideo({
+        messageId: cand.messageId,
+        seq: cand.seq,
+        video: {
+          label: cand.versionLabel,
+          path: cand.path,
+          original_url: cand.originalUrl,
+          local_url: cand.localUrl,
+          byte_len: cand.byteLen,
+        },
+      });
+    }
+  };
+
   const handleSendFollowup = async () => {
     const trimmed = promptInput.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || !accountId) return;
     setSending(true);
     setErrorMsg(null);
     setStatusNotice("正在发送调整指令到 Muse Chat...");
     stopPolling();
 
+    const useCrossAccountMedia =
+      Boolean(anchorTask) &&
+      origAccountUnavailable &&
+      (!activeAnchor || !activeAnchor.belongsToActiveSession);
+    const refVideoUrl = useCrossAccountMedia
+      ? activeAnchor?.localUrl || anchorTask?.local_url || anchorTask?.video_url
+      : undefined;
+    const refImageUrl = useCrossAccountMedia ? anchorTask?.image_url : undefined;
+
     try {
-      const res = await sendMuseChatMessage(account.id, {
+      const res = await sendMuseChatMessage(accountId, {
         session_id: selectedSessionId || undefined,
         prompt: trimmed,
         duration: duration > 0 ? duration : undefined,
         aspect_ratio: aspectRatio || undefined,
         resolution: resolution || undefined,
+        video_url: refVideoUrl,
+        image_url: refImageUrl,
+        anchor_video_path: activeAnchor?.path || anchorTask?.upstream_asset_path,
+        anchor_video_label: activeAnchor?.versionLabel || anchorTask?.vid_id,
+        anchor_message_id: activeAnchor?.messageId || anchorTask?.upstream_msg_id,
+        anchor_seq: activeAnchor?.seq || anchorTask?.upstream_seq,
+        anchor_prompt: activeAnchor?.prompt || anchorTask?.prompt,
+        anchor_vid_id: activeAnchor?.vidId || anchorTask?.vid_id,
+        parent_task_id: anchorTask?.task_id,
+        cross_account_ref: useCrossAccountMedia || undefined,
       });
       const task = res.task;
       setActiveTask(task);
@@ -252,7 +621,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
 
       pollTimerRef.current = window.setInterval(async () => {
         try {
-          const poll = await getMuseChatTask(account.id, task.task_id);
+          const poll = await getMuseChatTask(accountId, task.task_id);
           const cur = poll.task;
           setActiveTask(cur);
           if (cur.new_messages && cur.new_messages.length > 0) {
@@ -266,11 +635,52 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             setSending(false);
             setStatusNotice(
               cur.videos && cur.videos.length > 0
-                ? `本轮调整已出片（新增 ${cur.videos.length} 个视频），可预览后继续调整或点击「完成调整并确定」`
+                ? `本轮调整已出片（新增 ${cur.videos.length} 个视频），已自动切换锚点至最新版，可继续微调或点击「完成调整并确定」`
                 : "本轮交互已完成回复，可继续输入或确认完成"
             );
             if (cur.new_messages && cur.new_messages.length > 0) {
               applySelectedLatestVideo(cur.new_messages);
+              // 自动将本轮新生成的视频加入锚点候选链并跟进最新版
+              const newCandidates: AnchorVersionCandidate[] = [];
+              for (const m of cur.new_messages) {
+                if (!m.videos || m.videos.length === 0) continue;
+                for (const v of m.videos) {
+                  const vKey = normalizeVideoKey(v) || `${m.message_id}-${m.seq}`;
+                  newCandidates.push({
+                    key: `cand:${vKey}:${m.seq || m.message_id}`,
+                    versionLabel: "",
+                    messageId: m.message_id,
+                    seq: m.seq,
+                    path: v.path,
+                    originalUrl: v.original_url,
+                    localUrl: v.local_url,
+                    byteLen: v.byte_len,
+                    prompt: trimmed,
+                    belongsToActiveSession: true,
+                  });
+                }
+              }
+              if (newCandidates.length > 0) {
+                let lastKey = "";
+                setAnchorCandidates((prev) => {
+                  const existingKeys = new Set(prev.map((x) => x.key));
+                  const next = [...prev];
+                  for (const nc of newCandidates) {
+                    if (!existingKeys.has(nc.key)) {
+                      const roundIdx = next.length;
+                      next.push({
+                        ...nc,
+                        versionLabel: `微调候选 #${roundIdx}`,
+                      });
+                    }
+                    lastKey = nc.key;
+                  }
+                  return next;
+                });
+                if (lastKey) {
+                  setActiveAnchorKey(lastKey);
+                }
+              }
             }
           } else if (cur.status === "FAILED") {
             stopPolling();
@@ -290,27 +700,50 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   };
 
   const handleConfirm = async () => {
-    if (confirming) return;
+    if (confirming || !accountId || !activeAccount) return;
     setConfirming(true);
     setErrorMsg(null);
+    const chosenVideo = selectedVideo?.video || (activeAnchor
+      ? {
+          label: activeAnchor.versionLabel,
+          path: activeAnchor.path,
+          original_url: activeAnchor.originalUrl,
+          local_url: activeAnchor.localUrl,
+          byte_len: activeAnchor.byteLen,
+        }
+      : undefined);
+    const chosenMsgId = selectedVideo?.messageId || activeAnchor?.messageId;
+    const chosenSeq = selectedVideo?.seq || activeAnchor?.seq;
+
     try {
-      const res = await confirmMuseChat(account.id, {
+      const res = await confirmMuseChat(accountId, {
         session_id: selectedSessionId || undefined,
-        message_id: selectedVideo?.messageId,
-        video_path: selectedVideo?.video.path,
-        original_url: selectedVideo?.video.original_url,
-        local_url: selectedVideo?.video.local_url,
-        label: selectedVideo?.video.label,
-        byte_len: selectedVideo?.video.byte_len,
+        message_id: chosenMsgId,
+        upstream_seq: chosenSeq,
+        video_path: chosenVideo?.path,
+        original_url: chosenVideo?.original_url,
+        local_url: chosenVideo?.local_url,
+        label: chosenVideo?.label,
+        byte_len: chosenVideo?.byte_len,
         prompt:
           messages
             .slice()
             .reverse()
-            .find((m) => m.role === "user")?.text || selectedVideo?.video.label,
+            .find((m) => m.role === "user")?.text ||
+          activeAnchor?.prompt ||
+          chosenVideo?.label ||
+          anchorTask?.prompt,
+        parent_task_id: anchorTask?.task_id,
+        root_task_id: anchorTask?.root_task_id || anchorTask?.task_id,
+        duration: duration > 0 ? duration : anchorTask?.duration,
+        aspect_ratio: aspectRatio || anchorTask?.aspect_ratio,
+        resolution: resolution || anchorTask?.resolution,
+        image_url: anchorTask?.image_url,
+        audio_url: anchorTask?.audio_url,
         close_session: true,
       });
       stopPolling();
-      onConfirmed?.(res, account);
+      onConfirmed?.(res, activeAccount);
       onClose();
     } catch (e: any) {
       setErrorMsg(e?.message || "确认完成调整失败");
@@ -324,7 +757,9 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     setClosingSession(true);
     stopPolling();
     try {
-      await closeMuseChatSession(account.id);
+      if (accountId) {
+        await closeMuseChatSession(accountId);
+      }
     } catch {
       // 忽略释放过程中的非关键错误，确保用户可关闭面板
     } finally {
@@ -334,11 +769,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   };
 
   const displayIdentity = useMemo(() => {
-    if (account.account_name) {
-      return `${account.account_name} (${account.email || account.id})`;
+    if (!activeAccount) return anchorTask?.account_email || "未选择可用账号";
+    if (activeAccount.account_name) {
+      return `${activeAccount.account_name} (${activeAccount.email || activeAccount.id})`;
     }
-    return account.email || account.id;
-  }, [account]);
+    return activeAccount.email || activeAccount.id;
+  }, [activeAccount, anchorTask]);
 
   const activeSessionObj = useMemo(
     () => sessions.find((s) => s.session_id === selectedSessionId) || null,
@@ -361,17 +797,26 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               <div className="flex items-center gap-2">
                 <Clapperboard size={15} className="text-blue-500 shrink-0" />
                 <h3 className="text-sm font-semibold truncate">
-                  Muse Chat 视频交互与多轮调整
+                  {isAnchorMode
+                    ? "Muse Chat 单条视频锚定微调"
+                    : "Muse Chat 视频交互与多轮调整"}
                 </h3>
-                {account.remark && (
+                {activeAccount?.remark && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium">
-                    {account.remark}
+                    {activeAccount.remark}
+                  </span>
+                )}
+                {isAnchorMode && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium">
+                    {anchorTask?.revision && anchorTask.revision > 1
+                      ? `基于 v${anchorTask.revision}`
+                      : "原片 v1"}
                   </span>
                 )}
               </div>
               <p className="text-[11px] z-text-muted mt-0.5 truncate font-mono-num">
                 账号：{displayIdentity}
-                {account.proxy ? ` · 代理：${account.proxy}` : " · 直连"}
+                {activeAccount?.proxy ? ` · 代理：${activeAccount.proxy}` : activeAccount ? " · 直连" : ""}
               </p>
             </div>
             <button
@@ -385,22 +830,136 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             </button>
           </div>
 
-          {/* 会话选择与拉取条数控制栏 */}
+          {/* 情形 B：原账号失效 / 禁用 / 不存在时的显式提示与跨账号切换栏 */}
+          {isAnchorMode && origAccountUnavailable && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle size={14} className="text-amber-500 shrink-0 mt-0.5" />
+                <div className="text-[11px] leading-relaxed">
+                  <div className="font-semibold text-amber-700 dark:text-amber-300">
+                    原生成账号「{anchorTask?.account_email || "未知账号"}」当前不可用
+                    {origMatchedAccount ? `（状态：${origMatchedAccount.status}）` : "（账号已移除或不存在）"}
+                  </div>
+                  <div className="z-text-sec">
+                    请选择另一个活跃 Meta Muse 账号续调，发送指令时将自动附带该视频的本地原片
+                    {anchorTask?.image_url ? "及首帧参考图" : ""}作为参考素材。
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="text-[11px] z-text-sec shrink-0">续调账号：</span>
+                {activeFallbackAccounts.length === 0 ? (
+                  <span className="text-[11px] text-rose-500 font-medium">暂无可用活跃账号</span>
+                ) : (
+                  <select
+                    value={fallbackAccountId}
+                    disabled={loadingMessages || sending}
+                    onChange={(e) => setFallbackAccountId(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-background text-xs focus:outline-none max-w-[220px]"
+                  >
+                    {activeFallbackAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.account_name ? `${acc.account_name} (${acc.email || acc.id})` : acc.email || acc.id}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 固定「@本条视频」锚点徽章 + 视频预览 + 候选版本切换 */}
+          {isAnchorMode && activeAnchor && (
+            <div className="rounded-xl border border-blue-500/30 bg-blue-500/5 p-2.5 flex flex-col gap-2">
+              <div className="flex items-center gap-3 min-w-0">
+                {activeAnchor.localUrl ? (
+                  <video
+                    src={activeAnchor.localUrl}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="w-24 h-14 rounded-lg object-cover bg-black shrink-0 border z-border"
+                  />
+                ) : (
+                  <div className="w-24 h-14 rounded-lg bg-black/20 flex items-center justify-center shrink-0 border z-border">
+                    <Film size={16} className="z-text-muted" />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-semibold">
+                      <Anchor size={10} />
+                      @本条视频
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">
+                      {activeAnchor.versionLabel}
+                    </span>
+                    {activeAnchor.seq > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-zinc-500/15 text-[10px] font-mono-num">
+                        #{activeAnchor.seq}
+                      </span>
+                    )}
+                    {activeAnchor.path && (
+                      <span
+                        className="text-[10px] font-mono z-text-muted truncate max-w-[260px]"
+                        title={activeAnchor.path}
+                      >
+                        {activeAnchor.path}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] z-text line-clamp-1" title={activeAnchor.prompt || anchorTask?.prompt}>
+                    {activeAnchor.prompt || anchorTask?.prompt || "（无原提示词）"}
+                  </p>
+                </div>
+              </div>
+
+              {anchorCandidates.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-blue-500/15">
+                  <span className="text-[10px] z-text-muted shrink-0">锚点版本切换：</span>
+                  {anchorCandidates.map((cand) => {
+                    const isActive = cand.key === activeAnchor.key;
+                    return (
+                      <button
+                        key={cand.key}
+                        type="button"
+                        disabled={sending || confirming}
+                        onClick={() => handleSelectAnchorCandidate(cand)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] border cursor-pointer transition-colors ${
+                          isActive
+                            ? "border-blue-500 bg-blue-600 text-white font-medium"
+                            : "z-border z-ghost-btn"
+                        }`}
+                      >
+                        {cand.versionLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 会话选择与上下文视图切换栏 */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1.5 flex-1 min-w-[210px]">
               <span className="text-[11px] z-text-sec shrink-0">Muse 会话：</span>
               <select
                 value={selectedSessionId}
-                disabled={loadingMessages || sending}
+                disabled={loadingMessages || sending || !accountId}
                 onChange={(e) => {
                   const nextId = e.target.value;
                   setSelectedSessionId(nextId);
                   setSelectedVideo(null);
-                  void loadMessages({
-                    sessionId: nextId,
-                    limit: limitInput,
-                    includeSessions: false,
-                  });
+                  if (isAnchorMode && !origAccountUnavailable && contextMode === "anchor") {
+                    void loadAnchorContext({ sessionId: nextId, afterLim: afterLimit });
+                  } else {
+                    void loadMessages({
+                      sessionId: nextId,
+                      limit: limitInput,
+                      includeSessions: false,
+                    });
+                  }
                 }}
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border z-border bg-transparent text-xs focus:outline-none"
               >
@@ -418,62 +977,147 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               </select>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <label htmlFor="muse-chat-limit" className="text-[11px] z-text-sec shrink-0">
-                拉取条数：
-              </label>
-              <input
-                id="muse-chat-limit"
-                type="number"
-                min={1}
-                max={200}
-                value={limitInput}
-                onChange={(e) => setLimitInput(Math.max(1, Math.min(200, Number(e.target.value) || 20)))}
-                className="w-16 px-2 py-1.5 rounded-lg border z-border bg-transparent text-xs font-mono-num text-center focus:outline-none"
-              />
-              {[10, 20, 50, 100].map((preset) => (
+            {isAnchorMode && !origAccountUnavailable && (
+              <div className="flex items-center gap-1.5">
                 <button
-                  key={preset}
                   type="button"
                   disabled={loadingMessages || sending}
                   onClick={() => {
-                    setLimitInput(preset);
-                    void loadMessages({
-                      sessionId: selectedSessionId,
-                      limit: preset,
-                      includeSessions: false,
-                    });
+                    const nextMode = contextMode === "anchor" ? "full" : "anchor";
+                    setContextMode(nextMode);
+                    if (nextMode === "full") {
+                      void loadMessages({
+                        sessionId: selectedSessionId,
+                        limit: Math.max(20, limitInput),
+                        includeSessions: false,
+                      });
+                    } else {
+                      void loadAnchorContext({
+                        sessionId: selectedSessionId,
+                        afterLim: afterLimit,
+                      });
+                    }
                   }}
-                  className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer transition-colors ${
-                    limitInput === preset
-                      ? "border-blue-500/60 bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                    contextMode === "full"
+                      ? "border-blue-500/60 bg-blue-500/15 text-blue-600 dark:text-blue-400"
                       : "z-border z-ghost-btn"
                   }`}
                 >
-                  {preset}
+                  {contextMode === "anchor" ? (
+                    <>
+                      <Eye size={12} />
+                      <span>查看完整会话</span>
+                    </>
+                  ) : (
+                    <>
+                      <Anchor size={12} />
+                      <span>回到锚点聚焦视图</span>
+                    </>
+                  )}
                 </button>
-              ))}
-              <button
-                type="button"
-                disabled={loadingMessages || sending}
-                onClick={() =>
+
+                {contextMode === "anchor" && (
+                  <select
+                    value={afterLimit}
+                    disabled={loadingMessages || sending}
+                    onChange={(e) => {
+                      const nextLim = Number(e.target.value) || 6;
+                      setAfterLimit(nextLim);
+                      void loadAnchorContext({
+                        sessionId: selectedSessionId,
+                        afterLim: nextLim,
+                      });
+                    }}
+                    title="后续微调窗口条数"
+                    className="px-2 py-1.5 rounded-lg border z-border bg-transparent text-[11px] focus:outline-none"
+                  >
+                    <option value={6}>后续最新 6 条</option>
+                    <option value={12}>后续最新 12 条</option>
+                    <option value={24}>后续最新 24 条</option>
+                  </select>
+                )}
+              </div>
+            )}
+
+            {(!isAnchorMode || contextMode === "full" || origAccountUnavailable) && (
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="muse-chat-limit" className="text-[11px] z-text-sec shrink-0">
+                  拉取条数：
+                </label>
+                <input
+                  id="muse-chat-limit"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={limitInput}
+                  onChange={(e) => setLimitInput(Math.max(1, Math.min(200, Number(e.target.value) || 20)))}
+                  className="w-16 px-2 py-1.5 rounded-lg border z-border bg-transparent text-xs font-mono-num text-center focus:outline-none"
+                />
+                {[10, 20, 50, 100].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={loadingMessages || sending || !accountId}
+                    onClick={() => {
+                      setLimitInput(preset);
+                      void loadMessages({
+                        sessionId: selectedSessionId,
+                        limit: preset,
+                        includeSessions: false,
+                      });
+                    }}
+                    className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer transition-colors ${
+                      limitInput === preset
+                        ? "border-blue-500/60 bg-blue-500/15 text-blue-600 dark:text-blue-400 font-medium"
+                        : "z-border z-ghost-btn"
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={loadingMessages || sending || !accountId}
+              onClick={() => {
+                if (isAnchorMode && !origAccountUnavailable && contextMode === "anchor") {
+                  void loadAnchorContext({ sessionId: selectedSessionId, afterLim: afterLimit });
+                } else {
                   void loadMessages({
                     sessionId: selectedSessionId,
                     limit: limitInput,
                     includeSessions: true,
-                  })
+                  });
                 }
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg z-primary-btn text-xs font-medium cursor-pointer disabled:opacity-50"
-              >
-                {loadingMessages ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <RefreshCw size={12} />
-                )}
-                <span>{loadingMessages ? "拉取中..." : "拉取消息"}</span>
-              </button>
-            </div>
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg z-primary-btn text-xs font-medium cursor-pointer disabled:opacity-50"
+            >
+              {loadingMessages ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <RefreshCw size={12} />
+              )}
+              <span>{loadingMessages ? "拉取中..." : "刷新"}</span>
+            </button>
           </div>
+
+          {isAnchorMode && contextMode === "anchor" && anchorMeta && !origAccountUnavailable && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] z-text-muted">
+              <span className="inline-flex items-center gap-1">
+                <History size={11} className="text-blue-500" />
+                双段窗口：锚点前 {anchorMeta.before_count} 条 + 锚点消息 + 后续最新 {anchorMeta.after_limit} 条
+                {anchorMeta.filtered_noise_count > 0
+                  ? `（已自动屏蔽 ${anchorMeta.filtered_noise_count} 条无关短片噪音）`
+                  : ""}
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-zinc-500/10">
+                {matchMethodLabel(anchorMeta.match_method)}
+              </span>
+            </div>
+          )}
 
           {activeSessionObj?.snippet && (
             <div className="text-[11px] z-text-muted truncate">
@@ -521,7 +1165,11 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           {loadingMessages && messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 gap-2 z-text-muted">
               <Loader2 size={20} className="animate-spin text-blue-500" />
-              <span>正在连接 Muse 网关并拉取最近 {limitInput} 条消息...</span>
+              <span>
+                {isAnchorMode && contextMode === "anchor" && !origAccountUnavailable
+                  ? "正在连接 Muse 网关并提取锚点上下文..."
+                  : `正在连接 Muse 网关并拉取最近 ${limitInput} 条消息...`}
+              </span>
             </div>
           ) : messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 gap-2 z-text-muted">
@@ -531,6 +1179,11 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           ) : (
             messages.map((msg) => {
               const isUser = msg.role === "user";
+              const isAnchoredMsg =
+                isAnchorMode &&
+                anchorMeta?.anchor_found &&
+                ((anchorMeta.anchor_message_id && msg.message_id === anchorMeta.anchor_message_id) ||
+                  (anchorMeta.anchor_seq && anchorMeta.anchor_seq > 0 && msg.seq === anchorMeta.anchor_seq));
               return (
                 <div
                   key={`${msg.seq}-${msg.message_id}`}
@@ -540,6 +1193,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                     <span className="font-medium">
                       {isUser ? "用户" : "Muse AI"}
                     </span>
+                    {isAnchoredMsg && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded-full bg-blue-600 text-white text-[9px] font-semibold">
+                        <Anchor size={9} />
+                        原片锚点
+                      </span>
+                    )}
                     {msg.seq > 0 && <span className="font-mono-num">#{msg.seq}</span>}
                     {msg.created_at_ms ? (
                       <span className="font-mono-num">
@@ -550,7 +1209,9 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
 
                   <div
                     className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 space-y-2.5 border ${
-                      isUser
+                      isAnchoredMsg
+                        ? "bg-blue-500/10 border-blue-500/50 z-text ring-1 ring-blue-500/30"
+                        : isUser
                         ? "bg-blue-500/10 border-blue-500/25 z-text"
                         : "bg-zinc-500/5 z-border z-text"
                     }`}
@@ -595,12 +1256,26 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                     <>
                                       <button
                                         type="button"
-                                        onClick={() =>
+                                        onClick={() => {
                                           setSelectedVideo({
                                             messageId: msg.message_id,
+                                            seq: msg.seq,
                                             video: vid,
-                                          })
-                                        }
+                                          });
+                                          if (isAnchorMode) {
+                                            const matched = anchorCandidates.find(
+                                              (c) =>
+                                                normalizeVideoKey({
+                                                  path: c.path,
+                                                  original_url: c.originalUrl,
+                                                  local_url: c.localUrl,
+                                                }) === vKey
+                                            );
+                                            if (matched) {
+                                              setActiveAnchorKey(matched.key);
+                                            }
+                                          }
+                                        }}
                                         className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] cursor-pointer ${
                                           isSelected
                                             ? "bg-emerald-600 text-white font-medium"
@@ -624,7 +1299,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                                       type="button"
                                       disabled={isMat}
                                       onClick={() =>
-                                        void handleMaterializeVideo(msg.message_id, vid)
+                                        void handleMaterializeVideo(msg.message_id, msg.seq, vid)
                                       }
                                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md z-primary-btn text-[11px] cursor-pointer disabled:opacity-50"
                                     >
@@ -724,7 +1399,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             />
             <button
               type="button"
-              disabled={sending || confirming || !promptInput.trim()}
+              disabled={sending || confirming || !promptInput.trim() || !accountId}
               onClick={() => void handleSendFollowup()}
               className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl z-primary-btn text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
             >
@@ -762,7 +1437,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               </button>
               <button
                 type="button"
-                disabled={sending || confirming}
+                disabled={sending || confirming || !accountId}
                 onClick={() => void handleConfirm()}
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
               >

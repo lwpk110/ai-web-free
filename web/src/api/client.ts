@@ -141,6 +141,8 @@ export interface VideoTask {
   image_url?: string;
   audio_url?: string;
   duration: number;
+  aspect_ratio?: string;
+  resolution?: string;
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
   progress: number;
   video_url?: string;
@@ -153,6 +155,9 @@ export interface VideoTask {
   upstream_asset_url?: string;
   expected_bytes?: number;
   upstream_meta?: string;
+  parent_task_id?: string;
+  root_task_id?: string;
+  revision?: number;
   created_at: string;
   completed_at?: string;
 }
@@ -3807,15 +3812,36 @@ export interface MuseChatSendTask {
 export interface MuseChatConfirmResponse {
   provider: string;
   registered_task_id?: string;
+  registered_task?: VideoTask;
   result: {
     ok: boolean;
     account_id: string;
+    account_email?: string;
     session_id?: string;
     message_id?: string;
     video?: MuseChatVideo;
     session_closed: boolean;
     message: string;
   };
+}
+
+export interface MuseAnchorContextResponse {
+  provider: string;
+  account_id: string;
+  account_email?: string;
+  session_id?: string;
+  anchor_found: boolean;
+  match_method?: string;
+  anchor_message_id?: string;
+  anchor_seq?: number;
+  anchor_video?: MuseChatVideo;
+  before_count: number;
+  after_limit: number;
+  filtered_noise_count: number;
+  has_more_before: boolean;
+  has_more_after: boolean;
+  sessions?: MuseChatSession[];
+  messages: MuseChatMessage[];
 }
 
 export async function listMuseChatSessions(
@@ -3861,6 +3887,51 @@ export async function fetchMuseChatMessages(
   return data;
 }
 
+export async function fetchMuseChatAnchorContext(
+  accountId: string,
+  params?: {
+    provider?: string;
+    videoTaskId?: string;
+    sessionId?: string;
+    vidId?: string;
+    anchorMsgId?: string;
+    anchorSeq?: number;
+    anchorAssetPath?: string;
+    anchorAssetUrl?: string;
+    anchorPrompt?: string;
+    createdAtMs?: number;
+    beforeCount?: number;
+    afterLimit?: number;
+    includeSessions?: boolean;
+  }
+): Promise<MuseAnchorContextResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.videoTaskId) qs.set("video_task_id", params.videoTaskId);
+  if (params?.sessionId) qs.set("session_id", params.sessionId);
+  if (params?.vidId) qs.set("vid_id", params.vidId);
+  if (params?.anchorMsgId) qs.set("anchor_msg_id", params.anchorMsgId);
+  if (params?.anchorSeq && params.anchorSeq > 0) qs.set("anchor_seq", String(params.anchorSeq));
+  if (params?.anchorAssetPath) qs.set("anchor_asset_path", params.anchorAssetPath);
+  if (params?.anchorAssetUrl) qs.set("anchor_asset_url", params.anchorAssetUrl);
+  if (params?.anchorPrompt) qs.set("anchor_prompt", params.anchorPrompt);
+  if (params?.createdAtMs && params.createdAtMs > 0) qs.set("created_at_ms", String(params.createdAtMs));
+  if (params?.beforeCount && params.beforeCount > 0) qs.set("before_count", String(params.beforeCount));
+  if (params?.afterLimit && params.afterLimit > 0) qs.set("after_limit", String(params.afterLimit));
+  if (typeof params?.includeSessions === "boolean") {
+    qs.set("include_sessions", params.includeSessions ? "true" : "false");
+  }
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/anchor-context${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `拉取 Muse 锚点上下文失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
 export async function sendMuseChatMessage(
   accountId: string,
   payload: {
@@ -3871,6 +3942,15 @@ export async function sendMuseChatMessage(
     resolution?: string;
     image_url?: string;
     audio_url?: string;
+    video_url?: string;
+    anchor_video_path?: string;
+    anchor_video_label?: string;
+    anchor_message_id?: string;
+    anchor_seq?: number;
+    anchor_prompt?: string;
+    anchor_vid_id?: string;
+    parent_task_id?: string;
+    cross_account_ref?: boolean;
   },
   provider = "meta_muse"
 ): Promise<{ provider: string; account_id: string; task: MuseChatSendTask }> {
@@ -3929,12 +4009,20 @@ export async function confirmMuseChat(
   payload: {
     session_id?: string;
     message_id?: string;
+    upstream_seq?: number;
     video_path?: string;
     original_url?: string;
     local_url?: string;
     label?: string;
     byte_len?: number;
     prompt?: string;
+    parent_task_id?: string;
+    root_task_id?: string;
+    duration?: number;
+    aspect_ratio?: string;
+    resolution?: string;
+    image_url?: string;
+    audio_url?: string;
     close_session?: boolean;
   },
   provider = "meta_muse"

@@ -11,6 +11,8 @@ import {
   fetchServerGallery,
   fetchAudioHistory,
   fetchAuthStatus,
+  fetchAccounts,
+  AccountView,
   VideoTask,
   VideoModelInfo,
   VideoPromptExpandResponse,
@@ -48,6 +50,7 @@ import {
   Film,
   FolderHeart,
   FolderOpen,
+  GitBranch,
   Globe,
   Image as ImageIcon,
   KeyRound,
@@ -72,6 +75,7 @@ import {
 } from "lucide-react";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+import { MuseChatModal } from "../components/MuseChatModal";
 
 export function VideoStudio(): React.JSX.Element {
   const [prompt, setPrompt] = useState<string>(
@@ -95,7 +99,17 @@ export function VideoStudio(): React.JSX.Element {
   const [isAdmin, setIsAdmin] = useState<boolean>(true);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState<boolean>(false);
   const [vaultPickerOpen, setVaultPickerOpen] = useState<boolean>(false);
+  const [refineAnchorTask, setRefineAnchorTask] = useState<VideoTask | null>(null);
+  const [museAccounts, setMuseAccounts] = useState<AccountView[]>([]);
+  const [compareTask, setCompareTask] = useState<VideoTask | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const openMuseRefineModal = (task: VideoTask) => {
+    setRefineAnchorTask(task);
+    void fetchAccounts("meta_muse")
+      .then((res) => setMuseAccounts(res.accounts || []))
+      .catch(() => {});
+  };
 
   // AI 扩写 / 润色与专业运镜风格状态
   const [enhancingAction, setEnhancingAction] = useState<"expand" | "polish" | null>(null);
@@ -1252,6 +1266,17 @@ export function VideoStudio(): React.JSX.Element {
                     className="w-full max-w-xl max-h-[300px] rounded-xl aspect-video bg-black shadow"
                   />
                   <div className="flex items-center justify-end gap-3">
+                    {(activeTask.provider === "meta_muse" || activeTask.model.includes("muse")) &&
+                      activeTask.status === "SUCCEEDED" && (
+                        <button
+                          type="button"
+                          onClick={() => openMuseRefineModal(activeTask)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium cursor-pointer"
+                        >
+                          <Wand2 className="w-3.5 h-3.5" />
+                          继续微调
+                        </button>
+                      )}
                     <QuickSaveAssetButton
                       label="收藏视频"
                       savedLabel="已入库"
@@ -1410,7 +1435,20 @@ export function VideoStudio(): React.JSX.Element {
               return (
                 <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3 max-h-[640px] overflow-y-auto pr-1">
-                  {visibleTasks.map((t) => (
+                  {visibleTasks.map((t) => {
+                    const isMuseTask = t.provider === "meta_muse" || t.model.includes("muse");
+                    const revNum = t.revision && t.revision > 1 ? t.revision : (t.parent_task_id ? 2 : 1);
+                    const parentTask = t.parent_task_id
+                      ? tasks.find((x) => x.task_id === t.parent_task_id)
+                      : undefined;
+                    const hasChildren = tasks.some((x) => x.parent_task_id === t.task_id);
+                    const canRefineMuse =
+                      isMuseTask &&
+                      (t.status === "SUCCEEDED" ||
+                        Boolean(t.video_url) ||
+                        Boolean(t.upstream_session_id) ||
+                        Boolean(t.upstream_asset_path));
+                    return (
                     <div
                       key={t.task_id}
                       className="rounded-xl border z-border p-card p-card-interactive overflow-hidden flex flex-col justify-between"
@@ -1445,6 +1483,40 @@ export function VideoStudio(): React.JSX.Element {
                       )}
 
                       <div className="p-2.5 space-y-1.5">
+                        {(revNum > 1 || t.parent_task_id || hasChildren) && (
+                          <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                            {revNum > 1 || t.parent_task_id ? (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400 font-semibold">
+                                <GitBranch className="w-2.5 h-2.5" />
+                                微调 v{revNum}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded-full bg-zinc-500/15 z-text-sec font-medium">
+                                原片 v1
+                              </span>
+                            )}
+                            {t.parent_task_id && (
+                              <button
+                                type="button"
+                                onClick={() => parentTask && setCompareTask(t)}
+                                disabled={!parentTask}
+                                title={
+                                  parentTask
+                                    ? `点击对比原片 (${parentTask.task_id})`
+                                    : `溯源父任务：${t.parent_task_id}`
+                                }
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.25 rounded border z-border ${
+                                  parentTask
+                                    ? "hover:bg-muted text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                                    : "z-text-muted opacity-75 cursor-default"
+                                }`}
+                              >
+                                源自 {parentTask ? (parentTask.revision && parentTask.revision > 1 ? `v${parentTask.revision}` : "v1") : t.parent_task_id.slice(0, 10)}
+                                {parentTask ? " · 对比" : ""}
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <p className="text-[11.5px] z-text line-clamp-2 font-medium leading-snug" title={t.prompt}>
                           {t.prompt || "（基于参考图生成）"}
                         </p>
@@ -1477,12 +1549,23 @@ export function VideoStudio(): React.JSX.Element {
                           </div>
                         )}
                         <div className="flex items-center justify-between gap-1.5 text-[11px] z-text-muted pt-1.5 border-t z-border">
-                          <span className="px-1.5 py-0.25 rounded bg-muted text-[10px] truncate max-w-[120px]" title={t.model}>
+                          <span className="px-1.5 py-0.25 rounded bg-muted text-[10px] truncate max-w-[100px]" title={t.model}>
                             {t.model}
                           </span>
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                            {canRefineMuse && (
+                              <button
+                                type="button"
+                                onClick={() => openMuseRefineModal(t)}
+                                title="锚定此条 Muse 短片打开对话微调，生成新版本并保留原片"
+                                className="inline-flex items-center gap-0.5 text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                              >
+                                <Wand2 className="w-3 h-3" />
+                                继续微调
+                              </button>
+                            )}
                             {t.status === "FAILED" &&
-                              (t.provider === "meta_muse" || t.model.includes("muse")) && (
+                              isMuseTask && (
                                 <button
                                   type="button"
                                   disabled={rescuingId === t.task_id}
@@ -1563,7 +1646,7 @@ export function VideoStudio(): React.JSX.Element {
                         </div>
                       </div>
                     </div>
-                  ))}
+                  );})}
                 </div>
                 {visibleTasks.length < filteredTasks.length && (
                   <button
@@ -1812,6 +1895,109 @@ export function VideoStudio(): React.JSX.Element {
         allowedTypes={["prompt", "image", "video", "audio", "character", "text"]}
         title="从资产库引用提示词、首帧参考图或配音"
       />
+
+      {refineAnchorTask && (
+        <MuseChatModal
+          anchorTask={refineAnchorTask}
+          accounts={museAccounts}
+          onClose={() => setRefineAnchorTask(null)}
+          onConfirmed={async (res) => {
+            await loadTasks();
+            if (res.registered_task) {
+              setActiveTask(res.registered_task);
+            }
+          }}
+        />
+      )}
+
+      {compareTask && (() => {
+        const parent = tasks.find((x) => x.task_id === compareTask.parent_task_id);
+        if (!parent) return null;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setCompareTask(null)}
+          >
+            <div
+              className="p-card rounded-2xl border z-border shadow-2xl max-w-4xl w-full overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-3.5 border-b z-border flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-blue-500" />
+                  <h3 className="text-sm font-semibold z-text">
+                    微调版本溯源对比（{parent.revision && parent.revision > 1 ? `v${parent.revision}` : "原片 v1"} → 微调 v{compareTask.revision || 2}）
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCompareTask(null)}
+                  className="p-1 rounded-lg hover:bg-muted z-text-muted hover:z-text cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-2 rounded-xl border z-border p-3 bg-muted/20">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold z-text">
+                      {parent.revision && parent.revision > 1 ? `上一版本 v${parent.revision}` : "原片 v1"}
+                    </span>
+                    <span className="font-mono text-[10px] z-text-muted">{parent.task_id}</span>
+                  </div>
+                  {parent.video_url && (
+                    <video
+                      src={parent.video_url}
+                      controls
+                      preload="metadata"
+                      className="w-full aspect-video rounded-lg bg-black"
+                    />
+                  )}
+                  <p className="text-xs z-text-sec leading-relaxed">{parent.prompt}</p>
+                </div>
+                <div className="space-y-2 rounded-xl border border-blue-500/40 p-3 bg-blue-500/5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-blue-600 dark:text-blue-400">
+                      微调版本 v{compareTask.revision || 2}
+                    </span>
+                    <span className="font-mono text-[10px] z-text-muted">{compareTask.task_id}</span>
+                  </div>
+                  {compareTask.video_url && (
+                    <video
+                      src={compareTask.video_url}
+                      controls
+                      preload="metadata"
+                      className="w-full aspect-video rounded-lg bg-black"
+                    />
+                  )}
+                  <p className="text-xs z-text leading-relaxed">{compareTask.prompt}</p>
+                </div>
+              </div>
+              <div className="px-5 py-3 border-t z-border flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCompareTask(null)}
+                  className="px-3 py-1.5 rounded-lg border z-border z-ghost-btn text-xs cursor-pointer"
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = compareTask;
+                    setCompareTask(null);
+                    openMuseRefineModal(target);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  基于 v{compareTask.revision || 2} 继续微调
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
