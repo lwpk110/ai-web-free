@@ -619,3 +619,136 @@ func mergePoolAccountConflictOnSync(existing, incoming PoolAccountRecord) (merge
 	}
 	return merged, deleteID
 }
+
+// BannedPurgeDBResult 记录一次封禁账号关联数据库清理的统计摘要。
+type BannedPurgeDBResult struct {
+	PoolRecordsDeleted    int64    `json:"pool_records_deleted"`
+	RestrictionsDeleted   int64    `json:"restrictions_deleted"`
+	ProfileProxiesDeleted int64    `json:"profile_proxies_deleted"`
+	RuntimeStatesDeleted  int64    `json:"runtime_states_deleted"`
+	CleanedIdentifiers    []string `json:"-"`
+}
+
+func providerScopeQuery(tx *gorm.DB, provider string) *gorm.DB {
+	normProv := strings.ToLower(strings.TrimSpace(provider))
+	switch normProv {
+	case "":
+		return tx
+	case "chatgpt":
+		return tx.Where("(LOWER(TRIM(provider)) = ? OR provider = '')", "chatgpt")
+	default:
+		return tx.Where("LOWER(TRIM(provider)) = ?", normProv)
+	}
+}
+
+// PurgeBannedPoolData 在单一事务内彻底清理指定供应商下所有封禁账号的持久化记录、
+// 粘性代理绑定、运行态及（可选）封禁黑名单记录。
+func PurgeBannedPoolData(database *gorm.DB, provider string, identifiers []string, clearRestrictions bool) (BannedPurgeDBResult, error) {
+	var res BannedPurgeDBResult
+	if database == nil {
+		return res, nil
+	}
+
+	rawSet := make(map[string]struct{}, len(identifiers))
+	lowerSet := make(map[string]struct{}, len(identifiers))
+	addIdent := func(v string) {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return
+		}
+		rawSet[trimmed] = struct{}{}
+		lowerSet[strings.ToLower(trimmed)] = struct{}{}
+	}
+	for _, id := range identifiers {
+		addIdent(id)
+	}
+
+	err := database.Transaction(func(tx *gorm.DB) error {
+		rawList := make([]string, 0, len(rawSet))
+		for k := range rawSet {
+			rawList = append(rawList, k)
+		}
+		lowerList := make([]string, 0, len(lowerSet))
+		for k := range lowerSet {
+			lowerList = append(lowerList, k)
+		}
+
+		// 1. 查询所有待清理的 pool_account_records（状态为 banned 或命中内存封禁标识）
+		var matchedRows []PoolAccountRecord
+		q := providerScopeQuery(tx.Model(&PoolAccountRecord{}), provider)
+		if len(rawList) > 0 || len(lowerList) > 0 {
+			q = q.Where(
+				"LOWER(TRIM(status)) = ? OR id IN ? OR (email != '' AND LOWER(TRIM(email)) IN ?) OR (chatgpt_account_id != '' AND chatgpt_account_id IN ?)",
+				"banned", rawList, lowerList, rawList,
+			)
+		} else {
+			q = q.Where("LOWER(TRIM(status)) = ?", "banned")
+		}
+		if err := q.Find(&matchedRows).Error; err != nil {
+			return fmt.Errorf("query banned pool_account_records: %w", err)
+		}
+
+		poolIDs := make([]string, 0, len(matchedRows))
+		for _, r := range matchedRows {
+			if r.ID != "" {
+				poolIDs = append(poolIDs, r.ID)
+			}
+			addIdent(r.ID)
+			addIdent(r.Email)
+			addIdent(r.ChatGPTAccountID)
+		}
+
+		// 重建合并后的标识集合
+		rawList = rawList[:0]
+		for k := range rawSet {
+			rawList = append(rawList, k)
+		}
+		lowerList = lowerList[:0]
+		for k := range lowerSet {
+			lowerList = append(lowerList, k)
+		}
+		res.CleanedIdentifiers = append([]string(nil), lowerList...)
+
+		for _, chunk := range chunkStrings(poolIDs, 400) {
+			delTx := tx.Where("id IN ?", chunk).Delete(&PoolAccountRecord{})
+			if delTx.Error != nil {
+				return fmt.Errorf("delete banned pool_account_records: %w", delTx.Error)
+			}
+			res.PoolRecordsDeleted += delTx.RowsAffected
+		}
+
+		for _, chunk := range chunkStrings(lowerList, 400) {
+			proxyTx := tx.Where("LOWER(TRIM(account_key)) IN ?", chunk).Delete(&AccountProfileProxyRecord{})
+			if proxyTx.Error != nil {
+				return fmt.Errorf("delete banned account_profile_proxies: %w", proxyTx.Error)
+			}
+			res.ProfileProxiesDeleted += proxyTx.RowsAffected
+
+			stateTx := tx.Where("LOWER(TRIM(account_id)) IN ?", chunk).Delete(&AccountRuntimeState{})
+			if stateTx.Error != nil {
+				return fmt.Errorf("delete banned account_runtime_states: %w", stateTx.Error)
+			}
+			res.RuntimeStatesDeleted += stateTx.RowsAffected
+		}
+		for _, chunk := range chunkStrings(rawList, 400) {
+			stateTx := tx.Where("account_id IN ?", chunk).Delete(&AccountRuntimeState{})
+			if stateTx.Error != nil {
+				return fmt.Errorf("delete banned account_runtime_states by raw id: %w", stateTx.Error)
+			}
+			res.RuntimeStatesDeleted += stateTx.RowsAffected
+		}
+
+		if clearRestrictions {
+			for _, chunk := range chunkStrings(lowerList, 400) {
+				restTx := tx.Where("type = ? AND id IN ?", "banned", chunk).Delete(&AccountRestrictionRecord{})
+				if restTx.Error != nil {
+					return fmt.Errorf("delete banned account_restriction_records: %w", restTx.Error)
+				}
+				res.RestrictionsDeleted += restTx.RowsAffected
+			}
+		}
+		return nil
+	})
+
+	return res, err
+}

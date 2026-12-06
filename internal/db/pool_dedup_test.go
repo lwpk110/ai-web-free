@@ -410,3 +410,71 @@ func TestSyncEngine_PoolAccountOldUUIDConflictMerge(t *testing.T) {
 		t.Fatalf("expected banned status preserved across sync conflict merge, got local=%s cloud=%s", gotLocalBan.Status, gotCloudBan.Status)
 	}
 }
+
+func TestPurgeBannedPoolData(t *testing.T) {
+	testDB, err := InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := testDB.Create(&[]PoolAccountRecord{
+		{
+			ID:               "ban-1",
+			Provider:         "chatgpt",
+			Type:             "free",
+			Email:            "banned1@example.com",
+			ChatGPTAccountID: "org-ban-1",
+			Status:           "banned",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+		{
+			ID:        "active-1",
+			Provider:  "chatgpt",
+			Type:      "free",
+			Email:     "active1@example.com",
+			Status:    "active",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		{
+			ID:        "grok-ban-1",
+			Provider:  "grok",
+			Type:      "free",
+			Email:     "grokban@example.com",
+			Status:    "banned",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}).Error; err != nil {
+		t.Fatalf("seed accounts failed: %v", err)
+	}
+
+	_ = SaveRestrictionToDB(testDB, "banned1@example.com", "banned", "account_deactivated")
+	_ = SaveRestrictionToDB(testDB, "org-ban-1", "banned", "account_deactivated")
+	_ = SaveRestrictionToDB(testDB, "active1@example.com", "disabled", "keep-me")
+	_ = SaveAccountProfileProxy(testDB, "home", "banned1@example.com", "http://127.0.0.1:7890")
+	_ = SaveAccountProfileProxy(testDB, "home", "active1@example.com", "http://127.0.0.1:7891")
+	_ = testDB.Create(&AccountRuntimeState{AccountID: "banned1@example.com", Status: "banned", UpdatedAt: now}).Error
+	_ = testDB.Create(&AccountRuntimeState{AccountID: "active1@example.com", Status: "active", UpdatedAt: now}).Error
+
+	res, err := PurgeBannedPoolData(testDB, "chatgpt", nil, true)
+	if err != nil {
+		t.Fatalf("PurgeBannedPoolData failed: %v", err)
+	}
+	if res.PoolRecordsDeleted != 1 || res.RestrictionsDeleted != 2 || res.ProfileProxiesDeleted != 1 || res.RuntimeStatesDeleted != 1 {
+		t.Fatalf("unexpected purge result: %+v", res)
+	}
+
+	var cntChatGPT, cntGrok, cntRestr, cntProxy, cntState int64
+	testDB.Model(&PoolAccountRecord{}).Where("provider = ?", "chatgpt").Count(&cntChatGPT)
+	testDB.Model(&PoolAccountRecord{}).Where("provider = ?", "grok").Count(&cntGrok)
+	testDB.Model(&AccountRestrictionRecord{}).Count(&cntRestr)
+	testDB.Model(&AccountProfileProxyRecord{}).Count(&cntProxy)
+	testDB.Model(&AccountRuntimeState{}).Count(&cntState)
+	if cntChatGPT != 1 || cntGrok != 1 || cntRestr != 1 || cntProxy != 1 || cntState != 1 {
+		t.Fatalf("unexpected remaining counts: chatgpt=%d grok=%d restr=%d proxy=%d state=%d",
+			cntChatGPT, cntGrok, cntRestr, cntProxy, cntState)
+	}
+}

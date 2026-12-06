@@ -27,6 +27,7 @@ import {
 import {
   cancelKamiLogin,
   cancelBulkActionTask,
+  cleanBannedAccounts,
   dismissAdminTask,
   executeAccountAction,
   bulkUpdateAccountProxy,
@@ -158,6 +159,11 @@ export const PoolConsole: React.FC<{
   const [showBulkEdit, setShowBulkEdit] = useState(false);
   const [bulkOperatingAction, setBulkOperatingAction] = useState<string | null>(null);
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  const [showCleanBannedConfirm, setShowCleanBannedConfirm] = useState(false);
+  const [cleaningBanned, setCleaningBanned] = useState(false);
+  const [clearBannedRestrictions, setClearBannedRestrictions] = useState(true);
+  const [bannedPreviewAccounts, setBannedPreviewAccounts] = useState<AccountView[]>([]);
+  const [loadingBannedPreview, setLoadingBannedPreview] = useState(false);
   const [bulkEditTab, setBulkEditTab] = useState<"state" | "proxy" | "danger">("state");
   const [showOAuthGuide, setShowOAuthGuide] = useState(false);
   const [oauthTargetEmail, setOauthTargetEmail] = useState("");
@@ -976,6 +982,48 @@ export const PoolConsole: React.FC<{
     }
   };
 
+  const handleOpenCleanBannedModal = async () => {
+    setShowCleanBannedConfirm(true);
+    const localBanned = accounts.filter((a) => a.status === "banned");
+    if (statusFilter === "" || statusFilter === "banned") {
+      setBannedPreviewAccounts(localBanned);
+      return;
+    }
+    setLoadingBannedPreview(true);
+    try {
+      const res = await fetchAccounts(activeProvider, "banned", "", "");
+      setBannedPreviewAccounts(res.accounts || []);
+    } catch {
+      setBannedPreviewAccounts(localBanned);
+    } finally {
+      setLoadingBannedPreview(false);
+    }
+  };
+
+  const handleCleanBannedConfirm = async () => {
+    setCleaningBanned(true);
+    try {
+      const res = await cleanBannedAccounts(activeProvider, {
+        confirm: true,
+        clearRestrictions: clearBannedRestrictions,
+      });
+      setShowCleanBannedConfirm(false);
+      setSelectedAccountIds(new Set());
+      setNotice({
+        type: "success",
+        text: res.summary || "已清理封禁账号及关联数据",
+      });
+      await loadData(false);
+    } catch (e: any) {
+      setNotice({
+        type: "error",
+        text: `清理封号数据失败: ${e?.message || "未知错误"}`,
+      });
+    } finally {
+      setCleaningBanned(false);
+    }
+  };
+
   const handleImportSubmit = async () => {
     const trimmed = importText.trim();
     if (importFormat !== "free_uuid" && !trimmed) {
@@ -1269,6 +1317,30 @@ export const PoolConsole: React.FC<{
             <Download size={13} />
             <span>导出号池</span>
           </button>
+          {!isPlannedProvider && (
+            <button
+              type="button"
+              onClick={() => void handleOpenCleanBannedModal()}
+              disabled={cleaningBanned || (stats?.banned ?? 0) === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-red-500/30 bg-red-500/5 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-medium cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+              title={
+                (stats?.banned ?? 0) > 0
+                  ? `一键清理 ${stats?.banned} 个封禁账号及其关联数据`
+                  : "当前无封禁账号可清理"
+              }
+            >
+              {cleaningBanned ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Trash2 size={13} />
+              )}
+              <span>
+                {cleaningBanned
+                  ? "清理中..."
+                  : `清理封号 (${stats?.banned ?? 0})`}
+              </span>
+            </button>
+          )}
           {activeProvider === "meta_muse" && (
             <button
               type="button"
@@ -1896,6 +1968,14 @@ export const PoolConsole: React.FC<{
                   { k: "expired", label: "已过期" },
                   { k: "pending", label: "待激活" },
                   { k: "standby", label: "待命" },
+                  {
+                    k: "banned",
+                    label:
+                      (stats?.banned ?? 0) > 0
+                        ? `已封禁 (${stats?.banned})`
+                        : "已封禁",
+                  },
+                  { k: "disabled", label: "已停用" },
                 ].map((opt) => (
                   <button
                     key={opt.k}
@@ -3048,6 +3128,131 @@ export const PoolConsole: React.FC<{
                   <>
                     <Trash2 size={13} />
                     <span>确认移除 ({selectedCount})</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 一键清理封号数据确认弹窗 */}
+      {showCleanBannedConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !cleaningBanned && setShowCleanBannedConfirm(false)}
+        >
+          <div
+            className="p-surface z-text rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4 text-xs border border-red-500/30"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-500/10 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0 border border-red-500/20">
+                <Trash2 size={20} />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-red-600 dark:text-red-400">
+                  一键清理封号数据
+                </h3>
+                <p className="z-text-muted text-[11px] mt-0.5">
+                  当前供应商（{activeProvider}）共有{" "}
+                  <span className="font-semibold text-red-500">
+                    {stats?.banned ?? bannedPreviewAccounts.length}
+                  </span>{" "}
+                  个已封禁账号，清理后不可撤销
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-red-500/5 border border-red-500/15 text-red-700 dark:text-red-300 text-[11px] leading-relaxed space-y-1">
+              <div>将彻底删除以下关联数据（并通过同步引擎对齐远端库）：</div>
+              <ul className="list-disc pl-4 space-y-0.5">
+                <li>内存号池与数据库账号表 (pool_account_records)</li>
+                <li>账号粘性代理映射 (account_profile_proxies) 与运行态 (account_runtime_states)</li>
+                {clearBannedRestrictions && (
+                  <li>封禁黑名单记录 (account_restriction_records / banned_accounts.txt)</li>
+                )}
+              </ul>
+            </div>
+
+            <label className="flex items-start gap-2 cursor-pointer select-none px-1">
+              <input
+                type="checkbox"
+                checked={clearBannedRestrictions}
+                onChange={(e) => setClearBannedRestrictions(e.target.checked)}
+                disabled={cleaningBanned}
+                className="mt-0.5"
+              />
+              <span className="text-[11px] z-text-sec leading-relaxed">
+                同步清理封禁黑名单记录（取消勾选则会保留黑名单，以防日后误重新导入同邮箱）
+              </span>
+            </label>
+
+            <div className="space-y-1.5">
+              <div className="font-medium z-text-muted text-[11px]">
+                待清理封禁账号预览：
+              </div>
+              <div className="max-h-36 overflow-y-auto rounded-xl border z-border bg-input/40 p-2 divide-y divide-border/40 font-mono text-[11px]">
+                {loadingBannedPreview ? (
+                  <div className="py-2 text-center z-text-muted">加载中...</div>
+                ) : bannedPreviewAccounts.length === 0 ? (
+                  <div className="py-2 text-center z-text-muted">
+                    将按数据库 status=banned 扫描清理
+                  </div>
+                ) : (
+                  <>
+                    {bannedPreviewAccounts.slice(0, 10).map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="py-1 px-1 flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate max-w-[240px] text-foreground">
+                          {acc.email || acc.id}
+                        </span>
+                        <span
+                          className="text-[10px] text-red-500 truncate max-w-[140px]"
+                          title={acc.last_error || "banned"}
+                        >
+                          {acc.last_error || "banned"}
+                        </span>
+                      </div>
+                    ))}
+                    {bannedPreviewAccounts.length > 10 && (
+                      <div className="py-1 px-1 text-center text-muted-foreground italic text-[10px]">
+                        ...以及其余 {bannedPreviewAccounts.length - 10} 个封禁账号
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2.5 pt-3 border-t z-border">
+              <button
+                type="button"
+                disabled={cleaningBanned}
+                onClick={() => setShowCleanBannedConfirm(false)}
+                className="px-3.5 py-1.5 rounded-xl border z-border z-ghost-btn font-medium cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={cleaningBanned}
+                onClick={() => void handleCleanBannedConfirm()}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-medium cursor-pointer disabled:opacity-50 transition-colors shadow-sm"
+              >
+                {cleaningBanned ? (
+                  <>
+                    <Loader2 size={13} className="animate-spin" />
+                    <span>清理中...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 size={13} />
+                    <span>
+                      确认清理 ({stats?.banned ?? bannedPreviewAccounts.length})
+                    </span>
                   </>
                 )}
               </button>

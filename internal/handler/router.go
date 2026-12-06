@@ -298,6 +298,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/providers/:provider/accounts", adminHandler.ListAccounts)
 		adminGroup.POST("/providers/:provider/accounts/bulk-proxy", adminHandler.BulkUpdateAccountProxy)
 		adminGroup.POST("/providers/:provider/accounts/bulk-action", adminHandler.BulkAccountAction)
+		adminGroup.POST("/providers/:provider/accounts/clean-banned", adminHandler.CleanBannedAccounts)
 		adminGroup.GET("/providers/:provider/accounts/bulk-action/task", adminHandler.GetBulkActionTaskHandler)
 		adminGroup.POST("/providers/:provider/accounts/bulk-action/cancel", adminHandler.CancelBulkActionTaskHandler)
 		adminGroup.GET("/providers/:provider/export", adminHandler.ExportAccounts)

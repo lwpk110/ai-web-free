@@ -600,6 +600,88 @@ func (h *AdminHandler) BulkAccountAction(c *gin.Context) {
 	})
 }
 
+// CleanBannedAccounts 一键彻底清理指定供应商下所有封禁账号及其关联持久化数据：
+// POST /admin/api/v1/providers/:provider/accounts/clean-banned
+func (h *AdminHandler) CleanBannedAccounts(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商: " + providerID}})
+		return
+	}
+	if p.Descriptor().Status != "enabled" {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": gin.H{"message": provider.ErrProviderNotImplemented.Error()}})
+		return
+	}
+
+	var body struct {
+		Confirm           bool  `json:"confirm"`
+		ClearRestrictions *bool `json:"clear_restrictions"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "无效的请求参数"}})
+		return
+	}
+	if !body.Confirm {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "清理封号数据属于不可逆操作，请传入 confirm: true 确认执行"}})
+		return
+	}
+	clearRestrictions := true
+	if body.ClearRestrictions != nil {
+		clearRestrictions = *body.ClearRestrictions
+	}
+
+	var res provider.BannedDataPurgeResult
+	if cleaner, ok := p.(provider.BannedDataCleaner); ok {
+		var err error
+		res, err = cleaner.PurgeBannedAccounts(clearRestrictions)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "清理封号数据失败: " + err.Error()}})
+			return
+		}
+	} else {
+		res.Provider = providerID
+		var idents []string
+		for _, snap := range p.ListAccounts("", "banned", "") {
+			idents = append(idents, snap.ID, snap.Email, snap.ChatGPTAccountID)
+			if _, err := p.ExecuteAccountAction(snap.ID, "delete"); err == nil {
+				res.RemovedMemory++
+			}
+		}
+		dbRes, err := db.PurgeBannedPoolData(db.GetDB(), providerID, idents, clearRestrictions)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "清理封号数据失败: " + err.Error()}})
+			return
+		}
+		res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+		res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+		res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+		res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+	}
+
+	summary := fmt.Sprintf(
+		"已清理 %s 封禁账号：内存移除 %d 个，数据库账号 %d 条，代理绑定 %d 条，运行态 %d 条，黑名单记录 %d 条",
+		providerID, res.RemovedMemory, res.PoolRecordsDeleted, res.ProfileProxiesDeleted, res.RuntimeStatesDeleted, res.RestrictionsDeleted,
+	)
+	if auditLog := h.auditLog(); auditLog != nil {
+		auditLog.RecordEvent(
+			"/admin/api/v1/providers/"+providerID+"/accounts/clean-banned",
+			"",
+			"",
+			"clean_banned",
+			summary,
+		)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"provider": providerID,
+		"result":   res,
+		"summary":  summary,
+		"stats":    p.Stats(),
+	})
+}
+
 // ImportAccounts 批量导入账号凭据
 func (h *AdminHandler) ImportAccounts(c *gin.Context) {
 	providerID := c.Param("provider")
