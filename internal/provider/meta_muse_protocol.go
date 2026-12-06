@@ -54,6 +54,10 @@ const museProtoHookJS = `(() => {
 		blobs: [],
 		seenMsgKeys: new Set(),
 		seenPresKeys: new Set(),
+		lastActivityTs: 0,
+		activeStreams: 0,
+		activeTools: 0,
+		agentActivityCode: '',
 	};
 
 	const parseMeta = (raw) => {
@@ -188,16 +192,33 @@ const museProtoHookJS = `(() => {
 			if (parsed && typeof parsed === 'object') {
 				if (parsed.ok === true && parsed.result && Array.isArray(parsed.result.chat_events)) {
 					for (const ev of parsed.result.chat_events) {
-						if (ev.event_name === 'presentation' || ev.payload?.kind === 'video' || ev.payload?.data?.videos) {
+						if (ev.event_name === 'presentation' || ev.event_name === 'delta.presentation' || ev.payload?.kind === 'video' || ev.payload?.data?.videos) {
 							addPresentation(ev);
 						} else {
 							addMessage(ev);
 						}
 					}
+				} else if (parsed.event === 'delta.message_start') {
+					state.lastActivityTs = Date.now();
+					state.activeStreams = Math.max(0, state.activeStreams) + 1;
+				} else if (parsed.event === 'delta.text_append') {
+					state.lastActivityTs = Date.now();
 				} else if (parsed.event === 'delta.message_done' && parsed.payload) {
+					state.lastActivityTs = Date.now();
+					state.activeStreams = Math.max(0, state.activeStreams - 1);
 					addMessage(parsed.payload);
 				} else if (parsed.event === 'delta.presentation' && parsed.payload) {
+					state.lastActivityTs = Date.now();
 					addPresentation(parsed.payload);
+				} else if (parsed.event === 'delta.tool_start') {
+					state.lastActivityTs = Date.now();
+					state.activeTools = Math.max(0, state.activeTools) + 1;
+				} else if (parsed.event === 'delta.tool_done') {
+					state.lastActivityTs = Date.now();
+					state.activeTools = Math.max(0, state.activeTools - 1);
+				} else if (parsed.event === 'agent.status' && parsed.payload) {
+					state.lastActivityTs = Date.now();
+					state.agentActivityCode = String(parsed.payload.activity_code || '');
 				}
 			}
 		} catch (_) {}

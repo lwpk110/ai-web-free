@@ -13,6 +13,7 @@ import {
   EyeOff,
   Loader2,
   LogIn,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -72,6 +73,7 @@ import {
   type ActionMenuItem,
   type ActionMenuSection,
 } from "../components/ui";
+import { MuseChatModal } from "../components/MuseChatModal";
 import { seedModelsCatalogFromSlugs } from "../lib/models";
 
 const IMPORT_PLACEHOLDERS: Record<string, string> = {
@@ -251,6 +253,7 @@ export const PoolConsole: React.FC<{
   const [copiedTotp, setCopiedTotp] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<AccountView | null>(null);
+  const [museChatAccount, setMuseChatAccount] = useState<AccountView | null>(null);
 
   const activeProviderSummary = useMemo(
     () => providers.find((p) => p.descriptor.id === activeProvider) || null,
@@ -2694,6 +2697,13 @@ export const PoolConsole: React.FC<{
                         actionLoadingKey === `${acc.id}:sync_chrome`;
                       credentialMenuItems.push(
                         {
+                          key: "muse_chat",
+                          label: "Muse 对话调优",
+                          icon: <MessageSquare size={12} />,
+                          onClick: () => setMuseChatAccount(acc),
+                          title: "拉取该账号的 Muse Chat 历史消息并多轮发送提示词调整视频生成",
+                        },
+                        {
                           key: "open_web",
                           label: openingWeb ? "正在打开..." : "打开网页",
                           icon: <ExternalLink size={12} />,
@@ -3227,6 +3237,17 @@ export const PoolConsole: React.FC<{
                               >
                                 <KeyRound size={11} />
                                 <span>Web授权</span>
+                              </button>
+                            )}
+                            {activeProvider === "meta_muse" && (
+                              <button
+                                type="button"
+                                onClick={() => setMuseChatAccount(acc)}
+                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 text-xs"
+                                title="拉取 Muse Chat 历史消息并继续发送指令调整视频生成"
+                              >
+                                <MessageSquare size={11} />
+                                <span>对话调优</span>
                               </button>
                             )}
                             {showPrimaryKami &&
@@ -4804,6 +4825,23 @@ export const PoolConsole: React.FC<{
             </div>
           </div>
         </div>
+      )}
+
+      {museChatAccount && (
+        <MuseChatModal
+          account={museChatAccount}
+          onClose={() => setMuseChatAccount(null)}
+          onConfirmed={(res, acc) => {
+            const vidUrl = res.result?.video?.local_url;
+            setNotice({
+              type: "success",
+              text: vidUrl
+                ? `${res.result.message}（账号：${acc.email || acc.id}，视频地址：${vidUrl}${res.registered_task_id ? `，已同步至视频库 ${res.registered_task_id}` : ""}）`
+                : `${res.result.message}（账号：${acc.email || acc.id}）`,
+            });
+            void loadData(true);
+          }}
+        />
       )}
     </div>
   );

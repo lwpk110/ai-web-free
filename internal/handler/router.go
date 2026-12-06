@@ -129,6 +129,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	modelsHandler.SetRegistry(registry)
 	videoHandler := NewVideoHandler(registry, deps.AuditLog)
 	videoHandler.SetStorageEngine(rt.StorageEngine)
+	adminHandler.SetVideoHandler(videoHandler)
 	dramaHandler := NewDramaHandler(rt.DB, accountPool, registry, rt.StorageEngine)
 	dramaExecutor := NewGatewayDramaExecutor(
 		rt.DB, accountPool, registry, rt.StorageEngine,
@@ -311,6 +312,13 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/providers/:provider/accounts/kami-login/tasks/:taskID", adminHandler.KamiLoginTask)
 		adminGroup.POST("/providers/:provider/tasks/dismiss", adminHandler.DismissTask)
 		adminGroup.POST("/providers/:provider/accounts/:id/action", adminHandler.AccountAction)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/sessions", adminHandler.MuseChatListSessions)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/messages", adminHandler.MuseChatFetchMessages)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/send", adminHandler.MuseChatSendMessage)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/tasks/:taskID", adminHandler.MuseChatGetTask)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/video", adminHandler.MuseChatMaterializeVideo)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/confirm", adminHandler.MuseChatConfirm)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/close", adminHandler.MuseChatCloseSession)
 		adminGroup.POST("/providers/:provider/pool/rebalance", adminHandler.RebalancePool)
 		adminGroup.POST("/providers/:provider/pool/probe-all", adminHandler.ProbeAllAccounts)
 		adminGroup.GET("/prompts", adminHandler.ListPrompts)

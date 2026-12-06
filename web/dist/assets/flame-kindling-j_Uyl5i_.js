@@ -1,0 +1,6 @@
+import{c as t}from"./GenerativeWorkbench-BPJ9yfWn.js";import"./react-vendor-BPyEI7Lh.js";import"./index-CGHb5vwA.js";import"./storage-BN7Rx3N7.js";import"./MarkdownContent-BGxW73Ep.js";import"./mediaUrl-BdB9HA1J.js";import"./shield-check-CJtCn14d.js";import"./triangle-alert-CChwsM_s.js";import"./external-link-CxsAxZ7X.js";import"./maximize-2-BdDwbMVm.js";import"./zoom-out-DoKP80hL.js";import"./d3-interpolate-oYYIhWL3.js";import"./dramaCanvasBridge-0KFsriiD.js";import"./play-DUyFP9CD.js";import"./models-tvnqIbo7.js";import"./activity-ByRpxvgk.js";import"./refresh-cw-D1CImmvh.js";import"./shield-alert-xWmzyvZr.js";import"./trash-2-73hJk76D.js";import"./plus-CORMyDLZ.js";import"./upload-B5ThiIfg.js";import"./rotate-ccw-LVqpMviD.js";import"./layers-D4QOky5u.js";import"./square-X1sYhEZY.js";import"./chevron-down-DaoBEyrb.js";import"./clapperboard-SXffL7Oa.js";import"./file-text-D2_0s8re.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const i=[["path",{d:"M12 2c1 3 2.5 3.5 3.5 4.5A5 5 0 0 1 17 10a5 5 0 1 1-10 0c0-.3 0-.6.1-.9a2 2 0 1 0 3.3-2C8 4.5 11 2 12 2Z",key:"1ir223"}],["path",{d:"m5 22 14-4",key:"1brv4h"}],["path",{d:"m5 18 14 4",key:"lgyyje"}]],L=t("flame-kindling",i);export{i as __iconNode,L as default};

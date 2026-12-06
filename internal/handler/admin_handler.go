@@ -29,6 +29,7 @@ type AdminHandler struct {
 	proxyPool       *proxy.Pool
 	cfg             *config.Config
 	runtime         *GatewayRuntime
+	videoHandler    *VideoHandler
 	startedAt       time.Time
 	bulkTaskMu      sync.Mutex
 	currentBulkTask *BulkActionTask
@@ -52,6 +53,11 @@ func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.
 // SetRuntime 注入运维句柄所需的号池、队列与审计运行态。
 func (h *AdminHandler) SetRuntime(rt *GatewayRuntime) {
 	h.runtime = rt
+}
+
+// SetVideoHandler 注入视频处理器，以便 Muse Chat 确认成片后自动登记到视频库。
+func (h *AdminHandler) SetVideoHandler(vh *VideoHandler) {
+	h.videoHandler = vh
 }
 
 func (h *AdminHandler) accountPool() *accounts.Pool {
