@@ -340,6 +340,7 @@ export interface QuickSaveAssetButtonProps {
   label?: string;
   savedLabel?: string;
   className?: string;
+  idleClassName?: string;
   size?: "xs" | "sm";
   onSaved?: (asset: UserAsset, deduplicated: boolean) => void;
 }
@@ -349,6 +350,7 @@ export const QuickSaveAssetButton: React.FC<QuickSaveAssetButtonProps> = ({
   label = "收藏入库",
   savedLabel = "已入库",
   className = "",
+  idleClassName,
   size = "xs",
   onSaved,
 }) => {
@@ -375,6 +377,9 @@ export const QuickSaveAssetButton: React.FC<QuickSaveAssetButtonProps> = ({
   };
 
   const pad = size === "sm" ? "px-2.5 py-1.5 text-xs" : "px-2 py-1 text-[11px]";
+  const shapeCls = /\brounded-/.test(className) ? "" : "rounded-md";
+  const idleTone =
+    idleClassName || "z-surface z-text-muted hover:z-text hover:bg-muted";
 
   return (
     <button
@@ -382,12 +387,12 @@ export const QuickSaveAssetButton: React.FC<QuickSaveAssetButtonProps> = ({
       onClick={handleSave}
       disabled={saving}
       title="保存到统一收藏与资产库 (#/assets)"
-      className={`inline-flex items-center gap-1 rounded-md border z-border font-medium transition cursor-pointer disabled:opacity-50 ${
+      className={`inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap ${shapeCls} border z-border font-medium transition cursor-pointer disabled:opacity-50 ${
         status === "saved" || status === "dup"
           ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
           : status === "err"
             ? "border-rose-500/40 bg-rose-500/10 text-rose-600"
-            : "z-surface z-text-muted hover:z-text hover:bg-muted"
+            : idleTone
       } ${pad} ${className}`}
     >
       {saving ? (
