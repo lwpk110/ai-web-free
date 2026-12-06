@@ -392,3 +392,67 @@ func TestSingleAccountLoginActionPhaseQueueAppendAndCancel(t *testing.T) {
 		t.Fatalf("expected nil ActiveKamiLoginTask after dismiss")
 	}
 }
+
+func TestChatGPTProviderDescriptorImageModelsIsolation(t *testing.T) {
+	pool := accounts.NewPool(nil)
+	p := NewChatGPTProvider(pool, nil, &config.Config{}, nil)
+
+	// 1. 冷启动时即返回 ChatGPT 标准生图模型列表，且不包含其他供应商模型
+	coldDesc := p.Descriptor()
+	wantDefaults := []string{
+		"gpt-image-2.5-sunburst",
+		"gpt-image-2.5-flare",
+		"gpt-image-2.5",
+		"gpt-image-2.6",
+		"gpt-image-1",
+		"dall-e-3",
+	}
+	for _, want := range wantDefaults {
+		found := false
+		for _, got := range coldDesc.ImageModels {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected default ChatGPT image model %q in Descriptor().ImageModels, got %+v", want, coldDesc.ImageModels)
+		}
+	}
+
+	// 2. 池内混入 Gemini / Grok 动态模型缓存以及误记录的非 ChatGPT 模型时，ChatGPT Descriptor 仍严格隔离
+	pool.RecordProviderModelsAt("gemini", []string{"gemini-2.5-flash-image", "gemini-3-pro-image", "imagen-4", "nano-banana"}, time.Now())
+	pool.RecordProviderModelsAt("grok", []string{"grok-3", "grok-2-image"}, time.Now())
+	pool.RecordAccountModels("acct-1", []string{
+		"gpt-5-6",
+		"gpt-image-2.5",
+		"gpt-image-2",
+		"gemini-2.5-flash-image",
+		"imagen-4",
+		"nano-banana",
+		"grok-2-image",
+	})
+
+	desc := p.Descriptor()
+	hasGPTImage2 := false
+	for _, m := range desc.ImageModels {
+		if m == "gpt-image-2" {
+			hasGPTImage2 = true
+		}
+		for _, forbidden := range []string{"gemini", "imagen", "nano-banana", "grok"} {
+			if strings.Contains(strings.ToLower(m), forbidden) {
+				t.Fatalf("unexpected non-ChatGPT image model %q in ChatGPT Descriptor().ImageModels: %+v", m, desc.ImageModels)
+			}
+		}
+	}
+	if !hasGPTImage2 {
+		t.Fatalf("expected discovered ChatGPT image model gpt-image-2 in Descriptor().ImageModels, got %+v", desc.ImageModels)
+	}
+	for _, m := range desc.FeaturedModels {
+		for _, forbidden := range []string{"gemini", "imagen", "nano-banana", "grok"} {
+			if strings.Contains(strings.ToLower(m), forbidden) {
+				t.Fatalf("unexpected non-ChatGPT model %q in ChatGPT Descriptor().FeaturedModels: %+v", m, desc.FeaturedModels)
+			}
+		}
+	}
+}

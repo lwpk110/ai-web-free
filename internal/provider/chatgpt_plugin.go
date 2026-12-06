@@ -92,19 +92,83 @@ func (p *ChatGPTProvider) reportProbeProxyFailure(acct *accounts.Account, errMsg
 	}
 }
 
+var defaultChatGPTImageModels = []string{
+	"gpt-image-2.5-sunburst",
+	"gpt-image-2.5-flare",
+	"gpt-image-2.5",
+	"gpt-image-2.6",
+	"gpt-image-1",
+	"dall-e-3",
+}
+
+func isChatGPTModelID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"gemini",
+		"imagen",
+		"nano-banana",
+		"veo",
+		"grok",
+		"wanx",
+		"wan-video",
+		"flux",
+		"black-forest-labs/",
+		"jimeng",
+		"muse",
+		"meta-muse",
+		"qwen",
+		"deepseek",
+		"claude",
+		"cosyvoice",
+		"thudm/",
+		"funaudiollm/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isChatGPTImageModelID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if !isChatGPTModelID(lower) {
+		return false
+	}
+	return strings.HasPrefix(lower, "gpt-image") || strings.HasPrefix(lower, "dall-e")
+}
+
 func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 	featured := []string{}
 	if p.pool != nil {
-		if cached, _ := p.pool.CachedModels(); len(cached) > 0 {
+		if cached, _ := p.pool.ProviderModels("chatgpt"); len(cached) > 0 {
 			seen := make(map[string]bool, len(cached))
 			merged := make([]string, 0, len(cached))
-			for _, id := range cached {
-				if id != "" && !seen[id] {
+			for _, raw := range cached {
+				id := strings.TrimSpace(raw)
+				if id != "" && isChatGPTModelID(id) && !seen[id] {
 					seen[id] = true
 					merged = append(merged, id)
 				}
 			}
 			featured = merged
+		}
+	}
+	imageModels := make([]string, 0, len(defaultChatGPTImageModels)+4)
+	seenImage := make(map[string]bool, len(defaultChatGPTImageModels)+4)
+	for _, id := range defaultChatGPTImageModels {
+		if !seenImage[id] {
+			seenImage[id] = true
+			imageModels = append(imageModels, id)
+		}
+	}
+	for _, id := range featured {
+		if isChatGPTImageModelID(id) && !seenImage[id] {
+			seenImage[id] = true
+			imageModels = append(imageModels, id)
 		}
 	}
 	return ProviderDescriptor{
@@ -140,6 +204,7 @@ func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 			"websocket",
 		},
 		FeaturedModels: featured,
+		ImageModels:    imageModels,
 		Tags:           MakeTags("daily-credits", "cookie-pool", "reverse-web"),
 		CostType:       "daily_credits",
 		AuthType:       "cookie",

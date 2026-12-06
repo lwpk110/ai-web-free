@@ -4,6 +4,9 @@ import {
   fetchProviderDescriptors,
   type ModelsCatalogItem,
 } from "../api/client";
+import { guessProviderForModel, isChatGPTModelId } from "./imageChannelModels";
+
+export { guessProviderForModel };
 
 export type ModelCategory = "chat" | "image" | "audio";
 
@@ -233,21 +236,25 @@ const BUILTIN_MODEL_META: Record<
     category: "chat",
     subtitle: "DeepSeek-V3 高通用性对话",
     tag: "对话",
+    provider: "deepseek",
   },
   "deepseek-reasoner": {
     category: "chat",
     subtitle: "DeepSeek-R1 深度长链推理",
     tag: "推理",
+    provider: "deepseek",
   },
   "claude-3-7-sonnet": {
     category: "chat",
     subtitle: "Anthropic 混合推理旗舰",
     tag: "旗舰",
+    provider: "claude",
   },
   "claude-3-5-sonnet": {
     category: "chat",
     subtitle: "Anthropic 高性能编码与综合模型",
     tag: "旗舰",
+    provider: "claude",
   },
   "gemini-2.5-flash": {
     category: "chat",
@@ -404,12 +411,38 @@ export const FALLBACK_CATALOG_IDS: string[] = [
   "whisper-1",
 ];
 
-export function guessProviderForModel(id: string): string {
-  const lower = id.toLowerCase().trim();
-  if (lower.startsWith("grok")) return "grok";
-  if (lower.startsWith("gemini") || lower.startsWith("imagen") || lower.startsWith("nano-banana") || lower.startsWith("veo")) return "gemini";
-  if (lower.startsWith("wan-video") || lower.includes("video")) return "video";
-  return "chatgpt";
+export function belongsToProviderCatalog(id: string, providerId: string): boolean {
+  const clean = id.trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  const known = BUILTIN_MODEL_META[lower] || BUILTIN_MODEL_META[clean];
+  if (providerId === "chatgpt") {
+    if (known?.provider && known.provider !== "chatgpt") return false;
+    return isChatGPTModelId(clean);
+  }
+  return true;
+}
+
+function sanitizeProviderCatalogEntry(
+  pid: string,
+  entry: ProviderModelCatalog
+): ProviderModelCatalog {
+  const seen = new Set<string>();
+  const cleanModels: string[] = [];
+  for (const raw of entry.models || []) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id || seen.has(id) || !belongsToProviderCatalog(id, pid)) continue;
+    seen.add(id);
+    cleanModels.push(id);
+  }
+  const classified = cleanModels.map((id) => classifyModel(id, "upstream", pid));
+  return {
+    ...entry,
+    models: cleanModels,
+    chatModels: classified.filter((m) => m.category === "chat").map((m) => m.id),
+    imageModels: classified.filter((m) => m.category === "image").map((m) => m.id),
+    audioModels: classified.filter((m) => m.category === "audio").map((m) => m.id),
+  };
 }
 
 export function classifyModel(
@@ -441,7 +474,11 @@ export function classifyModel(
 
   const resolvedSource =
     explicitSource || (BUILTIN_IDS.has(lower) ? "builtin" : "upstream");
-  const resolvedProvider = provider || known?.provider || guessProviderForModel(id);
+  const inferredProvider = known?.provider || guessProviderForModel(id);
+  const resolvedProvider =
+    provider === "chatgpt" && inferredProvider !== "chatgpt"
+      ? inferredProvider
+      : provider || inferredProvider;
 
   let subtitle = known?.subtitle;
   let tag = known?.tag;
@@ -600,8 +637,14 @@ function loadPersistedGlobalCache(): ModelsCatalogState | null {
     const customModels = Array.isArray(parsed.customModels)
       ? parsed.customModels
       : loadPersistedCustomModels();
+    const sanitizedProviders: Record<string, ProviderModelCatalog> = {};
+    for (const [pid, entry] of Object.entries(parsed.providers)) {
+      if (entry && typeof entry === "object") {
+        sanitizedProviders[pid] = sanitizeProviderCatalogEntry(pid, entry);
+      }
+    }
     return reassembleCatalogState(
-      parsed.providers,
+      sanitizedProviders,
       customModels,
       "cache",
       parsed.cachedAt || new Date(parsed.savedAt).toISOString(),
@@ -660,23 +703,17 @@ export function getModelsCatalogState(): ModelsCatalogState {
 
 export function getGlobalChatModels(providerId?: string): CatalogModel[] {
   if (!providerId) return currentState.chatModels;
-  return currentState.chatModels.filter(
-    (m) => !m.provider || m.provider === providerId
-  );
+  return currentState.chatModels.filter((m) => m.provider === providerId);
 }
 
 export function getGlobalImageModels(providerId?: string): CatalogModel[] {
   if (!providerId) return currentState.imageModels;
-  return currentState.imageModels.filter(
-    (m) => !m.provider || m.provider === providerId
-  );
+  return currentState.imageModels.filter((m) => m.provider === providerId);
 }
 
 export function getGlobalAudioModels(providerId?: string): CatalogModel[] {
   if (!providerId) return currentState.audioModels;
-  return currentState.audioModels.filter(
-    (m) => !m.provider || m.provider === providerId
-  );
+  return currentState.audioModels.filter((m) => m.provider === providerId);
 }
 
 export function getGlobalProviders(): Record<string, ProviderModelCatalog> {
@@ -771,7 +808,7 @@ export async function ensureModelsCatalog(options?: {
           const pid = p.id.toLowerCase();
           const pModels = Array.from(
             new Set([...(p.featured_models || []), ...(p.image_models || [])])
-          );
+          ).filter((id) => belongsToProviderCatalog(id, pid));
           const existing = providersMap[pid] || {
             providerId: pid,
             providerName: p.name || pid,
@@ -781,7 +818,12 @@ export async function ensureModelsCatalog(options?: {
             audioModels: [],
             updatedAt: new Date().toISOString(),
           };
-          const merged = Array.from(new Set([...pModels, ...existing.models]));
+          const merged = Array.from(
+            new Set([
+              ...pModels,
+              ...existing.models.filter((id) => belongsToProviderCatalog(id, pid)),
+            ])
+          );
           const classified = merged.map((id) => classifyModel(id, "upstream", pid));
           providersMap[pid] = {
             providerId: pid,
@@ -808,10 +850,18 @@ export async function ensureModelsCatalog(options?: {
         if (res.cached_at) cachedAt = res.cached_at;
 
         if (Array.isArray(res.data) && res.data.length > 0) {
+          const knownModelProvider = new Map<string, string>();
+          for (const [pid, pEntry] of Object.entries(providersMap)) {
+            for (const mid of pEntry.models) {
+              if (!knownModelProvider.has(mid)) {
+                knownModelProvider.set(mid, pid);
+              }
+            }
+          }
           for (const item of res.data) {
             const id = item.id?.trim();
             if (!id) continue;
-            const pid = guessProviderForModel(id);
+            const pid = knownModelProvider.get(id) || guessProviderForModel(id);
             const targetP = providersMap[pid] || {
               providerId: pid,
               providerName: pid.toUpperCase(),
@@ -821,7 +871,8 @@ export async function ensureModelsCatalog(options?: {
               audioModels: [],
               updatedAt: cachedAt,
             };
-            if (!targetP.models.includes(id)) {
+            providersMap[pid] = targetP;
+            if (!targetP.models.includes(id) && belongsToProviderCatalog(id, pid)) {
               targetP.models = [id, ...targetP.models];
               const classified = classifyModel(id, "upstream", pid);
               if (classified.category === "chat" && !targetP.chatModels.includes(id)) {
@@ -878,11 +929,11 @@ export function seedModelsCatalogFromSlugs(upstreamSlugs: string[]): void {
     audioModels: [],
     updatedAt: new Date().toISOString(),
   };
-  const seen = new Set(cg.models);
-  const nextModels = [...cg.models];
+  const seen = new Set(cg.models.filter((id) => belongsToProviderCatalog(id, "chatgpt")));
+  const nextModels = cg.models.filter((id) => belongsToProviderCatalog(id, "chatgpt"));
   for (const slug of upstreamSlugs) {
     const s = slug.trim();
-    if (s && !seen.has(s)) {
+    if (s && belongsToProviderCatalog(s, "chatgpt") && !seen.has(s)) {
       seen.add(s);
       nextModels.push(s);
     }
@@ -948,9 +999,7 @@ export function useModelsCatalog(options?: { autoLoad?: boolean }) {
   const getChatModels = useCallback(
     (providerId?: string): CatalogModel[] => {
       if (!providerId) return state.chatModels;
-      return state.chatModels.filter(
-        (m) => !m.provider || m.provider === providerId
-      );
+      return state.chatModels.filter((m) => m.provider === providerId);
     },
     [state.chatModels]
   );
@@ -958,9 +1007,7 @@ export function useModelsCatalog(options?: { autoLoad?: boolean }) {
   const getImageModels = useCallback(
     (providerId?: string): CatalogModel[] => {
       if (!providerId) return state.imageModels;
-      return state.imageModels.filter(
-        (m) => !m.provider || m.provider === providerId
-      );
+      return state.imageModels.filter((m) => m.provider === providerId);
     },
     [state.imageModels]
   );
@@ -968,9 +1015,7 @@ export function useModelsCatalog(options?: { autoLoad?: boolean }) {
   const getAudioModels = useCallback(
     (providerId?: string): CatalogModel[] => {
       if (!providerId) return state.audioModels;
-      return state.audioModels.filter(
-        (m) => !m.provider || m.provider === providerId
-      );
+      return state.audioModels.filter((m) => m.provider === providerId);
     },
     [state.audioModels]
   );
