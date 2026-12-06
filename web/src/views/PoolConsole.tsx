@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Download,
   Loader2,
@@ -52,12 +53,15 @@ import {
   type ProviderChannel,
 } from "../api/client";
 import {
+  ActionMenu,
   formatElapsedSeconds,
   formatRelativeTimeAgo,
   formatRemainingCountdown,
   NoticeBanner,
   StatusBadge,
   TotpRingModal,
+  type ActionMenuItem,
+  type ActionMenuSection,
 } from "../components/ui";
 import { seedModelsCatalogFromSlugs } from "../lib/models";
 
@@ -160,6 +164,9 @@ export const PoolConsole: React.FC<{
     () => new Set()
   );
   const [actionLoadingKey, setActionLoadingKey] = useState<string | null>(null);
+  const [openMenuAccountId, setOpenMenuAccountId] = useState<string | null>(
+    null
+  );
   const [notice, setNotice] = useState<{
     type: "info" | "success" | "error";
     text: string;
@@ -2405,6 +2412,163 @@ export const PoolConsole: React.FC<{
                       acc.active_action === "refresh" ||
                       actionLoadingKey === `${acc.id}:refresh`;
                     const isBanned = acc.status === "banned";
+                    const canEditCookie =
+                      acc.type === "cookie" ||
+                      acc.type === "sso_cookie" ||
+                      activeProvider === "grok" ||
+                      activeProvider === "meta_muse";
+                    const canRefreshToken = Boolean(
+                      acc.has_refresh_token || acc.has_session_token
+                    );
+                    const showPrimaryWebAuth = activeProvider === "meta_muse";
+                    const showPrimaryKami =
+                      activeProvider !== "meta_muse" &&
+                      Boolean(acc.has_kami_credentials);
+                    const showPrimaryRefresh =
+                      activeProvider !== "meta_muse" &&
+                      !acc.has_kami_credentials &&
+                      canRefreshToken;
+                    const showPrimaryEditCookie =
+                      activeProvider === "grok" &&
+                      !acc.has_kami_credentials &&
+                      !canRefreshToken &&
+                      canEditCookie;
+
+                    const credentialMenuItems: ActionMenuItem[] = [];
+                    if (canEditCookie && !showPrimaryEditCookie) {
+                      credentialMenuItems.push({
+                        key: "edit_cookie",
+                        label: "编辑 Cookie",
+                        icon: <Pencil size={12} />,
+                        onClick: () => handleOpenEditCookie(acc),
+                        title: "查看并手动编辑该账号的 Cookie 凭据",
+                      });
+                    }
+                    if (activeProvider === "meta_muse") {
+                      const syncingProfile =
+                        actionLoadingKey === `${acc.id}:sync_profile`;
+                      const syncingChrome =
+                        actionLoadingKey === `${acc.id}:sync_chrome`;
+                      credentialMenuItems.push(
+                        {
+                          key: "sync_profile",
+                          label: syncingProfile ? "同步资料中..." : "同步资料",
+                          icon: <RefreshCw size={12} />,
+                          disabled: syncingProfile,
+                          loading: syncingProfile,
+                          onClick: () => handleAction(acc, "sync_profile"),
+                          title: "使用当前 Cookie 无头同步该账号的昵称/邮箱/UID",
+                        },
+                        {
+                          key: "sync_chrome",
+                          label: syncingChrome ? "从本机同步中..." : "从本机同步",
+                          icon: <Sparkles size={12} />,
+                          disabled: syncingChrome,
+                          loading: syncingChrome,
+                          onClick: () => handleAction(acc, "sync_chrome"),
+                          title: "从本机已登录 Chrome 自动提取并同步更新凭据",
+                        }
+                      );
+                    }
+                    if (
+                      activeProvider !== "meta_muse" &&
+                      acc.has_kami_credentials &&
+                      acc.has_totp_secret
+                    ) {
+                      const loadingTotp =
+                        actionLoadingKey === `${acc.id}:totp`;
+                      credentialMenuItems.push({
+                        key: "totp",
+                        label: loadingTotp ? "获取 2FA 中..." : "2FA 动态码",
+                        icon: <KeyRound size={12} />,
+                        disabled: loadingTotp,
+                        loading: loadingTotp,
+                        onClick: () => handleAction(acc, "totp"),
+                        title: "获取实时 6 位 2FA 动态码",
+                      });
+                    }
+                    if (canRefreshToken && !showPrimaryRefresh) {
+                      credentialMenuItems.push({
+                        key: "refresh",
+                        label: isRefreshing ? "续期中..." : "续期",
+                        icon: <RefreshCw size={12} />,
+                        disabled: isRefreshing || isLogging,
+                        loading: isRefreshing,
+                        onClick: () => handleAction(acc, "refresh"),
+                        title: "立即刷新会话或 Token 有效期",
+                      });
+                    }
+
+                    const lifecycleMenuItems: ActionMenuItem[] = [];
+                    const togglingDisable =
+                      actionLoadingKey === `${acc.id}:enable` ||
+                      actionLoadingKey === `${acc.id}:disable`;
+                    lifecycleMenuItems.push({
+                      key: acc.status === "disabled" ? "enable" : "disable",
+                      label: acc.status === "disabled" ? "启用" : "停用",
+                      icon:
+                        acc.status === "disabled" ? (
+                          <Play size={12} />
+                        ) : (
+                          <Pause size={12} />
+                        ),
+                      disabled: togglingDisable,
+                      loading: togglingDisable,
+                      onClick: () =>
+                        handleAction(
+                          acc,
+                          acc.status === "disabled" ? "enable" : "disable"
+                        ),
+                      title:
+                        acc.status === "disabled"
+                          ? "恢复该账号参与调度"
+                          : "停用该账号，暂停调度",
+                    });
+                    if (acc.status === "active" || acc.status === "standby") {
+                      const togglingStandby =
+                        actionLoadingKey === `${acc.id}:standby` ||
+                        actionLoadingKey === `${acc.id}:activate`;
+                      lifecycleMenuItems.push({
+                        key: acc.status === "standby" ? "activate" : "standby",
+                        label: acc.status === "standby" ? "激活" : "待命",
+                        icon:
+                          acc.status === "standby" ? (
+                            <Play size={12} />
+                          ) : (
+                            <Clock size={12} />
+                          ),
+                        disabled: togglingStandby,
+                        loading: togglingStandby,
+                        onClick: () =>
+                          handleAction(
+                            acc,
+                            acc.status === "standby" ? "activate" : "standby"
+                          ),
+                        title: "待命账号不参与调度、续期与连接占用",
+                      });
+                    }
+
+                    const menuSections: ActionMenuSection[] = [
+                      { key: "credentials", items: credentialMenuItems },
+                      { key: "lifecycle", items: lifecycleMenuItems },
+                      {
+                        key: "danger",
+                        items: [
+                          {
+                            key: "delete",
+                            label: "移除",
+                            icon: <Trash2 size={12} />,
+                            danger: true,
+                            onClick: () => setDeleteTarget(acc),
+                            title: "从号池移除该账号",
+                          },
+                        ],
+                      },
+                    ];
+
+                    const isMenuBusy = menuSections.some((section) =>
+                      section.items.some((item) => item.loading)
+                    );
                     const ttlBar = getTtlBar(acc.remaining_days);
                     const primaryIdentity =
                       activeProvider === "meta_muse" &&
@@ -2663,7 +2827,11 @@ export const PoolConsole: React.FC<{
 
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div
-                            className={`inline-flex items-center gap-3 ${isRowBusy ? "" : "hover-reveal"}`}
+                            className={`inline-flex items-center gap-2.5 ${
+                              isRowBusy || openMenuAccountId === acc.id
+                                ? ""
+                                : "hover-reveal"
+                            }`}
                           >
                             <button
                               type="button"
@@ -2676,61 +2844,16 @@ export const PoolConsole: React.FC<{
                               )}
                               <span>{isProbing ? "测活中" : "测活"}</span>
                             </button>
-                            {activeProvider === "meta_muse" && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={actionLoadingKey === `${acc.id}:sync_profile`}
-                                  onClick={() => handleAction(acc, "sync_profile")}
-                                  className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 text-xs"
-                                  title="使用当前 Cookie 无头同步该账号的昵称/邮箱/UID"
-                                >
-                                  {actionLoadingKey === `${acc.id}:sync_profile` && (
-                                    <Loader2 size={11} className="animate-spin" />
-                                  )}
-                                  <span>
-                                    {actionLoadingKey === `${acc.id}:sync_profile`
-                                      ? "同步中"
-                                      : "同步资料"}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={actionLoadingKey === `${acc.id}:sync_chrome`}
-                                  onClick={() => handleAction(acc, "sync_chrome")}
-                                  className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1 text-xs"
-                                  title="从本机已登录 Chrome 自动提取并同步更新凭据"
-                                >
-                                  {actionLoadingKey === `${acc.id}:sync_chrome` && (
-                                    <Loader2 size={11} className="animate-spin" />
-                                  )}
-                                  <span>
-                                    {actionLoadingKey === `${acc.id}:sync_chrome`
-                                      ? "同步中"
-                                      : "从本机同步"}
-                                  </span>
-                                </button>
-                              </>
-                            )}
-                            {(acc.type === "cookie" || acc.type === "sso_cookie" || activeProvider === "grok" || activeProvider === "meta_muse") && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditCookie(acc)}
-                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-0.5 text-xs"
-                                title="查看并手动编辑该账号的 Cookie 凭据"
-                              >
-                                <Pencil size={11} />
-                                <span>编辑 Cookie</span>
-                              </button>
-                            )}
-                            {activeProvider === "meta_muse" && (
+                            {showPrimaryWebAuth && (
                               <button
                                 type="button"
                                 onClick={() => {
                                   setOauthTargetAccountId(acc.id);
                                   setOauthTargetEmail(acc.email || acc.id);
                                   setOauthAccountName(acc.account_name || "");
-                                  setOauthExternalUserId(acc.external_user_id || "");
+                                  setOauthExternalUserId(
+                                    acc.external_user_id || ""
+                                  );
                                   setOauthProfileMeta(acc.profile_meta || "");
                                   setOauthRemarkInput(acc.remark || "");
                                   setOauthCookieInput("");
@@ -2743,67 +2866,52 @@ export const PoolConsole: React.FC<{
                                 <span>Web授权</span>
                               </button>
                             )}
-                            {activeProvider !== "meta_muse" && acc.has_kami_credentials && (
-                              <>
-                                {acc.has_totp_secret && (
-                                  <button
-                                    type="button"
-                                    disabled={actionLoadingKey === `${acc.id}:totp`}
-                                    onClick={() => handleAction(acc, "totp")}
-                                    className="z-text-sec hover:underline font-mono-num cursor-pointer disabled:opacity-50"
-                                    title="获取实时 6 位 2FA 动态码"
-                                  >
-                                    2FA
-                                  </button>
-                                )}
-                                {isQueueCancellable ? (
-                                  <button
-                                    type="button"
-                                    disabled={
-                                      actionLoadingKey === `${acc.id}:cancel`
-                                    }
-                                    onClick={() =>
-                                      handleCancelQueuedAccount(acc)
-                                    }
-                                    className="hover:underline cursor-pointer disabled:opacity-50 font-medium"
-                                    style={{ color: "var(--pill-warn-text)" }}
-                                    title="从等待队列移除该账号"
-                                  >
-                                    {actionLoadingKey === `${acc.id}:cancel`
-                                      ? "取消中..."
-                                      : `取消排队${acc.action_queue_pos ? ` #${acc.action_queue_pos}` : ""}`}
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={isLogging}
-                                    onClick={() => handleAction(acc, "login")}
-                                    className="z-text-sec hover:underline cursor-pointer disabled:opacity-75 inline-flex items-center gap-1"
-                                    style={
-                                      isLogging
-                                        ? { color: "var(--pill-info-text)" }
-                                        : undefined
-                                    }
-                                  >
-                                    {isLogging && (
-                                      <Loader2
-                                        size={11}
-                                        className="animate-spin"
-                                      />
-                                    )}
-                                    <span>
-                                      {isLogging
-                                        ? acc.action_phase_label
-                                          ? `重登 · ${acc.action_phase_label}`
-                                          : "重登中..."
-                                        : "重登"}
-                                    </span>
-                                  </button>
-                                )}
-                              </>
-                            )}
-                            {(acc.has_refresh_token ||
-                              acc.has_session_token) && (
+                            {showPrimaryKami &&
+                              (isQueueCancellable ? (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    actionLoadingKey === `${acc.id}:cancel`
+                                  }
+                                  onClick={() =>
+                                    handleCancelQueuedAccount(acc)
+                                  }
+                                  className="hover:underline cursor-pointer disabled:opacity-50 font-medium"
+                                  style={{ color: "var(--pill-warn-text)" }}
+                                  title="从等待队列移除该账号"
+                                >
+                                  {actionLoadingKey === `${acc.id}:cancel`
+                                    ? "取消中..."
+                                    : `取消排队${acc.action_queue_pos ? ` #${acc.action_queue_pos}` : ""}`}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isLogging}
+                                  onClick={() => handleAction(acc, "login")}
+                                  className="z-text-sec hover:underline cursor-pointer disabled:opacity-75 inline-flex items-center gap-1"
+                                  style={
+                                    isLogging
+                                      ? { color: "var(--pill-info-text)" }
+                                      : undefined
+                                  }
+                                >
+                                  {isLogging && (
+                                    <Loader2
+                                      size={11}
+                                      className="animate-spin"
+                                    />
+                                  )}
+                                  <span>
+                                    {isLogging
+                                      ? acc.action_phase_label
+                                        ? `重登 · ${acc.action_phase_label}`
+                                        : "重登中..."
+                                      : "重登"}
+                                  </span>
+                                </button>
+                              ))}
+                            {showPrimaryRefresh && (
                               <button
                                 type="button"
                                 disabled={isRefreshing || isLogging}
@@ -2811,60 +2919,39 @@ export const PoolConsole: React.FC<{
                                 className="z-text-sec hover:underline cursor-pointer disabled:opacity-60 inline-flex items-center gap-1"
                               >
                                 {isRefreshing && (
-                                  <Loader2 size={11} className="animate-spin" />
+                                  <Loader2
+                                    size={11}
+                                    className="animate-spin"
+                                  />
                                 )}
                                 <span>{isRefreshing ? "续期中" : "续期"}</span>
                               </button>
                             )}
-                            <button
-                              type="button"
-                              disabled={
-                                actionLoadingKey === `${acc.id}:enable` ||
-                                actionLoadingKey === `${acc.id}:disable`
-                              }
-                              onClick={() =>
-                                handleAction(
-                                  acc,
-                                  acc.status === "disabled"
-                                    ? "enable"
-                                    : "disable"
-                                )
-                              }
-                              className="z-text-sec hover:underline cursor-pointer disabled:opacity-50"
-                            >
-                              {acc.status === "disabled" ? "启用" : "停用"}
-                            </button>
-                            {(acc.status === "active" ||
-                              acc.status === "standby") && (
+                            {showPrimaryEditCookie && (
                               <button
                                 type="button"
-                                disabled={
-                                  actionLoadingKey === `${acc.id}:standby` ||
-                                  actionLoadingKey === `${acc.id}:activate`
-                                }
-                                onClick={() =>
-                                  handleAction(
-                                    acc,
-                                    acc.status === "standby"
-                                      ? "activate"
-                                      : "standby"
-                                  )
-                                }
-                                className="z-text-sec hover:underline cursor-pointer disabled:opacity-50"
-                                title="待命账号不参与调度、续期与连接占用"
+                                onClick={() => handleOpenEditCookie(acc)}
+                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-0.5 text-xs"
+                                title="查看并手动编辑该账号的 Cookie 凭据"
                               >
-                                {acc.status === "standby" ? "激活" : "待命"}
+                                <Pencil size={11} />
+                                <span>编辑 Cookie</span>
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget(acc)}
-                              className="hover:underline cursor-pointer"
-                              style={{ color: "var(--pill-danger-text)" }}
-                              title="从号池移除该账号"
-                            >
-                              移除
-                            </button>
+                            <ActionMenu
+                              sections={menuSections}
+                              busy={isMenuBusy}
+                              ariaLabel={`更多操作 (${primaryIdentity})`}
+                              onOpenChange={(isOpen) =>
+                                setOpenMenuAccountId((prev) =>
+                                  isOpen
+                                    ? acc.id
+                                    : prev === acc.id
+                                      ? null
+                                      : prev
+                                )
+                              }
+                            />
                           </div>
                         </td>
                       </tr>
