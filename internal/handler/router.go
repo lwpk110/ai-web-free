@@ -303,6 +303,8 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/providers/:provider/accounts/bulk-action/task", adminHandler.GetBulkActionTaskHandler)
 		adminGroup.POST("/providers/:provider/accounts/bulk-action/cancel", adminHandler.CancelBulkActionTaskHandler)
 		adminGroup.GET("/providers/:provider/export", adminHandler.ExportAccounts)
+		adminGroup.GET("/providers/:provider/chrome-profiles", adminHandler.ListChromeProfiles)
+		adminGroup.POST("/providers/:provider/extract-cdp", adminHandler.ExtractFromChromeCDP)
 		adminGroup.POST("/providers/:provider/accounts/import", adminHandler.ImportAccounts)
 		adminGroup.POST("/providers/:provider/accounts/kami-login", adminHandler.LoginKamiAccounts)
 		adminGroup.POST("/providers/:provider/accounts/kami-login/cancel", adminHandler.CancelKamiLogin)

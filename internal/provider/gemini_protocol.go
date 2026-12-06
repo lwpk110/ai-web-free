@@ -183,12 +183,44 @@ func (p *GeminiProvider) rotateGoogleCookies(ctx context.Context, acct *geminiAc
 	return nil
 }
 
+func applyPageContextToAccount(acct *geminiAccount, pg geminiPageContext, syncedAt string) {
+	if acct == nil {
+		return
+	}
+	acct.SNlM0eReady = pg.SNlM0e != ""
+	if syncedAt != "" {
+		acct.SNlM0eSyncedAt = syncedAt
+	}
+	acct.BLPresent = pg.BL != ""
+	acct.FSIDPresent = pg.FSID != ""
+	if pg.Tier != "" {
+		acct.Tier = pg.Tier
+	}
+	if pg.Email != "" && isPlaceholderGeminiEmail(acct.Email) {
+		acct.Email = pg.Email
+	}
+}
+
+func (p *GeminiProvider) markAccountPageContextSynced(accountID string, pg geminiPageContext) {
+	if strings.TrimSpace(accountID) == "" || pg.SNlM0e == "" {
+		return
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cur, _ := p.findAccountLocked(accountID); cur != nil {
+		applyPageContextToAccount(cur, pg, nowStr)
+		p.saveAccountToDB(cur)
+	}
+}
+
 func (p *GeminiProvider) fetchGeminiPageContextWithRefresh(ctx context.Context, acct *geminiAccount) (geminiPageContext, int, error) {
 	if needsPSIDTSRotation(acct) {
 		_ = p.rotateGoogleCookies(ctx, acct)
 	}
 	pg, st, err := p.fetchGeminiPageContext(ctx, acct)
 	if err == nil {
+		p.markAccountPageContextSynced(acct.ID, pg)
 		return pg, st, nil
 	}
 	// 若因登录态/SNlM0e 失败且存在持久化 Chrome Profile 目录，尝试通过 CDP 刷新 Cookie 后重试一次
@@ -209,7 +241,11 @@ func (p *GeminiProvider) fetchGeminiPageContextWithRefresh(ctx context.Context, 
 		if cdpErr == nil && cdpInfo.Cookie != "" {
 			acct.Cookie = mergeCookieStrings(acct.Cookie, cdpInfo.Cookie)
 			p.updateAccountCookieValue(acct.ID, cdpInfo.Cookie)
-			return p.fetchGeminiPageContext(ctx, acct)
+			pg2, st2, err2 := p.fetchGeminiPageContext(ctx, acct)
+			if err2 == nil {
+				p.markAccountPageContextSynced(acct.ID, pg2)
+			}
+			return pg2, st2, err2
 		}
 	}
 	return pg, st, err
@@ -276,17 +312,13 @@ func (p *GeminiProvider) probeAccount(id string) (map[string]interface{}, error)
 	flowSess, flowErr := p.fetchFlowSession(ctx, acctCopy)
 	flowOK := flowErr == nil && flowSess.AccessToken != ""
 
+	nowStr := time.Now().UTC().Format(time.RFC3339)
 	p.mu.Lock()
 	if cur, _ := p.findAccountLocked(acctCopy.ID); cur != nil {
 		cur.Status = "active"
 		cur.LastError = ""
 		cur.LastChecked = time.Now()
-		if pg.Tier != "" {
-			cur.Tier = pg.Tier
-		}
-		if pg.Email != "" && isPlaceholderGeminiEmail(cur.Email) {
-			cur.Email = pg.Email
-		}
+		applyPageContextToAccount(cur, pg, nowStr)
 		if flowOK {
 			cur.FlowAccess = true
 			if flowSess.UserEmail != "" && isPlaceholderGeminiEmail(cur.Email) {
@@ -351,6 +383,9 @@ func (p *GeminiProvider) syncAccountProfile(id string) (map[string]interface{}, 
 	if pg, _, err := p.fetchGeminiPageContext(ctx, acctCopy); err == nil {
 		info.Tier = pg.Tier
 		info.Email = pg.Email
+		info.SNlM0eReady = pg.SNlM0e != ""
+		info.BLPresent = pg.BL != ""
+		info.FSIDPresent = pg.FSID != ""
 		_ = p.rotateGoogleCookies(ctx, acctCopy)
 		info.Cookie = acctCopy.Cookie
 	} else {
@@ -390,6 +425,15 @@ func (p *GeminiProvider) syncAccountProfile(id string) (map[string]interface{}, 
 			}
 			if cdpInfo.FlowAccess {
 				info.FlowAccess = true
+			}
+			if cdpInfo.SNlM0eReady {
+				info.SNlM0eReady = true
+			}
+			if cdpInfo.BLPresent {
+				info.BLPresent = true
+			}
+			if cdpInfo.FSIDPresent {
+				info.FSIDPresent = true
 			}
 			if cdpInfo.Cookie != "" {
 				info.Cookie = cdpInfo.Cookie
@@ -434,6 +478,16 @@ func (p *GeminiProvider) syncAccountProfile(id string) (map[string]interface{}, 
 	}
 	if info.FlowAccess {
 		cur.FlowAccess = true
+	}
+	if info.SNlM0eReady {
+		cur.SNlM0eReady = true
+		cur.SNlM0eSyncedAt = now.UTC().Format(time.RFC3339)
+	}
+	if info.BLPresent {
+		cur.BLPresent = true
+	}
+	if info.FSIDPresent {
+		cur.FSIDPresent = true
 	}
 	cur.Status = "active"
 	cur.LastError = ""
