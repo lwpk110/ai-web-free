@@ -110,9 +110,11 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 	for _, model := range models {
 		rawSlugs = append(rawSlugs, model.Slug)
 	}
-	result, upstreamSlugs := buildOpenAIModelsResponse(h.mergeRegisteredProviderModels(rawSlugs))
-	if h.accountPool != nil && !hasTeamOverride && len(upstreamSlugs) > 0 {
-		h.accountPool.RecordAccountModels(account.ID, upstreamSlugs)
+	// 仅将 ChatGPT 自身上游模型记入 ChatGPT 账号/供应商缓存，避免混入其他插件模型
+	_, chatgptSlugs := buildOpenAIModelsResponse(rawSlugs)
+	result, _ := buildOpenAIModelsResponse(h.mergeRegisteredProviderModels(rawSlugs))
+	if h.accountPool != nil && !hasTeamOverride && len(chatgptSlugs) > 0 {
+		h.accountPool.RecordAccountModels(account.ID, chatgptSlugs)
 	}
 	c.JSON(http.StatusOK, filterModelsForGateway(c, result))
 }

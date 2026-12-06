@@ -70,6 +70,11 @@ import {
   resolveReferenceUploadNotice,
   supportsImageReferenceEdits,
 } from "../lib/imageReferencePaste";
+import {
+  buildChatGPTImageModelCards,
+  buildImageChannels,
+  isChatGPTImageModelId,
+} from "../lib/imageChannelModels";
 import { toThumbImageUrl } from "../lib/mediaUrl";
 import { useModelsCatalog } from "../lib/models";
 import {
@@ -110,9 +115,19 @@ const MODEL_CARDS = [
     tag: "预览",
   },
   {
+    id: "gpt-image-1",
+    desc: "OpenAI 标准文生图兼容别名",
+    tag: "兼容",
+  },
+  {
     id: "dall-e-3",
     desc: "OpenAI 标准兼容自动映射",
     tag: "兼容",
+  },
+  {
+    id: "grok-2-image",
+    desc: "xAI Aurora 原生文生图",
+    tag: "生图",
   },
   {
     id: "flux-schnell",
@@ -591,6 +606,7 @@ const PlazaPromptCard: React.FC<PlazaPromptCardProps> = ({
 export const ImageStudio: React.FC = () => {
   const {
     imageModels,
+    getImageModels,
     source: modelsSource,
     loading: modelsLoading,
     refresh: refreshModels,
@@ -621,49 +637,43 @@ export const ImageStudio: React.FC = () => {
     void loadImageProviders();
   }, [loadImageProviders]);
 
-  const modelCards = useMemo(() => {
-    if (imageModels.length > 0) {
-      return imageModels.map((m) => ({
-        id: m.id,
-        desc: m.subtitle,
-        tag: m.tag,
-      }));
-    }
-    return MODEL_CARDS.filter(
-      (m) => m.id.startsWith("gpt-image-") || m.id === "dall-e-3"
-    );
-  }, [imageModels]);
+  const chatgptFallbackCards = useMemo(
+    () => MODEL_CARDS.filter((m) => isChatGPTImageModelId(m.id)),
+    []
+  );
 
-  const imageChannels = useMemo(() => {
-    const channels = imageProviders
-      .map((provider) => {
-        const models =
-          provider.id === "chatgpt"
-            ? modelCards
-            : (provider.image_models || []).map((id) => {
-                const known = MODEL_CARDS.find((card) => card.id === id);
-                return {
-                  id,
-                  desc: known?.desc || `${provider.name} 生图模型`,
-                  tag: known?.tag || "生图",
-                };
-              });
-        return { ...provider, models };
-      })
-      .filter((provider) => provider.models.length > 0)
-      .sort((a, b) => {
-        if (a.id === "chatgpt") return -1;
-        if (b.id === "chatgpt") return 1;
-        return a.name.localeCompare(b.name);
-      });
-    return channels;
-  }, [imageProviders, modelCards]);
+  const chatgptCatalogModels = useMemo(
+    () => getImageModels("chatgpt"),
+    [getImageModels]
+  );
+
+  const chatgptModelCards = useMemo(
+    () =>
+      buildChatGPTImageModelCards({
+        catalogModels: chatgptCatalogModels,
+        fallbackCards: chatgptFallbackCards,
+        knownCards: MODEL_CARDS,
+      }),
+    [chatgptCatalogModels, chatgptFallbackCards]
+  );
+
+  const imageChannels = useMemo(
+    () =>
+      buildImageChannels({
+        providers: imageProviders,
+        chatgptCatalogModels,
+        allImageCatalogModels: imageModels,
+        fallbackChatGPTCards: chatgptFallbackCards,
+        knownCards: MODEL_CARDS,
+      }),
+    [imageProviders, chatgptCatalogModels, imageModels, chatgptFallbackCards]
+  );
 
   const [mode, setMode] = useState<"generations" | "edits">("generations");
   const [imageProviderId, setImageProviderId] = useState("chatgpt");
   const [prompt, setPrompt] = useState(FALLBACK_PRESETS[0].prompt);
   const [model, setModel] = useState(
-    () => modelCards[0]?.id || "gpt-image-2.5-sunburst"
+    () => chatgptModelCards[0]?.id || "gpt-image-2.5-sunburst"
   );
   const [size, setSize] = useState("1024x1024");
   const [quality, setQuality] = useState("hd");
@@ -675,6 +685,9 @@ export const ImageStudio: React.FC = () => {
     const activeChannel = imageChannels.find((channel) => channel.id === imageProviderId);
     const channel = activeChannel || imageChannels[0];
     if (channel.id !== imageProviderId) setImageProviderId(channel.id);
+    if (!supportsImageReferenceEdits(channel.id)) {
+      setMode((prevMode) => (prevMode === "edits" ? "generations" : prevMode));
+    }
     setModel((prev) =>
       channel.models.some((item) => item.id === prev)
         ? prev
@@ -686,7 +699,9 @@ export const ImageStudio: React.FC = () => {
   const activeImageChannel = imageChannels.find(
     (channel) => channel.id === imageProviderId
   );
-  const activeModelCards = activeImageChannel?.models || modelCards;
+  const activeModelCards =
+    activeImageChannel?.models ||
+    (imageProviderId === "chatgpt" ? chatgptModelCards : []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -1139,11 +1154,14 @@ export const ImageStudio: React.FC = () => {
     size: string;
     mode: "generations" | "edits";
   } => {
-    const nextMode: "generations" | "edits" =
-      item.recommended_mode === "edits" ? "edits" : "generations";
     const recommendedChannel = imageChannels.find((channel) =>
       channel.models.some((m) => m.id === item.recommended_model)
     );
+    const targetChannelId = recommendedChannel?.id || imageProviderId;
+    const nextMode: "generations" | "edits" =
+      item.recommended_mode === "edits" && supportsImageReferenceEdits(targetChannelId)
+        ? "edits"
+        : "generations";
     const nextModel = recommendedChannel ? item.recommended_model : model;
     const nextSize = ASPECT_OPTIONS.some((a) => a.value === item.recommended_size)
       ? item.recommended_size
@@ -1236,6 +1254,9 @@ export const ImageStudio: React.FC = () => {
       if (recommendedChannel) {
         setImageProviderId(recommendedChannel.id);
         setModel(expanded.recommended_model);
+        if (!supportsImageReferenceEdits(recommendedChannel.id)) {
+          setMode("generations");
+        }
       }
       if (vars.length > 0) {
         setActiveTemplate({
@@ -1377,6 +1398,9 @@ export const ImageStudio: React.FC = () => {
     if (sourceChannel) {
       setImageProviderId(sourceChannel.id);
       setModel(item.model);
+      if (!supportsImageReferenceEdits(sourceChannel.id)) {
+        setMode("generations");
+      }
     }
     if (ASPECT_OPTIONS.some((a) => a.value === item.size)) {
       setSize(item.size);
@@ -1431,13 +1455,18 @@ export const ImageStudio: React.FC = () => {
     async (asset: UserAsset, action?: string) => {
       const meta = parseAssetMeta(asset);
       const modelId = typeof meta.model === "string" ? meta.model : "";
+      let effectiveProviderId = imageProviderId;
       if (modelId) {
         const ch = imageChannels.find((channel) =>
           channel.models.some((m) => m.id === modelId)
         );
         if (ch) {
+          effectiveProviderId = ch.id;
           setImageProviderId(ch.id);
           setModel(modelId);
+          if (!supportsImageReferenceEdits(ch.id)) {
+            setMode("generations");
+          }
         }
       }
       const sizeVal = typeof meta.size === "string" ? meta.size : "";
@@ -1460,7 +1489,7 @@ export const ImageStudio: React.FC = () => {
               type: blob.type || "image/png",
             });
             addedCount = appendFiles([file], { silentSuccess: true });
-            if (supportsImageReferenceEdits(imageProviderId)) {
+            if (supportsImageReferenceEdits(effectiveProviderId)) {
               setMode("edits");
             }
           }
