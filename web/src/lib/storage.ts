@@ -52,6 +52,7 @@ export type CopilotSkill =
   | "image"
   | "audio"
   | "media_crawl"
+  | "assets"
   | "chat";
 
 const DB_NAME = "ai_web_free_studio_db";

@@ -3604,3 +3604,394 @@ export async function exportSystemSettings(params: {
   }
   return data;
 }
+
+// ─── 统一用户收藏与创意资产库 (#/assets) & MCP 工具桥 ─────────────────────────────
+
+export type UserAssetType =
+  | "prompt"
+  | "image"
+  | "video"
+  | "audio"
+  | "character"
+  | "text"
+  | "file";
+
+export interface AssetCollection {
+  id: string;
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  sort_order?: number;
+  asset_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserAsset {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned: boolean;
+  is_favorite: boolean;
+  source: string;
+  source_ref_id?: string;
+  source_url?: string;
+  storage_type?: string;
+  file_path?: string;
+  url?: string;
+  thumb_url?: string;
+  file_size: number;
+  mime_type?: string;
+  content_hash?: string;
+  use_count: number;
+  last_used_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserAssetListResponse {
+  items: UserAsset[];
+  total: number;
+  page: number;
+  page_size: number;
+  type_counts: Record<string, number>;
+  collections: AssetCollection[];
+}
+
+export interface CreateUserAssetInput {
+  id?: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  is_favorite?: boolean;
+  source?: string;
+  source_ref_id?: string;
+  source_url?: string;
+  url?: string;
+  b64_json?: string;
+  mime_type?: string;
+}
+
+export interface UpdateUserAssetInput {
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  content?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  is_favorite?: boolean;
+}
+
+export interface SyncExistingAssetsResponse {
+  created: number;
+  skipped: number;
+  scanned: number;
+  by_source?: Record<string, number>;
+}
+
+export interface ImportUserAssetsResponse {
+  imported: number;
+  deduplicated: number;
+  failed: number;
+  total: number;
+}
+
+export async function fetchAssetCollections(): Promise<AssetCollection[]> {
+  const res = await adminFetch("/admin/api/v1/asset-collections");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载合集列表失败: HTTP ${res.status}`);
+  }
+  return data.collections || [];
+}
+
+export async function createAssetCollection(payload: {
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  sort_order?: number;
+}): Promise<AssetCollection> {
+  const res = await adminFetch("/admin/api/v1/asset-collections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `创建合集失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function updateAssetCollection(
+  id: string,
+  payload: {
+    name?: string;
+    description?: string;
+    color?: string;
+    icon?: string;
+    sort_order?: number;
+  }
+): Promise<AssetCollection> {
+  const res = await adminFetch(`/admin/api/v1/asset-collections/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `更新合集失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteAssetCollection(id: string): Promise<void> {
+  const res = await adminFetch(`/admin/api/v1/asset-collections/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data?.error || `删除合集失败: HTTP ${res.status}`);
+  }
+}
+
+export async function fetchUserAssets(params?: {
+  type?: string;
+  sub_type?: string;
+  collection_id?: string;
+  source?: string;
+  tag?: string;
+  pinned?: boolean;
+  favorite?: boolean;
+  q?: string;
+  page?: number;
+  pageSize?: number;
+}): Promise<UserAssetListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.type && params.type !== "all") qs.set("type", params.type);
+  if (params?.sub_type && params.sub_type !== "all") qs.set("sub_type", params.sub_type);
+  if (params?.collection_id && params.collection_id !== "all") qs.set("collection_id", params.collection_id);
+  if (params?.source && params.source !== "all") qs.set("source", params.source);
+  if (params?.tag) qs.set("tag", params.tag);
+  if (params?.pinned) qs.set("pinned", "true");
+  if (params?.favorite) qs.set("favorite", "true");
+  if (params?.q) qs.set("q", params.q);
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.pageSize) qs.set("page_size", String(params.pageSize));
+  const res = await adminFetch(`/admin/api/v1/assets?${qs.toString()}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载资产库失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createUserAsset(
+  payload: CreateUserAssetInput
+): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const res = await adminFetch("/admin/api/v1/assets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `保存资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function updateUserAsset(
+  id: string,
+  payload: UpdateUserAssetInput
+): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `更新资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteUserAsset(id: string): Promise<void> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data?.error || `删除资产失败: HTTP ${res.status}`);
+  }
+}
+
+export async function recordUserAssetUse(id: string): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}/use`, {
+    method: "POST",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `记录使用失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function uploadUserAsset(payload: {
+  file: File;
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  content?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  source?: string;
+}): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const fd = new FormData();
+  fd.append("file", payload.file);
+  if (payload.type) fd.append("type", payload.type);
+  if (payload.sub_type) fd.append("sub_type", payload.sub_type);
+  if (payload.title) fd.append("title", payload.title);
+  if (payload.description) fd.append("description", payload.description);
+  if (payload.content) fd.append("content", payload.content);
+  if (payload.collection_id) fd.append("collection_id", payload.collection_id);
+  if (payload.tags && payload.tags.length > 0) fd.append("tags", JSON.stringify(payload.tags));
+  if (payload.is_pinned) fd.append("is_pinned", "true");
+  if (payload.source) fd.append("source", payload.source);
+
+  const res = await adminFetch("/admin/api/v1/assets/upload", {
+    method: "POST",
+    body: fd,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `上传资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchURLToUserAsset(payload: {
+  url: string;
+  type?: string;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+}): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const res = await adminFetch("/admin/api/v1/assets/fetch-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `URL 抓存失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function syncExistingToAssetVault(payload?: {
+  sources?: string[];
+  gallery_favorites_only?: boolean;
+  collection_id?: string;
+}): Promise<SyncExistingAssetsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/sync-existing", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `同步既有资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function exportUserAssets(params: {
+  format: "json" | "markdown";
+  collection_id?: string;
+  type?: string;
+}): Promise<string> {
+  const qs = new URLSearchParams({ format: params.format });
+  if (params.collection_id && params.collection_id !== "all") {
+    qs.set("collection_id", params.collection_id);
+  }
+  if (params.type && params.type !== "all") {
+    qs.set("type", params.type);
+  }
+  const res = await adminFetch(`/admin/api/v1/assets/export?${qs.toString()}`);
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`导出资产失败: HTTP ${res.status}`);
+  }
+  return text;
+}
+
+export async function importUserAssets(payload: {
+  format?: "json" | "markdown";
+  markdown?: string;
+  collections?: Partial<AssetCollection>[];
+  assets?: CreateUserAssetInput[];
+}): Promise<ImportUserAssetsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `导入资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function executeMCPTool<T = unknown>(
+  name: string,
+  args: Record<string, unknown>,
+  scope: "ops" | "studio" | "drama" | "all" = "studio",
+  mode: "readonly" | "full" = "full"
+): Promise<T> {
+  const res = await adminFetch("/admin/api/v1/mcp/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      arguments: args,
+      scope,
+      mode,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `MCP 工具 ${name} 执行失败: HTTP ${res.status}`);
+  }
+  return data.result as T;
+}

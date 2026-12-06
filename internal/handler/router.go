@@ -139,6 +139,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	dramaHandler.SetEngine(dramaEngine)
 	dramaEngine.ResumeInterruptedRuns(context.Background())
 	mediaLibraryHandler := NewMediaLibraryHandler(audioHandler, galleryHandler, videoHandler, rt.StorageEngine)
+	assetVaultHandler := NewAssetVaultHandler(rt.DB, rt.StorageEngine, rt.PromptPlaza, videoHandler, audioHandler)
 	mcpHandler := NewMCPHandler(MCPDeps{
 		Admin:        adminHandler,
 		Drama:        dramaHandler,
@@ -147,6 +148,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		Video:        videoHandler,
 		MediaLibrary: mediaLibraryHandler,
 		ChatWork:     chatWorkbenchHandler,
+		Assets:       assetVaultHandler,
 		OpsLog:       opsLogBuf,
 	})
 	rt.MCPRegistry = mcpHandler.Registry()
@@ -415,13 +417,34 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/deals/refresh", dealsHandler.RefreshDeals)
 		adminGroup.GET("/deals/status", dealsHandler.GetDealsStatus)
 		adminGroup.POST("/deals/chat", dealsHandler.Chat)
+
+		// 统一用户收藏与创意资产库 (#/assets)
+		adminGroup.GET("/asset-collections", assetVaultHandler.ListCollections)
+		adminGroup.POST("/asset-collections", assetVaultHandler.CreateCollection)
+		adminGroup.PUT("/asset-collections/:id", assetVaultHandler.UpdateCollection)
+		adminGroup.DELETE("/asset-collections/:id", assetVaultHandler.DeleteCollection)
+		adminGroup.GET("/assets", assetVaultHandler.ListAssets)
+		adminGroup.POST("/assets", assetVaultHandler.CreateAsset)
+		adminGroup.POST("/assets/upload", assetVaultHandler.UploadAsset)
+		adminGroup.POST("/assets/fetch-url", assetVaultHandler.FetchURLAsset)
+		adminGroup.POST("/assets/sync-existing", assetVaultHandler.SyncExistingAssets)
+		adminGroup.GET("/assets/export", assetVaultHandler.ExportAssets)
+		adminGroup.POST("/assets/import", assetVaultHandler.ImportAssets)
+		adminGroup.GET("/assets/:id", assetVaultHandler.GetAsset)
+		adminGroup.PUT("/assets/:id", assetVaultHandler.UpdateAsset)
+		adminGroup.DELETE("/assets/:id", assetVaultHandler.DeleteAsset)
+		adminGroup.POST("/assets/:id/use", assetVaultHandler.UseAsset)
+		adminGroup.GET("/assets/:id/content", assetVaultHandler.ServeAssetContent)
+		adminGroup.HEAD("/assets/:id/content", assetVaultHandler.ServeAssetContent)
 	}
 
-	// 静态生图/音频资源强缓存分发（支持 GET 与 HEAD）
+	// 静态生图/音频/通用文件资源强缓存分发（支持 GET 与 HEAD）
 	router.GET("/storage/images/:filename", galleryHandler.ServeStaticImage)
 	router.HEAD("/storage/images/:filename", galleryHandler.ServeStaticImage)
 	router.GET("/storage/audio/:filename", dramaHandler.ServeCachedAudio)
 	router.HEAD("/storage/audio/:filename", dramaHandler.ServeCachedAudio)
+	router.GET("/storage/files/:filename", assetVaultHandler.ServeStaticFile)
+	router.HEAD("/storage/files/:filename", assetVaultHandler.ServeStaticFile)
 
 	router.POST("/auth/session", authHandler.Session)
 	router.POST("/auth/refresh", authHandler.Refresh)
@@ -457,6 +480,12 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	router.OPTIONS("/v1/videos/:id/content", optionsHandler)
 	router.OPTIONS("/v1/videos/models", optionsHandler)
 	router.OPTIONS("/v1/videos/files/:id", optionsHandler)
+	router.OPTIONS("/v1/assets", optionsHandler)
+	router.OPTIONS("/v1/assets/upload", optionsHandler)
+	router.OPTIONS("/v1/assets/fetch-url", optionsHandler)
+	router.OPTIONS("/v1/assets/:id", optionsHandler)
+	router.GET("/v1/assets/:id/content", assetVaultHandler.ServeAssetContent)
+	router.HEAD("/v1/assets/:id/content", assetVaultHandler.ServeAssetContent)
 	router.GET("/v1/audio/files/:id", audioHandler.GetAudioFile)
 	router.HEAD("/v1/audio/files/:id", audioHandler.GetAudioFile)
 	router.GET("/v1/videos/files/:id", videoHandler.StreamVideoFile)
@@ -496,6 +525,13 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	authGroup.GET("/v1/videos/tasks/:id", videoHandler.GetTask)
 	authGroup.GET("/v1/videos/:id", videoHandler.GetTask)
 	authGroup.GET("/v1/videos/models", videoHandler.ListModels)
+	authGroup.GET("/v1/assets", assetVaultHandler.ListAssets)
+	authGroup.POST("/v1/assets", assetVaultHandler.CreateAsset)
+	authGroup.POST("/v1/assets/upload", assetVaultHandler.UploadAsset)
+	authGroup.POST("/v1/assets/fetch-url", assetVaultHandler.FetchURLAsset)
+	authGroup.GET("/v1/assets/:id", assetVaultHandler.GetAsset)
+	authGroup.PUT("/v1/assets/:id", assetVaultHandler.UpdateAsset)
+	authGroup.DELETE("/v1/assets/:id", assetVaultHandler.DeleteAsset)
 
 	return router
 }

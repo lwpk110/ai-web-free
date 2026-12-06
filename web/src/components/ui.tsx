@@ -46,7 +46,8 @@ export type RouteKey =
   | "image"
   | "drama"
   | "tts"
-  | "video";
+  | "video"
+  | "assets";
 
 export interface NavItemConfig {
   id: RouteKey;
@@ -147,6 +148,13 @@ export const NAV_ITEMS: NavItemConfig[] = [
     label: "短剧创作工坊",
     hash: "#/drama",
     description: "五步向导式流水线：AI剧本大纲、角色立绘与免费音色、分镜拆解、云端视频与剪映工程导出",
+  },
+  {
+    id: "assets",
+    group: "studio",
+    label: "收藏与资产库",
+    hash: "#/assets",
+    description: "统一沉淀提示词模板、参考图、音色、视频与角色设定，支持跨工坊一键引用与导入导出",
   },
 ];
 

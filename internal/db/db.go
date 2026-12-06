@@ -155,6 +155,8 @@ func CoreModels() []any {
 		&FreebieDeal{},
 		&BatchActionTaskRecord{},
 		&SystemSettingRecord{},
+		&AssetCollection{},
+		&UserAsset{},
 	}
 }
 

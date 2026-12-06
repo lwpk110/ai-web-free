@@ -16,7 +16,18 @@ import {
   VideoPromptExpandResponse,
   ServerGalleryWork,
   AudioHistoryItem,
+  UserAsset,
 } from "../api/client";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
 import {
   VIDEO_CAMERA_CATEGORIES,
   VIDEO_CAMERA_PRESETS,
@@ -35,6 +46,7 @@ import {
   Download,
   ExternalLink,
   Film,
+  FolderHeart,
   FolderOpen,
   Globe,
   Image as ImageIcon,
@@ -82,6 +94,7 @@ export function VideoStudio(): React.JSX.Element {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean>(true);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState<boolean>(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState<boolean>(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // AI 扩写 / 润色与专业运镜风格状态
@@ -134,6 +147,49 @@ export function VideoStudio(): React.JSX.Element {
     setAudioUrl(t.audio_url || "");
     setAssetPickerOpen(false);
   };
+
+  const applyUserAssetToVideoStudio = React.useCallback((asset: UserAsset) => {
+    const meta = parseAssetMeta(asset);
+    if (typeof meta.model === "string" && meta.model.trim()) {
+      setModel(meta.model.trim());
+    }
+    if (typeof meta.duration === "number" && meta.duration > 0) {
+      setDuration(meta.duration);
+    }
+    if (asset.type === "image" && asset.url) {
+      setImageUrl(asset.url);
+      if (asset.content && !prompt.trim()) setPrompt(asset.content);
+      return;
+    }
+    if (asset.type === "audio" && asset.url) {
+      setAudioUrl(asset.url);
+      return;
+    }
+    if (typeof meta.image_url === "string" && meta.image_url) {
+      setImageUrl(meta.image_url);
+    }
+    if (typeof meta.audio_url === "string" && meta.audio_url) {
+      setAudioUrl(meta.audio_url);
+    }
+    const textVal = (asset.content || asset.description || "").trim();
+    if (textVal) setPrompt(textVal);
+  }, [prompt]);
+
+  useEffect(() => {
+    const pending = consumePendingAssetDispatch("video");
+    if (pending?.asset) {
+      applyUserAssetToVideoStudio(pending.asset);
+    }
+    const onDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "video" && payload.asset) {
+        consumePendingAssetDispatch("video");
+        applyUserAssetToVideoStudio(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+    return () => window.removeEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+  }, [applyUserAssetToVideoStudio]);
 
   const selectedCameraPreset: VideoCameraPreset | undefined = VIDEO_CAMERA_PRESETS.find(
     (c) => c.id === selectedCameraId,
@@ -671,6 +727,37 @@ export function VideoStudio(): React.JSX.Element {
                     onApply={setPrompt}
                     context={`视频模型：${model}；时长：${duration} 秒${selectedCameraPreset ? `；运镜：${selectedCameraPreset.nameZh} (${selectedCameraPreset.termEn})` : ""}`}
                   />
+                  <button
+                    type="button"
+                    onClick={() => setVaultPickerOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border z-border hover:bg-muted/70 text-[11px] font-medium z-text transition-colors cursor-pointer"
+                    title="从统一收藏与资产库引用提示词、参考图或音频"
+                  >
+                    <FolderHeart className="w-3 h-3 text-indigo-500" />
+                    <span>资产库</span>
+                  </button>
+                  <QuickSaveAssetButton
+                    label="收藏"
+                    savedLabel="已存"
+                    buildPayload={() => {
+                      const p = prompt.trim();
+                      if (!p) return null;
+                      return {
+                        type: "prompt",
+                        sub_type: "video",
+                        title: p.slice(0, 36),
+                        content: p,
+                        meta_json: JSON.stringify({
+                          model,
+                          duration,
+                          image_url: imageUrl || undefined,
+                          audio_url: audioUrl || undefined,
+                          camera_style: selectedCameraPreset?.nameZh,
+                        }),
+                        source: "video_studio",
+                      };
+                    }}
+                  />
                 </div>
               </div>
               <textarea
@@ -1165,6 +1252,26 @@ export function VideoStudio(): React.JSX.Element {
                     className="w-full max-w-xl max-h-[300px] rounded-xl aspect-video bg-black shadow"
                   />
                   <div className="flex items-center justify-end gap-3">
+                    <QuickSaveAssetButton
+                      label="收藏视频"
+                      savedLabel="已入库"
+                      buildPayload={() => ({
+                        type: "video",
+                        sub_type: "clip",
+                        title: (activeTask.prompt || activeTask.task_id).slice(0, 40),
+                        content: activeTask.prompt,
+                        url: activeTask.local_url || activeTask.video_url,
+                        meta_json: JSON.stringify({
+                          model: activeTask.model,
+                          provider: activeTask.provider,
+                          duration: activeTask.duration,
+                          image_url: activeTask.image_url,
+                          audio_url: activeTask.audio_url,
+                        }),
+                        source: "video_studio",
+                        source_ref_id: activeTask.task_id,
+                      })}
+                    />
                     <button
                       type="button"
                       onClick={() =>
@@ -1696,6 +1803,14 @@ export function VideoStudio(): React.JSX.Element {
           loadModels();
           loadTasks();
         }}
+      />
+
+      <AssetVaultPickerModal
+        open={vaultPickerOpen}
+        onClose={() => setVaultPickerOpen(false)}
+        onSelect={applyUserAssetToVideoStudio}
+        allowedTypes={["prompt", "image", "video", "audio", "character", "text"]}
+        title="从资产库引用提示词、首帧参考图或配音"
       />
     </div>
   );

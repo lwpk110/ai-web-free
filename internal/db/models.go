@@ -407,3 +407,56 @@ func (SystemSettingRecord) TableName() string {
 	return "system_setting_records"
 }
 
+// AssetCollection 用户创意资产合集/分组模型
+type AssetCollection struct {
+	ID          string    `gorm:"primaryKey;size:64" json:"id"`
+	Name        string    `gorm:"size:128;not null;index" json:"name"`
+	Description string    `gorm:"type:text" json:"description,omitempty"`
+	Color       string    `gorm:"size:32;default:'zinc'" json:"color,omitempty"`
+	Icon        string    `gorm:"size:64;default:'folder'" json:"icon,omitempty"`
+	SortOrder   int       `gorm:"default:0;index" json:"sort_order"`
+	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+	UpdatedAt   time.Time `gorm:"index" json:"updated_at"`
+}
+
+func (AssetCollection) TableName() string {
+	return "asset_collections"
+}
+
+// UserAsset 统一用户收藏与创意资产库模型（支持 prompt/image/video/audio/character/text/file）
+type UserAsset struct {
+	ID             string     `gorm:"primaryKey;size:64" json:"id"`
+	Type           string     `gorm:"size:32;not null;index" json:"type"`                  // prompt | image | video | audio | character | text | file
+	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"`           // image | video | chat_system | general | reference | portrait | voice_sample | etc.
+	Title          string     `gorm:"size:255;not null;index" json:"title"`
+	Description    string     `gorm:"type:text" json:"description,omitempty"`
+	Content        string     `gorm:"type:text" json:"content,omitempty"`                // 提示词正文、角色设定、脚本文本等
+	NegativePrompt string     `gorm:"type:text" json:"negative_prompt,omitempty"`        // 负向提示词
+	VariablesJSON  string     `gorm:"type:text" json:"variables_json,omitempty"`         // JSON 数组，兼容 PromptPlaza Variable 槽位
+	MetaJSON       string     `gorm:"type:text" json:"meta_json,omitempty"`              // JSON 对象（推荐模型/尺寸/模式/运镜/音色/角色属性等）
+	CollectionID   string     `gorm:"size:64;index" json:"collection_id,omitempty"`
+	Tags           []string   `gorm:"serializer:json;type:text" json:"tags,omitempty"`
+	IsPinned       bool       `gorm:"default:false;index" json:"is_pinned"`
+	IsFavorite     bool       `gorm:"default:false;index" json:"is_favorite"`
+	Source         string     `gorm:"size:64;default:'manual';index" json:"source"`      // manual | upload | clipboard | url_fetch | image_studio | video_studio | tts_studio | drama_studio | chat | prompt_plaza | gallery | copilot | import
+	SourceRefID    string     `gorm:"size:128;index" json:"source_ref_id,omitempty"`     // 源对象 ID（用于幂等同步转存）
+	SourceURL      string     `gorm:"type:text" json:"source_url,omitempty"`
+	StorageType    string     `gorm:"size:32" json:"storage_type,omitempty"`             // local | tiered_qiniu | memory | blob | remote | inline
+	FilePath       string     `gorm:"size:255" json:"file_path,omitempty"`
+	URL            string     `gorm:"type:text" json:"url,omitempty"`
+	ThumbURL       string     `gorm:"type:text" json:"thumb_url,omitempty"`
+	BlobData       []byte     `json:"-"`                                                 // 无磁盘或内存模式下二进制兜底
+	FileSize       int64      `gorm:"default:0" json:"file_size"`
+	MimeType       string     `gorm:"size:128" json:"mime_type,omitempty"`
+	ContentHash    string     `gorm:"size:64;index" json:"content_hash,omitempty"`       // SHA-256 十六进制摘要（用于内容去重）
+	UseCount       int64      `gorm:"default:0" json:"use_count"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
+}
+
+func (UserAsset) TableName() string {
+	return "user_assets"
+}
+
+

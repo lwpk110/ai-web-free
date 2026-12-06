@@ -1,0 +1,116 @@
+import {
+  recordUserAssetUse,
+  type PromptVariable,
+  type UserAsset,
+} from "../api/client";
+
+export type AssetDispatchTarget = "image" | "video" | "tts" | "drama" | "chat";
+
+export type AssetDispatchAction =
+  | "auto"
+  | "prompt"
+  | "reference"
+  | "system_prompt"
+  | "voice"
+  | "character"
+  | "script";
+
+export interface AssetDispatchPayload {
+  target: AssetDispatchTarget;
+  action: AssetDispatchAction;
+  asset: UserAsset;
+  dispatchedAt: number;
+}
+
+export const ASSET_DISPATCH_EVENT = "ai-web-free:asset-dispatch";
+const STORAGE_PREFIX = "ai_web_free_asset_dispatch_";
+
+export function parseAssetVariables(asset?: UserAsset | null): PromptVariable[] {
+  if (!asset?.variables_json) return [];
+  try {
+    const parsed = JSON.parse(asset.variables_json);
+    return Array.isArray(parsed) ? (parsed as PromptVariable[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function parseAssetMeta(asset?: UserAsset | null): Record<string, unknown> {
+  if (!asset?.meta_json) return {};
+  try {
+    const parsed = JSON.parse(asset.meta_json);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function resolveDefaultTargetForAsset(asset: UserAsset): AssetDispatchTarget {
+  if (asset.type === "prompt") {
+    switch (asset.sub_type) {
+      case "video":
+        return "video";
+      case "chat_system":
+        return "chat";
+      default:
+        return "image";
+    }
+  }
+  if (asset.type === "image") return "image";
+  if (asset.type === "video") return "video";
+  if (asset.type === "audio") return "tts";
+  if (asset.type === "character") return "drama";
+  return "chat";
+}
+
+export function dispatchAssetToStudio(
+  target: AssetDispatchTarget,
+  asset: UserAsset,
+  action: AssetDispatchAction = "auto",
+  options?: { navigate?: boolean }
+): void {
+  const payload: AssetDispatchPayload = {
+    target,
+    action,
+    asset,
+    dispatchedAt: Date.now(),
+  };
+
+  try {
+    window.sessionStorage.setItem(`${STORAGE_PREFIX}${target}`, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+
+  window.dispatchEvent(
+    new CustomEvent<AssetDispatchPayload>(ASSET_DISPATCH_EVENT, { detail: payload })
+  );
+
+  if (asset.id) {
+    void recordUserAssetUse(asset.id).catch(() => {});
+  }
+
+  if (options?.navigate !== false) {
+    window.location.hash = `#/${target}`;
+  }
+}
+
+export function consumePendingAssetDispatch(
+  target: AssetDispatchTarget
+): AssetDispatchPayload | null {
+  try {
+    const key = `${STORAGE_PREFIX}${target}`;
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(key);
+    const parsed = JSON.parse(raw) as AssetDispatchPayload;
+    if (parsed && parsed.target === target && parsed.asset) {
+      return parsed;
+    }
+  } catch {
+    // ignore parse errors
+  }
+  return null;
+}

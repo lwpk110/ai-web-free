@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Flame,
+  FolderHeart,
   Globe,
   Heart,
   Image as ImageIcon,
@@ -42,10 +43,22 @@ import {
   type PromptSyncStatus,
   type PromptVariable,
   type ProviderDescriptor,
+  type UserAsset,
 } from "../api/client";
 import { NoticeBanner } from "../components/ui";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  parseAssetVariables,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
 import { dispatchChatRemix } from "../lib/chatRemixBridge";
 import { dispatchDramaCanvas } from "../lib/dramaCanvasBridge";
 import { toThumbImageUrl } from "../lib/mediaUrl";
@@ -715,6 +728,7 @@ export const ImageStudio: React.FC = () => {
   const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
   const [expandingPrompt, setExpandingPrompt] = useState(false);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [activeTemplate, setActiveTemplate] =
     useState<ActiveTemplateState | null>(null);
 
@@ -1334,6 +1348,100 @@ export const ImageStudio: React.FC = () => {
     });
   };
 
+  const applyUserAssetToImageStudio = useCallback(
+    async (asset: UserAsset) => {
+      const meta = parseAssetMeta(asset);
+      const modelId = typeof meta.model === "string" ? meta.model : "";
+      if (modelId) {
+        const ch = imageChannels.find((channel) =>
+          channel.models.some((m) => m.id === modelId)
+        );
+        if (ch) {
+          setImageProviderId(ch.id);
+          setModel(modelId);
+        }
+      }
+      const sizeVal = typeof meta.size === "string" ? meta.size : "";
+      if (ASPECT_OPTIONS.some((a) => a.value === sizeVal)) {
+        setSize(sizeVal);
+      }
+
+      if (asset.type === "image" && asset.url) {
+        try {
+          const res = await fetch(asset.url);
+          if (res.ok) {
+            const blob = await res.blob();
+            const ext = blob.type.includes("jpeg")
+              ? "jpg"
+              : blob.type.includes("webp")
+                ? "webp"
+                : "png";
+            const file = new File([blob], `${asset.id}.${ext}`, {
+              type: blob.type || "image/png",
+            });
+            appendFiles([file]);
+            setMode("edits");
+          }
+        } catch {
+          // ignore fetch error
+        }
+        if (asset.content && !prompt.trim()) {
+          setPrompt(asset.content);
+        }
+        setNotice({
+          type: "success",
+          text: `已从资产库加载参考图「${asset.title}」`,
+        });
+        return;
+      }
+
+      const textVal = (asset.content || asset.description || "").trim();
+      if (textVal) {
+        const vars = parseAssetVariables(asset);
+        if (vars.length > 0) {
+          const initialVals: Record<string, string> = {};
+          vars.forEach((v) => {
+            initialVals[v.key] = v.default_value;
+          });
+          setActiveTemplate({
+            title: asset.title,
+            template: textVal,
+            variables: vars,
+            values: initialVals,
+          });
+          setPrompt(renderTemplatePrompt(textVal, vars, initialVals));
+        } else {
+          setActiveTemplate(null);
+          setPrompt(textVal);
+        }
+      }
+      if (meta.mode === "edits" || meta.mode === "generations") {
+        setMode(meta.mode);
+      }
+      setNotice({
+        type: "success",
+        text: `已从资产库引用「${asset.title}」`,
+      });
+    },
+    [imageChannels, prompt]
+  );
+
+  useEffect(() => {
+    const pending = consumePendingAssetDispatch("image");
+    if (pending?.asset) {
+      void applyUserAssetToImageStudio(pending.asset);
+    }
+    const onDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "image" && payload.asset) {
+        consumePendingAssetDispatch("image");
+        void applyUserAssetToImageStudio(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+    return () => window.removeEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+  }, [applyUserAssetToImageStudio]);
+
   const handleUseAsReference = async (item: HydratedImageItem) => {
     try {
       let blob = item.blob;
@@ -1749,6 +1857,34 @@ export const ImageStudio: React.FC = () => {
                   value={prompt}
                   onApply={setPrompt}
                   context={`生成模型：${model}`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setVaultPickerOpen(true)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer"
+                  title="从统一收藏与资产库引用提示词或参考图"
+                >
+                  <FolderHeart size={11} className="text-indigo-500" />
+                  <span>资产库</span>
+                </button>
+                <QuickSaveAssetButton
+                  label="收藏"
+                  savedLabel="已存"
+                  buildPayload={() => {
+                    const p = prompt.trim();
+                    if (!p) return null;
+                    return {
+                      type: "prompt",
+                      sub_type: "image",
+                      title: p.slice(0, 36),
+                      content: activeTemplate ? activeTemplate.template : p,
+                      variables_json: activeTemplate
+                        ? JSON.stringify(activeTemplate.variables)
+                        : undefined,
+                      meta_json: JSON.stringify({ model, size, mode }),
+                      source: "image_studio",
+                    };
+                  }}
                 />
               </div>
             </div>
@@ -2383,6 +2519,26 @@ export const ImageStudio: React.FC = () => {
                         >
                           <Clapperboard size={12} />
                         </button>
+                        <QuickSaveAssetButton
+                          label="入库"
+                          savedLabel="已存"
+                          buildPayload={() => ({
+                            type: "image",
+                            sub_type: item.category || "reference",
+                            title: (item.revisedPrompt || item.prompt || item.id).slice(0, 40),
+                            description: item.revisedPrompt || "",
+                            content: item.prompt,
+                            url: item.remoteUrl || item.url,
+                            meta_json: JSON.stringify({
+                              model: item.model,
+                              size: item.size,
+                              mode: item.mode,
+                            }),
+                            tags: item.tags,
+                            source: "image_studio",
+                            source_ref_id: item.id,
+                          })}
+                        />
                         <button
                           type="button"
                           onClick={() => handleCopyPromptOrUrl(item)}
@@ -2673,6 +2829,14 @@ export const ImageStudio: React.FC = () => {
         onSaved={(_prov, msg) => {
           setNotice({ type: "success", text: msg });
         }}
+      />
+
+      <AssetVaultPickerModal
+        open={vaultPickerOpen}
+        onClose={() => setVaultPickerOpen(false)}
+        onSelect={(asset) => void applyUserAssetToImageStudio(asset)}
+        allowedTypes={["prompt", "image", "character", "text"]}
+        title="从资产库引用提示词或参考图"
       />
     </div>
   );

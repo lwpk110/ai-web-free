@@ -13,8 +13,19 @@ import {
   AudioHistoryItem,
   TTSProviderSummary,
   SynthesizeSpeechMeta,
+  UserAsset,
 } from "../api/client";
 import { CloudKeyConfigModal, type CloudKeyProviderId } from "../components/CloudKeyConfigModal";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
 import {
   Mic,
   Volume2,
@@ -34,6 +45,7 @@ import {
   Copy,
   Clapperboard,
   ExternalLink,
+  FolderHeart,
   X,
   HardDrive,
   AlertTriangle,
@@ -63,6 +75,7 @@ export function TTSStudio(): React.JSX.Element {
 
   const [synthesizing, setSynthesizing] = useState<boolean>(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioDataUri, setAudioDataUri] = useState<string>("");
   const audioUrlRef = useRef<string | null>(null);
   const [synthMeta, setSynthMeta] = useState<Omit<SynthesizeSpeechMeta, "blob"> | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -101,6 +114,7 @@ export function TTSStudio(): React.JSX.Element {
   const [showKeyModal, setShowKeyModal] = useState<boolean>(false);
   const [keyProvider, setKeyProvider] = useState<CloudKeyProviderId>("siliconflow");
   const [cloningCustomId, setCloningCustomId] = useState<string | null>(null);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState<boolean>(false);
 
   // 主音频播放控制
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -111,6 +125,45 @@ export function TTSStudio(): React.JSX.Element {
     loadVoices();
     loadHistory();
   }, []);
+
+  const applyUserAssetToTTSStudio = React.useCallback((asset: UserAsset) => {
+    const meta = parseAssetMeta(asset);
+    if (typeof meta.voice_id === "string" && meta.voice_id.trim()) {
+      setSelectedVoice(meta.voice_id.trim());
+    }
+    if (asset.type === "audio") {
+      if (asset.content) {
+        setInputText(asset.content);
+      }
+      if (asset.url && !meta.voice_id) {
+        setCloneAudioUrl(asset.url);
+        setShowCloneModal(true);
+      }
+      setPullStatusMsg(`已从资产库引用音频「${asset.title}」`);
+      return;
+    }
+    const textVal = (asset.content || asset.description || "").trim();
+    if (textVal) {
+      setInputText(textVal);
+      setPullStatusMsg(`已从资产库引用文案「${asset.title}」`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const pending = consumePendingAssetDispatch("tts");
+    if (pending?.asset) {
+      applyUserAssetToTTSStudio(pending.asset);
+    }
+    const onDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "tts" && payload.asset) {
+        consumePendingAssetDispatch("tts");
+        applyUserAssetToTTSStudio(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+    return () => window.removeEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+  }, [applyUserAssetToTTSStudio]);
 
   useEffect(() => () => {
     generationControllerRef.current?.abort();
@@ -205,6 +258,16 @@ export function TTSStudio(): React.JSX.Element {
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = url;
       setAudioUrl(url);
+      setAudioDataUri("");
+      try {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === "string") setAudioDataUri(reader.result);
+        };
+        reader.readAsDataURL(result.blob);
+      } catch {
+        // ignore
+      }
       setSynthMeta({
         provider: result.provider,
         voice: result.voice,
@@ -604,6 +667,31 @@ export function TTSStudio(): React.JSX.Element {
                   onApply={setInputText}
                   context={`当前音色：${selectedVoice}；语速：${speed}x`}
                 />
+                <button
+                  type="button"
+                  onClick={() => setVaultPickerOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-md border z-border px-2 py-1 text-[11px] font-medium z-text-muted hover:bg-muted hover:z-text cursor-pointer"
+                  title="从统一收藏与资产库引用文案或音色"
+                >
+                  <FolderHeart className="w-3 h-3 text-indigo-500" />
+                  <span>资产库</span>
+                </button>
+                <QuickSaveAssetButton
+                  label="收藏"
+                  savedLabel="已存"
+                  buildPayload={() => {
+                    const txt = inputText.trim();
+                    if (!txt) return null;
+                    return {
+                      type: "text",
+                      sub_type: "script",
+                      title: txt.slice(0, 36),
+                      content: txt,
+                      meta_json: JSON.stringify({ voice_id: selectedVoice, speed }),
+                      source: "tts_studio",
+                    };
+                  }}
+                />
               </div>
             </div>
 
@@ -881,6 +969,25 @@ export function TTSStudio(): React.JSX.Element {
                 )}
               </div>
               <div className="flex items-center gap-2">
+                <QuickSaveAssetButton
+                  label="收藏配音"
+                  savedLabel="已入库"
+                  buildPayload={() => ({
+                    type: "audio",
+                    sub_type: "dubbing",
+                    title: (inputText || selectedVoice).slice(0, 36),
+                    content: inputText,
+                    url: audioUrl.startsWith("blob:") ? "" : audioUrl,
+                    b64_json: audioUrl.startsWith("blob:") ? audioDataUri : undefined,
+                    mime_type: "audio/mpeg",
+                    meta_json: JSON.stringify({
+                      voice_id: selectedVoice,
+                      provider: synthMeta?.provider,
+                      speed,
+                    }),
+                    source: "tts_studio",
+                  })}
+                />
                 <button
                   type="button"
                   onClick={async () => {
@@ -1368,6 +1475,14 @@ export function TTSStudio(): React.JSX.Element {
           setPullStatusMsg(msg);
           void loadVoices();
         }}
+      />
+
+      <AssetVaultPickerModal
+        open={vaultPickerOpen}
+        onClose={() => setVaultPickerOpen(false)}
+        onSelect={applyUserAssetToTTSStudio}
+        allowedTypes={["audio", "text", "prompt", "character"]}
+        title="从资产库引用配音台词或音色样本"
       />
     </div>
   );

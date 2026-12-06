@@ -17,6 +17,7 @@ import {
   Film,
   FileAudio,
   FolderKanban,
+  FolderHeart,
   FolderPlus,
   Globe,
   Image as ImageIcon,
@@ -43,8 +44,18 @@ import {
   Workflow,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchVoices, type DramaRoutingPolicy, type VoiceDescriptor } from "../api/client";
+import { fetchVoices, type DramaRoutingPolicy, type UserAsset, type VoiceDescriptor } from "../api/client";
 import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
 import { DramaNodeInspector } from "../components/drama/DramaNodeInspector";
 import { DramaSettingsModal } from "../components/drama/DramaSettingsModal";
 import { DRAMA_NODE_TYPES, DramaNodeActionsProvider } from "../components/drama/DramaNodes";
@@ -176,6 +187,7 @@ export const ShortDramaStudio: React.FC = () => {
   const [voices, setVoices] = useState<VoiceDescriptor[]>([]);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [assetDrawer, setAssetDrawer] = useState<"gallery" | "audio" | "prompts" | null>(null);
   const [playerOpen, setPlayerOpen] = useState(false);
   const [themeMode, setThemeMode] = useState<"light" | "dark">(() =>
@@ -212,11 +224,45 @@ export const ShortDramaStudio: React.FC = () => {
     return () => window.removeEventListener("hashchange", syncFromHash);
   }, [setViewMode]);
 
+  const applyUserAssetToDrama = useCallback(
+    async (asset: UserAsset) => {
+      const meta = parseAssetMeta(asset);
+      const mappedType: DramaCanvasImportPayload["type"] =
+        asset.type === "character"
+          ? "character"
+          : asset.type === "image"
+            ? "image"
+            : asset.type === "audio"
+              ? "audio"
+              : asset.type === "video"
+                ? "video"
+                : "script";
+      await importCrossStudioAsset({
+        id: asset.id,
+        type: mappedType,
+        title: asset.title,
+        sourceView: "drama",
+        prompt: asset.content,
+        text: asset.content || asset.description,
+        imageUrl: asset.type === "image" || asset.type === "character" ? asset.url : undefined,
+        audioUrl: asset.type === "audio" ? asset.url : undefined,
+        videoUrl: asset.type === "video" ? asset.url : undefined,
+        voiceId: typeof meta.voice_id === "string" ? meta.voice_id : undefined,
+        createdAt: Date.now(),
+      });
+    },
+    [importCrossStudioAsset]
+  );
+
   // 初始化双写持久化、探测能力 + 导入跨工坊素材（活跃后台 Run 由 store 自动重连 SSE）
   useEffect(() => {
     void initFromPersistence().then(() => {
       const pending = consumePendingDramaImports();
       pending.forEach((p) => void importCrossStudioAsset(p));
+      const pendingVault = consumePendingAssetDispatch("drama");
+      if (pendingVault?.asset) {
+        void applyUserAssetToDrama(pendingVault.asset);
+      }
     });
     fetchVoices()
       .then((res) => setVoices(res.voices || []))
@@ -231,6 +277,15 @@ export const ShortDramaStudio: React.FC = () => {
     };
     window.addEventListener(DRAMA_IMPORT_EVENT, onImportEvent);
 
+    const onVaultDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "drama" && payload.asset) {
+        consumePendingAssetDispatch("drama");
+        void applyUserAssetToDrama(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
+
     const observer = new MutationObserver(() => {
       setThemeMode(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
     });
@@ -238,10 +293,11 @@ export const ShortDramaStudio: React.FC = () => {
 
     return () => {
       window.removeEventListener(DRAMA_IMPORT_EVENT, onImportEvent);
+      window.removeEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
       observer.disconnect();
       abortRef.current?.abort();
     };
-  }, [initFromPersistence, importCrossStudioAsset]);
+  }, [initFromPersistence, importCrossStudioAsset, applyUserAssetToDrama]);
 
   const scriptNode = nodes.find((n) => n.type === "script") as (DramaFlowNode & { data: ScriptNodeData }) | undefined;
   const composerNode = nodes.find((n) => n.type === "composer") as
@@ -745,6 +801,72 @@ export const ShortDramaStudio: React.FC = () => {
               <Settings2 className="h-3.5 w-3.5" />
               能力设置
             </button>
+
+            <button
+              type="button"
+              onClick={() => setVaultPickerOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-xs hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+              title="从统一收藏与资产库导入角色设定、参考图、音色或剧本"
+            >
+              <FolderHeart className="h-3.5 w-3.5 text-indigo-500" />
+              资产库
+            </button>
+
+            <QuickSaveAssetButton
+              label="收藏节点"
+              savedLabel="已入库"
+              buildPayload={() => {
+                if (selectedNode?.type === "character") {
+                  const d = selectedNode.data as CharacterNodeData;
+                  return {
+                    type: "character",
+                    sub_type: "persona",
+                    title: d.name || "短剧角色",
+                    content: d.appearanceBible || "",
+                    url: d.portraitUrl || "",
+                    meta_json: JSON.stringify({ voice_id: d.voiceId, role_name: d.name }),
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  };
+                }
+                if (selectedNode?.type === "scene") {
+                  const d = selectedNode.data as SceneNodeData;
+                  return {
+                    type: d.imageUrl ? "image" : "prompt",
+                    sub_type: "scene",
+                    title: d.name || "短剧场景",
+                    content: d.environmentPrompt || "",
+                    url: d.imageUrl || "",
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  };
+                }
+                if (selectedNode?.type === "shot") {
+                  const d = selectedNode.data as ShotNodeData;
+                  const br = getActiveShotBranch(d);
+                  return {
+                    type: br.videoUrl ? "video" : br.imageUrl ? "image" : "prompt",
+                    sub_type: "storyboard",
+                    title: `分镜 #${d.index}`,
+                    content: d.polishedVideoPrompt || d.sceneAction || d.dialogue || "",
+                    url: br.videoUrl || br.imageUrl || "",
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  };
+                }
+                const title = scriptNode?.data.title || "短剧剧本";
+                const outline = scriptNode?.data.outline || "";
+                if (!outline.trim()) return null;
+                return {
+                  type: "text",
+                  sub_type: "script",
+                  title,
+                  content: outline,
+                  source: "drama_studio",
+                  source_ref_id: projectId,
+                };
+              }}
+            />
 
             {bottleneckCount > 0 && (
               <button
@@ -1441,6 +1563,14 @@ export const ShortDramaStudio: React.FC = () => {
             void useDramaCanvasStore.getState().persistNow();
           }}
           onOpenCloudKeyModal={() => setCloudKeyModalOpen(true)}
+        />
+
+        <AssetVaultPickerModal
+          open={vaultPickerOpen}
+          onClose={() => setVaultPickerOpen(false)}
+          onSelect={(asset) => void applyUserAssetToDrama(asset)}
+          allowedTypes={["character", "image", "audio", "video", "text", "prompt"]}
+          title="从资产库引用角色设定、剧本或素材到画布"
         />
       </div>
     </DramaNodeActionsProvider>
