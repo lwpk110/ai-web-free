@@ -61,6 +61,15 @@ import {
 } from "../lib/assetBridge";
 import { dispatchChatRemix } from "../lib/chatRemixBridge";
 import { dispatchDramaCanvas } from "../lib/dramaCanvasBridge";
+import {
+  extractClipboardImageFiles,
+  isModalContextActive,
+  MAX_IMAGE_REFERENCE_FILES,
+  mergeReferenceFiles,
+  resolvePasteReferenceOutcome,
+  resolveReferenceUploadNotice,
+  supportsImageReferenceEdits,
+} from "../lib/imageReferencePaste";
 import { toThumbImageUrl } from "../lib/mediaUrl";
 import { useModelsCatalog } from "../lib/models";
 import {
@@ -187,6 +196,9 @@ const GALLERY_SOURCE_LABELS: Record<string, string> = {
 function galleryCategoryLabel(category?: string): string {
   return GALLERY_CATEGORIES.find((item) => item.value === category)?.label || "通用生图";
 }
+
+const PROMPT_TOOLBAR_BTN_CLS =
+  "inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border z-border z-canvas z-ghost-btn px-2 py-1 text-[11px] font-medium z-text-sec cursor-pointer disabled:opacity-45";
 
 const FALLBACK_PRESETS = [
   {
@@ -733,6 +745,8 @@ export const ImageStudio: React.FC = () => {
     useState<ActiveTemplateState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const filesRef = useRef<File[]>(files);
+  filesRef.current = files;
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const syncPollTimerRef = useRef<number | null>(null);
   const warmupTimerRef = useRef<number | null>(null);
@@ -907,13 +921,78 @@ export const ImageStudio: React.FC = () => {
     };
   }, [files]);
 
-  const appendFiles = (incoming: FileList | File[]) => {
-    const valid = Array.from(incoming).filter((f) =>
-      f.type.startsWith("image/")
-    );
-    if (valid.length === 0) return;
-    setFiles((prev) => [...prev, ...valid].slice(0, 4));
-  };
+  const appendFiles = useCallback(
+    (
+      incoming: FileList | File[],
+      options?: { silentSuccess?: boolean }
+    ): number => {
+      const mergeResult = mergeReferenceFiles(
+        filesRef.current,
+        incoming,
+        MAX_IMAGE_REFERENCE_FILES
+      );
+      if (mergeResult.validCount === 0) return 0;
+
+      if (mergeResult.addedCount > 0) {
+        filesRef.current = mergeResult.nextFiles;
+        setFiles(mergeResult.nextFiles);
+      }
+
+      const uploadNotice = resolveReferenceUploadNotice(mergeResult, "upload");
+      if (
+        uploadNotice &&
+        (!options?.silentSuccess || uploadNotice.type !== "success")
+      ) {
+        setNotice(uploadNotice);
+      }
+      return mergeResult.addedCount;
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (
+        isModalContextActive({
+          cloudKeyModalOpen,
+          vaultPickerOpen,
+          hasLightboxItem: Boolean(lightboxItem),
+          target: e.target,
+          hasDialogInDom: Boolean(
+            document.querySelector('[role="dialog"], [aria-modal="true"]')
+          ),
+        })
+      ) {
+        return;
+      }
+
+      const pastedImages = extractClipboardImageFiles(e.clipboardData);
+      if (pastedImages.length === 0) return;
+
+      const outcome = resolvePasteReferenceOutcome({
+        currentFiles: filesRef.current,
+        pastedImages,
+        imageProviderId,
+        mode,
+        maxCount: MAX_IMAGE_REFERENCE_FILES,
+      });
+      if (!outcome.handled) return;
+
+      e.preventDefault();
+      if (outcome.nextFiles !== filesRef.current) {
+        filesRef.current = outcome.nextFiles;
+        setFiles(outcome.nextFiles);
+      }
+      if (outcome.nextMode !== mode) {
+        setMode(outcome.nextMode);
+      }
+      setError(null);
+      setNotice(outcome.notice);
+    };
+
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [cloudKeyModalOpen, vaultPickerOpen, lightboxItem, imageProviderId, mode]);
 
   const removeFileAt = (idx: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== idx));
@@ -1366,6 +1445,7 @@ export const ImageStudio: React.FC = () => {
         setSize(sizeVal);
       }
 
+      let addedCount = 0;
       if (asset.type === "image" && asset.url) {
         try {
           const res = await fetch(asset.url);
@@ -1379,8 +1459,10 @@ export const ImageStudio: React.FC = () => {
             const file = new File([blob], `${asset.id}.${ext}`, {
               type: blob.type || "image/png",
             });
-            appendFiles([file]);
-            setMode("edits");
+            addedCount = appendFiles([file], { silentSuccess: true });
+            if (supportsImageReferenceEdits(imageProviderId)) {
+              setMode("edits");
+            }
           }
         } catch {
           // ignore fetch error
@@ -1388,10 +1470,12 @@ export const ImageStudio: React.FC = () => {
         if (asset.content && !prompt.trim()) {
           setPrompt(asset.content);
         }
-        setNotice({
-          type: "success",
-          text: `已从资产库加载参考图「${asset.title}」`,
-        });
+        if (addedCount > 0) {
+          setNotice({
+            type: "success",
+            text: `已从资产库加载参考图「${asset.title}」`,
+          });
+        }
         return;
       }
 
@@ -1423,7 +1507,7 @@ export const ImageStudio: React.FC = () => {
         text: `已从资产库引用「${asset.title}」`,
       });
     },
-    [imageChannels, prompt]
+    [appendFiles, imageChannels, imageProviderId, prompt]
   );
 
   useEffect(() => {
@@ -1455,12 +1539,16 @@ export const ImageStudio: React.FC = () => {
       }
       const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
       const file = new File([blob], `${item.id}.${ext}`, { type: blob.type || "image/png" });
-      appendFiles([file]);
-      setMode("edits");
+      const addedCount = appendFiles([file], { silentSuccess: true });
+      if (supportsImageReferenceEdits(imageProviderId)) {
+        setMode("edits");
+      }
       if (!prompt.trim() && (item.revisedPrompt || item.prompt)) {
         setPrompt(item.revisedPrompt || item.prompt);
       }
-      setNotice({ type: "success", text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为图生图参考图` });
+      if (addedCount > 0) {
+        setNotice({ type: "success", text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为图生图参考图` });
+      }
     } catch {
       setNotice({ type: "info", text: "加载参考图失败，请稍后重试" });
     }
@@ -1556,12 +1644,12 @@ export const ImageStudio: React.FC = () => {
                 setMode("edits");
                 setError(null);
               }}
-              disabled={imageProviderId !== "chatgpt" && imageProviderId !== "gemini"}
+              disabled={!supportsImageReferenceEdits(imageProviderId)}
               className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg cursor-pointer transition-all ${
                 mode === "edits"
                   ? "p-seg-active font-semibold"
                   : "z-text-muted z-ghost-btn"
-              } ${imageProviderId !== "chatgpt" && imageProviderId !== "gemini" ? "opacity-45 cursor-not-allowed" : ""}`}
+              } ${!supportsImageReferenceEdits(imageProviderId) ? "opacity-45 cursor-not-allowed" : ""}`}
             >
               <Layers size={12} />
               <span>参考图编辑</span>
@@ -1580,7 +1668,7 @@ export const ImageStudio: React.FC = () => {
                     onClick={() => {
                       setImageProviderId(channel.id);
                       setModel(channel.models[0]?.id || "");
-                      if (channel.id !== "chatgpt" && channel.id !== "gemini") setMode("generations");
+                      if (!supportsImageReferenceEdits(channel.id)) setMode("generations");
                       setError(null);
                     }}
                     className={`min-w-0 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
@@ -1751,7 +1839,7 @@ export const ImageStudio: React.FC = () => {
           {mode === "edits" && (
             <div className="space-y-2">
               <label className="font-medium z-text-sec block">
-                参考图上传（最多 4 张）
+                参考图上传（最多 {MAX_IMAGE_REFERENCE_FILES} 张）
               </label>
               <input
                 ref={fileInputRef}
@@ -1783,8 +1871,10 @@ export const ImageStudio: React.FC = () => {
                 <div className="flex justify-center z-text-muted">
                   <UploadCloud size={18} />
                 </div>
-                <div className="font-medium">点击或拖拽参考图至此处</div>
-                <div className="z-text-muted">支持 PNG / JPG / WebP</div>
+                <div className="font-medium">点击、拖拽或 Ctrl+V 粘贴参考图至此处</div>
+                <div className="z-text-muted">
+                  支持 PNG / JPG / WebP · 最多 {MAX_IMAGE_REFERENCE_FILES} 张
+                </div>
               </div>
               <a
                 href="#/chat"
@@ -1823,20 +1913,22 @@ export const ImageStudio: React.FC = () => {
 
           {/* Prompt + AI Expand + Random + Interactive Variables */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label className="font-medium z-text-sec">Prompt 提示词</label>
-              <div className="flex items-center gap-1">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-medium z-text-sec">Prompt 提示词</label>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleExpandPrompt}
                   disabled={!prompt.trim() || expandingPrompt}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer disabled:opacity-45"
+                  className={PROMPT_TOOLBAR_BTN_CLS}
                   title="调用本机号池将简短想法扩写为大师级生图提示词"
                 >
                   {expandingPrompt ? (
-                    <Loader2 size={11} className="animate-spin" />
+                    <Loader2 size={12} className="animate-spin" />
                   ) : (
-                    <Sparkles size={11} />
+                    <Sparkles size={12} />
                   )}
                   <span>{expandingPrompt ? "扩写中..." : "AI 扩写"}</span>
                 </button>
@@ -1844,10 +1936,10 @@ export const ImageStudio: React.FC = () => {
                   type="button"
                   onClick={handleRandomInspiration}
                   disabled={plazaItems.length === 0}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer disabled:opacity-45"
+                  className={PROMPT_TOOLBAR_BTN_CLS}
                   title="从提示词广场随机抽取一条高分灵感"
                 >
-                  <Dices size={11} />
+                  <Dices size={12} />
                   <span>随机灵感</span>
                 </button>
                 <PromptChatAssistant
@@ -1857,19 +1949,23 @@ export const ImageStudio: React.FC = () => {
                   value={prompt}
                   onApply={setPrompt}
                   context={`生成模型：${model}`}
+                  className={PROMPT_TOOLBAR_BTN_CLS}
+                  iconSize={12}
                 />
                 <button
                   type="button"
                   onClick={() => setVaultPickerOpen(true)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer"
+                  className={PROMPT_TOOLBAR_BTN_CLS}
                   title="从统一收藏与资产库引用提示词或参考图"
                 >
-                  <FolderHeart size={11} className="text-indigo-500" />
+                  <FolderHeart size={12} className="text-indigo-500" />
                   <span>资产库</span>
                 </button>
                 <QuickSaveAssetButton
                   label="收藏"
                   savedLabel="已存"
+                  className="h-7 rounded-lg"
+                  idleClassName="z-canvas z-ghost-btn z-text-sec"
                   buildPayload={() => {
                     const p = prompt.trim();
                     if (!p) return null;
