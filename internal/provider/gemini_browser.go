@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"ai-web-free/internal/config"
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/target"
@@ -778,6 +781,184 @@ type GeminiCDPExtractRequest struct {
 	Remark      string `json:"remark,omitempty"`
 }
 
+// GeminiLaunchDebugChromeRequest 描述后台一键拉起带远程调试端口 Chrome 窗口的参数。
+type GeminiLaunchDebugChromeRequest struct {
+	Browser     string `json:"browser,omitempty"`
+	Port        int    `json:"port,omitempty"`
+	TargetURL   string `json:"target_url,omitempty"`
+	UserDataDir string `json:"user_data_dir,omitempty"`
+	Proxy       string `json:"proxy,omitempty"`
+	TargetID    string `json:"target_id,omitempty"`
+}
+
+func probeChromeDebugEndpoint(ctx context.Context, debugURL string) bool {
+	httpBase, _, err := normalizeChromeDebugURL(debugURL)
+	if err != nil || httpBase == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/version", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var ver struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&ver) != nil {
+		return false
+	}
+	return strings.TrimSpace(ver.WebSocketDebuggerURL) != ""
+}
+
+func launchVisibleDebugChromeAndWaitReady(ctx context.Context, exePath string, args []string, port int) error {
+	waitFn, killFn, err := startPersistentVisibleChromeProcess(exePath, args)
+	if err != nil {
+		return fmt.Errorf("启动调试 Chrome 浏览器失败: %w", err)
+	}
+	go waitFn()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	if _, _, wsErr := waitChromeDebugWS(waitCtx, port); wsErr != nil {
+		killFn()
+		return wsErr
+	}
+	return nil
+}
+
+// LaunchDebugChrome 后台拉起一个独立 user-data-dir 且开启远程调试端口的可见 Chrome/Edge 窗口，
+// 若目标调试端口已就绪则直接复用并返回，避免用户手动复制命令行或误贴至地址栏。
+func (p *GeminiProvider) LaunchDebugChrome(req GeminiLaunchDebugChromeRequest) (map[string]interface{}, error) {
+	port := req.Port
+	if port == 0 {
+		port = 9222
+	}
+	if port < 1 || port > 65535 {
+		return map[string]interface{}{
+			"ok":    false,
+			"error": "调试端口必须在 1 到 65535 之间",
+		}, nil
+	}
+
+	debugURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	targetURL := strings.TrimSpace(req.TargetURL)
+	if targetURL == "" {
+		targetURL = defaultGeminiAppURL
+	}
+	userDataDir := strings.TrimSpace(req.UserDataDir)
+	if userDataDir == "" {
+		userDataDir = config.ActiveRuntimePaths().ResolvePath(
+			filepath.Join("data", "browser_profiles", "gemini", fmt.Sprintf("_debug_%d", port)),
+		)
+	}
+
+	proxyURL := strings.TrimSpace(req.Proxy)
+	if proxyURL == "" {
+		if tid := strings.TrimSpace(req.TargetID); tid != "" && tid != "current" {
+			p.loadFromDatabase()
+			p.mu.RLock()
+			if acct, _ := p.findAccountLocked(tid); acct != nil {
+				proxyURL = strings.TrimSpace(acct.Proxy)
+			}
+			p.mu.RUnlock()
+		}
+	}
+
+	p.mu.RLock()
+	probeFn := p.probeDebugPortFn
+	findExeFn := p.findBrowserExeFn
+	startFn := p.startDebugBrowserFn
+	p.mu.RUnlock()
+
+	if probeFn == nil {
+		probeFn = probeChromeDebugEndpoint
+	}
+	if findExeFn == nil {
+		findExeFn = FindBrowserExecutable
+	}
+	if startFn == nil {
+		startFn = launchVisibleDebugChromeAndWaitReady
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	alreadyRunning := probeFn(probeCtx, debugURL)
+	probeCancel()
+	if alreadyRunning {
+		return map[string]interface{}{
+			"ok":              true,
+			"debug_url":       debugURL,
+			"port":            port,
+			"user_data_dir":   userDataDir,
+			"already_running": true,
+			"message":         fmt.Sprintf("检测到本机调试端口 %d 已就绪，请在已打开的 Chrome 窗口登录 Gemini 后点击「连接调试端口并入池」", port),
+		}, nil
+	}
+
+	cmds := BuildChromeDebugLaunchCommands(req.Browser, "")
+	exePath, err := findExeFn(req.Browser)
+	if err != nil || strings.TrimSpace(exePath) == "" {
+		errMsg := "未检测到系统 Chrome/Edge 浏览器"
+		if err != nil {
+			errMsg = fmt.Sprintf("未检测到系统 Chrome/Edge 浏览器: %v", err)
+		}
+		return map[string]interface{}{
+			"ok":                        false,
+			"error":                     errMsg,
+			"launch_command":            cmds.CMD,
+			"launch_command_powershell": cmds.PowerShell,
+			"hint":                      "可在 PowerShell / CMD / Win+R 运行框手动执行下方命令启动调试浏览器（切勿粘贴到 Chrome 地址栏）。",
+		}, nil
+	}
+
+	if mkErr := os.MkdirAll(userDataDir, 0755); mkErr != nil {
+		return map[string]interface{}{
+			"ok":                        false,
+			"error":                     fmt.Sprintf("创建调试浏览器配置目录失败: %v", mkErr),
+			"launch_command":            cmds.CMD,
+			"launch_command_powershell": cmds.PowerShell,
+		}, nil
+	}
+
+	args := []string{
+		fmt.Sprintf("--remote-debugging-port=%d", port),
+		fmt.Sprintf("--user-data-dir=%s", userDataDir),
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--new-window",
+	}
+	if proxyURL != "" {
+		args = append(args, fmt.Sprintf("--proxy-server=%s", proxyURL))
+	}
+	args = append(args, targetURL)
+
+	log.Printf("[gemini-debug-launch] starting browser=%s port=%d user_data_dir=%s proxy_bound=%t", exePath, port, userDataDir, proxyURL != "")
+	launchCtx, launchCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer launchCancel()
+	if err := startFn(launchCtx, exePath, args, port); err != nil {
+		return map[string]interface{}{
+			"ok":                        false,
+			"error":                     err.Error(),
+			"launch_command":            cmds.CMD,
+			"launch_command_powershell": cmds.PowerShell,
+			"hint":                      "若后台拉起失败，请复制下方命令在 PowerShell / CMD / Win+R 运行框执行（切勿粘贴到 Chrome 地址栏）。",
+		}, nil
+	}
+
+	return map[string]interface{}{
+		"ok":              true,
+		"debug_url":       debugURL,
+		"port":            port,
+		"user_data_dir":   userDataDir,
+		"already_running": false,
+		"message":         fmt.Sprintf("已启动独立调试 Chrome 窗口（端口 %d），请在新窗口登录 gemini.google.com 后点击「连接调试端口并入池」", port),
+	}, nil
+}
+
 // ListChromeProfiles 列出本机 Chrome / Edge 中可用的 Profile（不解密磁盘 Cookies）。
 func (p *GeminiProvider) ListChromeProfiles() []LocalChromeProfile {
 	p.mu.RLock()
@@ -879,12 +1060,13 @@ func (p *GeminiProvider) ExtractFromChromeCDP(req GeminiCDPExtractRequest) (map[
 	}
 
 	if err != nil {
-		launchCmd := BuildChromeDebugLaunchCommand(req.Browser, req.ProfileDir)
+		cmds := BuildChromeDebugLaunchCommands(req.Browser, req.ProfileDir)
 		return map[string]interface{}{
-			"ok":             false,
-			"error":          err.Error(),
-			"launch_command": launchCmd,
-			"hint":           "若本机 Chrome 已开启且占用目录，或 Chrome 136+ 拦截默认 User Data 调试端口，请先使用下方命令启动带 --remote-debugging-port=9222 的 Chrome 窗口并在其中登录 Gemini 后，再点击「连接调试端口提取」。",
+			"ok":                        false,
+			"error":                     err.Error(),
+			"launch_command":            cmds.CMD,
+			"launch_command_powershell": cmds.PowerShell,
+			"hint":                      "若本机 Chrome 已开启或 Chrome 136+ 拦截默认 User Data 调试端口，可点击「一键后台拉起调试浏览器」，或在 PowerShell / CMD / Win+R 运行框执行下方命令（切勿粘贴到 Chrome 地址栏）并登录 Gemini 后再提取。",
 		}, nil
 	}
 

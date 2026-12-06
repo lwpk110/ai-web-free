@@ -142,8 +142,11 @@ type GeminiProvider struct {
 	flowRecaptchaFn     func(ctx context.Context, acct *geminiAccount, flowURL, siteKey, action string) (string, error)
 	httpClientFn        func(proxyURL, tlsProfile string) (httpclient.HttpClient, error)
 	listChromeProfilesFn func() []LocalChromeProfile
-	extractCDPFn        func(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error)
-	extractProfileCDPFn func(ctx context.Context, browser, userDataDir, profileDir string) (geminiBrowserLoginResult, error)
+	extractCDPFn         func(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error)
+	extractProfileCDPFn  func(ctx context.Context, browser, userDataDir, profileDir string) (geminiBrowserLoginResult, error)
+	findBrowserExeFn     func(browser string) (string, error)
+	probeDebugPortFn     func(ctx context.Context, debugURL string) bool
+	startDebugBrowserFn  func(ctx context.Context, exePath string, args []string, port int) error
 }
 
 // NewGeminiProvider 创建 GeminiProvider 实例并从数据库恢复历史账号
@@ -1347,6 +1350,8 @@ func (p *GeminiProvider) ExecuteAccountActionWithOpts(id, action string, headles
 	switch action {
 	case "browser_login":
 		return p.executeBrowserLoginAction(id)
+	case "launch_debug_chrome":
+		return p.LaunchDebugChrome(GeminiLaunchDebugChromeRequest{TargetID: id})
 	case "extract_chrome", "sync_chrome":
 		return p.executeExtractChromeAction(id)
 	case "open_web":
