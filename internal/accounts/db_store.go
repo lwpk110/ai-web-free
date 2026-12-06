@@ -1,12 +1,12 @@
 package accounts
 
 import (
+	"log"
 	"strings"
 	"time"
 
 	"ai-web-free/internal/db"
 
-	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -47,9 +47,10 @@ func AccountToRecord(a *Account) *db.PoolAccountRecord {
 		return nil
 	}
 	id := strings.TrimSpace(a.ID)
-	if id == "" {
-		id = uuid.NewString()
+	if id == "" || (a.hasEphemeralID() && (strings.TrimSpace(a.Email) != "" || strings.TrimSpace(a.ChatGPTAccountID) != "")) {
+		id = db.DeterministicPoolAccountID("chatgpt", a.Email, a.ChatGPTAccountID)
 		a.ID = id
+		a.ephemeralID = ""
 	}
 
 	rec := &db.PoolAccountRecord{
@@ -157,6 +158,77 @@ func RecordToAccount(r *db.PoolAccountRecord, profilePool []FingerprintProfile) 
 	return acct
 }
 
+// mergeExistingRecordCredentials 将已有 DB 记录的稳定主键与缺失凭据补全回待写记录与内存 Account。
+func mergeExistingRecordCredentials(rec *db.PoolAccountRecord, a *Account, existing *db.PoolAccountRecord) {
+	if existing == nil || existing.ID == "" {
+		return
+	}
+	rec.ID = existing.ID
+	a.ID = existing.ID
+	a.ephemeralID = ""
+	if rec.CreatedAt.IsZero() || (!existing.CreatedAt.IsZero() && existing.CreatedAt.Before(rec.CreatedAt)) {
+		rec.CreatedAt = existing.CreatedAt
+	}
+	if rec.Password == "" && existing.Password != "" {
+		rec.Password = existing.Password
+		a.Password = existing.Password
+	}
+	if rec.TOTPSecret == "" && existing.TOTPSecret != "" {
+		rec.TOTPSecret = existing.TOTPSecret
+		a.TOTPSecret = existing.TOTPSecret
+	}
+	if rec.RefreshToken == "" && existing.RefreshToken != "" {
+		rec.RefreshToken = existing.RefreshToken
+		a.RefreshToken = existing.RefreshToken
+	}
+	if rec.SessionToken == "" && existing.SessionToken != "" {
+		rec.SessionToken = existing.SessionToken
+		a.SessionToken = existing.SessionToken
+	}
+	if rec.Token == "" && existing.Token != "" {
+		rec.Token = existing.Token
+		a.Token = existing.Token
+		if rec.ExpiresAt == nil && existing.ExpiresAt != nil {
+			t := *existing.ExpiresAt
+			rec.ExpiresAt = &t
+			a.ExpiresAt = t
+		}
+	}
+	if rec.ChatGPTAccountID == "" && existing.ChatGPTAccountID != "" {
+		rec.ChatGPTAccountID = existing.ChatGPTAccountID
+		a.ChatGPTAccountID = existing.ChatGPTAccountID
+	}
+	if rec.TeamUserID == "" && existing.TeamUserID != "" {
+		rec.TeamUserID = existing.TeamUserID
+		a.TeamUserID = existing.TeamUserID
+	}
+	if rec.Proxy == "" && existing.Proxy != "" {
+		rec.Proxy = existing.Proxy
+		a.Proxy = existing.Proxy
+	}
+}
+
+func findExistingChatGPTAccountRecord(database *gorm.DB, rec *db.PoolAccountRecord) *db.PoolAccountRecord {
+	if database == nil || rec == nil {
+		return nil
+	}
+	var existing db.PoolAccountRecord
+	if err := database.Where("(provider = ? OR provider = '') AND id = ?", "chatgpt", rec.ID).First(&existing).Error; err == nil && existing.ID != "" {
+		return &existing
+	}
+	if normEmail := db.NormalizePoolEmail(rec.Email); normEmail != "" {
+		if err := database.Where("(provider = ? OR provider = '') AND LOWER(TRIM(email)) = ?", "chatgpt", normEmail).Order("created_at asc").First(&existing).Error; err == nil && existing.ID != "" {
+			return &existing
+		}
+	}
+	if chatID := strings.TrimSpace(rec.ChatGPTAccountID); chatID != "" {
+		if err := database.Where("(provider = ? OR provider = '') AND chatgpt_account_id = ?", "chatgpt", chatID).Order("created_at asc").First(&existing).Error; err == nil && existing.ID != "" {
+			return &existing
+		}
+	}
+	return nil
+}
+
 // SaveAccountToDB 将单个账号幂等保存/更新至 SQLite，支持凭据合并防丢失
 func SaveAccountToDB(database *gorm.DB, a *Account) error {
 	if database == nil || a == nil || a.IsTemporary {
@@ -167,84 +239,50 @@ func SaveAccountToDB(database *gorm.DB, a *Account) error {
 		return nil
 	}
 
-	// 查找是否已存在同名/同 ID 账号以保证主键稳定并合并已有密钥凭据
-	var existing db.PoolAccountRecord
-	query := database.Where("id = ?", rec.ID)
-	if rec.Email != "" && rec.ChatGPTAccountID != "" {
-		query = database.Where("id = ? OR (email != '' AND LOWER(email) = ?) OR (chatgpt_account_id != '' AND chatgpt_account_id = ?)",
-			rec.ID, strings.ToLower(rec.Email), rec.ChatGPTAccountID)
-	} else if rec.Email != "" {
-		query = database.Where("id = ? OR (email != '' AND LOWER(email) = ?)", rec.ID, strings.ToLower(rec.Email))
-	} else if rec.ChatGPTAccountID != "" {
-		query = database.Where("id = ? OR (chatgpt_account_id != '' AND chatgpt_account_id = ?)", rec.ID, rec.ChatGPTAccountID)
-	}
-
-	if err := query.First(&existing).Error; err == nil && existing.ID != "" {
-		rec.ID = existing.ID
-		a.ID = existing.ID
-		if rec.CreatedAt.IsZero() {
-			rec.CreatedAt = existing.CreatedAt
-		}
-		// 若已有记录包含密码/TOTP/Token，而待存记录为空，则合并继承
-		if rec.Password == "" && existing.Password != "" {
-			rec.Password = existing.Password
-			a.Password = existing.Password
-		}
-		if rec.TOTPSecret == "" && existing.TOTPSecret != "" {
-			rec.TOTPSecret = existing.TOTPSecret
-			a.TOTPSecret = existing.TOTPSecret
-		}
-		if rec.RefreshToken == "" && existing.RefreshToken != "" {
-			rec.RefreshToken = existing.RefreshToken
-			a.RefreshToken = existing.RefreshToken
-		}
-		if rec.SessionToken == "" && existing.SessionToken != "" {
-			rec.SessionToken = existing.SessionToken
-			a.SessionToken = existing.SessionToken
-		}
-		if rec.Token == "" && existing.Token != "" {
-			rec.Token = existing.Token
-			a.Token = existing.Token
-		}
-		if rec.Proxy == "" && existing.Proxy != "" {
-			rec.Proxy = existing.Proxy
-			a.Proxy = existing.Proxy
-		}
-	} else {
-		// 未找到 existing
+	if existing := findExistingChatGPTAccountRecord(database, rec); existing != nil {
+		mergeExistingRecordCredentials(rec, a, existing)
 	}
 
 	return database.Save(rec).Error
 }
 
-// BatchSaveAccountsToDB 批量持久化账号列表至数据库（通过内存映射与批量 Upsert，避免 N 次往返造成严重启动延迟）
+// BatchSaveAccountsToDB 批量持久化账号列表至数据库（通过内存去重、多键顺序匹配与批量 Upsert，防止重复写入）
 func BatchSaveAccountsToDB(database *gorm.DB, accs []*Account) error {
 	if database == nil || len(accs) == 0 {
 		return nil
 	}
 
-	// 1. 一次性读取已有账号建立索引映射
+	// 0. 入口防重：按归一化邮箱（回退 ChatGPTAccountID / ID）合并输入切片中的重复账号
+	dedupedInput := deduplicateAccountsSlice(accs, "BatchSaveAccountsToDB")
+
+	// 1. 一次性读取已有 ChatGPT 账号建立索引映射（ID -> Email -> ChatGPTAccountID）
 	var existingList []db.PoolAccountRecord
-	_ = database.Find(&existingList).Error
+	_ = database.Where("provider = ? OR provider = ''", "chatgpt").Order("created_at asc, id asc").Find(&existingList).Error
 	existingByID := make(map[string]*db.PoolAccountRecord, len(existingList))
 	existingByEmail := make(map[string]*db.PoolAccountRecord, len(existingList))
 	existingByChatID := make(map[string]*db.PoolAccountRecord, len(existingList))
 	for i := range existingList {
 		r := &existingList[i]
+		detID := db.DeterministicPoolAccountID("chatgpt", r.Email, r.ChatGPTAccountID)
 		if r.ID != "" {
 			existingByID[r.ID] = r
 		}
-		if r.Email != "" {
-			existingByEmail[strings.ToLower(strings.TrimSpace(r.Email))] = r
+		if normEmail := db.NormalizePoolEmail(r.Email); normEmail != "" {
+			if prev, exists := existingByEmail[normEmail]; !exists || (r.ID == detID && prev.ID != detID) {
+				existingByEmail[normEmail] = r
+			}
 		}
-		if r.ChatGPTAccountID != "" {
-			existingByChatID[strings.TrimSpace(r.ChatGPTAccountID)] = r
+		if chatID := strings.TrimSpace(r.ChatGPTAccountID); chatID != "" {
+			if prev, exists := existingByChatID[chatID]; !exists || (r.ID == detID && prev.ID != detID) {
+				existingByChatID[chatID] = r
+			}
 		}
 	}
 
-	// 2. 在内存中合并已有凭据与更新
-	recordsToSave := make([]*db.PoolAccountRecord, 0, len(accs))
-	for _, a := range accs {
+	// 2. 在内存中按 ID -> Email -> ChatGPTAccountID 顺序查找并合并已有凭据，同时对输出记录按 PK 去重
+	recordsToSave := make([]*db.PoolAccountRecord, 0, len(dedupedInput))
+	savedIdxByID := make(map[string]int, len(dedupedInput))
+	for _, a := range dedupedInput {
 		if a == nil || a.IsTemporary {
 			continue
 		}
@@ -256,48 +294,29 @@ func BatchSaveAccountsToDB(database *gorm.DB, accs []*Account) error {
 		var existing *db.PoolAccountRecord
 		if ex, ok := existingByID[rec.ID]; ok {
 			existing = ex
-		} else if rec.Email != "" {
-			if ex, ok := existingByEmail[strings.ToLower(strings.TrimSpace(rec.Email))]; ok {
+		}
+		if existing == nil && rec.Email != "" {
+			if ex, ok := existingByEmail[db.NormalizePoolEmail(rec.Email)]; ok {
 				existing = ex
 			}
-		} else if rec.ChatGPTAccountID != "" {
+		}
+		if existing == nil && rec.ChatGPTAccountID != "" {
 			if ex, ok := existingByChatID[strings.TrimSpace(rec.ChatGPTAccountID)]; ok {
 				existing = ex
 			}
 		}
 
-		if existing != nil && existing.ID != "" {
-			rec.ID = existing.ID
-			a.ID = existing.ID
-			if rec.CreatedAt.IsZero() {
-				rec.CreatedAt = existing.CreatedAt
-			}
-			if rec.Password == "" && existing.Password != "" {
-				rec.Password = existing.Password
-				a.Password = existing.Password
-			}
-			if rec.TOTPSecret == "" && existing.TOTPSecret != "" {
-				rec.TOTPSecret = existing.TOTPSecret
-				a.TOTPSecret = existing.TOTPSecret
-			}
-			if rec.RefreshToken == "" && existing.RefreshToken != "" {
-				rec.RefreshToken = existing.RefreshToken
-				a.RefreshToken = existing.RefreshToken
-			}
-			if rec.SessionToken == "" && existing.SessionToken != "" {
-				rec.SessionToken = existing.SessionToken
-				a.SessionToken = existing.SessionToken
-			}
-			if rec.Token == "" && existing.Token != "" {
-				rec.Token = existing.Token
-				a.Token = existing.Token
-			}
-			if rec.Proxy == "" && existing.Proxy != "" {
-				rec.Proxy = existing.Proxy
-				a.Proxy = existing.Proxy
-			}
+		if existing != nil {
+			mergeExistingRecordCredentials(rec, a, existing)
 		}
 
+		if idx, dup := savedIdxByID[rec.ID]; dup {
+			merged := db.MergePoolAccountRecords([]db.PoolAccountRecord{*recordsToSave[idx], *rec}, nil, nil)
+			merged.ID = rec.ID
+			recordsToSave[idx] = &merged
+			continue
+		}
+		savedIdxByID[rec.ID] = len(recordsToSave)
 		recordsToSave = append(recordsToSave, rec)
 	}
 
@@ -311,17 +330,21 @@ func BatchSaveAccountsToDB(database *gorm.DB, accs []*Account) error {
 	}).CreateInBatches(recordsToSave, 100).Error
 }
 
-// LoadAccountsFromDB 从数据库读取全部号池账号
+// LoadAccountsFromDB 从数据库读取全部号池账号（含防御性内存去重）
 func LoadAccountsFromDB(database *gorm.DB, profilePool []FingerprintProfile) ([]*Account, error) {
 	if database == nil {
 		return nil, nil
 	}
 	var records []db.PoolAccountRecord
-	if err := database.Where("provider = ? OR provider = ''", "chatgpt").Order("created_at asc").Find(&records).Error; err != nil {
+	if err := database.Where("provider = ? OR provider = ''", "chatgpt").Order("created_at asc, id asc").Find(&records).Error; err != nil {
 		return nil, err
 	}
+	dedupedRecords, dupCount := db.DeduplicatePoolAccountSlice(records, nil, nil)
+	if dupCount > 0 {
+		log.Printf("[Accounts] LoadAccountsFromDB 检测到 %d 条重复号池记录，已在加载阶段自动合并去重 (%d -> %d)", dupCount, len(records), len(dedupedRecords))
+	}
 	var accountsList []*Account
-	for _, rec := range records {
+	for _, rec := range dedupedRecords {
 		r := rec
 		acct := RecordToAccount(&r, profilePool)
 		if acct != nil {
@@ -337,6 +360,6 @@ func DeleteAccountFromDB(database *gorm.DB, id string) error {
 		return nil
 	}
 	cleanID := strings.TrimSpace(id)
-	return database.Where("id = ? OR (email != '' AND LOWER(email) = ?) OR (chatgpt_account_id != '' AND chatgpt_account_id = ?)",
-		cleanID, strings.ToLower(cleanID), cleanID).Delete(&db.PoolAccountRecord{}).Error
+	return database.Where("(provider = ? OR provider = '') AND (id = ? OR (email != '' AND LOWER(TRIM(email)) = ?) OR (chatgpt_account_id != '' AND chatgpt_account_id = ?))",
+		"chatgpt", cleanID, db.NormalizePoolEmail(cleanID), cleanID).Delete(&db.PoolAccountRecord{}).Error
 }

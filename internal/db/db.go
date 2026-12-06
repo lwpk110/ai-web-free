@@ -48,6 +48,7 @@ func computeSchemaFingerprint(models []any) string {
 		}
 		_, _ = h.Write([]byte("}\n"))
 	}
+	_, _ = h.Write([]byte("idx_pool_accounts_provider_email_v1\n"))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -305,6 +306,12 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 		}
 		// 兼容旧版 proxy_node_records(url) 全局唯一索引，移除它以允许不同 Profile 复用相同代理 URL
 		_ = db.WithContext(ctx).Exec(`DROP INDEX IF EXISTS idx_proxy_node_records_url`).Error
+		// 幂等清理号池重复账号记录后再创建条件唯一索引 (provider, LOWER(TRIM(email)))
+		if _, dedupErr := DeduplicatePoolAccounts(db.WithContext(ctx)); dedupErr != nil {
+			log.Printf("[DB] 号池账号去重清理警告: %v", dedupErr)
+		} else if idxErr := EnsurePoolAccountUniqueIndexes(db.WithContext(ctx)); idxErr != nil {
+			log.Printf("[DB] 创建号池条件唯一索引警告: %v", idxErr)
+		}
 		if useFingerprint && schemaFingerprint != "" {
 			_ = db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&SchemaMetaRecord{
 				Key:   "schema_fingerprint",
