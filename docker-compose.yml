@@ -22,12 +22,15 @@ services:
     ports:
       - '8880:8880'
 
-  # 可选外部 FFmpeg 成片渲染服务（通过 docker compose --profile render up -d 启用）
+  # 可选外部 FFmpeg 成片渲染服务（通过 docker compose --profile render up -d --build 启用）
   # 启用后在 .env 设置 RENDER_SERVICE_URL=http://drama-render:8090
   drama-render:
-    image: linuxserver/ffmpeg:latest
+    build: ./services/render-sidecar
     container_name: ai-web-free-drama-render
     profiles: ["render"]
     restart: unless-stopped
+    environment:
+      - RENDER_SIDECAR_PORT=8090
+      - GATEWAY_BASE_URL=http://app:18080
     ports:
       - '8090:8090'

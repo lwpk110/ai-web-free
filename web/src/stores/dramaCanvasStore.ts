@@ -145,10 +145,23 @@ let syncTimer: number | null = null;
 let activeUnsubSSE: (() => void) | null = null;
 let activePollTimer: number | null = null;
 
+function checkpointStateForUntil(until?: string | null): DramaPipelineState | null {
+  const u = (until || "").trim().toLowerCase();
+  if (!u) return null;
+  if (u === "cast" || u === "after_cast" || u.startsWith("image.portrait") || u.startsWith("image.scene")) {
+    return "paused_cast";
+  }
+  if (u === "keyframes" || u === "after_keyframes" || u.startsWith("image.keyframe")) {
+    return "paused_keyframes";
+  }
+  return null;
+}
+
 export interface DramaCanvasState {
   projectId: string;
   backendProject: DramaProjectSchema | null;
   activeRunId: string | null;
+  activeRunUntil: string | null;
   runLogs: DramaRunLogEntry[];
   runSummary: DramaRunSummary | null;
   runsHistory: DramaRunRecord[];
@@ -204,8 +217,8 @@ export interface DramaCanvasState {
   moveShotOrder: (shotNodeId: string, direction: "up" | "down") => void;
   importCrossStudioAsset: (payload: DramaCanvasImportPayload) => Promise<void>;
   persistNow: () => Promise<void>;
-  runBackendPipeline: (opts?: { targets?: string[]; force?: string[] }) => Promise<void>;
-  connectRunSSE: (projectId: string, runId: string) => void;
+  runBackendPipeline: (opts?: { targets?: string[]; force?: string[]; until?: string }) => Promise<void>;
+  connectRunSSE: (projectId: string, runId: string, until?: string | null) => void;
   toggleNodeLock: (nodeKey: string, locked: boolean) => Promise<void>;
   retrySingleNode: (nodeKey: string) => Promise<void>;
   selectAssetVersion: (nodeKey: string, assetId: string) => Promise<void>;
@@ -264,6 +277,7 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
     projectId: DEFAULT_PROJECT_ID,
     backendProject: null,
     activeRunId: null,
+    activeRunUntil: null,
     runLogs: [],
     runSummary: null,
     runsHistory: [],
@@ -382,7 +396,7 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
       }
     },
 
-    connectRunSSE(projectId: string, runId: string) {
+    connectRunSSE(projectId: string, runId: string, until?: string | null) {
       if (activeUnsubSSE) {
         activeUnsubSSE();
         activeUnsubSSE = null;
@@ -390,6 +404,9 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
       if (activePollTimer !== null) {
         window.clearInterval(activePollTimer);
         activePollTimer = null;
+      }
+      if (until !== undefined) {
+        set({ activeRunUntil: until });
       }
 
       const startFallbackPolling = () => {
@@ -422,12 +439,22 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
                 window.clearInterval(activePollTimer);
                 activePollTimer = null;
               }
+              const pausedState =
+                runRec.status === "completed"
+                  ? checkpointStateForUntil(runRec.until || get().activeRunUntil)
+                  : null;
               set({
                 activeRunId: null,
-                pipelineState: runRec.status === "completed" ? "completed" : "error",
+                activeRunUntil: null,
+                pipelineState:
+                  pausedState || (runRec.status === "completed" ? "completed" : "error"),
                 pipelineStageText:
-                  runRec.error ||
-                  (runRec.status === "completed" ? "后台 DAG 执行完成" : "部分节点失败，可点击补跑失败节点"),
+                  pausedState === "paused_cast"
+                    ? "定妆与场景锚点已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                    : pausedState === "paused_keyframes"
+                      ? "分镜首帧已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                      : runRec.error ||
+                        (runRec.status === "completed" ? "后台 DAG 执行完成" : "部分节点失败，可点击补跑失败节点"),
               });
               void get().refreshRunsHistory();
             }
@@ -478,20 +505,29 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
               set({ runSummary: ev.summary });
             }
             if (ev.status === "completed") {
+              const pausedState = checkpointStateForUntil(get().activeRunUntil);
               set({
                 activeRunId: null,
-                pipelineState: "completed",
-                pipelineStageText: ev.message || "后台 DAG 执行完成",
+                activeRunUntil: null,
+                pipelineState: pausedState || "completed",
+                pipelineStageText:
+                  pausedState === "paused_cast"
+                    ? "定妆与场景锚点已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                    : pausedState === "paused_keyframes"
+                      ? "分镜首帧已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                      : ev.message || "后台 DAG 执行完成",
               });
             } else if (ev.status === "partial") {
               set({
                 activeRunId: null,
+                activeRunUntil: null,
                 pipelineState: "error",
                 pipelineStageText: ev.message || "部分节点失败，可再次点击一键制片仅补跑失败节点",
               });
             } else if (ev.status === "failed" || ev.status === "cancelled") {
               set({
                 activeRunId: null,
+                activeRunUntil: null,
                 pipelineState: "error",
                 pipelineStageText: ev.message || "执行失败",
               });
@@ -531,14 +567,23 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         set({ logPanelOpen: true });
         return;
       }
-      set({ pipelineState: "running", pipelineStageText: "正在保存工程并提交后台 DAG 并发流水线...", logPanelOpen: true });
+      const untilVal = opts?.until || null;
+      set({
+        pipelineState: "running",
+        activeRunUntil: untilVal,
+        pipelineStageText: untilVal
+          ? `正在保存工程并执行至检查点 (${untilVal})...`
+          : "正在保存工程并提交后台 DAG 并发流水线...",
+        logPanelOpen: true,
+      });
       try {
         await get().persistNow();
         const pid = get().projectId;
         const res = await startDramaRun(pid, opts);
-        get().connectRunSSE(pid, res.run.id);
+        get().connectRunSSE(pid, res.run.id, res.run.until || untilVal);
       } catch (err) {
         set({
+          activeRunUntil: null,
           pipelineState: "error",
           pipelineStageText: err instanceof Error ? err.message : String(err),
         });
@@ -749,14 +794,17 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         if (serverRec && serverRec.project && serverTime >= localTime) {
           const derived = applyBackendProjectToFlow(serverRec.project, [], serverRec.layout);
           const lr = serverRec.latest_run;
+          const lrPaused = lr?.status === "completed" ? checkpointStateForUntil(lr.until) : null;
           const restoredState: DramaPipelineState =
             serverRec.active_run_id || lr?.status === "running"
               ? "running"
-              : lr?.status === "completed"
-                ? "completed"
-                : lr?.status === "partial" || lr?.status === "failed"
-                  ? "error"
-                  : "idle";
+              : lrPaused
+                ? lrPaused
+                : lr?.status === "completed"
+                  ? "completed"
+                  : lr?.status === "partial" || lr?.status === "failed"
+                    ? "error"
+                    : "idle";
           set({
             projectId: serverRec.id,
             backendProject: serverRec.project,
@@ -766,8 +814,14 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
             checkpointAfterKeyframes: Boolean(serverRec.layout?.checkpoint_after_keyframes),
             lastSavedAt: serverRec.updated_at || null,
             syncStatus: "synced",
+            activeRunUntil: serverRec.active_run_id ? lr?.until || null : null,
             pipelineState: restoredState,
-            pipelineStageText: lr?.error || "",
+            pipelineStageText:
+              lrPaused === "paused_cast"
+                ? "定妆与场景锚点已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                : lrPaused === "paused_keyframes"
+                  ? "分镜首帧已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                  : lr?.error || "",
             pipelineStartedAt: serverRec.active_run_id ? lr?.created_at || serverRec.updated_at || null : null,
             lastActivityAt: lr?.updated_at || lr?.created_at || serverRec.updated_at || null,
             runLogs: lr?.logs || [],
@@ -829,14 +883,17 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         if (serverRec?.project) {
           const derived = applyBackendProjectToFlow(serverRec.project, [], serverRec.layout);
           const lr = serverRec.latest_run;
+          const lrPaused = lr?.status === "completed" ? checkpointStateForUntil(lr.until) : null;
           const restoredState: DramaPipelineState =
             serverRec.active_run_id || lr?.status === "running"
               ? "running"
-              : lr?.status === "completed"
-                ? "completed"
-                : lr?.status === "partial" || lr?.status === "failed"
-                  ? "error"
-                  : "idle";
+              : lrPaused
+                ? lrPaused
+                : lr?.status === "completed"
+                  ? "completed"
+                  : lr?.status === "partial" || lr?.status === "failed"
+                    ? "error"
+                    : "idle";
           set({
             projectId: id,
             backendProject: serverRec.project,
@@ -845,8 +902,14 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
             checkpointAfterCast: Boolean(serverRec.layout?.checkpoint_after_cast),
             checkpointAfterKeyframes: Boolean(serverRec.layout?.checkpoint_after_keyframes),
             selectedNodeId: derived.nodes[0]?.id || null,
+            activeRunUntil: serverRec.active_run_id ? lr?.until || null : null,
             pipelineState: restoredState,
-            pipelineStageText: lr?.error || "",
+            pipelineStageText:
+              lrPaused === "paused_cast"
+                ? "定妆与场景锚点已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                : lrPaused === "paused_keyframes"
+                  ? "分镜首帧已就绪，已在检查点暂停，请审核后点击「继续运行」"
+                  : lr?.error || "",
             pipelineStartedAt: serverRec.active_run_id ? lr?.created_at || serverRec.updated_at || null : null,
             lastActivityAt: lr?.updated_at || lr?.created_at || serverRec.updated_at || null,
             runLogs: lr?.logs || [],
@@ -1062,10 +1125,13 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           name: (initial?.name as string) || `新角色 ${charCount + 1}`,
           role: (initial?.role as string) || "配角",
           avatarColor: "#6366f1",
+          vaultAssetId: initial?.vaultAssetId as string | undefined,
           appearanceBible: (initial?.appearanceBible as string) || "年龄气质、发型轮廓、固定服饰穿搭与关键道具",
+          continuityLocks: initial?.continuityLocks as CharacterNodeData["continuityLocks"],
+          refImages: initial?.refImages as CharacterNodeData["refImages"],
           portraitUrl: initial?.portraitUrl as string | undefined,
           voiceEngine: "edge-tts",
-          voiceId: "zh-CN-XiaoxiaoNeural",
+          voiceId: (initial?.voiceId as string) || "zh-CN-XiaoxiaoNeural",
           voiceName: "晓晓 (Xiaoxiao · 大女主/知性)",
           speed: 1.0,
           pitch: 0,
@@ -1081,8 +1147,11 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           kind: "scene",
           sceneId: `scene-${Date.now().toString(36).slice(-4)}`,
           name: (initial?.name as string) || `新场景 ${sceneCount + 1}`,
+          vaultAssetId: initial?.vaultAssetId as string | undefined,
           environmentPrompt: (initial?.environmentPrompt as string) || "场景建筑陈设、天气氛围与环境细节",
           lightingStyle: (initial?.lightingStyle as string) || "电影冷暖对比光",
+          lightingVariant: initial?.lightingVariant as string | undefined,
+          visualAnchors: initial?.visualAnchors as string[] | undefined,
           imageUrl: initial?.imageUrl as string | undefined,
           status: initial?.imageUrl ? "ready" : "idle",
         };
@@ -1253,13 +1322,21 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
       } else if (payload.type === "character") {
         get().addNode("character", {
           name: payload.title,
+          vaultAssetId: payload.vaultAssetId || payload.id,
           appearanceBible: payload.prompt || payload.text || "",
           portraitUrl: cachedImageUrl,
+          refImages: payload.refImages,
+          continuityLocks: payload.continuityLocks,
+          voiceId: payload.voiceId,
         });
       } else if (payload.type === "scene") {
         get().addNode("scene", {
           name: payload.title,
+          vaultAssetId: payload.vaultAssetId || payload.id,
           environmentPrompt: payload.prompt || payload.text || "",
+          lightingStyle: payload.lightingStyle || payload.lightingVariant || "电影冷暖对比光",
+          lightingVariant: payload.lightingVariant,
+          visualAnchors: payload.visualAnchors,
           imageUrl: cachedImageUrl,
         });
       } else if (payload.type === "bgm") {

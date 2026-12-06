@@ -44,7 +44,7 @@ import {
   Workflow,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchVoices, type DramaRoutingPolicy, type UserAsset, type VoiceDescriptor } from "../api/client";
+import { fetchUserAssetById, fetchVoices, type DramaRoutingPolicy, type UserAsset, type VoiceDescriptor } from "../api/client";
 import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
 import {
   AssetVaultPickerModal,
@@ -226,27 +226,139 @@ export const ShortDramaStudio: React.FC = () => {
 
   const applyUserAssetToDrama = useCallback(
     async (asset: UserAsset) => {
-      const meta = parseAssetMeta(asset);
+      let fullAsset = asset;
+      if (
+        (asset.type === "character" || asset.type === "scene" || asset.type === "prop") &&
+        (!asset.attachments || asset.attachments.length === 0) &&
+        asset.id
+      ) {
+        try {
+          fullAsset = await fetchUserAssetById(asset.id);
+        } catch {
+          // fallback to summary asset
+        }
+      }
+
+      const meta = parseAssetMeta(fullAsset);
+      const attachmentUrls = (fullAsset.attachments || [])
+        .map((att) => att.url)
+        .filter((u): u is string => Boolean(u));
+      const primaryImageUrl =
+        fullAsset.cover_url ||
+        attachmentUrls[0] ||
+        fullAsset.url ||
+        undefined;
+
+      if (fullAsset.type === "character") {
+        const refImages: NonNullable<DramaCanvasImportPayload["refImages"]> = {};
+        if (primaryImageUrl) {
+          refImages.anchor_full = primaryImageUrl;
+        }
+        for (const att of fullAsset.attachments || []) {
+          if (!att.url) continue;
+          const hint = `${att.sub_type || ""} ${att.title || ""}`.toLowerCase();
+          if (!refImages.face_close && (hint.includes("face") || hint.includes("大头") || hint.includes("特写") || att.url !== primaryImageUrl)) {
+            refImages.face_close = att.url;
+          } else if (!refImages.side_view && (hint.includes("side") || hint.includes("侧"))) {
+            refImages.side_view = att.url;
+          } else if (!refImages.back_view && (hint.includes("back") || hint.includes("背"))) {
+            refImages.back_view = att.url;
+          }
+        }
+        const appearanceParts = [
+          typeof meta.appearance === "string" ? meta.appearance : "",
+          typeof meta.fixed_prompt === "string" ? meta.fixed_prompt : "",
+          fullAsset.content || fullAsset.description || "",
+        ].filter(Boolean);
+
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "character",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: appearanceParts.join("；"),
+          text: fullAsset.content || fullAsset.description,
+          imageUrl: primaryImageUrl,
+          refImages,
+          voiceId: typeof meta.voice_id === "string" ? meta.voice_id : undefined,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      if (fullAsset.type === "scene" || (fullAsset.type === "image" && fullAsset.sub_type === "scene_ref")) {
+        const rawAnchors = meta.visual_anchors;
+        const visualAnchors = Array.isArray(rawAnchors)
+          ? rawAnchors.map((x) => String(x)).filter(Boolean)
+          : typeof rawAnchors === "string"
+            ? rawAnchors.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+        attachmentUrls.forEach((u) => {
+          if (u !== primaryImageUrl && !visualAnchors.includes(u)) {
+            visualAnchors.push(u);
+          }
+        });
+        const lightingVar = typeof meta.lighting_variant === "string" ? meta.lighting_variant : undefined;
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "scene",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: fullAsset.content || fullAsset.description,
+          text: fullAsset.content || fullAsset.description,
+          imageUrl: primaryImageUrl,
+          lightingStyle: lightingVar || (typeof meta.lighting === "string" ? meta.lighting : undefined),
+          lightingVariant: lightingVar,
+          visualAnchors,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      if (fullAsset.type === "prop") {
+        const propDesc = [
+          fullAsset.title,
+          fullAsset.content || fullAsset.description || "",
+          typeof meta.state_variants === "string" ? `状态:${meta.state_variants}` : "",
+          typeof meta.scale_ref === "string" ? `尺度:${meta.scale_ref}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "image",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: propDesc,
+          text: propDesc,
+          imageUrl: primaryImageUrl,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
       const mappedType: DramaCanvasImportPayload["type"] =
-        asset.type === "character"
-          ? "character"
-          : asset.type === "image"
-            ? "image"
-            : asset.type === "audio"
-              ? "audio"
-              : asset.type === "video"
-                ? "video"
-                : "script";
+        fullAsset.type === "image"
+          ? "image"
+          : fullAsset.type === "audio"
+            ? "audio"
+            : fullAsset.type === "video"
+              ? "video"
+              : "script";
       await importCrossStudioAsset({
-        id: asset.id,
+        id: fullAsset.id,
+        vaultAssetId: fullAsset.id,
         type: mappedType,
-        title: asset.title,
+        title: fullAsset.title,
         sourceView: "drama",
-        prompt: asset.content,
-        text: asset.content || asset.description,
-        imageUrl: asset.type === "image" || asset.type === "character" ? asset.url : undefined,
-        audioUrl: asset.type === "audio" ? asset.url : undefined,
-        videoUrl: asset.type === "video" ? asset.url : undefined,
+        prompt: fullAsset.content,
+        text: fullAsset.content || fullAsset.description,
+        imageUrl: fullAsset.type === "image" ? primaryImageUrl : undefined,
+        audioUrl: fullAsset.type === "audio" ? fullAsset.url : undefined,
+        videoUrl: fullAsset.type === "video" ? fullAsset.url : undefined,
         voiceId: typeof meta.voice_id === "string" ? meta.voice_id : undefined,
         createdAt: Date.now(),
       });
@@ -321,11 +433,12 @@ export const ShortDramaStudio: React.FC = () => {
           audioUrl: br.audioUrl,
           durationSec: Math.max(1.5, n.data.actualAudioDuration || n.data.estimatedDuration || 4.5),
           renderMode: br.renderMode,
+          audioRoute: n.data.audioRoute || backendProject?.script.audio_route_default,
           transition: n.data.transition || "crossfade",
           cameraMotion: n.data.cameraMove,
         };
       });
-  }, [nodes]);
+  }, [backendProject?.script.audio_route_default, nodes]);
 
   const handleRunBreakdown = useCallback(() => {
     void useDramaCanvasStore
@@ -345,13 +458,30 @@ export const ShortDramaStudio: React.FC = () => {
     resumeFrom: "start" | "after_cast" | "after_keyframes" = "start",
     breakScript = resumeFrom === "start",
   ) => {
-    void useDramaCanvasStore
-      .getState()
-      .runBackendPipeline(
-        breakScript
-          ? { targets: ["*"] }
-          : undefined,
-      )
+    const storeState = useDramaCanvasStore.getState();
+    let until: string | undefined;
+    if (resumeFrom === "start") {
+      if (storeState.checkpointAfterCast) {
+        until = "image.scene:*";
+      } else if (storeState.checkpointAfterKeyframes) {
+        until = "image.keyframe:*";
+      }
+    } else if (resumeFrom === "after_cast") {
+      if (storeState.checkpointAfterKeyframes) {
+        until = "image.keyframe:*";
+      }
+    }
+
+    const runOpts: { targets?: string[]; until?: string } = {};
+    if (breakScript) {
+      runOpts.targets = ["*"];
+    }
+    if (until) {
+      runOpts.until = until;
+    }
+
+    void storeState
+      .runBackendPipeline(Object.keys(runOpts).length > 0 ? runOpts : undefined)
       .catch((err) => {
         useDramaCanvasStore
           .getState()
@@ -820,25 +950,36 @@ export const ShortDramaStudio: React.FC = () => {
                   const d = selectedNode.data as CharacterNodeData;
                   return {
                     type: "character",
-                    sub_type: "persona",
+                    sub_type: "role_card",
                     title: d.name || "短剧角色",
                     content: d.appearanceBible || "",
                     url: d.portraitUrl || "",
-                    meta_json: JSON.stringify({ voice_id: d.voiceId, role_name: d.name }),
+                    cover_url: d.portraitUrl || "",
+                    meta_json: JSON.stringify({
+                      voice_id: d.voiceId,
+                      role_name: d.name,
+                      appearance: d.appearanceBible,
+                      ref_images: d.refImages,
+                    }),
                     source: "drama_studio",
-                    source_ref_id: selectedNode.id,
+                    source_ref_id: d.vaultAssetId || selectedNode.id,
                   };
                 }
                 if (selectedNode?.type === "scene") {
                   const d = selectedNode.data as SceneNodeData;
                   return {
-                    type: d.imageUrl ? "image" : "prompt",
-                    sub_type: "scene",
+                    type: "scene",
+                    sub_type: "location",
                     title: d.name || "短剧场景",
                     content: d.environmentPrompt || "",
                     url: d.imageUrl || "",
+                    cover_url: d.imageUrl || "",
+                    meta_json: JSON.stringify({
+                      visual_anchors: d.visualAnchors,
+                      lighting_variant: d.lightingVariant || d.lightingStyle,
+                    }),
                     source: "drama_studio",
-                    source_ref_id: selectedNode.id,
+                    source_ref_id: d.vaultAssetId || selectedNode.id,
                   };
                 }
                 if (selectedNode?.type === "shot") {
@@ -1122,6 +1263,35 @@ export const ShortDramaStudio: React.FC = () => {
             )}
           </div>
         </div>
+
+        {/* 检查点暂停引导条（定妆后 / 首帧后） */}
+        {isPaused && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-2">
+              <PauseCircle className="h-4 w-4 shrink-0 text-amber-500" />
+              <span className="font-semibold">
+                {pipelineState === "paused_cast"
+                  ? "检查点已暂停（定妆与场景锚点完成）"
+                  : "检查点已暂停（分镜首帧生成完成）"}
+              </span>
+              <span className="text-[11px] opacity-85">
+                请审核或微调右侧节点参数，满意后可锁定节点并继续运行后续阶段。
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  handleRunPipeline(pipelineState === "paused_cast" ? "after_cast" : "after_keyframes", false)
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-500 cursor-pointer"
+              >
+                <Play className="h-3.5 w-3.5" />
+                审核锁定后继续下一步
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* 主体区：无限画布三栏 vs 5步分镜列表视图 */}
         {viewMode === "project" ? (
@@ -1569,8 +1739,8 @@ export const ShortDramaStudio: React.FC = () => {
           open={vaultPickerOpen}
           onClose={() => setVaultPickerOpen(false)}
           onSelect={(asset) => void applyUserAssetToDrama(asset)}
-          allowedTypes={["character", "image", "audio", "video", "text", "prompt"]}
-          title="从资产库引用角色设定、剧本或素材到画布"
+          allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
+          title="从资产库引用角色、场景、道具、剧本或素材到画布"
         />
       </div>
     </DramaNodeActionsProvider>

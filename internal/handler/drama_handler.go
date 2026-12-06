@@ -352,15 +352,38 @@ func collectActiveDramaAssetIDs(proj *drama.DramaProject) map[string]bool {
 		if ch.Portrait != "" {
 			active[ch.Portrait] = true
 		}
+		for _, r := range []string{ch.RefImages.AnchorFull, ch.RefImages.FaceClose, ch.RefImages.SideView, ch.RefImages.BackView} {
+			if r != "" {
+				active[r] = true
+			}
+		}
 	}
 	for _, sc := range proj.Scenes {
 		if sc.Anchor != "" {
 			active[sc.Anchor] = true
 		}
+		for _, va := range sc.VisualAnchors {
+			if va != "" {
+				active[va] = true
+			}
+		}
 	}
 	for _, sh := range proj.Shots {
 		if sh.Keyframe != "" {
 			active[sh.Keyframe] = true
+		}
+		if sh.EndFrame != "" {
+			active[sh.EndFrame] = true
+		}
+		for _, ref := range sh.ReferenceAssetIDs {
+			if ref != "" {
+				active[ref] = true
+			}
+		}
+		for _, cand := range sh.CandidateKeyframes {
+			if cand != "" {
+				active[cand] = true
+			}
 		}
 		if sh.Audio != "" {
 			active[sh.Audio] = true
@@ -989,6 +1012,7 @@ func hydrateRunRecord(rec db.DramaRunRecord) gin.H {
 		"id":          rec.ID,
 		"project_id":  rec.ProjectID,
 		"status":      rec.Status,
+		"until":       rec.Until,
 		"error":       rec.Error,
 		"logs":        logs,
 		"summary":     summary,

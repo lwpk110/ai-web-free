@@ -56,6 +56,9 @@ web/.worktree-node-modules.lockhash
 !scripts/tests/__init__.py
 !scripts/tests/test_kami_login.py
 !scripts/tests/test_grill_me_adr.py
+!scripts/tests/test_render_sidecar.py
+!services/render-sidecar/
+!services/render-sidecar/**
 !internal/promptplaza/seeds.json
 !package.json
 !skills-lock.json

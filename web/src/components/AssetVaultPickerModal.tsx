@@ -8,7 +8,9 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  MapPin,
   Mic,
+  Package,
   Paperclip,
   Pin,
   Search,
@@ -38,6 +40,8 @@ export const ASSET_TYPE_META: Record<
   video: { label: "视频", icon: Video },
   audio: { label: "音频/音色", icon: Mic },
   character: { label: "角色设定", icon: UserCircle2 },
+  scene: { label: "场景设定", icon: MapPin },
+  prop: { label: "叙事道具", icon: Package },
   text: { label: "文本/脚本", icon: FileText },
   file: { label: "通用文件", icon: Paperclip },
 };
@@ -114,7 +118,7 @@ export const AssetVaultPickerModal: React.FC<AssetVaultPickerModalProps> = ({
     const base: UserAssetType[] =
       allowedTypes && allowedTypes.length > 0
         ? allowedTypes
-        : ["prompt", "image", "video", "audio", "character", "text", "file"];
+        : ["prompt", "image", "video", "audio", "character", "scene", "prop", "text", "file"];
     return base;
   }, [allowedTypes]);
 
@@ -264,7 +268,7 @@ export const AssetVaultPickerModal: React.FC<AssetVaultPickerModalProps> = ({
                       : item.attachments?.[0]
                         ? item.attachments[0].thumb_url ||
                           toThumbImageUrl(item.attachments[0].url || "", 480)
-                        : item.type === "character" && item.url
+                        : (item.type === "character" || item.type === "scene" || item.type === "prop") && item.url
                           ? toThumbImageUrl(item.url, 480)
                           : "";
                 const attCount = item.attachment_count || item.attachments?.length || 0;

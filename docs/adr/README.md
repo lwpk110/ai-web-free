@@ -28,3 +28,4 @@
 | ADR-0020 | Git Worktree 运行态数据自动回退共享、内核级单实例锁与前端依赖秒级复用架构 | Accepted | 2026-12-05 | [ADR-0020-20261205-git-worktree-shared-runtime-data-and-sandbox.md](./ADR-0020-20261205-git-worktree-shared-runtime-data-and-sandbox.md) |
 | ADR-0021 | 视频工坊单条 Muse 短片锚定微调与版本链架构 | Accepted | 2026-12-06 | [ADR-0021-20261206-muse-video-anchor-refine-and-version-chain.md](./ADR-0021-20261206-muse-video-anchor-refine-and-version-chain.md) |
 | ADR-0022 | 统一资产库 v2：智能收纳器、复合资产画廊、分层 URL 提取与多模态视觉推理反推 | Accepted | 2026-12-06 | [ADR-0022-20261206-user-asset-vault-v2-smart-intake-and-multimodal-reverse-prompt.md](./ADR-0022-20261206-user-asset-vault-v2-smart-intake-and-multimodal-reverse-prompt.md) |
+| ADR-0023 | 视频/短剧工坊 Skill 融合与 P0+P1 架构升级 | Accepted | 2026-12-07 | [ADR-0023-20261207-video-drama-studio-skill-fusion-and-p0p1-upgrade.md](./ADR-0023-20261207-video-drama-studio-skill-fusion-and-p0p1-upgrade.md) |

@@ -245,12 +245,13 @@ type LocalVideoArtifact struct {
 
 // VideoHandler 处理 /v1/videos/* 视频生成、模型列表与任务轮询
 type VideoHandler struct {
-	mu            sync.RWMutex
-	tasks         map[string]*VideoTask
-	order         []string
-	registry      *provider.Registry
-	auditLog      *audit.RingBuffer
-	storageEngine storage.StorageEngine
+	mu                   sync.RWMutex
+	tasks                map[string]*VideoTask
+	order                []string
+	registry             *provider.Registry
+	auditLog             *audit.RingBuffer
+	storageEngine        storage.StorageEngine
+	pollIntervalOverride time.Duration
 }
 
 // SetStorageEngine 注入统一媒体存储引擎，用于解析本地参考图与缓存同源视频文件
@@ -859,18 +860,56 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 		}
 	}
 
-	// 3. 尝试通过 即梦 Jimeng
+	// 3. 尝试通过 即梦 Jimeng（真实异步提交 + 轮询查询上游状态，绝不静态拼 URL 伪造成功）
 	if task.Provider == "jimeng" {
-		if jm := h.getJimengProvider(); jm != nil {
-			upstreamTID, err := jm.SubmitVideoTaskWithOptions(ctx, task.Prompt, resolvedImageURL, task.Duration, submitOpts)
-			if err != nil {
-				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("即梦上游调用失败: %v", err))
+		jm := h.getJimengProvider()
+		if jm == nil {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "即梦 Provider 未初始化")
+			return
+		}
+		upstreamTID, err := jm.SubmitVideoTaskWithOptions(ctx, task.Prompt, resolvedImageURL, task.Duration, submitOpts)
+		if err != nil {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("即梦上游调用失败: %v", err))
+			return
+		}
+		if upstreamTID == "" {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "即梦上游未返回有效 task_id")
+			return
+		}
+		pollInterval := h.jimengPollInterval()
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		curProgress := 35
+		for {
+			select {
+			case <-ctx.Done():
+				h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "即梦视频生成超时 (上游耗时超出限制)")
 				return
-			}
-			if upstreamTID != "" {
-				h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, fmt.Sprintf("https://lf-dreamina.bytegoofy.com/obj/dreamina-videos/%s.mp4", upstreamTID), "")
-				h.populateExistingLocalMetadata(task.TaskID)
-				return
+			case <-ticker.C:
+				st, vURL, prog, qErr := jm.QueryVideoTask(ctx, upstreamTID)
+				if qErr != nil {
+					h.updateTaskStatus(task.TaskID, "FAILED", 0, "", qErr.Error())
+					return
+				}
+				if prog > 0 {
+					curProgress = prog
+				} else if curProgress < 95 {
+					curProgress += 8
+				}
+				if st == "SUCCEEDED" && vURL != "" {
+					if _, saveErr := h.fetchAndSaveRemoteVideo(ctx, task.TaskID, vURL); saveErr != nil {
+						h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("即梦视频探测下载校验失败: %v", saveErr))
+						return
+					}
+					h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
+					h.populateExistingLocalMetadata(task.TaskID)
+					return
+				}
+				if st == "FAILED" {
+					h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "即梦上游视频生成失败")
+					return
+				}
+				h.updateTaskStatus(task.TaskID, "RUNNING", curProgress, "", "")
 			}
 		}
 	}
@@ -2126,6 +2165,44 @@ func (h *VideoHandler) populateExistingLocalMetadata(taskID string) {
 			CoverPath:     task.CoverPath,
 		})
 	}
+}
+
+func (h *VideoHandler) jimengPollInterval() time.Duration {
+	if h.pollIntervalOverride > 0 {
+		return h.pollIntervalOverride
+	}
+	return 3 * time.Second
+}
+
+func (h *VideoHandler) fetchAndSaveRemoteVideo(ctx context.Context, id, remoteURL string) (string, error) {
+	trimmed := strings.TrimSpace(remoteURL)
+	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
+		return "", fmt.Errorf("invalid remote video url: %s", remoteURL)
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, trimmed, nil)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{Timeout: 90 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("empty video response")
+	}
+	absPath, _, saveErr := h.saveVideoBytesLocally(ctx, id, data)
+	return absPath, saveErr
 }
 
 func (h *VideoHandler) saveVideoBytesLocally(ctx context.Context, id string, data []byte) (absPath string, storageURL string, err error) {

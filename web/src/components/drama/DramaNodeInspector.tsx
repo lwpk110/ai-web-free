@@ -17,7 +17,13 @@ import {
   Wand2,
 } from "lucide-react";
 import React, { useState } from "react";
-import { cacheDramaMedia, type DramaCapabilities, type VoiceDescriptor } from "../../api/client";
+import {
+  cacheDramaMedia,
+  createUserAssetBundle,
+  updateUserAsset,
+  type DramaCapabilities,
+  type VoiceDescriptor,
+} from "../../api/client";
 import { cloneVoiceForCharacter, designVoiceForCharacter } from "../../lib/dramaClientActions";
 import {
   BUILTIN_VOICE_OPTIONS,
@@ -89,6 +95,8 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
   const [voiceDesignPrompt, setVoiceDesignPrompt] = useState("成熟磁性低沉男性配音，富有戏剧张力");
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceMsg, setVoiceMsg] = useState<string | null>(null);
+  const [vaultSyncBusy, setVaultSyncBusy] = useState(false);
+  const [vaultSyncMsg, setVaultSyncMsg] = useState<string | null>(null);
   const [cloneTargetCharId, setCloneTargetCharId] = useState("");
   const imageProviders = Object.entries(capabilities?.image.providers || {}).sort((a, b) => a[0].localeCompare(b[0]));
   const videoProviders = Object.entries(capabilities?.video.providers || {}).sort((a, b) => a[0].localeCompare(b[0]));
@@ -214,6 +222,54 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </label>
         </div>
 
+        <div className="grid grid-cols-2 gap-2">
+          <label className="block space-y-1">
+            <span className="text-[11px] text-[var(--text-muted)]">全局负向提示词</span>
+            <input
+              type="text"
+              value={d.negativePrompt || ""}
+              onChange={(e) => updateNodeData<ScriptNodeData>(selectedNode.id, { negativePrompt: e.target.value })}
+              placeholder="blurry, distorted face..."
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[var(--text-muted)]">默认音画路由</span>
+              <select
+                value={d.audioRouteDefault || "hybrid"}
+                onChange={(e) => updateNodeData<ScriptNodeData>(selectedNode.id, { audioRouteDefault: e.target.value })}
+                className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-1.5 py-1.5"
+              >
+                <option value="hybrid">hybrid 混合</option>
+                <option value="separate">separate 配音</option>
+                <option value="same_pass">same_pass 原声</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[var(--text-muted)]">首帧抽卡数</span>
+              <select
+                value={d.keyframeCandidates || 1}
+                onChange={(e) => updateNodeData<ScriptNodeData>(selectedNode.id, { keyframeCandidates: Number(e.target.value) })}
+                className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-1.5 py-1.5"
+              >
+                <option value={1}>1 张</option>
+                <option value={2}>2 张</option>
+                <option value={3}>3 张</option>
+                <option value={4}>4 张</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        {(d.lockedImageModel || d.lockedVideoModel) && (
+          <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5 text-[10px] text-emerald-700 dark:text-emerald-300 space-y-0.5">
+            <div className="font-semibold">项目单渠道已锁定（防止跨镜头画风漂移）</div>
+            {d.lockedImageModel && <div>生图：{d.lockedImageProvider || "auto"} / {d.lockedImageModel}</div>}
+            {d.lockedVideoModel && <div>视频：{d.lockedVideoProvider || "auto"} / {d.lockedVideoModel}</div>}
+          </div>
+        )}
+
         <label className="block space-y-1">
           <span className="text-[11px] text-[var(--text-muted)]">故事大纲 / 剧本梗概</span>
           <textarea
@@ -337,6 +393,60 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
             />
           </label>
         </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={vaultSyncBusy}
+            onClick={async () => {
+              setVaultSyncBusy(true);
+              setVaultSyncMsg(null);
+              try {
+                const metaJson = JSON.stringify({
+                  appearance: d.appearanceBible,
+                  voice_id: d.voiceId,
+                  role_name: d.name,
+                  ref_images: d.refImages,
+                });
+                if (d.vaultAssetId) {
+                  await updateUserAsset(d.vaultAssetId, {
+                    title: d.name,
+                    content: d.appearanceBible,
+                    cover_url: d.portraitUrl || "",
+                    meta_json: metaJson,
+                  });
+                  setVaultSyncMsg("已同步更新至资产库");
+                } else {
+                  const res = await createUserAssetBundle({
+                    primary: {
+                      type: "character",
+                      sub_type: "role_card",
+                      title: d.name,
+                      content: d.appearanceBible,
+                      cover_url: d.portraitUrl || "",
+                      meta_json: metaJson,
+                      source: "drama_studio",
+                      source_ref_id: selectedNode.id,
+                    },
+                    attachments: d.portraitUrl
+                      ? [{ type: "image", sub_type: "character_ref", title: `${d.name} 定妆照`, url: d.portraitUrl, is_cover: true }]
+                      : [],
+                  });
+                  updateNodeData<CharacterNodeData>(selectedNode.id, { vaultAssetId: res.asset.id });
+                  setVaultSyncMsg(`已入库 (${res.asset.id.slice(0, 10)})`);
+                }
+              } catch (err) {
+                setVaultSyncMsg(err instanceof Error ? err.message : "同步失败");
+              } finally {
+                setVaultSyncBusy(false);
+              }
+            }}
+            className="w-full inline-flex items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+          >
+            {d.vaultAssetId ? "同步角色更新回资产库 v2" : "存为资产库 v2 复合角色资产"}
+          </button>
+        </div>
+        {vaultSyncMsg && <div className="text-[10px] text-emerald-600 dark:text-emerald-400">{vaultSyncMsg}</div>}
 
         <label className="block space-y-1">
           <span className="text-[11px] text-[var(--text-muted)]">专属配音音色</span>
@@ -479,6 +589,56 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           <ImageIcon className="h-3.5 w-3.5" />
           {d.imageUrl ? "重绘空镜锚点图" : "生成空镜锚点图"}
         </button>
+
+        <button
+          type="button"
+          disabled={vaultSyncBusy}
+          onClick={async () => {
+            setVaultSyncBusy(true);
+            setVaultSyncMsg(null);
+            try {
+              const metaJson = JSON.stringify({
+                visual_anchors: d.visualAnchors,
+                lighting_variant: d.lightingVariant || d.lightingStyle,
+              });
+              if (d.vaultAssetId) {
+                await updateUserAsset(d.vaultAssetId, {
+                  title: d.name,
+                  content: d.environmentPrompt,
+                  cover_url: d.imageUrl || "",
+                  meta_json: metaJson,
+                });
+                setVaultSyncMsg("已同步场景更新至资产库");
+              } else {
+                const res = await createUserAssetBundle({
+                  primary: {
+                    type: "scene",
+                    sub_type: "location",
+                    title: d.name,
+                    content: d.environmentPrompt,
+                    cover_url: d.imageUrl || "",
+                    meta_json: metaJson,
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  },
+                  attachments: d.imageUrl
+                    ? [{ type: "image", sub_type: "scene_ref", title: `${d.name} 空景图`, url: d.imageUrl, is_cover: true }]
+                    : [],
+                });
+                updateNodeData<SceneNodeData>(selectedNode.id, { vaultAssetId: res.asset.id });
+                setVaultSyncMsg(`场景已入库 (${res.asset.id.slice(0, 10)})`);
+              }
+            } catch (err) {
+              setVaultSyncMsg(err instanceof Error ? err.message : "同步失败");
+            } finally {
+              setVaultSyncBusy(false);
+            }
+          }}
+          className="w-full inline-flex items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+        >
+          {d.vaultAssetId ? "同步场景更新回资产库 v2" : "存为资产库 v2 复合场景资产"}
+        </button>
+        {vaultSyncMsg && <div className="text-[10px] text-emerald-600 dark:text-emerald-400">{vaultSyncMsg}</div>}
       </div>
     );
   }
@@ -655,6 +815,31 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
             className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2"
           />
         </label>
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="block space-y-1">
+            <span className="text-[11px] text-[var(--text-muted)]">镜头声轨路由</span>
+            <select
+              value={d.audioRoute || ""}
+              onChange={(e) => updateNodeData<ShotNodeData>(selectedNode.id, { audioRoute: e.target.value || undefined })}
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1.5"
+            >
+              <option value="">跟随工程默认</option>
+              <option value="separate">separate（独立 TTS）</option>
+              <option value="same_pass">same_pass（视频原生音画）</option>
+            </select>
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] text-[var(--text-muted)]">站位走位调度 (Blocking)</span>
+            <input
+              type="text"
+              value={d.blockingNote || ""}
+              onChange={(e) => updateNodeData<ShotNodeData>(selectedNode.id, { blockingNote: e.target.value })}
+              placeholder="主角站左侧面向窗"
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1.5"
+            />
+          </label>
+        </div>
 
         <label className="block space-y-1">
           <span className="text-[11px] text-[var(--text-muted)]">跨镜视觉承接备注</span>
