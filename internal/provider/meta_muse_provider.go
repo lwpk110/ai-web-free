@@ -27,6 +27,7 @@ import (
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
 	"github.com/google/uuid"
@@ -125,6 +126,7 @@ type MetaMuseProvider struct {
 	sessionLocksMu     sync.Mutex
 	sessionLocks       map[string]*sync.Mutex
 	syncProfileFn      func(ctx context.Context, sess *metaMuseSession) (museProfileInfo, error)
+	openBrowserFn      func(ctx context.Context, sess *metaMuseSession, targetURL string) (string, error)
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
@@ -762,6 +764,10 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 		return p.syncAccountProfile(id)
 	}
 
+	if action == "open_web" {
+		return p.openAccountWeb(id)
+	}
+
 	if action == "get_cookie" {
 		p.loadFromDatabase()
 		p.mu.RLock()
@@ -1087,6 +1093,89 @@ func (p *MetaMuseProvider) syncAccountProfile(id string) (map[string]interface{}
 	}, nil
 }
 
+// openAccountWeb 使用账号当前持久化 Cookie（与绑定代理）启动可见 Chrome 并打开 muse.ai 页面。
+func (p *MetaMuseProvider) openAccountWeb(id string) (map[string]interface{}, error) {
+	p.loadFromDatabase()
+	p.mu.RLock()
+	var targetCopy *metaMuseSession
+	for _, s := range p.sessions {
+		if s.SessionID == id || strings.EqualFold(s.Email, id) {
+			cp := *s
+			targetCopy = &cp
+			break
+		}
+	}
+	openFn := p.openBrowserFn
+	targetURL := strings.TrimSpace(p.loginURL)
+	p.mu.RUnlock()
+
+	if targetCopy == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if strings.TrimSpace(targetCopy.Cookie) == "" {
+		return map[string]interface{}{
+			"id":     targetCopy.SessionID,
+			"ok":     false,
+			"status": "error",
+			"error":  "账号尚未配置有效 Cookie，请先完成授权或导入凭据",
+		}, nil
+	}
+	if !strings.Contains(targetCopy.Cookie, "hatch_sess=") {
+		return map[string]interface{}{
+			"id":     targetCopy.SessionID,
+			"ok":     false,
+			"status": "error",
+			"error":  "Cookie 缺少核心 HttpOnly 鉴权字段 hatch_sess，无法注入登录态；请先更新完整 Cookie",
+		}, nil
+	}
+	if targetURL == "" {
+		targetURL = "https://muse.ai/"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	var openedURL string
+	var err error
+	if openFn != nil {
+		openedURL, err = openFn(ctx, targetCopy, targetURL)
+	} else {
+		openedURL, err = launchMuseAccountBrowserSession(ctx, targetCopy, targetURL)
+	}
+	if err != nil {
+		return map[string]interface{}{
+			"id":     targetCopy.SessionID,
+			"ok":     false,
+			"status": targetCopy.Status,
+			"error":  "打开 Muse 网页失败: " + err.Error(),
+		}, nil
+	}
+	if strings.TrimSpace(openedURL) == "" {
+		openedURL = targetURL
+	}
+
+	identity := targetCopy.Email
+	if isPlaceholderMuseEmail(identity) && targetCopy.AccountName != "" {
+		identity = targetCopy.AccountName
+	}
+	if identity == "" {
+		identity = targetCopy.SessionID
+	}
+	proxyHint := "直连"
+	if strings.TrimSpace(targetCopy.Proxy) != "" {
+		proxyHint = "代理 " + strings.TrimSpace(targetCopy.Proxy)
+	}
+
+	return map[string]interface{}{
+		"id":          targetCopy.SessionID,
+		"ok":          true,
+		"status":      targetCopy.Status,
+		"url":         openedURL,
+		"proxy_bound": strings.TrimSpace(targetCopy.Proxy) != "",
+		"message":     fmt.Sprintf("已为账号 %s 启动 Chrome 并注入会话 Cookie 打开 %s（%s）", identity, openedURL, proxyHint),
+	}, nil
+}
+
 const museInputSelector = `textarea[aria-label="消息"], textarea[aria-label="Message"], textarea[placeholder], main textarea, textarea`
 
 const museProfileHookJS = `(() => {
@@ -1390,6 +1479,21 @@ func extractMuseProfileFromPopover(ctx context.Context) (email, accountName stri
 }
 
 func injectMuseCookiesToCDP(ctx context.Context, cookieStr string) {
+	injectMuseCookiesToCDPForURL(ctx, cookieStr, "https://muse.ai/")
+}
+
+func injectMuseCookiesToCDPForURL(ctx context.Context, cookieStr, targetURL string) {
+	parsedURL, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		parsedURL, _ = url.Parse("https://muse.ai/")
+	}
+	baseURL := fmt.Sprintf("%s://%s/", parsedURL.Scheme, parsedURL.Host)
+	host := strings.ToLower(parsedURL.Hostname())
+	cookieDomain := host
+	if host == "muse.ai" || strings.HasSuffix(host, ".muse.ai") {
+		cookieDomain = ".muse.ai"
+	}
+
 	parts := strings.Split(cookieStr, ";")
 	for _, part := range parts {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
@@ -1405,13 +1509,13 @@ func injectMuseCookiesToCDP(ctx context.Context, cookieStr string) {
 		params := network.SetCookieParams{
 			Name:   name,
 			Value:  val,
-			URL:    "https://muse.ai/",
+			URL:    baseURL,
 			Path:   "/",
 			Secure: &isSecure,
 		}
 		// __Host- Cookie 规范禁止设置 Domain 字段，否则 CDP 会拒绝写入
-		if !strings.HasPrefix(name, "__Host-") && name != "hatch_native_auth_device" {
-			params.Domain = ".muse.ai"
+		if !strings.HasPrefix(name, "__Host-") && name != "hatch_native_auth_device" && cookieDomain != "" {
+			params.Domain = cookieDomain
 		}
 		_, _ = chromedp.Call(ctx, network.SetCookie, params)
 	}
@@ -1664,6 +1768,160 @@ func syncMuseProfileViaCDP(ctx context.Context, sess *metaMuseSession) (museProf
 	return extractMuseProfileFromPage(bCtx, "sync_profile"), nil
 }
 
+func waitChromeDebugWS(ctx context.Context, debugPort int) (wsURL string, pageTargetID string, err error) {
+	versionURL := fmt.Sprintf("http://127.0.0.1:%d/json/version", debugPort)
+	listURL := fmt.Sprintf("http://127.0.0.1:%d/json/list", debugPort)
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	for i := 0; i < 40; i++ {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		resp, reqErr := httpClient.Get(versionURL)
+		if reqErr == nil {
+			var ver struct {
+				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&ver)
+			_ = resp.Body.Close()
+			if ver.WebSocketDebuggerURL != "" {
+				wsURL = ver.WebSocketDebuggerURL
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if wsURL == "" {
+		return "", "", errors.New("Chrome 已启动但调试端口未就绪，请检查本机 Chrome 是否正常")
+	}
+
+	if listResp, listErr := httpClient.Get(listURL); listErr == nil {
+		var targets []struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if json.NewDecoder(listResp.Body).Decode(&targets) == nil {
+			for _, t := range targets {
+				if t.Type == "page" && strings.TrimSpace(t.ID) != "" {
+					pageTargetID = strings.TrimSpace(t.ID)
+					break
+				}
+			}
+		}
+		_ = listResp.Body.Close()
+	}
+	return wsURL, pageTargetID, nil
+}
+
+// launchMuseAccountBrowserSession 启动独立可见 Chrome 窗口、按账号绑定代理并注入会话 Cookie 后打开 Muse 网页；
+// 浏览器窗口会在后台持续存活直到用户手动关闭，退出后自动回收进程句柄与临时配置目录。
+func launchMuseAccountBrowserSession(ctx context.Context, sess *metaMuseSession, targetURL string) (string, error) {
+	chromePath, err := resolveChromeExecutable()
+	if err != nil {
+		return "", fmt.Errorf("未检测到系统 Chrome 浏览器: %w", err)
+	}
+	if strings.TrimSpace(targetURL) == "" {
+		targetURL = "https://muse.ai/"
+	}
+
+	profileDir, err := os.MkdirTemp("", "ai-web-free-muse-web-*")
+	if err != nil {
+		return "", fmt.Errorf("创建临时浏览器配置目录失败: %w", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = os.RemoveAll(profileDir)
+		return "", fmt.Errorf("分配调试端口失败: %w", err)
+	}
+	debugPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	args := []string{
+		fmt.Sprintf("--user-data-dir=%s", profileDir),
+		fmt.Sprintf("--remote-debugging-port=%d", debugPort),
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-blink-features=AutomationControlled",
+		"--new-window",
+	}
+	if proxyURL := strings.TrimSpace(sess.Proxy); proxyURL != "" {
+		args = append(args, fmt.Sprintf("--proxy-server=%s", proxyURL))
+	}
+	args = append(args, "about:blank")
+
+	log.Printf("[muse-open-web] launching visible chrome=%s port=%d account=%s proxy_bound=%t", chromePath, debugPort, sess.SessionID, strings.TrimSpace(sess.Proxy) != "")
+	waitFn, killFn, err := startPersistentVisibleChromeProcess(chromePath, args)
+	if err != nil {
+		_ = os.RemoveAll(profileDir)
+		return "", fmt.Errorf("启动 Chrome 浏览器失败: %w", err)
+	}
+
+	abortLaunch := func() {
+		killFn()
+		waitFn()
+		_ = os.RemoveAll(profileDir)
+	}
+
+	wsURL, pageTargetID, err := waitChromeDebugWS(ctx, debugPort)
+	if err != nil {
+		abortLaunch()
+		return "", err
+	}
+
+	allocCtx, allocCancel := remote.NewAllocator(context.Background(), wsURL)
+	defer allocCancel()
+
+	ctxOpts := []chromedp.ContextOption{chromedp.WithDetachOnCancel()}
+	if pageTargetID != "" {
+		ctxOpts = append(ctxOpts, chromedp.WithTargetID(target.ID(pageTargetID)))
+	}
+	bCtx, cancel := chromedp.NewContext(allocCtx, ctxOpts...)
+	defer cancel()
+
+	opCtx, opCancel := context.WithTimeout(bCtx, 30*time.Second)
+	defer opCancel()
+
+	if _, err := chromedp.Run(opCtx, chromedp.Evaluate[string]("document.readyState")); err != nil {
+		abortLaunch()
+		return "", fmt.Errorf("连接 Chrome 调试会话失败: %w", err)
+	}
+
+	injectMuseCookiesToCDPForURL(opCtx, sess.Cookie, targetURL)
+
+	// 确认核心会话 Cookie 已写入浏览器存储；若 about:blank 阶段写入受限则先加载同源 /about 后重试注入。
+	hasHatchSess := false
+	if cookieRes, cErr := chromedp.Call(opCtx, network.GetCookies, network.GetCookiesParams{
+		URLs: []string{targetURL, "https://muse.ai/", "https://www.muse.ai/"},
+	}); cErr == nil {
+		for _, c := range cookieRes.Cookies {
+			if c != nil && c.Name == "hatch_sess" && c.Value != "" {
+				hasHatchSess = true
+				break
+			}
+		}
+	}
+	if !hasHatchSess {
+		if parsed, pErr := url.Parse(targetURL); pErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+			aboutURL := fmt.Sprintf("%s://%s/about", parsed.Scheme, parsed.Host)
+			_, _ = chromedp.Run(opCtx, chromedp.Navigate(aboutURL))
+			injectMuseCookiesToCDPForURL(opCtx, sess.Cookie, targetURL)
+		}
+	}
+
+	if _, err := chromedp.Run(opCtx, chromedp.Navigate(targetURL)); err != nil {
+		abortLaunch()
+		return "", fmt.Errorf("打开 Muse 网页失败: %w", err)
+	}
+
+	// Chrome 已完成认证注入并打开目标页面；保持窗口常驻运行，仅在用户关闭浏览器后回收进程句柄与临时目录。
+	go func() {
+		waitFn()
+		_ = os.RemoveAll(profileDir)
+	}()
+
+	return targetURL, nil
+}
+
 // launchBrowserMuseLogin 启动可见 Chrome 窗口供用户登录 muse.ai，登录完成后自动通过 CDP 提取完整 Cookie（含 HttpOnly）与账号资料。
 func launchBrowserMuseLogin() (museBrowserLoginResult, error) {
 	chromePath, err := resolveChromeExecutable()
@@ -1699,27 +1957,9 @@ func launchBrowserMuseLogin() (museBrowserLoginResult, error) {
 	}
 	defer cleanupChrome()
 
-	// 等待 Chrome 调试端点就绪并获取 WebSocket 地址
-	var wsURL string
-	versionURL := fmt.Sprintf("http://127.0.0.1:%d/json/version", debugPort)
-	httpClient := &http.Client{Timeout: 2 * time.Second}
-	for i := 0; i < 40; i++ {
-		resp, reqErr := httpClient.Get(versionURL)
-		if reqErr == nil {
-			var ver struct {
-				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&ver)
-			_ = resp.Body.Close()
-			if ver.WebSocketDebuggerURL != "" {
-				wsURL = ver.WebSocketDebuggerURL
-				break
-			}
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	if wsURL == "" {
-		return museBrowserLoginResult{}, errors.New("Chrome 已启动但调试端口未就绪，请检查本机 Chrome 是否正常")
+	wsURL, _, err := waitChromeDebugWS(context.Background(), debugPort)
+	if err != nil {
+		return museBrowserLoginResult{}, err
 	}
 
 	allocCtx, allocCancel := remote.NewAllocator(context.Background(), wsURL)

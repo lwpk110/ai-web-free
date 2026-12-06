@@ -800,6 +800,7 @@ export type AccountActionType =
   | "update_cookie"
   | "update_remark"
   | "sync_profile"
+  | "open_web"
   | "login";
 
 export async function executeAccountAction(
@@ -834,6 +835,8 @@ export async function executeAccountAction(
     task?: KamiLoginTask;
     cookie?: string;
     count?: number;
+    url?: string;
+    proxy_bound?: boolean;
   };
 }> {
   const payload: Record<string, unknown> = { action };

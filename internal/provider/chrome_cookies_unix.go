@@ -7,20 +7,42 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sync"
 )
 
 func startVisibleChromeProcess(chromePath string, args []string) (func(), error) {
-	cmd := exec.Command(chromePath, args...)
-	if err := cmd.Start(); err != nil {
+	waitFn, killFn, err := startPersistentVisibleChromeProcess(chromePath, args)
+	if err != nil {
 		return nil, err
 	}
-	cleanup := func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_, _ = cmd.Process.Wait()
+	return func() {
+		killFn()
+		waitFn()
+	}, nil
+}
+
+func startPersistentVisibleChromeProcess(chromePath string, args []string) (waitFn func(), killFn func(), err error) {
+	cmd := exec.Command(chromePath, args...)
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
 	}
-	return cleanup, nil
+	var waitOnce sync.Once
+	var killOnce sync.Once
+	waitFn = func() {
+		waitOnce.Do(func() {
+			if cmd.Process != nil {
+				_, _ = cmd.Process.Wait()
+			}
+		})
+	}
+	killFn = func() {
+		killOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+	}
+	return waitFn, killFn, nil
 }
 
 // extractLocalChromeMuseCookies 探测并从本机 Chrome / Chromium (Linux / macOS) 读取解密后的 muse.ai 会话 Cookie。
