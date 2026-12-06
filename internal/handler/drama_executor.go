@@ -75,7 +75,7 @@ func (e *GatewayDramaExecutor) AvailableImageConcurrency() int {
 		}
 	}
 	if e.registry != nil {
-		for _, id := range []string{"siliconflow", "dashscope", "jimeng"} {
+		for _, id := range []string{"siliconflow", "dashscope", "jimeng", "gemini"} {
 			if p, ok := e.registry.Get(id); ok && p != nil {
 				st := p.Stats()
 				if st.Active > 0 {
@@ -135,6 +135,8 @@ func (e *GatewayDramaExecutor) imageProviderForModel(model string) string {
 		return "jimeng"
 	case strings.Contains(m, "grok"):
 		return "grok"
+	case strings.Contains(m, "imagen") || strings.Contains(m, "nano-banana") || strings.Contains(m, "gemini"):
+		return "gemini"
 	default:
 		return "chatgpt"
 	}
@@ -176,6 +178,9 @@ func (e *GatewayDramaExecutor) pickImageModel(proj *drama.DramaProject) string {
 	})
 }
 func (e *GatewayDramaExecutor) canEditWithRefs() bool {
+	if e.hasRegistryCreds("gemini") {
+		return true
+	}
 	if e.pool == nil {
 		return false
 	}
@@ -428,11 +433,17 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 		}
 		if len(sources) > 0 {
 			editPrompt := compositePrompt + ". Strictly preserve the face, hairstyle, outfit and architectural lighting from the attached reference anchor images."
-			imgURL, b64, _, editErr := e.imageHandler.EditImageData(ctx, editPrompt, "gpt-image-1", size, sources)
+			editModel := "gpt-image-1"
+			if override := strings.TrimSpace(proj.Script.ImageModelOverride); override != "" && isGeminiImageModel(strings.ToLower(override)) && e.hasRegistryCreds("gemini") {
+				editModel = override
+			} else if (e.pool == nil || (e.pool.Stats().Active-e.pool.Stats().FreeCount-e.pool.Stats().NoAuthCount) <= 0) && e.hasRegistryCreds("gemini") {
+				editModel = "gemini-2.5-flash-image"
+			}
+			imgURL, b64, _, editErr := e.imageHandler.EditImageData(ctx, editPrompt, editModel, size, sources)
 			if editErr == nil {
-				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, "gpt-image-1 (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags)
+				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, editModel+" (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags)
 				if pErr == nil {
-					return asset, "gpt-image-1 (refs-lock)", false, "多参考图视觉锁定生成", nil
+					return asset, editModel + " (refs-lock)", false, "多参考图视觉锁定生成", nil
 				}
 			} else {
 				degraded = true

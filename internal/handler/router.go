@@ -126,6 +126,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	chatHandler.SetRegistry(registry)
 	audioHandler.SetRegistry(registry)
 	imageHandler.SetRegistry(registry)
+	modelsHandler.SetRegistry(registry)
 	videoHandler := NewVideoHandler(registry, deps.AuditLog)
 	videoHandler.SetStorageEngine(rt.StorageEngine)
 	dramaHandler := NewDramaHandler(rt.DB, accountPool, registry, rt.StorageEngine)

@@ -119,6 +119,71 @@ var SupportedVideoModels = []VideoModelInfo{
 		IsFreeTier:   true,
 		Tag:          "百炼 API · 图生视频",
 	},
+	{
+		ID:           "veo-3",
+		Name:         "Google Veo 3 (Flow / Gemini Pro)",
+		Provider:     "gemini",
+		Description:  "Google 最新旗舰视频大模型，支持高动态光影文生视频与首帧参考图生视频",
+		MaxDuration:  8,
+		Resolutions:  []string{"1280x720 (16:9)", "720x1280 (9:16)", "1024x1024 (1:1)"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "Google Flow · 旗舰视频",
+	},
+	{
+		ID:           "veo-3-fast",
+		Name:         "Google Veo 3 Fast (极速出片)",
+		Provider:     "gemini",
+		Description:  "Google Veo 3 快速通道，低配额消耗高速生成 16:9 / 9:16 高清视频",
+		MaxDuration:  8,
+		Resolutions:  []string{"1280x720 (16:9)", "720x1280 (9:16)", "1024x1024 (1:1)"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "Google Flow · 极速",
+	},
+	{
+		ID:           "veo-2",
+		Name:         "Google Veo 2 (经典稳定版)",
+		Provider:     "gemini",
+		Description:  "Google Veo 2 视频大模型，镜头稳定、物理一致性出色",
+		MaxDuration:  8,
+		Resolutions:  []string{"1280x720 (16:9)", "720x1280 (9:16)", "1024x1024 (1:1)"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "Google Flow · 稳定",
+	},
+	{
+		ID:           "veo-3-flow",
+		Name:         "Google Flow Veo 3 (Labs 专属)",
+		Provider:     "gemini",
+		Description:  "强制走 labs.google/fx Flow 工作室与 reCAPTCHA 通道生成 Veo 3 视频",
+		MaxDuration:  8,
+		Resolutions:  []string{"1280x720 (16:9)", "720x1280 (9:16)", "1024x1024 (1:1)"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "Labs Flow 专线",
+	},
+	{
+		ID:           "veo-2-flow",
+		Name:         "Google Flow Veo 2 (Labs 专属)",
+		Provider:     "gemini",
+		Description:  "强制走 labs.google/fx Flow 工作室通道生成 Veo 2 视频",
+		MaxDuration:  8,
+		Resolutions:  []string{"1280x720 (16:9)", "720x1280 (9:16)", "1024x1024 (1:1)"},
+		AspectRatios: []string{"16:9", "9:16", "1:1"},
+		SupportsI2V:  true,
+		SupportsA2V:  false,
+		IsFreeTier:   true,
+		Tag:          "Labs Flow 专线",
+	},
 }
 
 // VideoTask 视频生成任务模型（内存态与 API 响应）
@@ -427,6 +492,10 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 		if providerName == "meta_muse" {
 			if muse := h.getMetaMuseProvider(); muse != nil {
 				proxyURL = muse.PeekNextProxy()
+			}
+		} else if providerName == "gemini" {
+			if gem := h.getGeminiProvider(); gem != nil {
+				proxyURL = gem.PeekNextProxy()
 			}
 		}
 		h.auditLog.Record(audit.Entry{
@@ -847,6 +916,51 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 		}
 	}
 
+	// 3.6 尝试通过 Google Gemini / Labs Flow (Veo 2/3)
+	if task.Provider == "gemini" {
+		gem := h.getGeminiProvider()
+		if gem == nil {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "Google Gemini Provider 未初始化")
+			return
+		}
+		res, err := gem.GenerateVideoWithOptions(ctx, task.TaskID, task.Model, task.Prompt, resolvedImageURL, task.Duration, submitOpts, func(progress int, note string) {
+			if progress > 0 && progress < 100 {
+				h.updateTaskStatus(task.TaskID, "RUNNING", progress, "", "")
+			}
+		})
+		if err != nil {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("Google Veo/Flow 上游调用失败: %v", err))
+			return
+		}
+		if res.AccountEmail != "" {
+			h.mu.Lock()
+			if cur, ok := h.tasks[task.TaskID]; ok && cur != nil {
+				cur.AccountEmail = res.AccountEmail
+			}
+			h.mu.Unlock()
+			if gormDB != nil {
+				_ = gormDB.Model(&db.VideoTaskRecord{}).Where("task_id = ? OR id = ?", task.TaskID, task.TaskID).Update("account_email", res.AccountEmail).Error
+			}
+		}
+		finalURL := res.VideoURL
+		if len(res.VideoBytes) > 0 {
+			if _, sURL, saveErr := h.saveVideoBytesLocally(ctx, task.TaskID, res.VideoBytes); saveErr == nil {
+				if sURL != "" {
+					finalURL = sURL
+				} else {
+					finalURL = "/v1/videos/files/" + task.TaskID
+				}
+			}
+		}
+		if finalURL == "" {
+			h.updateTaskStatus(task.TaskID, "FAILED", 0, "", "Google Veo/Flow 未返回有效视频地址或字节流")
+			return
+		}
+		h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, finalURL, "")
+		h.populateExistingLocalMetadata(task.TaskID)
+		return
+	}
+
 	// 4. 演示 / Fallback 仿真出片（根据提示词 Prompt 进行多维智能语义匹配，彻底杜绝画不对题）
 	time.Sleep(1 * time.Second)
 	h.updateTaskStatus(task.TaskID, "RUNNING", 60, "", "")
@@ -1064,6 +1178,18 @@ func (h *VideoHandler) getDashScopeProvider() *provider.DashScopeProvider {
 	}
 	if p, ok := h.registry.Get("dashscope"); ok {
 		if casted, ok := p.(*provider.DashScopeProvider); ok {
+			return casted
+		}
+	}
+	return nil
+}
+
+func (h *VideoHandler) getGeminiProvider() *provider.GeminiProvider {
+	if h.registry == nil {
+		return nil
+	}
+	if p, ok := h.registry.Get("gemini"); ok {
+		if casted, ok := p.(*provider.GeminiProvider); ok {
 			return casted
 		}
 	}
@@ -1307,6 +1433,8 @@ var ErrNoVideoProvider = fmt.Errorf("no_video_provider")
 func resolveVideoProviderName(model string) string {
 	lowerModel := strings.ToLower(model)
 	switch {
+	case strings.Contains(lowerModel, "veo") || strings.Contains(lowerModel, "gemini") || strings.Contains(lowerModel, "flow"):
+		return "gemini"
 	case strings.Contains(lowerModel, "muse") || strings.Contains(lowerModel, "meta"):
 		return "meta_muse"
 	case strings.Contains(lowerModel, "jimeng") || strings.Contains(lowerModel, "dreamina"):

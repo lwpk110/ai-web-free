@@ -69,7 +69,7 @@ export function generateSmartTitle(prompt: string): string {
   let clean = prompt.trim();
   clean = clean.replace(/^\/(image|diagnose|fix|openui|voice|crawl|clear)\s*/i, "");
   clean = clean.replace(
-    /^(gpt-image-[^\s]+|dall-e-[^\s]+|flux-[^\s]+|wanx-[^\s]+|jimeng-[^\s]+|auto)\s*/i,
+    /^(gpt-image-[^\s]+|dall-e-[^\s]+|flux-[^\s]+|wanx-[^\s]+|jimeng-[^\s]+|imagen-[^\s]+|nano-banana[^\s]*|gemini-[^\s]+-image|auto)\s*/i,
     ""
   );
   clean = clean.replace(

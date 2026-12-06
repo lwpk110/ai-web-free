@@ -931,18 +931,8 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		FeaturedModels:        []string{"claude-4-5-sonnet", "claude-4-5-haiku"},
 	}))
 
-	reg.Register(NewStubProvider(ProviderDescriptor{
-		ID:                    "gemini",
-		Name:                  "Gemini Web",
-		Vendor:                "Google",
-		Status:                "planned",
-		Version:               "0.1.0-alpha",
-		Description:           "Google Gemini Web (__Secure-1PSID) 免费号池插件（支持 Gemini 3 / Imagen 3 逆向生图与对话）",
-		SupportedAccountTypes: []string{"free", "advanced"},
-		CredentialFormats:     []string{"cookie_1psid"},
-		Capabilities:          []string{"chat", "image_generation", "file_upload"},
-		FeaturedModels:        []string{"gemini-3-pro", "gemini-3-flash", "imagen-3"},
-	}))
+	// 注册 Google Gemini Web & Labs Flow/Whisk 号池插件
+	reg.Register(NewGeminiProvider(pPool))
 
 	// 注册 xAI Grok Web 免费号池插件
 	polCfg := config.LoadPoolPolicy("grok", "free")

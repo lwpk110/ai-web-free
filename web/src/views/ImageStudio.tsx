@@ -107,6 +107,31 @@ const MODEL_CARDS = [
     desc: "字节即梦 4.5 电影级质感生图",
     tag: "每日积分",
   },
+  {
+    id: "gemini-2.5-flash-image",
+    desc: "Google Gemini Nano Banana 快速生图与多图参考编辑",
+    tag: "Gemini生图",
+  },
+  {
+    id: "gemini-3-pro-image",
+    desc: "Google Gemini 3 Pro Nano Banana 高精细节生图编辑",
+    tag: "Gemini旗舰",
+  },
+  {
+    id: "imagen-4",
+    desc: "Google Imagen 4 / Labs Whisk 高清摄影质感",
+    tag: "Imagen 4",
+  },
+  {
+    id: "imagen-3",
+    desc: "Google Imagen 3 均衡生图与创意排版",
+    tag: "Imagen 3",
+  },
+  {
+    id: "nano-banana",
+    desc: "Google Gemini 原生图像生成与参考编辑",
+    tag: "Nano Banana",
+  },
 ];
 
 const ASPECT_OPTIONS = [
@@ -590,11 +615,14 @@ export const ImageStudio: React.FC = () => {
         const models =
           provider.id === "chatgpt"
             ? modelCards
-            : (provider.image_models || []).map((id) => ({
-                id,
-                desc: `${provider.name} 生图模型`,
-                tag: "生图",
-              }));
+            : (provider.image_models || []).map((id) => {
+                const known = MODEL_CARDS.find((card) => card.id === id);
+                return {
+                  id,
+                  desc: known?.desc || `${provider.name} 生图模型`,
+                  tag: known?.tag || "生图",
+                };
+              });
         return { ...provider, models };
       })
       .filter((provider) => provider.models.length > 0)
@@ -1420,12 +1448,12 @@ export const ImageStudio: React.FC = () => {
                 setMode("edits");
                 setError(null);
               }}
-              disabled={imageProviderId !== "chatgpt"}
+              disabled={imageProviderId !== "chatgpt" && imageProviderId !== "gemini"}
               className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg cursor-pointer transition-all ${
                 mode === "edits"
                   ? "p-seg-active font-semibold"
                   : "z-text-muted z-ghost-btn"
-              } ${imageProviderId !== "chatgpt" ? "opacity-45 cursor-not-allowed" : ""}`}
+              } ${imageProviderId !== "chatgpt" && imageProviderId !== "gemini" ? "opacity-45 cursor-not-allowed" : ""}`}
             >
               <Layers size={12} />
               <span>参考图编辑</span>
@@ -1444,7 +1472,7 @@ export const ImageStudio: React.FC = () => {
                     onClick={() => {
                       setImageProviderId(channel.id);
                       setModel(channel.models[0]?.id || "");
-                      if (channel.id !== "chatgpt") setMode("generations");
+                      if (channel.id !== "chatgpt" && channel.id !== "gemini") setMode("generations");
                       setError(null);
                     }}
                     className={`min-w-0 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${

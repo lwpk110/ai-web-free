@@ -75,7 +75,33 @@ func NewPoolChatExecutor(rt *GatewayRuntime, pool *accounts.Pool, cfg *config.Co
 			}
 			text, err := ds.ChatCompletionText(ctx, systemPrompt, userPrompt, model)
 			return text, true, err
-		case "claude", "gemini", "deepseek":
+		case "gemini":
+			p, ok := registry.Get("gemini")
+			if !ok {
+				return "", false, nil
+			}
+			gem, ok := p.(*provider.GeminiProvider)
+			if !ok {
+				return "", false, nil
+			}
+			req := officialtypes.APIRequest{Model: model, Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: userPrompt}}}}
+			if strings.TrimSpace(systemPrompt) != "" {
+				req.Messages = append([]officialtypes.APIMessage{{Role: "system", Content: officialtypes.MessageContent{TextValue: systemPrompt}}}, req.Messages...)
+			}
+			res, err := gem.ChatCompletion(ctx, req)
+			if err != nil {
+				return "", true, err
+			}
+			defer res.Cancel()
+			var out strings.Builder
+			for token := range res.TokenChan {
+				out.WriteString(token)
+			}
+			if out.Len() == 0 {
+				return "", true, errors.New("empty gemini chat response")
+			}
+			return out.String(), true, nil
+		case "claude", "deepseek":
 			return "", true, errors.New("text provider is registered as planned and not implemented: " + providerID)
 		default:
 			return "", false, nil

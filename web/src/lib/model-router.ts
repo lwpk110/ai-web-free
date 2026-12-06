@@ -85,7 +85,7 @@ export function isImageModelId(
   ) {
     return true;
   }
-  return /^(gpt-image-|dall-e-|flux-|wanx-|jimeng-)/i.test(modelId);
+  return /^(gpt-image-|dall-e-|flux-|wanx-|jimeng-|imagen-|nano-banana|gemini-.*-image)/i.test(modelId);
 }
 
 export function isTtsModelId(
@@ -148,11 +148,11 @@ export function parseImageCommand(
   const matched = pool.find(
     (m) => m.toLowerCase() === firstWord.toLowerCase()
   );
-  if (matched && remainder) {
+  if ((matched || isImageModelId(firstWord, pool)) && remainder) {
     return {
       isImageCommand: true,
       prompt: remainder,
-      model: matched,
+      model: matched || firstWord,
       isAuto: false,
     };
   }

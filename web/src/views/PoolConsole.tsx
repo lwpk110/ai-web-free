@@ -86,9 +86,12 @@ const GROK_KAMI_PLACEHOLDER =
 const GROK_COOKIE_PLACEHOLDER =
   "每行一条已有 SSO Cookie：sso=...; sso-rw=...\n也可附带邮箱标识：user@example.com----sso=...; sso-rw=...";
 
-function isPlaceholderMuseEmail(email?: string): boolean {
+const GEMINI_COOKIE_PLACEHOLDER =
+  "支持三种格式导入（自动识别）：\n1) Cookie-Editor JSON 数组：[{\"name\":\"__Secure-1PSID\",\"value\":\"...\",\"domain\":\".google.com\"}, ...]\n2) 完整 Cookie 请求头：__Secure-1PSID=...; __Secure-1PSIDTS=...; SID=...; SAPISID=...\n3) 四段式批量行：user@gmail.com----__Secure-1PSID=...; SID=...----http://127.0.0.1:7890----主号1";
+
+function isPlaceholderWebEmail(email?: string): boolean {
   const clean = (email || "").trim().toLowerCase();
-  return !clean || /^muse-\d+@meta\.local$/.test(clean);
+  return !clean || /^muse-\d+@meta\.local$/.test(clean) || /^gemini-\d+@google\.local$/.test(clean);
 }
 
 function getAvatarInitial(acc: AccountView): string {
@@ -555,7 +558,7 @@ export const PoolConsole: React.FC<{
               : `操作 ${action} 执行成功`);
         setNotice({
           type:
-            (action === "probe" || action === "sync_profile" || action === "open_web") && res.result?.ok === false
+            (action === "probe" || action === "sync_profile" || action === "open_web" || action === "open_flow") && res.result?.ok === false
               ? "error"
               : "success",
           text: msg,
@@ -1126,9 +1129,31 @@ export const PoolConsole: React.FC<{
       });
       return;
     }
+    if (
+      activeProvider === "gemini" &&
+      !trimmed.startsWith("[") &&
+      !trimmed.startsWith("{") &&
+      !trimmed.includes("__Secure-1PSID=") &&
+      !(trimmed.includes("SID=") && trimmed.includes("SAPISID=")) &&
+      !trimmed.includes("next-auth.session-token=")
+    ) {
+      setNotice({
+        type: "error",
+        text: "Google Cookie 缺少核心鉴权字段（需包含 __Secure-1PSID、SID+SAPISID、next-auth.session-token 或 Cookie-Editor JSON 数组）。请使用「启动授权浏览器登录」或 Cookie-Editor 导出。",
+      });
+      return;
+    }
     setOauthSubmitting(true);
     try {
-      const payload = oauthTargetEmail ? `${oauthTargetEmail}----${trimmed}` : trimmed;
+      let normalizedInput = trimmed;
+      if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+        try {
+          normalizedInput = JSON.stringify(JSON.parse(trimmed));
+        } catch {
+          // Keep original text for backend validation error details
+        }
+      }
+      const payload = oauthTargetEmail ? `${oauthTargetEmail}----${normalizedInput}` : normalizedInput;
       await importAccounts({
         provider: activeProvider,
         credentialType: "cookie",
@@ -1197,16 +1222,32 @@ export const PoolConsole: React.FC<{
   };
 
   const handleBrowserLoginMuseCookie = async () => {
+    const targetProvider = activeProvider === "gemini" ? "gemini" : "meta_muse";
     setBrowserLoggingIn(true);
     setNotice({
       type: "info",
-      text: "正在启动内置授权浏览器并打开 muse.ai，请在弹出的浏览器窗口中完成登录...",
+      text:
+        targetProvider === "gemini"
+          ? "正在启动独立持久化 Chrome Profile 打开 gemini.google.com，请在弹出窗口中登录 Google（可顺带访问 labs.google/fx 激活 Flow）..."
+          : "正在启动内置授权浏览器并打开 muse.ai，请在弹出的浏览器窗口中完成登录...",
     });
     try {
-      const res = await executeAccountAction("meta_muse", "current", "browser_login");
+      const res = await executeAccountAction(
+        targetProvider,
+        oauthTargetAccountId || "current",
+        "browser_login"
+      );
       if (res.result?.ok && res.result.cookie) {
         setOauthCookieInput(res.result.cookie);
-        if (res.result.email && (!oauthTargetEmail || isPlaceholderMuseEmail(oauthTargetEmail) || oauthTargetEmail === oauthTargetAccountId)) {
+        if (res.result.target_id && !oauthTargetAccountId) {
+          setOauthTargetAccountId(res.result.target_id);
+        }
+        if (
+          res.result.email &&
+          (!oauthTargetEmail ||
+            isPlaceholderWebEmail(oauthTargetEmail) ||
+            oauthTargetEmail === oauthTargetAccountId)
+        ) {
           setOauthTargetEmail(res.result.email);
         }
         if (res.result.account_name) {
@@ -1282,6 +1323,20 @@ export const PoolConsole: React.FC<{
       setNotice({
         type: "error",
         text: "Cookie 缺少核心 HttpOnly 鉴权字段 hatch_sess（在 Console 执行 document.cookie 会丢失该字段）。请从 F12 -> Network 请求头或 Cookie-Editor 导出完整 Cookie。",
+      });
+      return;
+    }
+    if (
+      activeProvider === "gemini" &&
+      !trimmed.startsWith("[") &&
+      !trimmed.startsWith("{") &&
+      !trimmed.includes("__Secure-1PSID=") &&
+      !(trimmed.includes("SID=") && trimmed.includes("SAPISID=")) &&
+      !trimmed.includes("next-auth.session-token=")
+    ) {
+      setNotice({
+        type: "error",
+        text: "Google Cookie 需包含 __Secure-1PSID、SID+SAPISID、next-auth.session-token 或 Cookie-Editor JSON 数组。",
       });
       return;
     }
@@ -1455,7 +1510,7 @@ export const PoolConsole: React.FC<{
               </span>
             </button>
           )}
-          {activeProvider === "meta_muse" && (
+          {(activeProvider === "meta_muse" || activeProvider === "gemini") && (
             <button
               type="button"
               onClick={() => {
@@ -1480,7 +1535,7 @@ export const PoolConsole: React.FC<{
             onClick={() => {
               if (activeProvider === "grok") {
                 setImportFormat("auto");
-              } else if (activeProvider === "meta_muse") {
+              } else if (activeProvider === "meta_muse" || activeProvider === "gemini") {
                 setImportFormat("cookie");
               } else if (importFormat === "cookie") {
                 setImportFormat("kami");
@@ -1491,7 +1546,13 @@ export const PoolConsole: React.FC<{
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
           >
             <Plus size={13} />
-            <span>{activeProvider === "grok" ? "导入 Grok 卡密 / SSO" : activeProvider === "meta_muse" ? "导入 Cookie 凭据" : "导入卡密 / JSON"}</span>
+            <span>
+              {activeProvider === "grok"
+                ? "导入 Grok 卡密 / SSO"
+                : activeProvider === "meta_muse" || activeProvider === "gemini"
+                  ? "导入 Cookie 凭据"
+                  : "导入卡密 / JSON"}
+            </span>
           </button>
         </div>
       </div>
@@ -2415,17 +2476,21 @@ export const PoolConsole: React.FC<{
                     const canEditCookie =
                       acc.type === "cookie" ||
                       acc.type === "sso_cookie" ||
+                      acc.type === "local_profile" ||
                       activeProvider === "grok" ||
-                      activeProvider === "meta_muse";
+                      activeProvider === "meta_muse" ||
+                      activeProvider === "gemini";
                     const canRefreshToken = Boolean(
                       acc.has_refresh_token || acc.has_session_token
                     );
-                    const showPrimaryWebAuth = activeProvider === "meta_muse";
+                    const isWebCookieProvider =
+                      activeProvider === "meta_muse" || activeProvider === "gemini";
+                    const showPrimaryWebAuth = isWebCookieProvider;
                     const showPrimaryKami =
-                      activeProvider !== "meta_muse" &&
+                      !isWebCookieProvider &&
                       Boolean(acc.has_kami_credentials);
                     const showPrimaryRefresh =
-                      activeProvider !== "meta_muse" &&
+                      !isWebCookieProvider &&
                       !acc.has_kami_credentials &&
                       canRefreshToken;
                     const showPrimaryEditCookie =
@@ -2481,8 +2546,42 @@ export const PoolConsole: React.FC<{
                         }
                       );
                     }
+                    if (activeProvider === "gemini") {
+                      const openingWeb = actionLoadingKey === `${acc.id}:open_web`;
+                      const openingFlow = actionLoadingKey === `${acc.id}:open_flow`;
+                      const syncingProfile = actionLoadingKey === `${acc.id}:sync_profile`;
+                      credentialMenuItems.push(
+                        {
+                          key: "open_web",
+                          label: openingWeb ? "正在打开..." : "打开 Gemini 网页",
+                          icon: <ExternalLink size={12} />,
+                          disabled: openingWeb,
+                          loading: openingWeb,
+                          onClick: () => handleAction(acc, "open_web"),
+                          title: "使用持久化 Chrome Profile 与粘性代理打开 gemini.google.com",
+                        },
+                        {
+                          key: "open_flow",
+                          label: openingFlow ? "正在打开..." : "打开 Labs Flow",
+                          icon: <ExternalLink size={12} />,
+                          disabled: openingFlow,
+                          loading: openingFlow,
+                          onClick: () => handleAction(acc, "open_flow"),
+                          title: "使用持久化 Chrome Profile 打开 labs.google/fx/tools/flow",
+                        },
+                        {
+                          key: "sync_profile",
+                          label: syncingProfile ? "同步中..." : "同步资料与 Flow",
+                          icon: <RefreshCw size={12} />,
+                          disabled: syncingProfile,
+                          loading: syncingProfile,
+                          onClick: () => handleAction(acc, "sync_profile"),
+                          title: "校验 Gemini Tier / Flow 权限并轮换 __Secure-1PSIDTS",
+                        }
+                      );
+                    }
                     if (
-                      activeProvider !== "meta_muse" &&
+                      !isWebCookieProvider &&
                       acc.has_kami_credentials &&
                       acc.has_totp_secret
                     ) {
@@ -2582,8 +2681,8 @@ export const PoolConsole: React.FC<{
                     );
                     const ttlBar = getTtlBar(acc.remaining_days);
                     const primaryIdentity =
-                      activeProvider === "meta_muse" &&
-                      isPlaceholderMuseEmail(acc.email) &&
+                      isWebCookieProvider &&
+                      isPlaceholderWebEmail(acc.email) &&
                       acc.account_name
                         ? acc.account_name
                         : acc.email || acc.chatgpt_account_id || acc.id;
@@ -2642,6 +2741,11 @@ export const PoolConsole: React.FC<{
                                 <span className="px-1.5 py-0.25 rounded-md border z-border z-muted font-mono-num uppercase text-[11px]">
                                   {acc.type}
                                 </span>
+                                {activeProvider === "gemini" && acc.plan_type && (
+                                  <span className="px-1.5 py-0.25 rounded-md border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 font-mono-num text-[11px]">
+                                    {acc.plan_type}
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2723,10 +2827,10 @@ export const PoolConsole: React.FC<{
                         </td>
 
                         <td className="py-3 px-3">
-                          {activeProvider === "meta_muse" ? (
+                          {isWebCookieProvider ? (
                             <div className="space-y-0.5">
                               <div className="font-mono-num z-text-sec">
-                                Web 会话
+                                {activeProvider === "gemini" ? "持久 Profile" : "Web 会话"}
                               </div>
                               <div className="text-[11px] z-text-muted">
                                 {acc.last_checked
@@ -3002,14 +3106,18 @@ export const PoolConsole: React.FC<{
                     ? "导入 xAI Grok 凭据"
                     : activeProvider === "meta_muse"
                       ? "导入 Meta AI Muse 凭据"
-                      : "导入账号到号池"}
+                      : activeProvider === "gemini"
+                        ? "导入 Google Gemini & Flow 凭据"
+                        : "导入账号到号池"}
                 </h3>
                 <p className="z-text-muted mt-0.5">
                   {activeProvider === "grok"
                     ? "支持邮箱|密码|2FA 卡密自动提取 SSO，也支持直接导入已有 SSO Cookie。"
                     : activeProvider === "meta_muse"
                       ? "支持批量粘贴 muse.ai 会话 Cookie，或使用 Web 授权向导一键提取。"
-                      : "支持 ChatGPT 卡密（email----pwd----totp）、Sub2API JSON、JWT Token 等格式。"}
+                      : activeProvider === "gemini"
+                        ? "支持 Cookie-Editor JSON 数组、完整 Cookie 请求头或四段式批量导入，也可用独立持久化浏览器登录。"
+                        : "支持 ChatGPT 卡密（email----pwd----totp）、Sub2API JSON、JWT Token 等格式。"}
                 </p>
               </div>
               <button
@@ -3021,7 +3129,7 @@ export const PoolConsole: React.FC<{
               </button>
             </div>
 
-            {activeProvider === "meta_muse" ? (
+            {activeProvider === "meta_muse" || activeProvider === "gemini" ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="font-medium z-text-sec block">凭据格式</label>
@@ -3038,7 +3146,11 @@ export const PoolConsole: React.FC<{
                   </button>
                 </div>
                 <div className="p-2.5 rounded-xl border border-blue-500/20 bg-blue-500/5 text-xs text-blue-600 dark:text-blue-400">
-                  当前供应商仅支持 <strong>Cookie 会话凭据</strong>。已为您移除失效的卡密/账密自动登录方式。
+                  {activeProvider === "gemini" ? (
+                    <>当前供应商支持 <strong>Cookie-Editor JSON 数组</strong>、完整 <strong>Cookie 请求头</strong> 与四段式批量导入，并自动分配粘性代理。</>
+                  ) : (
+                    <>当前供应商仅支持 <strong>Cookie 会话凭据</strong>。已为您移除失效的卡密/账密自动登录方式。</>
+                  )}
                 </div>
               </div>
             ) : (
@@ -3113,15 +3225,18 @@ export const PoolConsole: React.FC<{
                       : activeProvider === "grok" && importFormat === "kami"
                         ? GROK_KAMI_PLACEHOLDER
                         : activeProvider === "grok" && importFormat === "cookie"
-                        ? GROK_COOKIE_PLACEHOLDER
-                        : IMPORT_PLACEHOLDERS[importFormat] || ""
+                          ? GROK_COOKIE_PLACEHOLDER
+                          : activeProvider === "gemini"
+                            ? GEMINI_COOKIE_PLACEHOLDER
+                            : IMPORT_PLACEHOLDERS[importFormat] || ""
                   }
                 className="w-full p-3 rounded-xl p-code-box font-mono-num resize-y focus:outline-none"
               />
             </div>
 
             {(importFormat === "kami" || importFormat === "auto") &&
-              activeProvider !== "meta_muse" && (
+              activeProvider !== "meta_muse" &&
+              activeProvider !== "gemini" && (
               <div className="px-3 py-2.5 rounded-lg border z-border z-muted">
                 {activeProvider === "grok"
                   ? "自动识别卡密与已有 SSO Cookie；卡密会自动创建无头 SSO 提取任务，Cookie 直接激活。未识别行可在服务端开启 GROK_CREDENTIAL_LLM_ENABLED 后交给低成本 LLM 归一化（会发送原始凭据，默认关闭）；成功格式会脱敏沉淀到数据库，后续同格式离线命中。Linux 服务器需提供 CHROME_PATH 指向的 Chrome/Chromium。"
@@ -3133,7 +3248,7 @@ export const PoolConsole: React.FC<{
                 直接导入已有 sso / sso-rw Cookie 会立即激活；后续可在账号行使用「重登」从卡密重新提取。
               </div>
             )}
-            {activeProvider === "meta_muse" && (
+            {(activeProvider === "meta_muse" || activeProvider === "gemini") && (
               <>
                 <div className="space-y-1.5">
                   <label className="font-medium z-text-sec block">
@@ -3149,7 +3264,11 @@ export const PoolConsole: React.FC<{
                   />
                 </div>
                 <div className="px-3 py-2.5 rounded-lg border border-blue-500/20 bg-blue-500/5 text-xs text-blue-600 dark:text-blue-400">
-                  支持直接粘贴 Cookie（如 datr=...; hatch_sess=...），或使用 4 段式 <code className="px-1 py-0.5 rounded bg-muted font-mono">邮箱----Cookie----代理----备注</code> 批量导入。
+                  {activeProvider === "gemini" ? (
+                    <>支持粘贴 Cookie-Editor JSON 数组、完整 Cookie 头，或使用 4 段式 <code className="px-1 py-0.5 rounded bg-muted font-mono">邮箱----Cookie----代理----备注</code> 批量导入。</>
+                  ) : (
+                    <>支持直接粘贴 Cookie（如 datr=...; hatch_sess=...），或使用 4 段式 <code className="px-1 py-0.5 rounded bg-muted font-mono">邮箱----Cookie----代理----备注</code> 批量导入。</>
+                  )}
                 </div>
               </>
             )}
@@ -3635,10 +3754,14 @@ export const PoolConsole: React.FC<{
                 </div>
                 <div>
                   <h3 className="font-semibold text-sm z-text">
-                    Meta AI Muse Web 授权登录助手
+                    {activeProvider === "gemini"
+                      ? "Google Gemini & Flow 持久化授权助手"
+                      : "Meta AI Muse Web 授权登录助手"}
                   </h3>
                   <p className="text-xs z-text-muted">
-                    向 sub2api 架构对齐：浏览器完成认证，快速回传 Cookie 激活号池
+                    {activeProvider === "gemini"
+                      ? "为每个账号创建独立持久化 Chrome Profile，自动捕获 HttpOnly Cookie 并支持 Flow Veo"
+                      : "向 sub2api 架构对齐：浏览器完成认证，快速回传 Cookie 激活号池"}
                   </p>
                 </div>
               </div>
@@ -3657,13 +3780,13 @@ export const PoolConsole: React.FC<{
                 <div className="flex items-center justify-between font-medium text-blue-600 dark:text-blue-400">
                   <span>步骤 1：打开官方登录页面完成认证</span>
                   <a
-                    href="https://muse.ai/"
+                    href={activeProvider === "gemini" ? "https://gemini.google.com/app" : "https://muse.ai/"}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors"
                   >
                     <ExternalLink size={11} />
-                    <span>打开 muse.ai 登录页</span>
+                    <span>{activeProvider === "gemini" ? "打开 gemini.google.com" : "打开 muse.ai 登录页"}</span>
                   </a>
                 </div>
                 <p className="z-text-muted">
@@ -3675,20 +3798,22 @@ export const PoolConsole: React.FC<{
                 <div className="flex flex-wrap items-center justify-between gap-1.5 font-medium z-text">
                   <span>步骤 2：获取已登录会话 Cookie</span>
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={extractingChrome || browserLoggingIn}
-                      onClick={handleExtractLocalChromeCookie}
-                      className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium hover:underline cursor-pointer disabled:opacity-60"
-                      title="直接从本机 Chrome / Edge 数据库解密提取真实的 muse.ai Cookie 并填入下方"
-                    >
-                      {extractingChrome ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <Sparkles size={11} />
-                      )}
-                      <span>{extractingChrome ? "正在读取..." : "从本机 Chrome 一键提取"}</span>
-                    </button>
+                    {activeProvider === "meta_muse" && (
+                      <button
+                        type="button"
+                        disabled={extractingChrome || browserLoggingIn}
+                        onClick={handleExtractLocalChromeCookie}
+                        className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium hover:underline cursor-pointer disabled:opacity-60"
+                        title="直接从本机 Chrome / Edge 数据库解密提取真实的 muse.ai Cookie 并填入下方"
+                      >
+                        {extractingChrome ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={11} />
+                        )}
+                        <span>{extractingChrome ? "正在读取..." : "从本机 Chrome 一键提取"}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={extractingChrome || browserLoggingIn}
@@ -3706,7 +3831,15 @@ export const PoolConsole: React.FC<{
                   </div>
                 </div>
                 <p className="z-text-muted">
-                  <strong className="z-text">请勿在 Console 执行 document.cookie</strong>（核心鉴权字段 <code className="px-1 py-0.5 rounded bg-muted font-mono">hatch_sess</code>、<code className="px-1 py-0.5 rounded bg-muted font-mono">hatch_gw</code> 受 <code className="px-1 py-0.5 rounded bg-muted font-mono">HttpOnly</code> 保护，JS 无法读取）。推荐使用「启动授权浏览器登录」自动捕获完整 Cookie；若手动获取，请在 <code className="px-1 py-0.5 rounded bg-muted font-mono">F12 → Network</code> 筛选 <code className="px-1 py-0.5 rounded bg-muted font-mono">Fetch/XHR</code> 或 <code className="px-1 py-0.5 rounded bg-muted font-mono">Doc</code>，刷新后点击任意 <code className="px-1 py-0.5 rounded bg-muted font-mono">muse.ai</code> 请求并复制 Request Headers 中的 <code className="px-1 py-0.5 rounded bg-muted font-mono">Cookie:</code> 整行值（或用 Cookie-Editor 插件 Export → Header String，完整长度约 7,000~8,000 字符）。
+                  {activeProvider === "gemini" ? (
+                    <>
+                      <strong className="z-text">推荐使用「启动授权浏览器登录」</strong>：系统会为该账号分配独立粘性代理与持久化 <code className="px-1 py-0.5 rounded bg-muted font-mono">user-data-dir</code>，自动捕获 <code className="px-1 py-0.5 rounded bg-muted font-mono">__Secure-1PSID</code>、<code className="px-1 py-0.5 rounded bg-muted font-mono">__Secure-1PSIDTS</code> 等 HttpOnly Cookie，重启免重登并支持 <code className="px-1 py-0.5 rounded bg-muted font-mono">labs.google/fx</code> reCAPTCHA。也可直接粘贴 Cookie-Editor 导出的 JSON 数组或 Header String。
+                    </>
+                  ) : (
+                    <>
+                      <strong className="z-text">请勿在 Console 执行 document.cookie</strong>（核心鉴权字段 <code className="px-1 py-0.5 rounded bg-muted font-mono">hatch_sess</code>、<code className="px-1 py-0.5 rounded bg-muted font-mono">hatch_gw</code> 受 <code className="px-1 py-0.5 rounded bg-muted font-mono">HttpOnly</code> 保护，JS 无法读取）。推荐使用「启动授权浏览器登录」自动捕获完整 Cookie；若手动获取，请在 <code className="px-1 py-0.5 rounded bg-muted font-mono">F12 → Network</code> 筛选 <code className="px-1 py-0.5 rounded bg-muted font-mono">Fetch/XHR</code> 或 <code className="px-1 py-0.5 rounded bg-muted font-mono">Doc</code>，刷新后点击任意 <code className="px-1 py-0.5 rounded bg-muted font-mono">muse.ai</code> 请求并复制 Request Headers 中的 <code className="px-1 py-0.5 rounded bg-muted font-mono">Cookie:</code> 整行值（或用 Cookie-Editor 插件 Export → Header String，完整长度约 7,000~8,000 字符）。
+                    </>
+                  )}
                 </p>
               </div>
 
@@ -3756,7 +3889,11 @@ export const PoolConsole: React.FC<{
                   rows={4}
                   value={oauthCookieInput}
                   onChange={(e) => setOauthCookieInput(e.target.value)}
-                  placeholder="粘贴包含 hatch_sess 的完整 Cookie（约 7,000~8,000 字符），例如：hatch_sess=...; hatch_gw=...; hatch_vml=...; __Host-hatch_one_tap=...;"
+                  placeholder={
+                    activeProvider === "gemini"
+                      ? "粘贴 Cookie-Editor JSON 数组或完整 Cookie，例如：__Secure-1PSID=...; __Secure-1PSIDTS=...; SID=...; SAPISID=...;"
+                      : "粘贴包含 hatch_sess 的完整 Cookie（约 7,000~8,000 字符），例如：hatch_sess=...; hatch_gw=...; hatch_vml=...; __Host-hatch_one_tap=...;"
+                  }
                   className="w-full p-2.5 rounded-xl p-code-box font-mono-num text-xs resize-y focus:outline-none"
                 />
               </div>
@@ -3846,6 +3983,27 @@ export const PoolConsole: React.FC<{
                         : "缺少 hatch_sess"}
                     </span>
                   )}
+                  {activeProvider === "gemini" && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded font-medium ${
+                        editCookieValue.includes("__Secure-1PSID=") ||
+                        (editCookieValue.includes("SID=") && editCookieValue.includes("SAPISID=")) ||
+                        editCookieValue.includes("next-auth.session-token=") ||
+                        editCookieValue.trim().startsWith("[") ||
+                        editCookieValue.trim().startsWith("{")
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                      }`}
+                    >
+                      {editCookieValue.includes("__Secure-1PSID=") ||
+                      (editCookieValue.includes("SID=") && editCookieValue.includes("SAPISID=")) ||
+                      editCookieValue.includes("next-auth.session-token=") ||
+                      editCookieValue.trim().startsWith("[") ||
+                      editCookieValue.trim().startsWith("{")
+                        ? "已包含 Google 凭据"
+                        : "缺少核心 Google Cookie"}
+                    </span>
+                  )}
                   {activeProvider === "grok" && (
                     <span
                       className={`px-1.5 py-0.5 rounded font-medium ${
@@ -3874,7 +4032,9 @@ export const PoolConsole: React.FC<{
                   placeholder={
                     activeProvider === "grok"
                       ? "粘贴从浏览器 grok.com 提取的完整 Cookie（例如：sso=eyJ...; sso-rw=eyJ...）或单独的 JWT Token"
-                      : "粘贴或修改完整的 Cookie 字符串（例如：hatch_sess=...; hatch_gw=...;）"
+                      : activeProvider === "gemini"
+                        ? "粘贴 Cookie-Editor JSON 数组或完整 Google Cookie（例如：__Secure-1PSID=...; __Secure-1PSIDTS=...; SID=...; SAPISID=...;）"
+                        : "粘贴或修改完整的 Cookie 字符串（例如：hatch_sess=...; hatch_gw=...;）"
                   }
                   className="w-full p-2.5 rounded-xl p-code-box font-mono-num text-xs resize-y focus:outline-none"
                 />
