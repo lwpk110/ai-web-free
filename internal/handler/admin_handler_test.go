@@ -1471,3 +1471,85 @@ func TestAdminUpdateRemarkAcrossProviders(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminMetaMuseOpenWebAction(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	router, _, _, _ := setupTestAdminRouter(t, "", nil)
+
+	// 1. 不存在的账号应返回 400
+	reqMissing := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/meta_muse/accounts/muse_not_exist/action",
+		strings.NewReader(`{"action":"open_web"}`),
+	)
+	reqMissing.Header.Set("Content-Type", "application/json")
+	wMissing := httptest.NewRecorder()
+	router.ServeHTTP(wMissing, reqMissing)
+	if wMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-existent account open_web, got %d: %s", wMissing.Code, wMissing.Body.String())
+	}
+
+	// 2. 导入缺少 hatch_sess 的 Cookie 账号，路由层应正确派发并返回 result.ok=false 提示
+	importBody, _ := json.Marshal(map[string]any{
+		"credential_type": "cookie",
+		"raw_text":        "muse-partial@example.com----datr=only_partial_cookie",
+	})
+	reqImport := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/import", bytes.NewReader(importBody))
+	reqImport.Header.Set("Content-Type", "application/json")
+	wImport := httptest.NewRecorder()
+	router.ServeHTTP(wImport, reqImport)
+	if wImport.Code != http.StatusOK {
+		t.Fatalf("import failed: %d %s", wImport.Code, wImport.Body.String())
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/meta_muse/accounts", nil)
+	wList := httptest.NewRecorder()
+	router.ServeHTTP(wList, reqList)
+	var listResp struct {
+		Accounts []accounts.AccountSnapshot `json:"accounts"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil || len(listResp.Accounts) == 0 {
+		t.Fatalf("list meta_muse failed: err=%v body=%s", err, wList.Body.String())
+	}
+
+	var partialID string
+	for _, a := range listResp.Accounts {
+		if a.Email == "muse-partial@example.com" {
+			partialID = a.ID
+			break
+		}
+	}
+	if partialID == "" {
+		t.Fatalf("imported partial muse account not found in %+v", listResp.Accounts)
+	}
+
+	reqOpen := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/meta_muse/accounts/"+url.PathEscape(partialID)+"/action",
+		strings.NewReader(`{"action":"open_web"}`),
+	)
+	reqOpen.Header.Set("Content-Type", "application/json")
+	wOpen := httptest.NewRecorder()
+	router.ServeHTTP(wOpen, reqOpen)
+	if wOpen.Code != http.StatusOK {
+		t.Fatalf("expected 200 on open_web action, got %d: %s", wOpen.Code, wOpen.Body.String())
+	}
+	var openResp struct {
+		Provider string                 `json:"provider"`
+		Result   map[string]interface{} `json:"result"`
+	}
+	if err := json.Unmarshal(wOpen.Body.Bytes(), &openResp); err != nil {
+		t.Fatalf("unmarshal open_web response: %v", err)
+	}
+	if openResp.Provider != "meta_muse" || openResp.Result["ok"] != false {
+		t.Fatalf("expected provider=meta_muse and ok=false, got %+v", openResp)
+	}
+	if errMsg, _ := openResp.Result["error"].(string); !strings.Contains(errMsg, "hatch_sess") {
+		t.Fatalf("expected hatch_sess hint in error, got %q", errMsg)
+	}
+}

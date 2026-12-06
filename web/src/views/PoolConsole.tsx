@@ -555,7 +555,7 @@ export const PoolConsole: React.FC<{
               : `操作 ${action} 执行成功`);
         setNotice({
           type:
-            (action === "probe" || action === "sync_profile") && res.result?.ok === false
+            (action === "probe" || action === "sync_profile" || action === "open_web") && res.result?.ok === false
               ? "error"
               : "success",
           text: msg,
@@ -2445,11 +2445,22 @@ export const PoolConsole: React.FC<{
                       });
                     }
                     if (activeProvider === "meta_muse") {
+                      const openingWeb =
+                        actionLoadingKey === `${acc.id}:open_web`;
                       const syncingProfile =
                         actionLoadingKey === `${acc.id}:sync_profile`;
                       const syncingChrome =
                         actionLoadingKey === `${acc.id}:sync_chrome`;
                       credentialMenuItems.push(
+                        {
+                          key: "open_web",
+                          label: openingWeb ? "正在打开..." : "打开网页",
+                          icon: <ExternalLink size={12} />,
+                          disabled: openingWeb,
+                          loading: openingWeb,
+                          onClick: () => handleAction(acc, "open_web"),
+                          title: "使用该账号现有 Cookie 与绑定代理在 Chrome 中打开 muse.ai",
+                        },
                         {
                           key: "sync_profile",
                           label: syncingProfile ? "同步资料中..." : "同步资料",

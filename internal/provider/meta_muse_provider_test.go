@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -498,5 +499,98 @@ func TestMetaMuseHelpers_AuthCheckURLMergeAndMeta(t *testing.T) {
 	meta := buildMuseProfileMeta("sync_profile", "", "1438959935970813", "bind_123", "validated", museProfileInfo{ExternalUserID: "1438959935970813"})
 	if !strings.Contains(meta, `"viewer_id":"1438959935970813"`) || !strings.Contains(meta, `"session_binding_id":"bind_123"`) || !strings.Contains(meta, `"auth_outcome":"validated"`) {
 		t.Fatalf("unexpected buildMuseProfileMeta output: %q", meta)
+	}
+}
+
+func TestMetaMuseProvider_OpenAccountWeb(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	p := NewMetaMuseProvider(nil, "https://api.muse.test")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_empty",
+			Email:     "empty@meta.ai",
+			Status:    "error",
+		},
+		{
+			SessionID: "muse_partial",
+			Email:     "partial@meta.ai",
+			Cookie:    "datr=only_partial_cookie",
+			Status:    "active",
+		},
+		{
+			SessionID:   "muse_valid",
+			Email:       "muse-1@meta.local",
+			AccountName: "Muse Creator",
+			Cookie:      "hatch_sess=sess_secret_999; datr=d1",
+			Proxy:       "http://127.0.0.1:7890",
+			Status:      "active",
+		},
+	}
+
+	// 1. 不存在的账号返回 error
+	if _, err := p.ExecuteAccountAction("non_existent", "open_web"); err == nil {
+		t.Fatalf("expected error for non-existent account")
+	}
+
+	// 2. 空 Cookie 与缺少 hatch_sess 均返回 ok=false
+	emptyRes, err := p.ExecuteAccountAction("muse_empty", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on empty cookie open_web: %v", err)
+	}
+	if emptyRes["ok"] != false {
+		t.Fatalf("expected ok=false for empty cookie, got %+v", emptyRes)
+	}
+
+	partialRes, err := p.ExecuteAccountAction("muse_partial", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on partial cookie open_web: %v", err)
+	}
+	if partialRes["ok"] != false || !strings.Contains(partialRes["error"].(string), "hatch_sess") {
+		t.Fatalf("expected ok=false mentioning hatch_sess, got %+v", partialRes)
+	}
+
+	// 3. 有效凭据注入与代理透传，且返回值脱敏不得包含明文 Cookie
+	var capturedSess *metaMuseSession
+	var capturedURL string
+	p.openBrowserFn = func(_ context.Context, sess *metaMuseSession, targetURL string) (string, error) {
+		capturedSess = sess
+		capturedURL = targetURL
+		return targetURL, nil
+	}
+
+	res, err := p.ExecuteAccountAction("muse_valid", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on valid open_web: %v", err)
+	}
+	if res["ok"] != true || res["url"] != "https://muse.ai/" || res["proxy_bound"] != true {
+		t.Fatalf("unexpected open_web success result: %+v", res)
+	}
+	if capturedSess == nil || capturedSess.Cookie != "hatch_sess=sess_secret_999; datr=d1" || capturedSess.Proxy != "http://127.0.0.1:7890" || capturedURL != "https://muse.ai/" {
+		t.Fatalf("unexpected captured browser launch args: sess=%+v url=%q", capturedSess, capturedURL)
+	}
+	if msg, _ := res["message"].(string); !strings.Contains(msg, "Muse Creator") || !strings.Contains(msg, "http://127.0.0.1:7890") {
+		t.Fatalf("expected account display name and proxy hint in message, got %q", msg)
+	}
+	rawJSON, _ := json.Marshal(res)
+	if strings.Contains(string(rawJSON), "sess_secret_999") {
+		t.Fatalf("open_web response must not expose raw cookie secret: %s", string(rawJSON))
+	}
+
+	// 4. 浏览器启动失败返回 ok=false 与错误摘要
+	p.openBrowserFn = func(_ context.Context, _ *metaMuseSession, _ string) (string, error) {
+		return "", errors.New("chrome binary missing")
+	}
+	failRes, err := p.ExecuteAccountAction("muse_valid", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error when openBrowserFn fails: %v", err)
+	}
+	if failRes["ok"] != false || !strings.Contains(failRes["error"].(string), "chrome binary missing") {
+		t.Fatalf("expected ok=false with failure detail, got %+v", failRes)
 	}
 }
