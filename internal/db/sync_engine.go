@@ -285,7 +285,11 @@ func (e *SyncEngine) runLoop() {
 			if !hydrated {
 				dir = SyncDirectionBoth
 			}
-			ctx, cancel := context.WithTimeout(e.loopCtx, e.cfg.Timeout)
+			tickTimeout := e.cfg.Timeout
+			if !e.isCloudConnected() && tickTimeout < initTimeout {
+				tickTimeout = initTimeout
+			}
+			ctx, cancel := context.WithTimeout(e.loopCtx, tickTimeout)
 			_ = e.SyncOnce(ctx, dir)
 			cancel()
 		case <-pullC:
@@ -309,6 +313,12 @@ func (e *SyncEngine) isInitialHydrated() bool {
 	e.stateMu.RLock()
 	defer e.stateMu.RUnlock()
 	return e.initialHydrated
+}
+
+func (e *SyncEngine) isCloudConnected() bool {
+	e.stateMu.RLock()
+	defer e.stateMu.RUnlock()
+	return e.cloudConnected
 }
 
 // TriggerSync 手动触发一次同步（重置退避冷却并执行指定方向），返回最新状态快照。

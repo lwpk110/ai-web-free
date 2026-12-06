@@ -430,6 +430,9 @@ func DeduplicatePoolAccounts(database *gorm.DB) (PoolDedupSummary, error) {
 	summary.TotalAfter = len(groups)
 
 	now := time.Now().UTC()
+	var allDeleteIDs []string
+	var toUpsert []PoolAccountRecord
+
 	for _, g := range groups {
 		canonical := MergePoolAccountRecords(g, bannedReasons, disabledReasons)
 		if canonical.Provider == "chatgpt" && (NormalizePoolEmail(canonical.Email) != "" || strings.TrimSpace(canonical.ChatGPTAccountID) != "") {
@@ -452,37 +455,32 @@ func DeduplicatePoolAccounts(database *gorm.DB) (PoolDedupSummary, error) {
 			canonical.UpdatedAt = now
 		}
 
-		var oldIDs []string
 		for _, r := range g {
-			if r.ID != "" {
-				oldIDs = append(oldIDs, r.ID)
+			if r.ID != "" && r.ID != canonical.ID {
+				allDeleteIDs = append(allDeleteIDs, r.ID)
 			}
 		}
+		toUpsert = append(toUpsert, canonical)
+	}
 
+	if len(allDeleteIDs) > 0 || len(toUpsert) > 0 {
 		if err := database.Transaction(func(tx *gorm.DB) error {
-			var deleteIDs []string
-			hasCanonicalRow := false
-			for _, id := range oldIDs {
-				if id == canonical.ID {
-					hasCanonicalRow = true
-				} else {
-					deleteIDs = append(deleteIDs, id)
-				}
-			}
-			if len(deleteIDs) > 0 {
-				if err := tx.Where("id IN ?", deleteIDs).Delete(&PoolAccountRecord{}).Error; err != nil {
+			for _, chunk := range chunkStrings(allDeleteIDs, 400) {
+				if err := tx.Where("id IN ?", chunk).Delete(&PoolAccountRecord{}).Error; err != nil {
 					return err
 				}
 			}
-			if hasCanonicalRow {
-				return tx.Save(&canonical).Error
+			if len(toUpsert) > 0 {
+				if err := tx.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "id"}},
+					UpdateAll: true,
+				}).CreateInBatches(&toUpsert, 100).Error; err != nil {
+					return err
+				}
 			}
-			return tx.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "id"}},
-				UpdateAll: true,
-			}).Create(&canonical).Error
+			return nil
 		}); err != nil {
-			return summary, fmt.Errorf("deduplicate group %s (%s): %w", canonical.ID, canonical.Email, err)
+			return summary, fmt.Errorf("batch deduplicate pool_account_records: %w", err)
 		}
 	}
 
