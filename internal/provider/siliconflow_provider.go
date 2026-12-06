@@ -24,6 +24,7 @@ type siliconFlowKey struct {
 	CooldownUntil time.Time
 	TotalCalls    int64
 	FailedCalls   int64
+	Remark        string
 }
 
 // SiliconFlowProvider 硅基流动永久免费模型号池与多模态网关插件
@@ -63,13 +64,18 @@ func (p *SiliconFlowProvider) AddKeys(keys []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("siliconflow")
 	for _, raw := range keys {
 		trimmed := strings.TrimSpace(raw)
 		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
 		if trimmed != "" && !existing[trimmed] {
-			p.keys = append(p.keys, &siliconFlowKey{
+			item := &siliconFlowKey{
 				Key: trimmed,
-			})
+			}
+			if remarksMap != nil {
+				item.Remark = remarksMap[stableProviderCredID("siliconflow", trimmed)]
+			}
+			p.keys = append(p.keys, item)
 			existing[trimmed] = true
 			added++
 		}
@@ -174,6 +180,10 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.keys))
 	now := time.Now()
 	for i, k := range p.keys {
@@ -189,9 +199,22 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 			cooldown = k.CooldownUntil.Format(time.RFC3339)
 		}
 
+		id := fmt.Sprintf("siliconflow-key-%d", i+1)
+		email := fmt.Sprintf("siliconflow-%d@apikey.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "apikey" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, k.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:            fmt.Sprintf("siliconflow-key-%d", i+1),
-			Email:         fmt.Sprintf("siliconflow-%d@apikey.local", i+1),
+			ID:            id,
+			Email:         email,
+			Remark:        k.Remark,
 			Type:          "apikey",
 			Status:        st,
 			PlanType:      "permanent_free",
@@ -242,6 +265,43 @@ func (p *SiliconFlowProvider) ExecuteAccountAction(id, action string) (map[strin
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新硅基流动 API Key 备注并持久化至数据库。
+func (p *SiliconFlowProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *siliconFlowKey
+	var displayID, displayEmail string
+	for i, k := range p.keys {
+		rowID := fmt.Sprintf("siliconflow-key-%d", i+1)
+		rowEmail := fmt.Sprintf("siliconflow-%d@apikey.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("siliconflow", k.Key) == id {
+			k.Remark = trimmed
+			target = k
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("siliconflow", target.Key, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // ChatCompletionText 调用 OpenAI 兼容文本对话接口，供内部后台 DAG 使用。

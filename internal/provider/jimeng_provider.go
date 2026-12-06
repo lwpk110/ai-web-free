@@ -25,6 +25,7 @@ type jimengAccount struct {
 	CooldownUntil time.Time
 	TotalCalls    int64
 	FailedCalls   int64
+	Remark        string
 }
 
 // JimengProvider 字节即梦 AI 文生图/视频号池插件
@@ -59,6 +60,7 @@ func (p *JimengProvider) AddAccounts(tokens []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("jimeng")
 	for _, raw := range tokens {
 		trimmed := strings.TrimSpace(raw)
 		if strings.Contains(trimmed, "sessionid=") {
@@ -72,10 +74,14 @@ func (p *JimengProvider) AddAccounts(tokens []string) int {
 			}
 		}
 		if trimmed != "" && !existing[trimmed] {
-			p.accounts = append(p.accounts, &jimengAccount{
+			acct := &jimengAccount{
 				SessionID: trimmed,
 				Credits:   66, // 默认每日初始积分预估
-			})
+			}
+			if remarksMap != nil {
+				acct.Remark = remarksMap[stableProviderCredID("jimeng", trimmed)]
+			}
+			p.accounts = append(p.accounts, acct)
 			existing[trimmed] = true
 			added++
 		}
@@ -182,6 +188,10 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.accounts))
 	now := time.Now()
 	for i, a := range p.accounts {
@@ -197,9 +207,22 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 			cooldown = a.CooldownUntil.Format(time.RFC3339)
 		}
 
+		id := fmt.Sprintf("jimeng-acct-%d", i+1)
+		email := fmt.Sprintf("jimeng-%d@bytedance.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "cookie" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, a.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:            fmt.Sprintf("jimeng-acct-%d", i+1),
-			Email:         fmt.Sprintf("jimeng-%d@bytedance.local", i+1),
+			ID:            id,
+			Email:         email,
+			Remark:        a.Remark,
 			Type:          "cookie",
 			Status:        st,
 			PlanType:      "daily_credits",
@@ -251,6 +274,43 @@ func (p *JimengProvider) ExecuteAccountAction(id, action string) (map[string]int
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新即梦账号备注并持久化至数据库。
+func (p *JimengProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *jimengAccount
+	var displayID, displayEmail string
+	for i, a := range p.accounts {
+		rowID := fmt.Sprintf("jimeng-acct-%d", i+1)
+		rowEmail := fmt.Sprintf("jimeng-%d@bytedance.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("jimeng", a.SessionID) == id {
+			a.Remark = trimmed
+			target = a
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("jimeng", target.SessionID, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // GenerateImage 使用即梦文生图

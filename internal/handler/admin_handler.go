@@ -638,6 +638,7 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 		Action   string `json:"action"`
 		Headless *bool  `json:"headless"`
 		Cookie   string `json:"cookie"`
+		Remark   string `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Action == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "缺少 action 参数"}})
@@ -660,6 +661,12 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 			result, err = updater.UpdateAccountCookie(accountID, body.Cookie)
 		} else {
 			err = fmt.Errorf("供应商 %s 不支持在线编辑 Cookie", providerID)
+		}
+	} else if body.Action == "update_remark" {
+		if updater, ok := p.(provider.RemarkUpdater); ok {
+			result, err = updater.UpdateAccountRemark(accountID, body.Remark)
+		} else {
+			err = fmt.Errorf("供应商 %s 不支持编辑账号备注", providerID)
 		}
 	} else if runner, ok := p.(actionWithOpts); ok {
 		result, err = runner.ExecuteAccountActionWithOpts(accountID, body.Action, headless)

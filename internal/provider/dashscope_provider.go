@@ -29,6 +29,7 @@ type dashScopeKey struct {
 	IsExhausted bool
 	TotalCalls  int64
 	FailedCalls int64
+	Remark      string
 }
 
 // DashScopeProvider 阿里云百炼多模态号池与 CosyVoice 语音/万相生图/Wan 视频插件
@@ -68,6 +69,7 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("dashscope")
 	for _, raw := range keys {
 		trimmed := strings.TrimSpace(raw)
 		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
@@ -84,10 +86,14 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 		}
 
 		if !existing[keyVal] && keyVal != "" {
-			p.keys = append(p.keys, &dashScopeKey{
+			item := &dashScopeKey{
 				Key:         keyVal,
 				WorkspaceID: wsID,
-			})
+			}
+			if remarksMap != nil {
+				item.Remark = remarksMap[stableProviderCredID("dashscope", keyVal)]
+			}
+			p.keys = append(p.keys, item)
 			existing[keyVal] = true
 			added++
 		}
@@ -190,6 +196,10 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.keys))
 	for i, k := range p.keys {
 		preview := k.Key
@@ -202,9 +212,22 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 			st = "exhausted"
 		}
 
+		id := fmt.Sprintf("dashscope-key-%d", i+1)
+		email := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "apikey" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, k.WorkspaceID, k.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:           fmt.Sprintf("dashscope-key-%d", i+1),
-			Email:        fmt.Sprintf("dashscope-%d@aliyun.local", i+1),
+			ID:           id,
+			Email:        email,
+			Remark:       k.Remark,
 			Type:         "apikey",
 			Status:       st,
 			PlanType:     "trial_quota",
@@ -254,6 +277,43 @@ func (p *DashScopeProvider) ExecuteAccountAction(id, action string) (map[string]
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新阿里云百炼 API Key 备注并持久化至数据库。
+func (p *DashScopeProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *dashScopeKey
+	var displayID, displayEmail string
+	for i, k := range p.keys {
+		rowID := fmt.Sprintf("dashscope-key-%d", i+1)
+		rowEmail := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("dashscope", k.Key) == id {
+			k.Remark = trimmed
+			target = k
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("dashscope", target.Key, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // ChatCompletionText 调用百炼 OpenAI 兼容文本对话接口，供内部后台 DAG 使用。
