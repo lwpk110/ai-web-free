@@ -404,6 +404,8 @@ func DefaultSyncTables() []SyncTableSpec {
 		NewTypedSyncTable[DramaRunRecord](),
 		NewTypedSyncTable[FreebieDeal](),
 		NewTypedSyncTable[SystemSettingRecord](),
+		NewTypedSyncTable[AssetCollection](),
+		NewTypedSyncTable[UserAsset](SyncTableOptions{HasBlobData: true}),
 	}
 }
 

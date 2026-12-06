@@ -57,6 +57,8 @@ func MaterializePostgresToSQLite(pgDB *gorm.DB, localSQLitePath string) error {
 		&DramaProjectRecord{},
 		&DramaRunRecord{},
 		&SystemSettingRecord{},
+		&AssetCollection{},
+		&UserAsset{},
 	); err != nil {
 		return fmt.Errorf("本地 SQLite AutoMigrate 失败: %w", err)
 	}
@@ -164,6 +166,18 @@ func MaterializePostgresToSQLite(pgDB *gorm.DB, localSQLitePath string) error {
 	if err := pgDB.Find(&sysSettings).Error; err == nil && len(sysSettings) > 0 {
 		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(sysSettings, 100).Error
 		summary["系统配置 (SystemSettingRecord)"] = len(sysSettings)
+	}
+
+	// 12. AssetCollection & UserAsset
+	var assetCollections []AssetCollection
+	if err := pgDB.Find(&assetCollections).Error; err == nil && len(assetCollections) > 0 {
+		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(assetCollections, 100).Error
+		summary["资产合集 (AssetCollection)"] = len(assetCollections)
+	}
+	var userAssets []UserAsset
+	if err := pgDB.Find(&userAssets).Error; err == nil && len(userAssets) > 0 {
+		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(userAssets, 100).Error
+		summary["用户资产库 (UserAsset)"] = len(userAssets)
 	}
 
 	log.Printf("[DB Materialize] ✅ 成功将云端 PostgreSQL 数据全量物化同步至本地 SQLite (%s)！物化清单:", localSQLitePath)

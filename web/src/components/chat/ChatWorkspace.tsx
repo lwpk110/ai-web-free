@@ -23,6 +23,7 @@ import {
   Copy,
   Edit3,
   FileText,
+  FolderHeart,
   Globe,
   ImagePlus,
   KeyRound,
@@ -50,7 +51,17 @@ import {
   searchServerChat,
   type ServerChatPreset,
   type ServerSearchHit,
+  type UserAsset,
 } from "../../api/client";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  type AssetDispatchPayload,
+} from "../../lib/assetBridge";
 import {
   CHAT_REMIX_EVENT,
   consumePendingChatRemix,
@@ -146,6 +157,13 @@ const SLASH_SKILLS: SlashSkillDef[] = [
     description: "从网络/指定 URL 搜索并缓存音色、参考图或视频素材写入系统库供各工坊复用",
     defaultPrompt: "/crawl 古风仙侠女主立绘 参考图",
     icon: Globe,
+  },
+  {
+    command: "/assets",
+    label: "资产库检索/保存",
+    description: "检索收藏的提示词/图片/设定，或让 Copilot 直接将当前产物保存到 #/assets",
+    defaultPrompt: "/assets ",
+    icon: FolderHeart,
   },
   {
     command: "/clear",
@@ -505,24 +523,42 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = ({
               )}
 
               {!isRunning && plainText.trim().length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    dispatchDramaCanvas({
-                      type: "script",
+                <>
+                  <QuickSaveAssetButton
+                    label="收藏"
+                    savedLabel="已存"
+                    buildPayload={() => ({
+                      type: "prompt",
+                      sub_type: "general",
                       title:
-                        plainText.trim().split("\n")[0].slice(0, 22) ||
-                        "对话工坊剧本",
-                      text: plainText,
-                      sourceView: "chat",
-                    })
-                  }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                  title="将此段对话推送到短剧无限画布剧本节点"
-                >
-                  <Clapperboard size={12} />
-                  <span>推至短剧</span>
-                </button>
+                        plainText
+                          .trim()
+                          .split("\n")[0]
+                          .replace(/^#+\s*/, "")
+                          .slice(0, 36) || "Copilot 回答",
+                      content: plainText.trim(),
+                      source: "chat",
+                    })}
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      dispatchDramaCanvas({
+                        type: "script",
+                        title:
+                          plainText.trim().split("\n")[0].slice(0, 22) ||
+                          "对话工坊剧本",
+                        text: plainText,
+                        sourceView: "chat",
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
+                    title="将此段对话推送到短剧无限画布剧本节点"
+                  >
+                    <Clapperboard size={12} />
+                    <span>推至短剧</span>
+                  </button>
+                </>
               )}
             </div>
 
@@ -600,6 +636,52 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
   const [pendingRemix, setPendingRemix] = useState<PendingChatRemix | null>(null);
   const [remixMode, setRemixMode] = useState<"edit" | "chat">("edit");
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
+
+  const applyUserAssetToChat = React.useCallback(
+    (asset: UserAsset) => {
+      if (asset.type === "prompt" && asset.sub_type === "chat_system") {
+        onUpdateConfig((prev) => ({
+          ...prev,
+          systemPrompt: asset.content || asset.description || prev.systemPrompt,
+        }));
+        return;
+      }
+      if (asset.type === "image" && asset.url) {
+        setPendingRemix({
+          id: asset.id,
+          imageUrl: asset.url,
+          prompt: asset.content || asset.title,
+        });
+        setRemixMode("chat");
+        if (asset.content) {
+          aui.composer().setText(asset.content);
+        }
+        return;
+      }
+      const textVal = (asset.content || asset.description || "").trim();
+      if (textVal) {
+        aui.composer().setText(textVal);
+      }
+    },
+    [aui, onUpdateConfig]
+  );
+
+  useEffect(() => {
+    const pendingVault = consumePendingAssetDispatch("chat");
+    if (pendingVault?.asset) {
+      applyUserAssetToChat(pendingVault.asset);
+    }
+    const onVaultDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "chat" && payload.asset) {
+        consumePendingAssetDispatch("chat");
+        applyUserAssetToChat(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
+    return () => window.removeEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
+  }, [applyUserAssetToChat]);
 
   useEffect(() => {
     fetchServerChatPresets()
@@ -1128,6 +1210,15 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                         <Paperclip size={12} />
                         <span>附件</span>
                       </ComposerPrimitive.AddAttachment>
+                      <button
+                        type="button"
+                        onClick={() => setVaultPickerOpen(true)}
+                        className="h-7 inline-flex items-center gap-1 rounded-lg border z-border bg-[var(--bg-canvas)] px-2 text-[11px] font-medium z-text-sec hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
+                        title="从收藏与资产库引用提示词、角色设定或参考图"
+                      >
+                        <FolderHeart size={12} className="text-indigo-500" />
+                        <span>资产库</span>
+                      </button>
                       {QUICK_DOCK_CHIPS.map((chip) => (
                         <button
                           key={chip.label}
@@ -1418,6 +1509,12 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           </div>
         </div>
       )}
+      <AssetVaultPickerModal
+        open={vaultPickerOpen}
+        onClose={() => setVaultPickerOpen(false)}
+        onSelect={applyUserAssetToChat}
+        title="从资产库引用提示词、角色设定或参考图"
+      />
     </div>
   );
 };

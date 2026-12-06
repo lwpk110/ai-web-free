@@ -44,6 +44,7 @@ func setupMCPTestRouter(t *testing.T) (*gin.Engine, *MCPHandler, *opslog.Buffer)
 	mediaH := NewMediaLibraryHandler(audioH, galleryH, videoH, nil)
 	chatWB := NewChatWorkbenchHandler(nil, nil)
 	dramaH := NewDramaHandler(nil, pool, reg, nil)
+	assetH := NewAssetVaultHandler(nil, nil, nil, videoH, audioH)
 
 	mcpH := NewMCPHandler(MCPDeps{
 		Admin:        adminH,
@@ -53,6 +54,7 @@ func setupMCPTestRouter(t *testing.T) (*gin.Engine, *MCPHandler, *opslog.Buffer)
 		Video:        videoH,
 		MediaLibrary: mediaH,
 		ChatWork:     chatWB,
+		Assets:       assetH,
 		OpsLog:       opsBuf,
 	})
 
@@ -173,5 +175,19 @@ func TestUnifiedMCPScopeAndReadOnly(t *testing.T) {
 	entries, _ := opsBuf.Query(opslog.QueryOptions{Search: "mcp", Limit: 20})
 	if len(entries) == 0 {
 		t.Fatalf("expected MCP audit entries in opslog")
+	}
+
+	// 8. Studio Asset Vault MCP tool (create / search / delete guardrail)
+	recAssetCreate := postJSON(r, "/admin/api/v1/mcp/execute", `{"name":"studio_asset_vault","arguments":{"action":"create","type":"prompt","title":"Copilot测试提示词","content":"studio portrait of a cat","tags":["cat"]},"scope":"studio","mode":"full"}`)
+	if recAssetCreate.Code != http.StatusOK || !bytes.Contains(recAssetCreate.Body.Bytes(), []byte("Copilot测试提示词")) {
+		t.Fatalf("expected studio_asset_vault create success, got %d: %s", recAssetCreate.Code, recAssetCreate.Body.String())
+	}
+	recAssetSearch := postJSON(r, "/admin/api/v1/mcp/execute", `{"name":"studio_asset_vault","arguments":{"action":"search","query":"cat"},"scope":"studio","mode":"full"}`)
+	if recAssetSearch.Code != http.StatusOK || !bytes.Contains(recAssetSearch.Body.Bytes(), []byte("Copilot测试提示词")) {
+		t.Fatalf("expected studio_asset_vault search match, got %d: %s", recAssetSearch.Code, recAssetSearch.Body.String())
+	}
+	recAssetDelGuard := postJSON(r, "/admin/api/v1/mcp/execute", `{"name":"studio_asset_vault","arguments":{"action":"delete","id":"asset-1"},"scope":"studio","mode":"full"}`)
+	if recAssetDelGuard.Code != http.StatusConflict {
+		t.Fatalf("expected 409 confirm guardrail for studio_asset_vault delete, got %d: %s", recAssetDelGuard.Code, recAssetDelGuard.Body.String())
 	}
 }

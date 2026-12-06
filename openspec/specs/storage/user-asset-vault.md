@@ -1,0 +1,136 @@
+# 统一用户收藏与创意资产库（User Asset Vault · `#/assets`）设计规范
+
+## 1. 设计目标与工程约束
+
+本规范定义 `ai-web-free` 的统一「用户收藏与创意资产库（`#/assets`）」模块，解决当前各创作工坊（图像、视频、语音、短剧、对话工作台）收藏与资产分散、易随工坊历史清理丢失、且无法跨工坊直接复用的问题。
+
+### 1.1 核心工程约束
+1. **严格零 CGO 与纯静态编译（`CGO_ENABLED=0`）**：
+   - 基于 `internal/db`（GORM + 纯 Go SQLite/PostgreSQL/MySQL）新增持久化表 `asset_collections` 与 `user_assets`，并在 `db == nil` 时提供线程安全的纯内存兜底，绝不依赖本地必须可写磁盘或 CGO 驱动。
+   - 同步接入 `internal/db/db.go` (`CoreModels`)、`internal/db/sync_types.go` (`DefaultSyncTables`)、`internal/db/materialize_pg_to_sqlite.go` 与 `internal/db/migrate_sqlite_to_pg.go`，保证离线物化与云端双向同步一致。
+2. **非破坏性兼容既有表与工坊历史**：
+   - 完整保留现有 `GalleryWork`、`PromptFavorite`、`VideoTaskRecord`、`CustomVoiceModelRecord` 不变，清理工坊历史记录不会删除已收藏转存入 `user_assets` 的资产。
+   - 提供幂等 `POST /admin/api/v1/assets/sync-existing` 接口与前端「从既有收藏/作品同步转存」入口，支持按 `source_ref_id` 与 `content_hash` 去重转存。
+3. **二进制存储与 SHA-256 内容去重**：
+   - 复用现有 `storage.StorageEngine`（`SaveInCategory`：`images` / `videos` / `audio` / `files`，支持本地/七牛分级/内存兜底，并在写入失败或无存储引擎时退回 `BlobData`）。
+   - 对上传、剪贴板粘贴、URL 安全抓存或文本/提示词内容计算 **SHA-256 (`content_hash`)**，同一资产内容重复入库时自动命中去重并返回既有记录（可选更新收藏/置顶状态或关联新合集）。
+   - URL 抓存严格复用 `provider.ValidatePublicMediaURL` SSRF 防护（默认拦截回环/私网/内网域名，测试可通过显式选项注入）。
+4. **双层前端作用域约束**：
+   - `#/assets`（`AssetsVaultView.tsx`）严格遵循 Tailwind CSS + Porcelain / Obsidian 精工设计语言，**严禁在 `#/chat` 之外引入 `@openuidev/react-*`**。
+   - AI Copilot 仅在 `#/chat` 对话链路与统一 MCP 注册表内通过 `studio_asset_vault` 工具及 `/assets` 技能联动查询与保存资产。
+
+---
+
+## 2. 全能创意资产类型与数据模型
+
+### 2.1 资产类型矩阵 (`UserAsset.Type`)
+
+| 类型 (`type`) | 子类型 (`sub_type` 示例) | 核心字段与结构 | 主要目标工坊联动 |
+| :--- | :--- | :--- | :--- |
+| `prompt` | `image` / `video` / `chat_system` / `general` | `content`（正向提示词）、`negative_prompt`、`variables_json`（兼容 `PromptPlaza` 的 `[变量]` 槽位）、`meta_json`（`model` / `size` / `mode` / `provider` / `camera_style`） | `#/image`、`#/video`、`#/chat`、`#/drama` |
+| `image` | `reference` / `portrait` / `scene` / `storyboard` | 二进制托管路径 `url` + 缩略图 `thumb_url`（`?w=480`）、`mime_type`、`file_size` | `#/image`（参考图编辑）、`#/video`（首帧图生视频）、`#/drama`、`#/chat` |
+| `video` | `clip` / `b_roll` / `motion` | 视频文件 `url`、`mime_type`、`meta_json`（`duration` / `aspect_ratio` / `model`） | `#/video`、`#/drama` |
+| `audio` | `voice_sample` / `dubbing` / `bgm` | 音频文件 `url`、`mime_type`、`meta_json`（`voice_id` / `transcript` / `locale` / `gender`） | `#/tts`（音色克隆/试听）、`#/video`（音视频参考）、`#/drama` |
+| `character` | `persona` / `role_card` | `content`（角色小传/设定）、`url`（可选立绘）、`meta_json`（`voice_id` / `appearance` / `personality`） | `#/drama`、`#/chat`、`#/image` |
+| `text` | `script` / `dialogue` / `snippet` | `content`（脚本文本/旁白/长文案） | `#/tts`、`#/drama`、`#/chat` |
+| `file` | `document` / `reference` / `data` | 上传文件 `url`、`file_path`、`mime_type`、`file_size` | `#/chat`、通用下载预览 |
+
+### 2.2 表结构 (`AssetCollection` & `UserAsset`)
+
+- **`asset_collections` (`AssetCollection`)**：
+  - `id` (`varchar(64)`, PK)
+  - `name` (`varchar(128)`, not null, index)
+  - `description` (`text`)
+  - `color` (`varchar(32)`, default `'zinc'`)
+  - `icon` (`varchar(64)`, default `'folder'`)
+  - `sort_order` (`int`, default `0`)
+  - `created_at` / `updated_at`
+- **`user_assets` (`UserAsset`)**：
+  - `id` (`varchar(64)`, PK)
+  - `type` (`varchar(32)`, not null, index)
+  - `sub_type` (`varchar(48)`, index)
+  - `title` (`varchar(255)`, not null, index)
+  - `description` (`text`)
+  - `content` (`text`)
+  - `negative_prompt` (`text`)
+  - `variables_json` (`text`)
+  - `meta_json` (`text`)
+  - `collection_id` (`varchar(64)`, index)
+  - `tags` (`text`, JSON string array)
+  - `is_pinned` (`bool`, index)
+  - `is_favorite` (`bool`, index)
+  - `source` (`varchar(64)`, index)
+  - `source_ref_id` (`varchar(128)`, index)
+  - `source_url` (`text`)
+  - `storage_type` (`varchar(32)`)
+  - `file_path` (`varchar(255)`)
+  - `url` (`text`)
+  - `thumb_url` (`text`)
+  - `blob_data` (`blob`, `json:"-"`)
+  - `file_size` (`bigint`)
+  - `mime_type` (`varchar(128)`)
+  - `content_hash` (`varchar(64)`, index)
+  - `use_count` (`bigint`)
+  - `last_used_at` (`*datetime`)
+  - `created_at` / `updated_at`
+
+---
+
+## 3. 后端 API 契约
+
+### 3.1 管理端路由（受 `AdminAuthorization` 保护）
+- **合集 CRUD**：
+  - `GET /admin/api/v1/asset-collections`：列出全部合集及每合集资产计数。
+  - `POST /admin/api/v1/asset-collections`：创建合集。
+  - `PUT /admin/api/v1/asset-collections/:id`：编辑合集名称、描述、颜色、图标与排序。
+  - `DELETE /admin/api/v1/asset-collections/:id`：删除合集，并将所属资产 `collection_id` 置空（不删除资产本体）。
+- **资产 CRUD 与采集/同步/备份**：
+  - `GET /admin/api/v1/assets`：多维分页检索（`type`、`sub_type`、`collection_id`、`source`、`tag`、`pinned`、`favorite`、`q`、`page`、`page_size`），返回 `items`、`total`、`type_counts`、`collections`。
+  - `GET /admin/api/v1/assets/:id`：获取单条资产详情。
+  - `POST /admin/api/v1/assets`：创建结构化资产（如 `prompt` / `character` / `text` 或带 `b64_json` / `data_url` 的媒体资产），自动计算 SHA-256 并去重。
+  - `PUT /admin/api/v1/assets/:id`：更新资产元数据、提示词、变量槽位、参数、合集、标签、`is_pinned`、`is_favorite`。
+  - `POST /admin/api/v1/assets/:id/use`：记录引用次数（`use_count++`、`last_used_at`）。
+  - `DELETE /admin/api/v1/assets/:id`：删除资产（同时清理物理存储对象）。
+  - `POST /admin/api/v1/assets/upload`：支持 `multipart/form-data`（字段 `file`、`type`、`sub_type`、`title`、`collection_id`、`tags` 等）上传任意图片/视频/音频/文本/文件并完成存储与去重。
+  - `POST /admin/api/v1/assets/fetch-url`：执行 SSRF 安全校验后抓取远端 URL 并落库存储与去重。
+  - `POST /admin/api/v1/assets/sync-existing`：扫描既有 `GalleryWork`（收藏或全部可选）、`PromptFavorite`（联动 `PromptPlaza`）、`VideoTaskRecord`（成功作品）、`CustomVoiceModelRecord`（克隆音色），幂等转存至 `user_assets`。
+  - `GET /admin/api/v1/assets/export?format=json|markdown`：导出资产包为结构化 JSON 或 Markdown（含 YAML/区块元信息、正负向提示词、变量槽位与媒体引用）。
+  - `POST /admin/api/v1/assets/import`：支持 JSON 资产包或 Markdown 提示词文档批量导入，自动 SHA-256 去重。
+  - `GET|HEAD /admin/api/v1/assets/:id/content`：统一读取资产二进制内容（优先本地磁盘/分层存储，退回 `BlobData`），支持 HTTP Range。
+
+### 3.2 对外 `/v1` 与静态路由
+- 受 `GatewayKeyAuth` + `LegacyAuthorization` 保护：
+  - `GET /v1/assets`
+  - `POST /v1/assets`
+  - `GET /v1/assets/:id`
+  - `PUT /v1/assets/:id`
+  - `DELETE /v1/assets/:id`
+  - `POST /v1/assets/upload`
+  - `POST /v1/assets/fetch-url`
+- 静态资源分发（无鉴权读取，强缓存头 + Range 支持）：
+  - `GET|HEAD /storage/files/:filename`
+  - `GET|HEAD /v1/assets/:id/content`
+
+---
+
+## 4. MCP 与 AI Copilot 联动
+
+- 在 `internal/handler/mcp_handler.go` 的 `studio` 作用域注册统一工具 **`studio_asset_vault`**：
+  - `action` 支持：`list`、`search`、`get`、`create`、`fetch_url`、`update`、`delete`（需 `confirm=true`）、`list_collections`、`create_collection`。
+  - 注册只读 Resource：`ai-web-free://studio/asset-vault` 与 `ai-web-free://studio/asset-collections`。
+- 在 `#/chat` 工作台（`ChatWorkspace.tsx` + `chatModelAdapter.ts`）：
+  - 新增 `/assets` 技能胶囊，支持自然语言检索收藏资产、按资产提示词/设定继续创作、以及将对话产物/提示词一键存入资产库。
+  - Composer 工具栏提供「从资产库引用」按钮；消息操作栏提供「⭐ 收藏入库」按钮。
+
+---
+
+## 5. 前端导航、页面与跨工坊桥接
+
+1. **导航与路由**：
+   - `web/src/components/ui.tsx`：`RouteKey` 新增 `"assets"`，`NAV_ITEMS` 在 `group: "studio"` 下新增 `{ id: "assets", group: "studio", label: "收藏与资产库", hash: "#/assets", ... }`。
+   - `web/src/App.tsx`：识别 `#/assets` 并懒加载渲染 `AssetsVaultView`。
+2. **统一跨工坊桥接（`web/src/lib/assetBridge.ts`）**：
+   - 定义 `AssetDispatchTarget = "image" | "video" | "tts" | "drama" | "chat"` 与事件 `ai-web-free:asset-dispatch`，使用 `sessionStorage` + `CustomEvent` 递送，支持跳转后消费与已挂载页面实时消费。
+   - 配套通用轻量弹窗组件（`web/src/components/AssetVaultPickerModal.tsx` 与 `QuickSaveAssetButton` / API），供 `ImageStudio`、`VideoStudio`、`TTSStudio`、`ShortDramaStudio`、`ChatWorkspace` 复用：
+     - **⭐ 收藏入库**：保存当前提示词、参数、生成图片/视频/音频或角色设定到 `user_assets`。
+     - **从资产库引用**：按目标工坊适配的资产类型过滤选择，一键填充提示词/变量/参考图/音色/角色设定/系统提示词。
