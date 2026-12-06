@@ -433,11 +433,15 @@ type UserAsset struct {
 	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"`           // image | video | chat_system | general | reference | portrait | voice_sample | etc.
 	Title          string     `gorm:"size:255;not null;index" json:"title"`
 	Description    string     `gorm:"type:text" json:"description,omitempty"`
-	Content        string     `gorm:"type:text" json:"content,omitempty"`                // 提示词正文、角色设定、脚本文本等
+	Content        string     `gorm:"type:text" json:"content,omitempty"`                // 提示词正文（英文/主正文）、角色设定、脚本文本等
+	ContentZH      string     `gorm:"type:text" json:"content_zh,omitempty"`             // 中文提示词/双语对照正文
 	NegativePrompt string     `gorm:"type:text" json:"negative_prompt,omitempty"`        // 负向提示词
 	VariablesJSON  string     `gorm:"type:text" json:"variables_json,omitempty"`         // JSON 数组，兼容 PromptPlaza Variable 槽位
 	MetaJSON       string     `gorm:"type:text" json:"meta_json,omitempty"`              // JSON 对象（推荐模型/尺寸/模式/运镜/音色/角色属性等）
 	CollectionID   string     `gorm:"size:64;index" json:"collection_id,omitempty"`
+	ParentAssetID  string     `gorm:"size:64;index" json:"parent_asset_id,omitempty"`    // 所属父资产 ID（如效果图关联的 prompt/character）
+	GroupID        string     `gorm:"size:64;index" json:"group_id,omitempty"`           // 复合资产分组 ID
+	CoverURL       string     `gorm:"type:text" json:"cover_url,omitempty"`              // 主资产封面图 URL（用于 prompt/character 卡片预览）
 	Tags           []string   `gorm:"serializer:json;type:text" json:"tags,omitempty"`
 	IsPinned       bool       `gorm:"default:false;index" json:"is_pinned"`
 	IsFavorite     bool       `gorm:"default:false;index" json:"is_favorite"`

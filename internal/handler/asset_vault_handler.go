@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/promptplaza"
 	"ai-web-free/internal/provider"
@@ -33,8 +35,17 @@ const (
 	maxAssetFetchBytes  = 40 << 20 // 40 MB
 )
 
+// AssetTextAIExecutor 抽象文本解析 LLM 执行器（返回模型输出、实际模型名与错误）。
+type AssetTextAIExecutor func(ctx context.Context, model, systemPrompt, userPrompt string) (output string, usedModel string, err error)
+
+// AssetVisionAIExecutor 抽象多模态视觉推理执行器（返回模型输出、思考过程、实际供应商、实际模型名与错误）。
+type AssetVisionAIExecutor func(ctx context.Context, model, systemPrompt, userPrompt string, imgBytes []byte, mimeType, filename string) (output string, reasoning string, usedProvider string, usedModel string, err error)
+
+// AssetBrowserFetchFunc 抽象动态网页浏览器渲染抓取函数（用于测试注入或本机 Chrome SPA 兜底）。
+type AssetBrowserFetchFunc func(ctx context.Context, targetURL string) (renderedHTML string, pageTitle string, finalURL string, imageURLs []string, err error)
+
 // AssetVaultHandler 提供统一用户收藏与创意资产库（#/assets）API，
-// 支持提示词、图像、视频、音频/音色、角色设定、文本与通用文件持久化、SHA-256 去重及内存兜底。
+// 支持提示词、图像、视频、音频/音色、角色设定、文本与通用文件持久化、复合资产画廊、AI 智能解析/反推与内存兜底。
 type AssetVaultHandler struct {
 	db            *gorm.DB
 	storageEngine storage.StorageEngine
@@ -42,12 +53,20 @@ type AssetVaultHandler struct {
 	videoHandler  *VideoHandler
 	audioHandler  *AudioHandler
 
+	runtime     *GatewayRuntime
+	accountPool *accounts.Pool
+	cfg         *config.Config
+	registry    *provider.Registry
+
 	mu             sync.RWMutex
 	memCollections map[string]db.AssetCollection
 	memAssets      map[string]db.UserAsset
 
 	fetchClient       *http.Client
 	allowPrivateFetch bool
+	textAIExec        AssetTextAIExecutor
+	visionAIExec      AssetVisionAIExecutor
+	browserFetchFn    AssetBrowserFetchFunc
 }
 
 // NewAssetVaultHandler 构建统一用户收藏与创意资产库控制器。
@@ -69,10 +88,29 @@ func NewAssetVaultHandler(
 	}
 }
 
+// SetGatewayDeps 注入网关运行时、账号池、配置与插件注册表，供 AI 解析/模型探测与视觉反推复用。
+func (h *AssetVaultHandler) SetGatewayDeps(rt *GatewayRuntime, pool *accounts.Pool, cfg *config.Config, registry *provider.Registry) {
+	h.runtime = rt
+	h.accountPool = pool
+	h.cfg = cfg
+	h.registry = registry
+}
+
 // SetFetchOptions 覆盖 URL 抓取 HTTP 客户端与私有网络校验策略（供单元测试注入 mock 服务）。
 func (h *AssetVaultHandler) SetFetchOptions(client *http.Client, allowPrivate bool) {
 	h.fetchClient = client
 	h.allowPrivateFetch = allowPrivate
+}
+
+// SetAIExecutors 覆盖文本与多模态视觉 AI 执行器（供单元测试注入 mock 模型响应）。
+func (h *AssetVaultHandler) SetAIExecutors(textFn AssetTextAIExecutor, visionFn AssetVisionAIExecutor) {
+	h.textAIExec = textFn
+	h.visionAIExec = visionFn
+}
+
+// SetBrowserFetchFunc 覆盖动态 SPA 浏览器渲染抓取函数（供单元测试注入 mock 渲染结果）。
+func (h *AssetVaultHandler) SetBrowserFetchFunc(fn AssetBrowserFetchFunc) {
+	h.browserFetchFn = fn
 }
 
 // ─── 合集 CRUD ────────────────────────────────────────────────────────────────
@@ -318,6 +356,38 @@ func (h *AssetVaultHandler) DeleteCollection(c *gin.Context) {
 
 // ─── 资产 CRUD、上传、URL 抓取与内容服务 ────────────────────────────────────
 
+type AssetAttachmentSummary struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	SubType  string `json:"sub_type,omitempty"`
+	Title    string `json:"title"`
+	URL      string `json:"url,omitempty"`
+	ThumbURL string `json:"thumb_url,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+	IsCover  bool   `json:"is_cover,omitempty"`
+}
+
+type AssetParentSummary struct {
+	ID             string `json:"id"`
+	Type           string `json:"type"`
+	SubType        string `json:"sub_type,omitempty"`
+	Title          string `json:"title"`
+	Content        string `json:"content,omitempty"`
+	ContentZH      string `json:"content_zh,omitempty"`
+	NegativePrompt string `json:"negative_prompt,omitempty"`
+	VariablesJSON  string `json:"variables_json,omitempty"`
+	MetaJSON       string `json:"meta_json,omitempty"`
+	CoverURL       string `json:"cover_url,omitempty"`
+}
+
+type UserAssetResponse struct {
+	db.UserAsset
+	AttachmentCount int                      `json:"attachment_count,omitempty"`
+	Attachments     []AssetAttachmentSummary `json:"attachments,omitempty"`
+	ParentAsset     *AssetParentSummary      `json:"parent_asset,omitempty"`
+}
+
 type createAssetRequest struct {
 	ID             string   `json:"id"`
 	Type           string   `json:"type"`
@@ -325,10 +395,14 @@ type createAssetRequest struct {
 	Title          string   `json:"title"`
 	Description    string   `json:"description"`
 	Content        string   `json:"content"`
+	ContentZH      string   `json:"content_zh"`
 	NegativePrompt string   `json:"negative_prompt"`
 	VariablesJSON  string   `json:"variables_json"`
 	MetaJSON       string   `json:"meta_json"`
 	CollectionID   string   `json:"collection_id"`
+	ParentAssetID  string   `json:"parent_asset_id"`
+	GroupID        string   `json:"group_id"`
+	CoverURL       string   `json:"cover_url"`
 	Tags           []string `json:"tags"`
 	IsPinned       bool     `json:"is_pinned"`
 	IsFavorite     *bool    `json:"is_favorite"`
@@ -346,10 +420,14 @@ type updateAssetRequest struct {
 	Title          *string   `json:"title"`
 	Description    *string   `json:"description"`
 	Content        *string   `json:"content"`
+	ContentZH      *string   `json:"content_zh"`
 	NegativePrompt *string   `json:"negative_prompt"`
 	VariablesJSON  *string   `json:"variables_json"`
 	MetaJSON       *string   `json:"meta_json"`
 	CollectionID   *string   `json:"collection_id"`
+	ParentAssetID  *string   `json:"parent_asset_id"`
+	GroupID        *string   `json:"group_id"`
+	CoverURL       *string   `json:"cover_url"`
 	Tags           *[]string `json:"tags"`
 	IsPinned       *bool     `json:"is_pinned"`
 	IsFavorite     *bool     `json:"is_favorite"`
@@ -406,7 +484,7 @@ func inferAssetTypeFromMime(mimeType, filename string) string {
 	}
 }
 
-func computeAssetContentHash(assetType, subType, content, negativePrompt, variablesJSON, rawURL string, binaryData []byte) string {
+func computeAssetContentHash(assetType, subType, content, contentZH, negativePrompt, variablesJSON, rawURL string, binaryData []byte) string {
 	h := sha256.New()
 	if len(binaryData) > 0 {
 		_, _ = h.Write([]byte("bin:" + normalizeAssetType(assetType) + "\n"))
@@ -416,6 +494,9 @@ func computeAssetContentHash(assetType, subType, content, negativePrompt, variab
 	_, _ = h.Write([]byte("txt:" + normalizeAssetType(assetType) + "\n"))
 	_, _ = h.Write([]byte(strings.TrimSpace(subType) + "\n"))
 	_, _ = h.Write([]byte(strings.TrimSpace(content) + "\n"))
+	if strings.TrimSpace(contentZH) != "" {
+		_, _ = h.Write([]byte("zh:" + strings.TrimSpace(contentZH) + "\n"))
+	}
 	_, _ = h.Write([]byte(strings.TrimSpace(negativePrompt) + "\n"))
 	_, _ = h.Write([]byte(strings.TrimSpace(variablesJSON) + "\n"))
 	_, _ = h.Write([]byte(strings.TrimSpace(rawURL)))
@@ -569,6 +650,7 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 			asset.Type,
 			asset.SubType,
 			asset.Content,
+			asset.ContentZH,
 			asset.NegativePrompt,
 			asset.VariablesJSON,
 			asset.URL,
@@ -591,6 +673,22 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 				existing.CollectionID = asset.CollectionID
 				changed = true
 			}
+			if asset.ParentAssetID != "" && existing.ParentAssetID == "" {
+				existing.ParentAssetID = asset.ParentAssetID
+				changed = true
+			}
+			if asset.GroupID != "" && existing.GroupID == "" {
+				existing.GroupID = asset.GroupID
+				changed = true
+			}
+			if asset.CoverURL != "" && existing.CoverURL == "" {
+				existing.CoverURL = asset.CoverURL
+				changed = true
+			}
+			if asset.ContentZH != "" && existing.ContentZH == "" {
+				existing.ContentZH = asset.ContentZH
+				changed = true
+			}
 			if len(asset.Tags) > 0 {
 				mergedTags := normalizeGalleryTags(append(append([]string(nil), existing.Tags...), asset.Tags...))
 				if len(mergedTags) != len(existing.Tags) {
@@ -606,6 +704,10 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 						cur.IsFavorite = existing.IsFavorite
 						cur.IsPinned = existing.IsPinned
 						cur.CollectionID = existing.CollectionID
+						cur.ParentAssetID = existing.ParentAssetID
+						cur.GroupID = existing.GroupID
+						cur.CoverURL = existing.CoverURL
+						cur.ContentZH = existing.ContentZH
 						cur.Tags = existing.Tags
 						cur.UpdatedAt = existing.UpdatedAt
 						h.memAssets[existing.ID] = cur
@@ -613,11 +715,15 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 					h.mu.Unlock()
 				} else {
 					_ = h.db.Model(&db.UserAsset{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
-						"is_favorite":   existing.IsFavorite,
-						"is_pinned":     existing.IsPinned,
-						"collection_id": existing.CollectionID,
-						"tags":          existing.Tags,
-						"updated_at":    existing.UpdatedAt,
+						"is_favorite":     existing.IsFavorite,
+						"is_pinned":       existing.IsPinned,
+						"collection_id":   existing.CollectionID,
+						"parent_asset_id": existing.ParentAssetID,
+						"group_id":        existing.GroupID,
+						"cover_url":       existing.CoverURL,
+						"content_zh":      existing.ContentZH,
+						"tags":            existing.Tags,
+						"updated_at":      existing.UpdatedAt,
 					}).Error
 				}
 			}
@@ -686,6 +792,120 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 	return &asset, false, nil
 }
 
+func (h *AssetVaultHandler) enrichAssetResponses(items []db.UserAsset) []UserAssetResponse {
+	out := make([]UserAssetResponse, len(items))
+	if len(items) == 0 {
+		return out
+	}
+
+	itemIDs := make([]string, 0, len(items))
+	parentIDSet := make(map[string]bool)
+	parentIDs := make([]string, 0)
+	for _, a := range items {
+		itemIDs = append(itemIDs, a.ID)
+		if a.ParentAssetID != "" && !parentIDSet[a.ParentAssetID] {
+			parentIDSet[a.ParentAssetID] = true
+			parentIDs = append(parentIDs, a.ParentAssetID)
+		}
+	}
+
+	childrenByParent := make(map[string][]db.UserAsset)
+	parentByID := make(map[string]db.UserAsset)
+
+	if h.db == nil {
+		h.mu.RLock()
+		itemIDSet := make(map[string]bool, len(itemIDs))
+		for _, id := range itemIDs {
+			itemIDSet[id] = true
+		}
+		for _, candidate := range h.memAssets {
+			candidate.BlobData = nil
+			if candidate.ParentAssetID != "" && itemIDSet[candidate.ParentAssetID] {
+				childrenByParent[candidate.ParentAssetID] = append(childrenByParent[candidate.ParentAssetID], candidate)
+			}
+			if parentIDSet[candidate.ID] {
+				parentByID[candidate.ID] = candidate
+			}
+		}
+		h.mu.RUnlock()
+	} else {
+		var children []db.UserAsset
+		if err := h.db.Omit("blob_data").Where("parent_asset_id IN ?", itemIDs).Order("created_at asc").Find(&children).Error; err == nil {
+			for _, ch := range children {
+				childrenByParent[ch.ParentAssetID] = append(childrenByParent[ch.ParentAssetID], ch)
+			}
+		}
+		if len(parentIDs) > 0 {
+			var parents []db.UserAsset
+			if err := h.db.Omit("blob_data").Where("id IN ?", parentIDs).Find(&parents).Error; err == nil {
+				for _, p := range parents {
+					parentByID[p.ID] = p
+				}
+			}
+		}
+	}
+
+	for i, item := range items {
+		item.BlobData = nil
+		resp := UserAssetResponse{UserAsset: item}
+		children := childrenByParent[item.ID]
+		if len(children) > 0 {
+			sort.SliceStable(children, func(a, b int) bool {
+				return children[a].CreatedAt.Before(children[b].CreatedAt)
+			})
+			coverMatch := strings.TrimSpace(item.CoverURL)
+			atts := make([]AssetAttachmentSummary, 0, len(children))
+			for _, ch := range children {
+				isCover := coverMatch != "" && (ch.URL == coverMatch || ch.ThumbURL == coverMatch)
+				atts = append(atts, AssetAttachmentSummary{
+					ID:       ch.ID,
+					Type:     ch.Type,
+					SubType:  ch.SubType,
+					Title:    ch.Title,
+					URL:      ch.URL,
+					ThumbURL: ch.ThumbURL,
+					MimeType: ch.MimeType,
+					FileSize: ch.FileSize,
+					IsCover:  isCover,
+				})
+			}
+			// 若未显式设置封面且存在附件图，自动用首张附件作为响应封面
+			if resp.CoverURL == "" {
+				resp.CoverURL = firstNonEmptyString(atts[0].ThumbURL, atts[0].URL)
+				atts[0].IsCover = true
+			}
+			resp.Attachments = atts
+			resp.AttachmentCount = len(atts)
+		}
+		if item.ParentAssetID != "" {
+			if p, ok := parentByID[item.ParentAssetID]; ok {
+				resp.ParentAsset = &AssetParentSummary{
+					ID:             p.ID,
+					Type:           p.Type,
+					SubType:        p.SubType,
+					Title:          p.Title,
+					Content:        p.Content,
+					ContentZH:      p.ContentZH,
+					NegativePrompt: p.NegativePrompt,
+					VariablesJSON:  p.VariablesJSON,
+					MetaJSON:       p.MetaJSON,
+					CoverURL:       p.CoverURL,
+				}
+			}
+		}
+		out[i] = resp
+	}
+	return out
+}
+
+func (h *AssetVaultHandler) enrichSingleAsset(item db.UserAsset) UserAssetResponse {
+	res := h.enrichAssetResponses([]db.UserAsset{item})
+	if len(res) > 0 {
+		return res[0]
+	}
+	return UserAssetResponse{UserAsset: item}
+}
+
 // ListAssets GET /admin/api/v1/assets & GET /v1/assets
 func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
@@ -700,6 +920,8 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 	assetType := strings.TrimSpace(c.Query("type"))
 	subType := strings.TrimSpace(c.Query("sub_type"))
 	collectionID := strings.TrimSpace(c.Query("collection_id"))
+	parentAssetID := strings.TrimSpace(c.Query("parent_asset_id"))
+	groupID := strings.TrimSpace(c.Query("group_id"))
 	source := strings.TrimSpace(c.Query("source"))
 	tag := strings.ToLower(strings.TrimSpace(c.Query("tag")))
 	pinnedOnly := strings.EqualFold(strings.TrimSpace(c.Query("pinned")), "true")
@@ -734,6 +956,12 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 			} else if collectionID != "" && collectionID != "all" && a.CollectionID != collectionID {
 				continue
 			}
+			if parentAssetID != "" && a.ParentAssetID != parentAssetID {
+				continue
+			}
+			if groupID != "" && a.GroupID != groupID {
+				continue
+			}
 			if source != "" && source != "all" && a.Source != source {
 				continue
 			}
@@ -756,7 +984,7 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 				}
 			}
 			if q != "" {
-				haystack := strings.ToLower(a.Title + " " + a.Description + " " + a.Content + " " + a.NegativePrompt + " " + strings.Join(a.Tags, " "))
+				haystack := strings.ToLower(a.Title + " " + a.Description + " " + a.Content + " " + a.ContentZH + " " + a.NegativePrompt + " " + strings.Join(a.Tags, " "))
 				if !strings.Contains(haystack, q) {
 					continue
 				}
@@ -779,7 +1007,7 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 			end = len(filtered)
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"items":       filtered[start:end],
+			"items":       h.enrichAssetResponses(filtered[start:end]),
 			"total":       total,
 			"page":        page,
 			"page_size":   pageSize,
@@ -814,6 +1042,12 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 	} else if collectionID != "" && collectionID != "all" {
 		query = query.Where("collection_id = ?", collectionID)
 	}
+	if parentAssetID != "" {
+		query = query.Where("parent_asset_id = ?", parentAssetID)
+	}
+	if groupID != "" {
+		query = query.Where("group_id = ?", groupID)
+	}
 	if source != "" && source != "all" {
 		query = query.Where("source = ?", source)
 	}
@@ -828,7 +1062,7 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 	}
 	if q != "" {
 		pat := "%" + q + "%"
-		query = query.Where("(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(content) LIKE ? OR LOWER(negative_prompt) LIKE ? OR LOWER(tags) LIKE ?)", pat, pat, pat, pat, pat)
+		query = query.Where("(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(content) LIKE ? OR LOWER(content_zh) LIKE ? OR LOWER(negative_prompt) LIKE ? OR LOWER(tags) LIKE ?)", pat, pat, pat, pat, pat, pat)
 	}
 
 	var total int64
@@ -844,7 +1078,7 @@ func (h *AssetVaultHandler) ListAssets(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"items":       items,
+		"items":       h.enrichAssetResponses(items),
 		"total":       total,
 		"page":        page,
 		"page_size":   pageSize,
@@ -868,8 +1102,7 @@ func (h *AssetVaultHandler) GetAsset(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
 			return
 		}
-		a.BlobData = nil
-		c.JSON(http.StatusOK, a)
+		c.JSON(http.StatusOK, h.enrichSingleAsset(a))
 		return
 	}
 	var asset db.UserAsset
@@ -877,7 +1110,7 @@ func (h *AssetVaultHandler) GetAsset(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
 		return
 	}
-	c.JSON(http.StatusOK, asset)
+	c.JSON(http.StatusOK, h.enrichSingleAsset(asset))
 }
 
 // CreateAsset POST /admin/api/v1/assets & POST /v1/assets
@@ -914,10 +1147,14 @@ func (h *AssetVaultHandler) CreateAsset(c *gin.Context) {
 		Title:          strings.TrimSpace(req.Title),
 		Description:    strings.TrimSpace(req.Description),
 		Content:        req.Content,
+		ContentZH:      req.ContentZH,
 		NegativePrompt: req.NegativePrompt,
 		VariablesJSON:  strings.TrimSpace(req.VariablesJSON),
 		MetaJSON:       strings.TrimSpace(req.MetaJSON),
 		CollectionID:   strings.TrimSpace(req.CollectionID),
+		ParentAssetID:  strings.TrimSpace(req.ParentAssetID),
+		GroupID:        strings.TrimSpace(req.GroupID),
+		CoverURL:       strings.TrimSpace(req.CoverURL),
 		Tags:           req.Tags,
 		IsPinned:       req.IsPinned,
 		IsFavorite:     isFav,
@@ -938,7 +1175,7 @@ func (h *AssetVaultHandler) CreateAsset(c *gin.Context) {
 		status = http.StatusOK
 	}
 	c.JSON(status, gin.H{
-		"asset":        saved,
+		"asset":        h.enrichSingleAsset(*saved),
 		"deduplicated": dup,
 	})
 }
@@ -972,6 +1209,9 @@ func (h *AssetVaultHandler) UpdateAsset(c *gin.Context) {
 		if req.Content != nil {
 			a.Content = *req.Content
 		}
+		if req.ContentZH != nil {
+			a.ContentZH = *req.ContentZH
+		}
 		if req.NegativePrompt != nil {
 			a.NegativePrompt = *req.NegativePrompt
 		}
@@ -983,6 +1223,15 @@ func (h *AssetVaultHandler) UpdateAsset(c *gin.Context) {
 		}
 		if req.CollectionID != nil {
 			a.CollectionID = strings.TrimSpace(*req.CollectionID)
+		}
+		if req.ParentAssetID != nil {
+			a.ParentAssetID = strings.TrimSpace(*req.ParentAssetID)
+		}
+		if req.GroupID != nil {
+			a.GroupID = strings.TrimSpace(*req.GroupID)
+		}
+		if req.CoverURL != nil {
+			a.CoverURL = strings.TrimSpace(*req.CoverURL)
 		}
 		if req.Tags != nil {
 			a.Tags = normalizeGalleryTags(*req.Tags)
@@ -998,16 +1247,16 @@ func (h *AssetVaultHandler) UpdateAsset(c *gin.Context) {
 
 	if h.db == nil {
 		h.mu.Lock()
-		defer h.mu.Unlock()
 		a, ok := h.memAssets[id]
 		if !ok {
+			h.mu.Unlock()
 			c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
 			return
 		}
 		applyUpdates(&a)
 		h.memAssets[id] = a
-		a.BlobData = nil
-		c.JSON(http.StatusOK, a)
+		h.mu.Unlock()
+		c.JSON(http.StatusOK, h.enrichSingleAsset(a))
 		return
 	}
 
@@ -1023,10 +1272,14 @@ func (h *AssetVaultHandler) UpdateAsset(c *gin.Context) {
 		"title":           asset.Title,
 		"description":     asset.Description,
 		"content":         asset.Content,
+		"content_zh":      asset.ContentZH,
 		"negative_prompt": asset.NegativePrompt,
 		"variables_json":  asset.VariablesJSON,
 		"meta_json":       asset.MetaJSON,
 		"collection_id":   asset.CollectionID,
+		"parent_asset_id": asset.ParentAssetID,
+		"group_id":        asset.GroupID,
+		"cover_url":       asset.CoverURL,
 		"tags":            asset.Tags,
 		"is_pinned":       asset.IsPinned,
 		"is_favorite":     asset.IsFavorite,
@@ -1035,7 +1288,7 @@ func (h *AssetVaultHandler) UpdateAsset(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, asset)
+	c.JSON(http.StatusOK, h.enrichSingleAsset(asset))
 }
 
 // UseAsset POST /admin/api/v1/assets/:id/use — 递增引用次数
@@ -1076,29 +1329,70 @@ func (h *AssetVaultHandler) UseAsset(c *gin.Context) {
 }
 
 // DeleteAsset DELETE /admin/api/v1/assets/:id & DELETE /v1/assets/:id
+// 支持 ?delete_children=true（默认 false，仅解除子资产的 parent_asset_id 关联而保留独立图像）。
 func (h *AssetVaultHandler) DeleteAsset(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
 	if id == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "id is required"})
 		return
 	}
-	var filePath string
+	deleteChildren := strings.EqualFold(strings.TrimSpace(c.Query("delete_children")), "true")
+	if !deleteChildren && c.Request.ContentLength > 0 {
+		var body struct {
+			DeleteChildren bool `json:"delete_children"`
+		}
+		if err := c.ShouldBindJSON(&body); err == nil {
+			deleteChildren = body.DeleteChildren
+		}
+	}
+
+	var deletePaths []string
+	var unlinkedCount int
+	var deletedChildrenCount int
+
 	if h.db == nil {
 		h.mu.Lock()
 		a, ok := h.memAssets[id]
 		if ok {
-			filePath = a.FilePath
+			if a.FilePath != "" {
+				deletePaths = append(deletePaths, a.FilePath)
+			}
 			delete(h.memAssets, id)
+			for k, ch := range h.memAssets {
+				if ch.ParentAssetID == id {
+					if deleteChildren {
+						if ch.FilePath != "" {
+							deletePaths = append(deletePaths, ch.FilePath)
+						}
+						delete(h.memAssets, k)
+						deletedChildrenCount++
+					} else {
+						ch.ParentAssetID = ""
+						ch.UpdatedAt = time.Now().UTC()
+						h.memAssets[k] = ch
+						unlinkedCount++
+					}
+				}
+			}
 		}
 		h.mu.Unlock()
 		if !ok {
 			c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
 			return
 		}
-		if filePath != "" && h.storageEngine != nil {
-			_ = h.storageEngine.Delete(c.Request.Context(), filePath)
+		if h.storageEngine != nil {
+			for _, fp := range deletePaths {
+				if fp != "" {
+					_ = h.storageEngine.Delete(c.Request.Context(), fp)
+				}
+			}
 		}
-		c.JSON(http.StatusOK, gin.H{"success": true, "id": id})
+		c.JSON(http.StatusOK, gin.H{
+			"success":          true,
+			"id":               id,
+			"unlinked_count":   unlinkedCount,
+			"deleted_children": deletedChildrenCount,
+		})
 		return
 	}
 
@@ -1107,20 +1401,60 @@ func (h *AssetVaultHandler) DeleteAsset(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
 		return
 	}
-	filePath = asset.FilePath
-	if err := h.db.Delete(&db.UserAsset{}, "id = ?", id).Error; err != nil {
+	if asset.FilePath != "" {
+		deletePaths = append(deletePaths, asset.FilePath)
+	}
+
+	var children []db.UserAsset
+	_ = h.db.Omit("blob_data").Where("parent_asset_id = ?", id).Find(&children).Error
+
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if deleteChildren {
+			for _, ch := range children {
+				if ch.FilePath != "" {
+					deletePaths = append(deletePaths, ch.FilePath)
+				}
+			}
+			res := tx.Delete(&db.UserAsset{}, "parent_asset_id = ?", id)
+			if res.Error != nil {
+				return res.Error
+			}
+			deletedChildrenCount = int(res.RowsAffected)
+		} else if len(children) > 0 {
+			res := tx.Model(&db.UserAsset{}).Where("parent_asset_id = ?", id).Updates(map[string]interface{}{
+				"parent_asset_id": "",
+				"updated_at":      time.Now().UTC(),
+			})
+			if res.Error != nil {
+				return res.Error
+			}
+			unlinkedCount = int(res.RowsAffected)
+		}
+		return tx.Delete(&db.UserAsset{}, "id = ?", id).Error
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if filePath != "" && h.storageEngine != nil {
-		// 仅当无其他资产引用同一存储路径时才删除物理文件
-		var refCount int64
-		_ = h.db.Model(&db.UserAsset{}).Where("file_path = ?", filePath).Count(&refCount).Error
-		if refCount == 0 {
-			_ = h.storageEngine.Delete(c.Request.Context(), filePath)
+
+	if h.storageEngine != nil {
+		for _, fp := range deletePaths {
+			if fp == "" {
+				continue
+			}
+			var refCount int64
+			_ = h.db.Model(&db.UserAsset{}).Where("file_path = ?", fp).Count(&refCount).Error
+			if refCount == 0 {
+				_ = h.storageEngine.Delete(c.Request.Context(), fp)
+			}
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "id": id})
+	c.JSON(http.StatusOK, gin.H{
+		"success":          true,
+		"id":               id,
+		"unlinked_count":   unlinkedCount,
+		"deleted_children": deletedChildrenCount,
+	})
 }
 
 // UploadAsset POST /admin/api/v1/assets/upload & POST /v1/assets/upload
@@ -1198,18 +1532,22 @@ func (h *AssetVaultHandler) UploadAsset(c *gin.Context) {
 	}
 
 	asset := db.UserAsset{
-		Type:         rawType,
-		SubType:      strings.TrimSpace(c.PostForm("sub_type")),
-		Title:        title,
-		Description:  strings.TrimSpace(c.PostForm("description")),
-		Content:      content,
-		MetaJSON:     strings.TrimSpace(c.PostForm("meta_json")),
-		CollectionID: strings.TrimSpace(c.PostForm("collection_id")),
-		Tags:         tags,
-		IsPinned:     strings.EqualFold(c.PostForm("is_pinned"), "true"),
-		IsFavorite:   true,
-		Source:       firstNonEmptyString(strings.TrimSpace(c.PostForm("source")), "upload"),
-		MimeType:     mimeType,
+		Type:          rawType,
+		SubType:       strings.TrimSpace(c.PostForm("sub_type")),
+		Title:         title,
+		Description:   strings.TrimSpace(c.PostForm("description")),
+		Content:       content,
+		ContentZH:     strings.TrimSpace(c.PostForm("content_zh")),
+		MetaJSON:      strings.TrimSpace(c.PostForm("meta_json")),
+		CollectionID:  strings.TrimSpace(c.PostForm("collection_id")),
+		ParentAssetID: strings.TrimSpace(c.PostForm("parent_asset_id")),
+		GroupID:       strings.TrimSpace(c.PostForm("group_id")),
+		CoverURL:      strings.TrimSpace(c.PostForm("cover_url")),
+		Tags:          tags,
+		IsPinned:      strings.EqualFold(c.PostForm("is_pinned"), "true"),
+		IsFavorite:    true,
+		Source:        firstNonEmptyString(strings.TrimSpace(c.PostForm("source")), "upload"),
+		MimeType:      mimeType,
 	}
 
 	saved, dup, err := h.saveAssetRecord(c.Request.Context(), asset, data, true)
@@ -1222,20 +1560,22 @@ func (h *AssetVaultHandler) UploadAsset(c *gin.Context) {
 		status = http.StatusOK
 	}
 	c.JSON(status, gin.H{
-		"asset":        saved,
+		"asset":        h.enrichSingleAsset(*saved),
 		"deduplicated": dup,
 	})
 }
 
 type fetchURLAssetRequest struct {
-	URL          string   `json:"url" binding:"required"`
-	Type         string   `json:"type"`
-	SubType      string   `json:"sub_type"`
-	Title        string   `json:"title"`
-	Description  string   `json:"description"`
-	CollectionID string   `json:"collection_id"`
-	Tags         []string `json:"tags"`
-	IsPinned     bool     `json:"is_pinned"`
+	URL           string   `json:"url" binding:"required"`
+	Type          string   `json:"type"`
+	SubType       string   `json:"sub_type"`
+	Title         string   `json:"title"`
+	Description   string   `json:"description"`
+	CollectionID  string   `json:"collection_id"`
+	ParentAssetID string   `json:"parent_asset_id"`
+	GroupID       string   `json:"group_id"`
+	Tags          []string `json:"tags"`
+	IsPinned      bool     `json:"is_pinned"`
 }
 
 // FetchURLAsset POST /admin/api/v1/assets/fetch-url & POST /v1/assets/fetch-url
@@ -1322,18 +1662,20 @@ func (h *AssetVaultHandler) FetchURLAsset(c *gin.Context) {
 	}
 
 	asset := db.UserAsset{
-		Type:         assetType,
-		SubType:      strings.TrimSpace(req.SubType),
-		Title:        title,
-		Description:  strings.TrimSpace(req.Description),
-		Content:      content,
-		CollectionID: strings.TrimSpace(req.CollectionID),
-		Tags:         req.Tags,
-		IsPinned:     req.IsPinned,
-		IsFavorite:   true,
-		Source:       "url_fetch",
-		SourceURL:    parsedURL.String(),
-		MimeType:     mimeType,
+		Type:          assetType,
+		SubType:       strings.TrimSpace(req.SubType),
+		Title:         title,
+		Description:   strings.TrimSpace(req.Description),
+		Content:       content,
+		CollectionID:  strings.TrimSpace(req.CollectionID),
+		ParentAssetID: strings.TrimSpace(req.ParentAssetID),
+		GroupID:       strings.TrimSpace(req.GroupID),
+		Tags:          req.Tags,
+		IsPinned:      req.IsPinned,
+		IsFavorite:    true,
+		Source:        "url_fetch",
+		SourceURL:     parsedURL.String(),
+		MimeType:      mimeType,
 	}
 
 	saved, dup, err := h.saveAssetRecord(c.Request.Context(), asset, data, true)
@@ -1346,8 +1688,343 @@ func (h *AssetVaultHandler) FetchURLAsset(c *gin.Context) {
 		status = http.StatusOK
 	}
 	c.JSON(status, gin.H{
-		"asset":        saved,
+		"asset":        h.enrichSingleAsset(*saved),
 		"deduplicated": dup,
+	})
+}
+
+// ─── 复合资产与关联画廊创建 (Bundle) ─────────────────────────────────────────────
+
+type bundleAttachmentInput struct {
+	AssetID   string   `json:"asset_id"`
+	Type      string   `json:"type"`
+	SubType   string   `json:"sub_type"`
+	Title     string   `json:"title"`
+	Content   string   `json:"content"`
+	URL       string   `json:"url"`
+	RemoteURL string   `json:"remote_url"`
+	B64JSON   string   `json:"b64_json"`
+	DataURL   string   `json:"data_url"`
+	MimeType  string   `json:"mime_type"`
+	Tags      []string `json:"tags"`
+	IsCover   bool     `json:"is_cover"`
+}
+
+type createAssetBundleRequest struct {
+	Primary     createAssetRequest      `json:"primary"`
+	Attachments []bundleAttachmentInput `json:"attachments"`
+	CoverURL    string                  `json:"cover_url"`
+}
+
+func (h *AssetVaultHandler) downloadRemoteURLBytes(ctx context.Context, rawURL string) ([]byte, string, string, error) {
+	parsedURL, err := provider.ValidatePublicMediaURL(rawURL, h.allowPrivateFetch)
+	if err != nil {
+		return nil, "", "", err
+	}
+	client := h.httpClientWithSSRFCheck()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
+	if err != nil {
+		return nil, "", "", err
+	}
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", "", fmt.Errorf("upstream returned status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAssetFetchBytes+1))
+	if err != nil {
+		return nil, "", "", err
+	}
+	if len(data) == 0 {
+		return nil, "", "", fmt.Errorf("empty body from %s", rawURL)
+	}
+	if len(data) > maxAssetFetchBytes {
+		return nil, "", "", fmt.Errorf("remote file exceeds 40MB limit")
+	}
+	mimeType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if idx := strings.Index(mimeType, ";"); idx > 0 {
+		mimeType = strings.TrimSpace(mimeType[:idx])
+	}
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if byExt := mime.TypeByExtension(filepath.Ext(parsedURL.Path)); byExt != "" {
+			mimeType = byExt
+		} else {
+			mimeType = http.DetectContentType(data)
+		}
+	}
+	return data, mimeType, parsedURL.String(), nil
+}
+
+func (h *AssetVaultHandler) updateAssetCoverAndGroup(id, coverURL, groupID string) {
+	if id == "" {
+		return
+	}
+	now := time.Now().UTC()
+	if h.db == nil {
+		h.mu.Lock()
+		if cur, ok := h.memAssets[id]; ok {
+			if coverURL != "" {
+				cur.CoverURL = coverURL
+			}
+			if groupID != "" {
+				cur.GroupID = groupID
+			}
+			cur.UpdatedAt = now
+			h.memAssets[id] = cur
+		}
+		h.mu.Unlock()
+		return
+	}
+	updates := map[string]interface{}{"updated_at": now}
+	if coverURL != "" {
+		updates["cover_url"] = coverURL
+	}
+	if groupID != "" {
+		updates["group_id"] = groupID
+	}
+	_ = h.db.Model(&db.UserAsset{}).Where("id = ?", id).Updates(updates).Error
+}
+
+func (h *AssetVaultHandler) linkExistingAssetAsChild(id, parentID, groupID string) (*db.UserAsset, error) {
+	now := time.Now().UTC()
+	if h.db == nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		cur, ok := h.memAssets[id]
+		if !ok {
+			return nil, fmt.Errorf("asset %s not found", id)
+		}
+		cur.ParentAssetID = parentID
+		if groupID != "" {
+			cur.GroupID = groupID
+		}
+		cur.UpdatedAt = now
+		h.memAssets[id] = cur
+		cp := cur
+		cp.BlobData = nil
+		return &cp, nil
+	}
+	var cur db.UserAsset
+	if err := h.db.Omit("blob_data").First(&cur, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	cur.ParentAssetID = parentID
+	if groupID != "" {
+		cur.GroupID = groupID
+	}
+	cur.UpdatedAt = now
+	if err := h.db.Model(&db.UserAsset{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"parent_asset_id": parentID,
+		"group_id":        cur.GroupID,
+		"updated_at":      now,
+	}).Error; err != nil {
+		return nil, err
+	}
+	return &cur, nil
+}
+
+// CreateAssetBundle POST /admin/api/v1/assets/bundle & POST /v1/assets/bundle
+// 一次创建复合资产（例如「提示词/角色卡 + 一批效果图」），并发下载远程候选图经 StorageEngine 落盘与 SHA-256 去重。
+func (h *AssetVaultHandler) CreateAssetBundle(c *gin.Context) {
+	var req createAssetBundleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request: " + err.Error()})
+		return
+	}
+	pType := normalizeAssetType(req.Primary.Type)
+	pBin, pMime := decodeBase64OrDataURL(req.Primary.B64JSON, req.Primary.URL, req.Primary.MimeType)
+	pURL := strings.TrimSpace(req.Primary.URL)
+	if strings.HasPrefix(pURL, "data:") {
+		pURL = ""
+	}
+	if pType != "prompt" && pType != "text" && pType != "character" && len(pBin) == 0 && pURL == "" && strings.TrimSpace(req.Primary.Content) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "primary asset content, url or b64_json is required"})
+		return
+	}
+	if (pType == "prompt" || pType == "text") && strings.TrimSpace(req.Primary.Content) == "" && strings.TrimSpace(req.Primary.Title) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "primary content or title is required"})
+		return
+	}
+
+	groupID := strings.TrimSpace(req.Primary.GroupID)
+	if groupID == "" {
+		groupID = "grp-" + uuid.NewString()[:10]
+	}
+	isFav := true
+	if req.Primary.IsFavorite != nil {
+		isFav = *req.Primary.IsFavorite
+	}
+
+	primaryAsset := db.UserAsset{
+		ID:             strings.TrimSpace(req.Primary.ID),
+		Type:           pType,
+		SubType:        strings.TrimSpace(req.Primary.SubType),
+		Title:          strings.TrimSpace(req.Primary.Title),
+		Description:    strings.TrimSpace(req.Primary.Description),
+		Content:        req.Primary.Content,
+		ContentZH:      req.Primary.ContentZH,
+		NegativePrompt: req.Primary.NegativePrompt,
+		VariablesJSON:  strings.TrimSpace(req.Primary.VariablesJSON),
+		MetaJSON:       strings.TrimSpace(req.Primary.MetaJSON),
+		CollectionID:   strings.TrimSpace(req.Primary.CollectionID),
+		ParentAssetID:  strings.TrimSpace(req.Primary.ParentAssetID),
+		GroupID:        groupID,
+		CoverURL:       firstNonEmptyString(strings.TrimSpace(req.CoverURL), strings.TrimSpace(req.Primary.CoverURL)),
+		Tags:           req.Primary.Tags,
+		IsPinned:       req.Primary.IsPinned,
+		IsFavorite:     isFav,
+		Source:         firstNonEmptyString(strings.TrimSpace(req.Primary.Source), "manual"),
+		SourceRefID:    strings.TrimSpace(req.Primary.SourceRefID),
+		SourceURL:      strings.TrimSpace(req.Primary.SourceURL),
+		URL:            pURL,
+		MimeType:       pMime,
+	}
+
+	savedPrimary, primaryDup, err := h.saveAssetRecord(c.Request.Context(), primaryAsset, pBin, true)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx := c.Request.Context()
+	type attOutcome struct {
+		idx     int
+		asset   *db.UserAsset
+		dup     bool
+		isCover bool
+		err     error
+	}
+	outcomes := make([]attOutcome, len(req.Attachments))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+
+	for i, att := range req.Attachments {
+		wg.Add(1)
+		go func(idx int, item bundleAttachmentInput) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if strings.TrimSpace(item.AssetID) != "" {
+				linked, lErr := h.linkExistingAssetAsChild(strings.TrimSpace(item.AssetID), savedPrimary.ID, groupID)
+				outcomes[idx] = attOutcome{idx: idx, asset: linked, isCover: item.IsCover, err: lErr}
+				return
+			}
+
+			rawDataURL := firstNonEmptyString(item.DataURL, item.B64JSON)
+			binData, mimeType := decodeBase64OrDataURL(rawDataURL, item.URL, item.MimeType)
+			srcURL := firstNonEmptyString(strings.TrimSpace(item.RemoteURL), strings.TrimSpace(item.URL))
+			if strings.HasPrefix(srcURL, "data:") {
+				srcURL = ""
+			}
+			if len(binData) == 0 && (strings.HasPrefix(strings.ToLower(srcURL), "http://") || strings.HasPrefix(strings.ToLower(srcURL), "https://")) {
+				dlBytes, dlMime, finalSrc, dlErr := h.downloadRemoteURLBytes(ctx, srcURL)
+				if dlErr != nil {
+					outcomes[idx] = attOutcome{idx: idx, err: dlErr}
+					return
+				}
+				binData = dlBytes
+				if mimeType == "" {
+					mimeType = dlMime
+				}
+				srcURL = finalSrc
+			}
+
+			attType := strings.TrimSpace(item.Type)
+			if attType == "" {
+				if mimeType != "" {
+					attType = inferAssetTypeFromMime(mimeType, item.Title)
+				} else {
+					attType = "image"
+				}
+			} else {
+				attType = normalizeAssetType(attType)
+			}
+
+			attTitle := strings.TrimSpace(item.Title)
+			if attTitle == "" {
+				attTitle = fmt.Sprintf("%s · 附图 %d", savedPrimary.Title, idx+1)
+			}
+
+			tags := normalizeGalleryTags(append(append([]string(nil), savedPrimary.Tags...), item.Tags...))
+			child := db.UserAsset{
+				Type:          attType,
+				SubType:       firstNonEmptyString(strings.TrimSpace(item.SubType), "reference"),
+				Title:         attTitle,
+				Content:       firstNonEmptyString(strings.TrimSpace(item.Content), savedPrimary.Content),
+				CollectionID:  savedPrimary.CollectionID,
+				ParentAssetID: savedPrimary.ID,
+				GroupID:       groupID,
+				Tags:          tags,
+				IsFavorite:    true,
+				Source:        "bundle_attachment",
+				SourceURL:     srcURL,
+				URL:           srcURL,
+				MimeType:      mimeType,
+			}
+			if len(binData) > 0 {
+				child.URL = ""
+			}
+			savedChild, childDup, saveErr := h.saveAssetRecord(ctx, child, binData, true)
+			if saveErr == nil && savedChild != nil && savedChild.ParentAssetID == "" {
+				_, _ = h.linkExistingAssetAsChild(savedChild.ID, savedPrimary.ID, groupID)
+				savedChild.ParentAssetID = savedPrimary.ID
+			}
+			outcomes[idx] = attOutcome{idx: idx, asset: savedChild, dup: childDup, isCover: item.IsCover, err: saveErr}
+		}(i, att)
+	}
+	wg.Wait()
+
+	createdAtts := 0
+	dupAtts := 0
+	failedAtts := 0
+	var warnings []string
+	var savedChildren []db.UserAsset
+	chosenCover := strings.TrimSpace(req.CoverURL)
+	if chosenCover == "" {
+		chosenCover = savedPrimary.CoverURL
+	}
+
+	for _, o := range outcomes {
+		if o.err != nil {
+			failedAtts++
+			warnings = append(warnings, o.err.Error())
+			continue
+		}
+		if o.asset == nil {
+			continue
+		}
+		if o.dup {
+			dupAtts++
+		} else {
+			createdAtts++
+		}
+		savedChildren = append(savedChildren, *o.asset)
+		imgURL := firstNonEmptyString(o.asset.ThumbURL, o.asset.URL)
+		if o.isCover && imgURL != "" {
+			chosenCover = imgURL
+		} else if chosenCover == "" && o.asset.Type == "image" && imgURL != "" {
+			chosenCover = imgURL
+		}
+	}
+
+	if chosenCover != "" && chosenCover != savedPrimary.CoverURL {
+		savedPrimary.CoverURL = chosenCover
+		h.updateAssetCoverAndGroup(savedPrimary.ID, chosenCover, groupID)
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"asset":                    h.enrichSingleAsset(*savedPrimary),
+		"attachments":              savedChildren,
+		"primary_deduplicated":     primaryDup,
+		"created_attachments":      createdAtts,
+		"deduplicated_attachments": dupAtts,
+		"failed_attachments":       failedAtts,
+		"warnings":                 warnings,
 	})
 }
 
@@ -1786,6 +2463,11 @@ func (h *AssetVaultHandler) ExportAssets(c *gin.Context) {
 				sb.WriteString(strings.TrimRight(a.Content, "\n"))
 				sb.WriteString("\n```\n")
 			}
+			if a.ContentZH != "" {
+				sb.WriteString("\n### Content ZH\n\n```text\n")
+				sb.WriteString(strings.TrimRight(a.ContentZH, "\n"))
+				sb.WriteString("\n```\n")
+			}
 			if a.NegativePrompt != "" {
 				sb.WriteString("\n### Negative Prompt\n\n```text\n")
 				sb.WriteString(strings.TrimRight(a.NegativePrompt, "\n"))
@@ -1901,15 +2583,20 @@ func (h *AssetVaultHandler) ImportAssets(c *gin.Context) {
 			isFav = *item.IsFavorite
 		}
 		asset := db.UserAsset{
+			ID:             strings.TrimSpace(item.ID),
 			Type:           normalizeAssetType(item.Type),
 			SubType:        strings.TrimSpace(item.SubType),
 			Title:          strings.TrimSpace(item.Title),
 			Description:    strings.TrimSpace(item.Description),
 			Content:        item.Content,
+			ContentZH:      item.ContentZH,
 			NegativePrompt: item.NegativePrompt,
 			VariablesJSON:  strings.TrimSpace(item.VariablesJSON),
 			MetaJSON:       strings.TrimSpace(item.MetaJSON),
 			CollectionID:   strings.TrimSpace(item.CollectionID),
+			ParentAssetID:  strings.TrimSpace(item.ParentAssetID),
+			GroupID:        strings.TrimSpace(item.GroupID),
+			CoverURL:       strings.TrimSpace(item.CoverURL),
 			Tags:           item.Tags,
 			IsPinned:       item.IsPinned,
 			IsFavorite:     isFav,
@@ -1954,6 +2641,8 @@ func parseAssetsMarkdown(md string) []createAssetRequest {
 		switch section {
 		case "content":
 			cur.Content = val
+		case "content_zh":
+			cur.ContentZH = val
 		case "negative":
 			cur.NegativePrompt = val
 		case "variables":
@@ -2014,6 +2703,8 @@ func parseAssetsMarkdown(md string) []createAssetRequest {
 				section = "variables"
 			case strings.Contains(h3, "meta"):
 				section = "meta"
+			case strings.Contains(h3, "content zh"):
+				section = "content_zh"
 			default:
 				section = "content"
 			}

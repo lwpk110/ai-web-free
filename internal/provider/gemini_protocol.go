@@ -562,10 +562,11 @@ func buildGeminiStreamGenerateForm(prompt string, pg geminiPageContext, uploaded
 }
 
 type parsedGeminiFrame struct {
-	Text      string
-	Images    []string
-	Videos    []string
-	ErrorCode int
+	Text         string
+	ThinkingText string
+	Images       []string
+	Videos       []string
+	ErrorCode    int
 }
 
 func parseGeminiStreamResponse(raw []byte) parsedGeminiFrame {
@@ -627,6 +628,9 @@ func parseGeminiStreamResponse(raw []byte) parsedGeminiFrame {
 			if txt := extractTextFromGeminiInner(inner); txt != "" {
 				out.Text = txt
 			}
+			if th := extractThinkingFromGeminiInner(inner); th != "" {
+				out.ThinkingText = th
+			}
 			for _, imgURL := range reGoogleImgURL.FindAllString(payloadStr, -1) {
 				clean := sanitizeExtractedMediaURL(imgURL)
 				if clean != "" && !seenImages[clean] {
@@ -677,6 +681,91 @@ func extractTextFromGeminiInner(inner []interface{}) string {
 		}
 	}
 	return ""
+}
+
+func extractThinkingFromGeminiInner(inner []interface{}) string {
+	if len(inner) > 4 {
+		if candList, ok := inner[4].([]interface{}); ok && len(candList) > 0 {
+			if firstCand, ok := candList[0].([]interface{}); ok && len(firstCand) > 37 {
+				if slot, ok := firstCand[37].([]interface{}); ok && len(slot) > 0 {
+					if arr, ok := slot[0].([]interface{}); ok && len(arr) > 0 {
+						if s, ok := arr[0].(string); ok && strings.TrimSpace(s) != "" {
+							return s
+						}
+					}
+					if s, ok := slot[0].(string); ok && strings.TrimSpace(s) != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// AnalyzeImages 上传图片并调用 Gemini Web（支持 2.5 Pro / 3 Pro 等推理模型）进行多模态深度分析。
+func (p *GeminiProvider) AnalyzeImages(ctx context.Context, model, prompt string, refs []GeminiImageInput) (string, string, error) {
+	if strings.TrimSpace(prompt) == "" {
+		return "", "", errors.New("prompt cannot be empty")
+	}
+	if strings.TrimSpace(model) == "" || strings.EqualFold(model, "auto") {
+		model = "gemini-2.5-pro"
+	}
+
+	excluded := make(map[string]bool)
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		acct, err := p.leaseAccount(excluded, false, false)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+			break
+		}
+		excluded[acct.ID] = true
+
+		pg, st, pgErr := p.fetchGeminiPageContextWithRefresh(ctx, acct)
+		if pgErr != nil {
+			p.reportAccountOutcome(acct.ID, false, st, false, pgErr.Error())
+			lastErr = pgErr
+			continue
+		}
+
+		var uploadedRefs []string
+		for _, r := range refs {
+			refID, upErr := p.uploadGeminiImage(ctx, acct, r)
+			if upErr != nil {
+				lastErr = upErr
+				uploadedRefs = nil
+				break
+			}
+			uploadedRefs = append(uploadedRefs, refID)
+		}
+		if len(refs) > 0 && len(uploadedRefs) == 0 {
+			p.reportAccountOutcome(acct.ID, false, http.StatusBadGateway, false, lastErr.Error())
+			continue
+		}
+
+		parsed, genStatus, genErr := p.executeGeminiStreamGenerate(ctx, acct, pg, prompt, model, uploadedRefs)
+		if genErr != nil {
+			p.reportAccountOutcome(acct.ID, false, genStatus, false, genErr.Error())
+			lastErr = genErr
+			continue
+		}
+		replyText := strings.TrimSpace(parsed.Text)
+		if replyText == "" {
+			emptyErr := errors.New("Gemini 未返回有效多模态分析结果")
+			p.reportAccountOutcome(acct.ID, false, http.StatusBadGateway, false, emptyErr.Error())
+			lastErr = emptyErr
+			continue
+		}
+		p.reportAccountOutcome(acct.ID, true, http.StatusOK, false, "")
+		return replyText, strings.TrimSpace(parsed.ThinkingText), nil
+	}
+	if lastErr == nil {
+		lastErr = ErrNoGeminiAccountAvailable
+	}
+	return "", "", lastErr
 }
 
 func (p *GeminiProvider) uploadGeminiImage(ctx context.Context, acct *geminiAccount, img GeminiImageInput) (string, error) {

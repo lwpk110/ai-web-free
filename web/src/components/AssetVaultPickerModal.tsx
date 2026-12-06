@@ -259,9 +259,15 @@ export const AssetVaultPickerModal: React.FC<AssetVaultPickerModalProps> = ({
                 const previewImg =
                   item.type === "image"
                     ? item.thumb_url || toThumbImageUrl(item.url || "", 480)
-                    : item.type === "character" && item.url
-                      ? toThumbImageUrl(item.url, 480)
-                      : "";
+                    : item.cover_url
+                      ? toThumbImageUrl(item.cover_url, 480)
+                      : item.attachments?.[0]
+                        ? item.attachments[0].thumb_url ||
+                          toThumbImageUrl(item.attachments[0].url || "", 480)
+                        : item.type === "character" && item.url
+                          ? toThumbImageUrl(item.url, 480)
+                          : "";
+                const attCount = item.attachment_count || item.attachments?.length || 0;
                 return (
                   <button
                     key={item.id}
@@ -283,13 +289,18 @@ export const AssetVaultPickerModal: React.FC<AssetVaultPickerModalProps> = ({
                       </div>
                     </div>
                     {previewImg && (
-                      <div className="h-28 w-full rounded-lg overflow-hidden z-muted border z-border">
+                      <div className="relative h-28 w-full rounded-lg overflow-hidden z-muted border z-border">
                         <img
                           src={previewImg}
                           alt={item.title}
                           className="h-full w-full object-cover group-hover:scale-[1.02] transition-transform"
                           loading="lazy"
                         />
+                        {attCount > 0 && (
+                          <span className="absolute bottom-1 right-1 rounded bg-black/70 text-white px-1.5 py-0.5 text-[9px] font-medium">
+                            +{attCount} 图
+                          </span>
+                        )}
                       </div>
                     )}
                     <div className="font-medium text-xs z-text line-clamp-1">
