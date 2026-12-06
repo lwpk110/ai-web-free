@@ -208,6 +208,29 @@ func (h *AdminHandler) MuseChatAnchorContext(c *gin.Context) {
 				query.CreatedAtMs = task.CreatedAt.UnixMilli()
 			}
 		}
+		for _, lt := range h.videoHandler.GetVideoLineageTasks(query.VideoTaskID) {
+			if lt == nil {
+				continue
+			}
+			if lt.TaskID != "" {
+				query.LineageTaskIDs = append(query.LineageTaskIDs, lt.TaskID)
+			}
+			if lt.VidID != "" {
+				query.LineageVidIDs = append(query.LineageVidIDs, lt.VidID)
+			}
+			if lt.UpstreamMsgID != "" {
+				query.LineageMsgIDs = append(query.LineageMsgIDs, lt.UpstreamMsgID)
+			}
+			if lt.UpstreamSeq > 0 {
+				query.LineageSeqs = append(query.LineageSeqs, lt.UpstreamSeq)
+			}
+			if lt.UpstreamAssetPath != "" {
+				query.LineageAssetPaths = append(query.LineageAssetPaths, lt.UpstreamAssetPath)
+			}
+			if lt.UpstreamAssetURL != "" {
+				query.LineageAssetURLs = append(query.LineageAssetURLs, lt.UpstreamAssetURL)
+			}
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 75*time.Second)
@@ -338,19 +361,37 @@ func (h *AdminHandler) MuseChatMaterializeVideo(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var body provider.MuseChatVideo
+	var body struct {
+		provider.MuseChatVideo
+		MessageID    string `json:"message_id,omitempty"`
+		AnchorTaskID string `json:"anchor_task_id,omitempty"`
+	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
 		return
 	}
-	if strings.TrimSpace(body.Path) == "" && strings.TrimSpace(body.OriginalURL) == "" && strings.TrimSpace(body.LocalURL) == "" {
+	videoReq := body.MuseChatVideo
+	if strings.TrimSpace(videoReq.Path) == "" && strings.TrimSpace(videoReq.OriginalURL) == "" && strings.TrimSpace(videoReq.LocalURL) == "" && strings.TrimSpace(videoReq.StorageURL) == "" && strings.TrimSpace(videoReq.TaskID) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "缺少视频 path 或 original_url"}})
 		return
+	}
+	if videoReq.TaskID == "" && strings.TrimSpace(body.AnchorTaskID) != "" && h.videoHandler != nil {
+		if t, exists := h.videoHandler.GetVideoTaskInternal(strings.TrimSpace(body.AnchorTaskID)); exists && t != nil {
+			msgMatch := strings.TrimSpace(body.MessageID) != "" && t.UpstreamMsgID != "" && strings.TrimSpace(body.MessageID) == t.UpstreamMsgID
+			urlMatch := strings.TrimSpace(videoReq.OriginalURL) != "" && t.UpstreamAssetURL != "" && strings.TrimSpace(videoReq.OriginalURL) == strings.TrimSpace(t.UpstreamAssetURL)
+			pathMatch := strings.TrimSpace(videoReq.Path) != "" && t.UpstreamAssetPath != "" && strings.Contains(strings.ToLower(t.UpstreamAssetPath), strings.ToLower(strings.TrimLeft(strings.TrimPrefix(strings.TrimSpace(videoReq.Path), "sandbox://"), "/")))
+			if msgMatch || urlMatch || pathMatch {
+				videoReq.TaskID = t.TaskID
+				if videoReq.StorageURL == "" && t.StorageURL != "" {
+					videoReq.StorageURL = t.StorageURL
+				}
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 65*time.Second)
 	defer cancel()
 
-	video, err := mp.MaterializeMuseChatVideo(ctx, accountID, body)
+	video, err := mp.MaterializeMuseChatVideo(ctx, accountID, videoReq)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return

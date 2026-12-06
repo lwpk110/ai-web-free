@@ -147,6 +147,7 @@ export interface VideoTask {
   progress: number;
   video_url?: string;
   local_url?: string;
+  storage_url?: string;
   error_msg?: string;
   upstream_session_id?: string;
   upstream_msg_id?: string;
@@ -3814,6 +3815,9 @@ export interface MuseChatVideo {
   original_url?: string;
   byte_len?: number;
   local_url?: string;
+  source?: "local" | "qiniu" | "muse" | string;
+  storage_url?: string;
+  task_id?: string;
 }
 
 export interface MuseChatMessage {
@@ -4035,14 +4039,20 @@ export async function getMuseChatTask(
 export async function materializeMuseChatVideo(
   accountId: string,
   video: MuseChatVideo,
-  provider = "meta_muse"
+  provider = "meta_muse",
+  extra?: { messageId?: string; anchorTaskId?: string }
 ): Promise<{ ok: boolean; provider: string; account_id: string; video: MuseChatVideo }> {
+  const payload = {
+    ...video,
+    ...(extra?.messageId ? { message_id: extra.messageId } : {}),
+    ...(extra?.anchorTaskId ? { anchor_task_id: extra.anchorTaskId } : {}),
+  };
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/video`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(video),
+      body: JSON.stringify(payload),
     }
   );
   const data = await res.json();

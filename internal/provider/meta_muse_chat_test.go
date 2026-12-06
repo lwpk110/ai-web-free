@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,8 @@ import (
 	"time"
 
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/db"
+	"ai-web-free/internal/storage"
 )
 
 type mockMuseChatTransport struct {
@@ -417,13 +421,13 @@ func TestFetchMuseChatAnchorContext_DualWindowNoiseFilterAndFuzzyFallback(t *tes
 		// 穿插的无关短片噪音
 		{MessageID: "m8", Seq: 8, SessionID: "sess-main", Role: "user", Text: "请在“muse video”工作空间中完成本次视频生成。画面要求：太空飞船穿越星云（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-OTHER99）", CreatedAtMs: baseMs + 40000},
 		{MessageID: "m9", Seq: 9, SessionID: "sess-main", Role: "assistant", Text: "已生成 VID-OTHER99", Videos: []MuseChatVideo{{Label: "space.mp4", Path: "workspace/muse video/space.mp4", ByteLen: 4000000}}},
-		// 后续微调 2..4（基于锚点继续微调）
+		// 后续微调 2..4（基于锚点继续微调，含 reply_to_message_id 链式继承）
 		{MessageID: "m10", Seq: 10, SessionID: "sess-main", Role: "user", Text: "[锚定视频微调] 请仅针对本会话中指定的目标短片（视频文件 \"/workspace/muse video/bamboo_v2.mp4\"）：镜头缓慢推进", CreatedAtMs: baseMs + 60000},
-		{MessageID: "m11", Seq: 11, SessionID: "sess-main", Role: "assistant", Text: "已推进镜头", Videos: []MuseChatVideo{{Label: "bamboo_v3.mp4", Path: "workspace/muse video/bamboo_v3.mp4"}}},
-		{MessageID: "m12", Seq: 12, SessionID: "sess-main", Role: "user", Text: "再把灯笼光效调暖一点"},
-		{MessageID: "m13", Seq: 13, SessionID: "sess-main", Role: "assistant", Text: "已调暖光效"},
-		{MessageID: "m14", Seq: 14, SessionID: "sess-main", Role: "user", Text: "再加一点雾气"},
-		{MessageID: "m15", Seq: 15, SessionID: "sess-main", Role: "assistant", Text: "已加雾气", Videos: []MuseChatVideo{{Label: "bamboo_v4.mp4", Path: "workspace/muse video/bamboo_v4.mp4"}}},
+		{MessageID: "m11", Seq: 11, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "m10", Text: "已推进镜头", Videos: []MuseChatVideo{{Label: "bamboo_v3.mp4", Path: "workspace/muse video/bamboo_v3.mp4"}}},
+		{MessageID: "m12", Seq: 12, SessionID: "sess-main", Role: "user", ReplyToMessageID: "m11", Text: "再把灯笼光效调暖一点"},
+		{MessageID: "m13", Seq: 13, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "m12", Text: "已调暖光效"},
+		{MessageID: "m14", Seq: 14, SessionID: "sess-main", Role: "user", ReplyToMessageID: "m13", Text: "再加一点雾气"},
+		{MessageID: "m15", Seq: 15, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "m14", Text: "已加雾气", Videos: []MuseChatVideo{{Label: "bamboo_v4.mp4", Path: "workspace/muse video/bamboo_v4.mp4"}}},
 	}
 
 	p.chatTransport = &mockMuseChatTransport{
@@ -453,15 +457,18 @@ func TestFetchMuseChatAnchorContext_DualWindowNoiseFilterAndFuzzyFallback(t *tes
 	if res.FilteredNoiseCount < 2 {
 		t.Fatalf("expected unrelated VID-OTHER99 turn filtered (>=2), got %d", res.FilteredNoiseCount)
 	}
-	// 期望窗口：m2,m3,m4 (前3) + m5 (锚点) + m7,m10,m11,m12,m13,m14,m15 中的最新6条 (m10..m15)
-	if len(res.Messages) != 10 {
-		t.Fatalf("expected 10 messages (3 before + 1 anchor + 6 after), got %d", len(res.Messages))
+	// 期望窗口：仅保留配对触发词 m4 (前1) + m5 (锚点) + m7,m10..m15 中的最新6条 (m10..m15)，前置 m1..m3 与异片 m8/m9 均被严格过滤
+	if res.BeforeCount != 1 {
+		t.Fatalf("expected BeforeCount=1 (only paired user prompt m4), got %d", res.BeforeCount)
 	}
-	if res.Messages[0].MessageID != "m2" || res.Messages[3].MessageID != "m5" || res.Messages[9].MessageID != "m15" {
-		t.Fatalf("unexpected window boundaries: first=%s anchor=%s last=%s", res.Messages[0].MessageID, res.Messages[3].MessageID, res.Messages[9].MessageID)
+	if len(res.Messages) != 8 {
+		t.Fatalf("expected 8 messages (1 paired user + 1 anchor + 6 after), got %d", len(res.Messages))
+	}
+	if res.Messages[0].MessageID != "m4" || res.Messages[1].MessageID != "m5" || res.Messages[7].MessageID != "m15" {
+		t.Fatalf("unexpected window boundaries: first=%s anchor=%s last=%s", res.Messages[0].MessageID, res.Messages[1].MessageID, res.Messages[7].MessageID)
 	}
 	for _, m := range res.Messages {
-		if m.MessageID == "m8" || m.MessageID == "m9" {
+		if m.MessageID == "m1" || m.MessageID == "m2" || m.MessageID == "m3" || m.MessageID == "m8" || m.MessageID == "m9" {
 			t.Fatalf("unrelated noise message %s leaked into anchor window", m.MessageID)
 		}
 	}
@@ -496,5 +503,268 @@ func TestFetchMuseChatAnchorContext_DualWindowNoiseFilterAndFuzzyFallback(t *tes
 	defer cleanup()
 	if resolvedPath != localVid {
 		t.Fatalf("expected resolved local video path %q, got %q", localVid, resolvedPath)
+	}
+}
+
+func TestFetchMuseChatAnchorContext_StrictFilteringAndIndexSyncNoise(t *testing.T) {
+	tmpHome := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpHome, DataRoot: tmpHome, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	p := NewMetaMuseProvider(nil, "")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_strict_acct",
+			Email:     "strict@example.com",
+			Cookie:    "hatch_sess=sess_ok",
+			Status:    "active",
+		},
+	}
+
+	msgs := []MuseChatMessage{
+		{MessageID: "u-prev", Seq: 10, SessionID: "sess-main", Role: "user", Text: "生成第5条：萧惊鸿雪夜独行"},
+		{MessageID: "a-prev", Seq: 11, SessionID: "sess-main", Role: "assistant", Text: "已生成第5条 VID-PREV5555", Videos: []MuseChatVideo{{Label: "prev5.mp4", Path: "/workspace/muse video/prev5.mp4"}}},
+		{MessageID: "a-sync-prev", Seq: 12, SessionID: "sess-main", Role: "assistant", Text: "顺手同步一下：萧惊鸿这条新片段已经加进 “muse video” 里的片段索引了，就是第 5 条 — 10 秒 — VID-PREV5555"},
+		// 目标锚点轮次（第 6 条）
+		{MessageID: "u-target", Seq: 13, SessionID: "sess-main", Role: "user", Text: "请在“muse video”工作空间中完成本次视频生成。画面要求：萧惊鸿跃马扬鞭冲破雨幕（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-1A12E245）"},
+		{MessageID: "a-target", Seq: 14, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "u-target", Text: "已生成片段 VID-1A12E245", Videos: []MuseChatVideo{{Label: "clip6.mp4", Path: "/workspace/muse video/clip6.mp4"}}},
+		{MessageID: "a-sync-after", Seq: 15, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "u-target", Text: "顺手同步一下：萧惊鸿这条新片段已经加进 “muse video” 里的片段索引了，就是第 6 条 — 10 秒 — VID-1A12E245"},
+		// 后续无关轮次（无 VID 且无锚点引用）
+		{MessageID: "u-other-novid", Seq: 16, SessionID: "sess-main", Role: "user", Text: "帮我再把第7条角色定妆照的旁白写一下"},
+		{MessageID: "a-other-novid", Seq: 17, SessionID: "sess-main", Role: "assistant", Text: "好的，第7条旁白草稿如下：……"},
+		// 后续针对其他短片的锚定微调
+		{MessageID: "u-other-anchor", Seq: 18, SessionID: "sess-main", Role: "user", Text: "[锚定视频微调] 请仅针对本会话中指定的目标短片（视频文件 \"/workspace/muse video/prev5.mp4\"，消息序号 #11）：雪再下大一点"},
+		{MessageID: "a-other-anchor", Seq: 19, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "u-other-anchor", Text: "已微调第5条", Videos: []MuseChatVideo{{Label: "prev5_v2.mp4", Path: "/workspace/muse video/prev5_v2.mp4"}}},
+		// 真正针对本条锚定视频的微调轮次 1（引用锚点路径）
+		{MessageID: "u-refine-1", Seq: 20, SessionID: "sess-main", Role: "user", Text: "[锚定视频微调] 请仅针对本会话中指定的目标短片（视频文件 \"/workspace/muse video/clip6.mp4\"）：马蹄溅起更多水花"},
+		{MessageID: "a-refine-1", Seq: 21, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "u-refine-1", Text: "已强化水花飞溅效果", Videos: []MuseChatVideo{{Label: "clip6_v2.mp4", Path: "/workspace/muse video/clip6_v2.mp4"}}},
+		// 真正针对本条锚定视频的微调轮次 2（通过 reply_to 链路继承）
+		{MessageID: "u-refine-2", Seq: 22, SessionID: "sess-main", Role: "user", ReplyToMessageID: "a-refine-1", Text: "镜头再压低一点"},
+		{MessageID: "a-refine-2", Seq: 23, SessionID: "sess-main", Role: "assistant", ReplyToMessageID: "u-refine-2", Text: "已压低机位", Videos: []MuseChatVideo{{Label: "clip6_v3.mp4", Path: "/workspace/muse video/clip6_v3.mp4"}}},
+		// 后续再次出现的索引汇总
+		{MessageID: "a-summary-tail", Seq: 24, SessionID: "sess-main", Role: "assistant", Text: "片段索引汇总：第5条 VID-PREV5555；第6条 VID-1A12E245"},
+	}
+
+	p.chatTransport = &mockMuseChatTransport{
+		sessions: []MuseChatSession{{SessionID: "sess-main", Title: "主对话", IsPrimary: true, CanSendMessages: true}},
+		pagesByCursor: map[int64][]MuseChatMessage{
+			0: msgs,
+		},
+	}
+
+	res, err := p.FetchMuseChatAnchorContext(context.Background(), "muse_strict_acct", MuseAnchorContextQuery{
+		UpstreamMsgID:     "a-target",
+		UpstreamSeq:       14,
+		UpstreamAssetPath: "/workspace/muse video/clip6.mp4",
+		VidID:             "VID-1A12E245",
+		BeforeCount:       3,
+		AfterLimit:        10,
+	})
+	if err != nil {
+		t.Fatalf("FetchMuseChatAnchorContext failed: %v", err)
+	}
+
+	wantIDs := []string{"u-target", "a-target", "u-refine-1", "a-refine-1", "u-refine-2", "a-refine-2"}
+	if len(res.Messages) != len(wantIDs) {
+		gotIDs := make([]string, 0, len(res.Messages))
+		for _, m := range res.Messages {
+			gotIDs = append(gotIDs, m.MessageID)
+		}
+		t.Fatalf("expected messages %v, got %v", wantIDs, gotIDs)
+	}
+	for i, want := range wantIDs {
+		if res.Messages[i].MessageID != want {
+			t.Fatalf("messages[%d] = %s, want %s", i, res.Messages[i].MessageID, want)
+		}
+	}
+	if res.BeforeCount != 1 {
+		t.Fatalf("expected BeforeCount=1, got %d", res.BeforeCount)
+	}
+	if res.FilteredNoiseCount != 9 {
+		t.Fatalf("expected FilteredNoiseCount=9 (3 pre-anchor + 6 post-anchor noise), got %d", res.FilteredNoiseCount)
+	}
+}
+
+func TestMuseChatVideoThreeTierPriority(t *testing.T) {
+	tmpHome := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpHome, DataRoot: tmpHome, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	prevDB := db.GetDB()
+	memDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(memDB)
+	defer db.SetDB(prevDB)
+
+	// 模拟远程七牛存储 HTTP 服务
+	qiniuHits := 0
+	qiniuMissing := false
+	qiniuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		qiniuHits++
+		if qiniuMissing {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("QINIU-MP4-PAYLOAD"))
+	}))
+	defer qiniuSrv.Close()
+
+	// 在数据库登记 2 个视频任务记录
+	if err := memDB.Create(&db.VideoTaskRecord{
+		ID:                "vtask_local_1",
+		TaskID:            "vtask_local_1",
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            "本地已缓存片段",
+		Status:            "SUCCEEDED",
+		VideoURL:          "/v1/videos/files/vtask_local_1",
+		StorageURL:        qiniuSrv.URL + "/storage/videos/vtask_local_1.mp4",
+		UpstreamMsgID:     "msg-local",
+		UpstreamAssetPath: "workspace/muse video/local_clip.mp4",
+		CreatedAt:         time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create local record: %v", err)
+	}
+	if err := memDB.Create(&db.VideoTaskRecord{
+		ID:                "vtask_qiniu_2",
+		TaskID:            "vtask_qiniu_2",
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            "仅七牛云已存片段",
+		Status:            "SUCCEEDED",
+		VideoURL:          "/v1/videos/files/vtask_qiniu_2",
+		StorageURL:        qiniuSrv.URL + "/storage/videos/vtask_qiniu_2.mp4",
+		UpstreamMsgID:     "msg-qiniu",
+		UpstreamAssetPath: "workspace/muse video/qiniu_clip.mp4",
+		CreatedAt:         time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("create qiniu record: %v", err)
+	}
+
+	// 写入 Priority 1 的本地文件 data/videos/vtask_local_1.mp4
+	vidDir := filepath.Join(tmpHome, "data", "videos")
+	if err := os.MkdirAll(vidDir, 0755); err != nil {
+		t.Fatalf("mkdir videos: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vidDir, "vtask_local_1.mp4"), []byte("LOCAL-MP4-BYTES"), 0644); err != nil {
+		t.Fatalf("write local mp4: %v", err)
+	}
+
+	museCalls := 0
+	p := NewMetaMuseProvider(nil, "")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_tier_acct",
+			Email:     "tier@example.com",
+			Cookie:    "hatch_sess=sess_ok",
+			Status:    "active",
+		},
+	}
+	p.chatTransport = &mockMuseChatTransport{
+		sessions: []MuseChatSession{{SessionID: "sess-main", Title: "主对话", IsPrimary: true, CanSendMessages: true}},
+		pagesByCursor: map[int64][]MuseChatMessage{
+			0: {
+				{MessageID: "msg-local", Seq: 1, Role: "assistant", Text: "本地视频", Videos: []MuseChatVideo{{Label: "local_clip.mp4", Path: "sandbox://workspace/muse video/local_clip.mp4"}}},
+				{MessageID: "msg-qiniu", Seq: 2, Role: "assistant", Text: "七牛视频", Videos: []MuseChatVideo{{Label: "qiniu_clip.mp4", Path: "/workspace/muse video/qiniu_clip.mp4"}}},
+				{MessageID: "msg-muse", Seq: 3, Role: "assistant", Text: "Muse视频", Videos: []MuseChatVideo{{Label: "muse_clip.mp4", Path: "workspace/muse video/muse_only.mp4"}}},
+			},
+		},
+		materialize: func(video MuseChatVideo) (MuseChatVideo, error) {
+			museCalls++
+			b64 := "data:video/mp4;base64," + base64.StdEncoding.EncodeToString([]byte("MUSE-MP4-BYTES"))
+			saved, _, saveErr := saveMuseChatBase64Video("muse_tier_acct", video, b64)
+			return saved, saveErr
+		},
+	}
+
+	// A. 拉取历史消息列表：应自动命中本地缓存与七牛云，Muse 仅保留空地址，且全过程不调用七牛下载或 Muse 浏览器
+	hist, err := p.FetchMuseChatMessages(context.Background(), "muse_tier_acct", "", 10, 0, false)
+	if err != nil {
+		t.Fatalf("FetchMuseChatMessages failed: %v", err)
+	}
+	if len(hist.Messages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(hist.Messages))
+	}
+	vLocal := hist.Messages[0].Videos[0]
+	if vLocal.LocalURL != "/v1/videos/files/vtask_local_1" || vLocal.Source != "local" || vLocal.TaskID != "vtask_local_1" {
+		t.Fatalf("expected Priority 1 local hit for vLocal, got %+v", vLocal)
+	}
+	vQiniu := hist.Messages[1].Videos[0]
+	if vQiniu.LocalURL != qiniuSrv.URL+"/storage/videos/vtask_qiniu_2.mp4" || vQiniu.Source != "qiniu" || vQiniu.TaskID != "vtask_qiniu_2" {
+		t.Fatalf("expected Priority 2 qiniu hit for vQiniu, got %+v", vQiniu)
+	}
+	vMuse := hist.Messages[2].Videos[0]
+	if vMuse.LocalURL != "" || vMuse.Source != "" {
+		t.Fatalf("expected Priority 3 muse_only video unmaterialized on list, got %+v", vMuse)
+	}
+	if qiniuHits != 0 || museCalls != 0 {
+		t.Fatalf("FetchMuseChatMessages should not trigger remote downloads or Muse browser, got qiniuHits=%d museCalls=%d", qiniuHits, museCalls)
+	}
+
+	// B. MaterializeMuseChatVideo：
+	// 1) 本地命中：不走七牛，不走 Muse
+	res1, err := p.MaterializeMuseChatVideo(context.Background(), "muse_tier_acct", MuseChatVideo{
+		Path: "sandbox://workspace/muse video/local_clip.mp4",
+	})
+	if err != nil || res1.LocalURL != "/v1/videos/files/vtask_local_1" || res1.Source != "local" {
+		t.Fatalf("Materialize Tier 1 local mismatch: res=%+v err=%v", res1, err)
+	}
+	if qiniuHits != 0 || museCalls != 0 {
+		t.Fatalf("Tier 1 hit must not call Qiniu or Muse, got qiniuHits=%d museCalls=%d", qiniuHits, museCalls)
+	}
+
+	// 2) 本地缺失 + 七牛命中：走七牛并回填本地，不走 Muse
+	res2, err := p.MaterializeMuseChatVideo(context.Background(), "muse_tier_acct", MuseChatVideo{
+		Path: "/workspace/muse video/qiniu_clip.mp4",
+	})
+	if err != nil || res2.LocalURL != "/v1/videos/files/vtask_qiniu_2" || res2.Source != "qiniu" {
+		t.Fatalf("Materialize Tier 2 qiniu mismatch: res=%+v err=%v", res2, err)
+	}
+	if qiniuHits != 1 || museCalls != 0 {
+		t.Fatalf("Tier 2 hit must call Qiniu once and never Muse, got qiniuHits=%d museCalls=%d", qiniuHits, museCalls)
+	}
+	if data, rErr := os.ReadFile(filepath.Join(vidDir, "vtask_qiniu_2.mp4")); rErr != nil || string(data) != "QINIU-MP4-PAYLOAD" {
+		t.Fatalf("expected Qiniu payload backfilled to local disk, err=%v data=%q", rErr, string(data))
+	}
+
+	// 3) 本地缺失 + 七牛无记录：走 Muse 兜底
+	res3, err := p.MaterializeMuseChatVideo(context.Background(), "muse_tier_acct", MuseChatVideo{
+		Path: "workspace/muse video/muse_only.mp4",
+	})
+	if err != nil || !strings.HasPrefix(res3.LocalURL, "/v1/videos/files/muse_chat_") || res3.Source != "muse" {
+		t.Fatalf("Materialize Tier 3 muse mismatch: res=%+v err=%v", res3, err)
+	}
+	if museCalls != 1 {
+		t.Fatalf("expected Muse fallback called once, got %d", museCalls)
+	}
+
+	// 4) 验证 TieredStorageEngine 集成（无 storage_url 但七牛对象已存在时也可命中 Priority 2）
+	localStore, err := storage.NewLocalStorageEngine(filepath.Join(tmpHome, "data", "storage"))
+	if err != nil {
+		t.Fatalf("NewLocalStorageEngine failed: %v", err)
+	}
+	qiniuClient := storage.NewQiniuClient(storage.QiniuConfig{
+		AccessKey: "ak",
+		SecretKey: "sk",
+		Bucket:    "bucket",
+		Domain:    strings.TrimPrefix(qiniuSrv.URL, "http://"),
+	})
+	// 删除 vtask_qiniu_2 本地回填文件并用 TieredStorageEngine 测试 Read 回填
+	_ = os.Remove(filepath.Join(vidDir, "vtask_qiniu_2.mp4"))
+	qiniuMissing = false
+	tiered := storage.NewTieredStorageEngine(localStore, qiniuClient)
+	p.SetStorageEngine(tiered)
+	resTiered, err := p.MaterializeMuseChatVideo(context.Background(), "muse_tier_acct", MuseChatVideo{
+		Path: "/workspace/muse video/qiniu_clip.mp4",
+	})
+	if err != nil || resTiered.LocalURL != "/v1/videos/files/vtask_qiniu_2" || resTiered.Source != "qiniu" || museCalls != 1 {
+		t.Fatalf("expected TieredStorageEngine Priority 2 hit without Muse call, res=%+v err=%v museCalls=%d", resTiered, err, museCalls)
 	}
 }

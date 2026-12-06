@@ -24,6 +24,7 @@ import (
 	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
+	"ai-web-free/internal/storage"
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -133,6 +134,10 @@ type MetaMuseProvider struct {
 	chatTasksMu    sync.RWMutex
 	chatTasks      map[string]*MuseChatSendTask
 	chatTransport  museChatTransport
+
+	videoResolverMu sync.RWMutex
+	storageEngine   storage.StorageEngine
+	videoTaskLookup func() []MuseVideoTaskHint
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
