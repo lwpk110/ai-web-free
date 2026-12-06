@@ -125,6 +125,9 @@ type VideoTaskRecord struct {
 	UpstreamAssetURL  string     `gorm:"type:text" json:"upstream_asset_url,omitempty"`
 	ExpectedBytes     int64      `gorm:"default:0" json:"expected_bytes,omitempty"`
 	UpstreamMeta      string     `gorm:"type:text" json:"upstream_meta,omitempty"`
+	ParentTaskID      string     `gorm:"size:64;index" json:"parent_task_id,omitempty"`
+	RootTaskID        string     `gorm:"size:64;index" json:"root_task_id,omitempty"`
+	Revision          int        `gorm:"default:1" json:"revision,omitempty"`
 	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
 	UpdatedAt         time.Time  `gorm:"index" json:"updated_at,omitempty"`
 	CompletedAt       *time.Time `json:"completed_at,omitempty"`

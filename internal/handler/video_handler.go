@@ -219,6 +219,9 @@ type VideoTask struct {
 	UpstreamAssetURL  string    `json:"upstream_asset_url,omitempty"`
 	ExpectedBytes     int64     `json:"expected_bytes,omitempty"`
 	UpstreamMeta      string    `json:"upstream_meta,omitempty"`
+	ParentTaskID      string    `json:"parent_task_id,omitempty"`
+	RootTaskID        string    `json:"root_task_id,omitempty"`
+	Revision          int       `json:"revision,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	CompletedAt       time.Time `json:"completed_at,omitempty"`
 }
@@ -1401,9 +1404,46 @@ func (h *VideoHandler) RegisterImportedVideo(taskID, title, sourceURL string) *V
 	return task
 }
 
+// MuseConfirmedVideoParams 描述从 Muse Chat 交互调优定稿并回写系统视频库的参数。
+type MuseConfirmedVideoParams struct {
+	TaskID       string
+	Prompt       string
+	LocalURL     string
+	AccountEmail string
+	SessionID    string
+	MessageID    string
+	UpstreamSeq  int64
+	AssetPath    string
+	AssetURL     string
+	ByteLen      int64
+	ParentTaskID string
+	RootTaskID   string
+	Duration     int
+	AspectRatio  string
+	Resolution   string
+	ImageURL     string
+	AudioURL     string
+}
+
 // RegisterConfirmedMuseVideo 将在 Muse Chat 中交互调优并确认定稿的视频登记至系统视频任务库。
 func (h *VideoHandler) RegisterConfirmedMuseVideo(taskID, prompt, localURL, accountID, sessionID, messageID, assetPath, assetURL string, byteLen int64) *VideoTask {
-	cleanID := strings.TrimSpace(taskID)
+	return h.RegisterConfirmedMuseVideoWithProvenance(MuseConfirmedVideoParams{
+		TaskID:       taskID,
+		Prompt:       prompt,
+		LocalURL:     localURL,
+		AccountEmail: accountID,
+		SessionID:    sessionID,
+		MessageID:    messageID,
+		AssetPath:    assetPath,
+		AssetURL:     assetURL,
+		ByteLen:      byteLen,
+	})
+}
+
+// RegisterConfirmedMuseVideoWithProvenance 将在 Muse Chat 中交互微调定稿的视频保留原片不覆盖、建立溯源链并置顶入库。
+func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfirmedVideoParams) *VideoTask {
+	localURL := strings.TrimSpace(params.LocalURL)
+	cleanID := strings.TrimSpace(params.TaskID)
 	if cleanID == "" {
 		if strings.HasPrefix(localURL, "/v1/videos/files/") {
 			cleanID = strings.TrimSuffix(strings.TrimPrefix(localURL, "/v1/videos/files/"), ".mp4")
@@ -1412,27 +1452,132 @@ func (h *VideoHandler) RegisterConfirmedMuseVideo(taskID, prompt, localURL, acco
 			cleanID = "muse_chat_" + uuid.NewString()[:8]
 		}
 	}
-	if strings.TrimSpace(localURL) == "" {
+	if localURL == "" {
 		localURL = "/v1/videos/files/" + cleanID
 	}
+
+	parentTaskID := strings.TrimSpace(params.ParentTaskID)
+	rootTaskID := strings.TrimSpace(params.RootTaskID)
+	revision := 1
+	model := "muse-video"
+	duration := params.Duration
+	aspectRatio := strings.TrimSpace(params.AspectRatio)
+	resolution := strings.TrimSpace(params.Resolution)
+	imageURL := strings.TrimSpace(params.ImageURL)
+	audioURL := strings.TrimSpace(params.AudioURL)
+	accountEmail := strings.TrimSpace(params.AccountEmail)
+	prompt := strings.TrimSpace(params.Prompt)
+	sessionID := strings.TrimSpace(params.SessionID)
+
+	if parentTaskID != "" {
+		var parentTask *VideoTask
+		if pt, ok := h.GetVideoTaskInternal(parentTaskID); ok && pt != nil {
+			parentTask = pt
+		}
+		if parentTask != nil {
+			if parentTask.RootTaskID != "" {
+				rootTaskID = parentTask.RootTaskID
+			} else {
+				rootTaskID = parentTask.TaskID
+			}
+			parentRev := parentTask.Revision
+			if parentRev <= 0 {
+				parentRev = 1
+			}
+			revision = parentRev + 1
+			if strings.TrimSpace(parentTask.Model) != "" {
+				model = parentTask.Model
+			}
+			if duration <= 0 && parentTask.Duration > 0 {
+				duration = parentTask.Duration
+			}
+			if aspectRatio == "" {
+				aspectRatio = parentTask.AspectRatio
+			}
+			if resolution == "" {
+				resolution = parentTask.Resolution
+			}
+			if imageURL == "" {
+				imageURL = parentTask.ImageURL
+			}
+			if audioURL == "" {
+				audioURL = parentTask.AudioURL
+			}
+			if accountEmail == "" {
+				accountEmail = parentTask.AccountEmail
+			}
+			if sessionID == "" {
+				sessionID = parentTask.UpstreamSessionID
+			}
+			if prompt == "" {
+				prompt = parentTask.Prompt
+			}
+		} else {
+			if rootTaskID == "" {
+				rootTaskID = parentTaskID
+			}
+			revision = 2
+		}
+	}
+	if duration <= 0 {
+		duration = 5
+	}
+	if rootTaskID == "" {
+		rootTaskID = cleanID
+	}
+
+	// 确保不覆盖原任务或任何已有版本记录，生成独立新 TaskID 置顶入库
+	gormDB := db.GetDB()
+	taskIDExists := func(candidate string) bool {
+		if candidate == "" || candidate == parentTaskID {
+			return true
+		}
+		h.mu.RLock()
+		_, inMem := h.tasks[candidate]
+		h.mu.RUnlock()
+		if inMem {
+			return true
+		}
+		if gormDB != nil {
+			var cnt int64
+			if err := gormDB.Model(&db.VideoTaskRecord{}).Where("task_id = ? OR id = ?", candidate, candidate).Count(&cnt).Error; err == nil && cnt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if params.TaskID == "" && (parentTaskID != "" || taskIDExists(cleanID)) {
+		if taskIDExists(cleanID) {
+			cleanID = fmt.Sprintf("%s_v%d_%s", cleanID, revision, strings.ReplaceAll(uuid.NewString(), "-", "")[:4])
+		}
+	}
+
 	now := time.Now().UTC()
 	task := &VideoTask{
 		TaskID:            cleanID,
 		VidID:             cleanID,
 		Provider:          "meta_muse",
-		Model:             "muse-video",
-		Prompt:            strings.TrimSpace(prompt),
-		Duration:          5,
+		Model:             model,
+		Prompt:            prompt,
+		ImageURL:          imageURL,
+		AudioURL:          audioURL,
+		Duration:          duration,
+		AspectRatio:       aspectRatio,
+		Resolution:        resolution,
 		Status:            "SUCCEEDED",
 		Progress:          100,
-		VideoURL:          strings.TrimSpace(localURL),
-		LocalURL:          strings.TrimSpace(localURL),
-		AccountEmail:      strings.TrimSpace(accountID),
-		UpstreamSessionID: strings.TrimSpace(sessionID),
-		UpstreamMsgID:     strings.TrimSpace(messageID),
-		UpstreamAssetPath: strings.TrimSpace(assetPath),
-		UpstreamAssetURL:  strings.TrimSpace(assetURL),
-		ExpectedBytes:     byteLen,
+		VideoURL:          localURL,
+		LocalURL:          localURL,
+		AccountEmail:      accountEmail,
+		UpstreamSessionID: sessionID,
+		UpstreamMsgID:     strings.TrimSpace(params.MessageID),
+		UpstreamSeq:       params.UpstreamSeq,
+		UpstreamAssetPath: strings.TrimSpace(params.AssetPath),
+		UpstreamAssetURL:  strings.TrimSpace(params.AssetURL),
+		ExpectedBytes:     params.ByteLen,
+		ParentTaskID:      parentTaskID,
+		RootTaskID:        rootTaskID,
+		Revision:          revision,
 		CreatedAt:         now,
 		CompletedAt:       now,
 	}
@@ -1444,7 +1589,7 @@ func (h *VideoHandler) RegisterConfirmedMuseVideo(taskID, prompt, localURL, acco
 	h.tasks[cleanID] = task
 	h.mu.Unlock()
 
-	if gormDB := db.GetDB(); gormDB != nil {
+	if gormDB != nil {
 		completedAt := now
 		rec := db.VideoTaskRecord{
 			ID:                cleanID,
@@ -1453,21 +1598,30 @@ func (h *VideoHandler) RegisterConfirmedMuseVideo(taskID, prompt, localURL, acco
 			Provider:          task.Provider,
 			Model:             task.Model,
 			Prompt:            task.Prompt,
+			ImageURL:          task.ImageURL,
+			AudioURL:          task.AudioURL,
 			Duration:          task.Duration,
+			AspectRatio:       task.AspectRatio,
+			Resolution:        task.Resolution,
 			Status:            "SUCCEEDED",
 			Progress:          100,
 			VideoURL:          task.VideoURL,
 			AccountEmail:      task.AccountEmail,
 			UpstreamSessionID: task.UpstreamSessionID,
 			UpstreamMsgID:     task.UpstreamMsgID,
+			UpstreamSeq:       task.UpstreamSeq,
 			UpstreamAssetPath: task.UpstreamAssetPath,
 			UpstreamAssetURL:  task.UpstreamAssetURL,
 			ExpectedBytes:     task.ExpectedBytes,
+			ParentTaskID:      task.ParentTaskID,
+			RootTaskID:        task.RootTaskID,
+			Revision:          task.Revision,
 			CreatedAt:         now,
 			CompletedAt:       &completedAt,
 		}
 		_ = gormDB.Save(&rec).Error
 	}
+	h.populateExistingLocalMetadata(cleanID)
 	return task
 }
 
@@ -1606,6 +1760,9 @@ func videoTaskFromRecord(r db.VideoTaskRecord) *VideoTask {
 		UpstreamAssetURL:  r.UpstreamAssetURL,
 		ExpectedBytes:     r.ExpectedBytes,
 		UpstreamMeta:      r.UpstreamMeta,
+		ParentTaskID:      r.ParentTaskID,
+		RootTaskID:        r.RootTaskID,
+		Revision:          r.Revision,
 		CreatedAt:         r.CreatedAt,
 	}
 	if r.CompletedAt != nil {

@@ -20,11 +20,15 @@ import (
 type stubMuseChatPlugin struct {
 	*provider.MetaMuseProvider
 	sessions   []provider.MuseChatSession
-	historyRes *provider.MuseChatHistoryResult
-	sendTask   *provider.MuseChatSendTask
-	matVideo   provider.MuseChatVideo
-	confirmRes *provider.MuseChatConfirmResult
-	closedID   string
+	historyRes     *provider.MuseChatHistoryResult
+	anchorRes      *provider.MuseAnchorContextResult
+	lastAnchorQ    provider.MuseAnchorContextQuery
+	lastSendReq    provider.MuseChatSendRequest
+	lastConfirmReq provider.MuseChatConfirmRequest
+	sendTask       *provider.MuseChatSendTask
+	matVideo       provider.MuseChatVideo
+	confirmRes     *provider.MuseChatConfirmResult
+	closedID       string
 }
 
 func (s *stubMuseChatPlugin) ListMuseChatSessions(_ context.Context, _ string) ([]provider.MuseChatSession, error) {
@@ -47,7 +51,30 @@ func (s *stubMuseChatPlugin) FetchMuseChatMessages(_ context.Context, accountID,
 	return &res, nil
 }
 
+func (s *stubMuseChatPlugin) FetchMuseChatAnchorContext(_ context.Context, accountID string, query provider.MuseAnchorContextQuery) (*provider.MuseAnchorContextResult, error) {
+	s.lastAnchorQ = query
+	if s.anchorRes != nil {
+		cp := *s.anchorRes
+		cp.AccountID = accountID
+		if query.SessionID != "" {
+			cp.SessionID = query.SessionID
+		}
+		return &cp, nil
+	}
+	return &provider.MuseAnchorContextResult{
+		AccountID:   accountID,
+		SessionID:   query.SessionID,
+		AnchorFound: true,
+		MatchMethod: "seq",
+		AnchorSeq:   query.UpstreamSeq,
+		BeforeCount: query.BeforeCount,
+		AfterLimit:  query.AfterLimit,
+		Messages:    s.historyRes.Messages,
+	}, nil
+}
+
 func (s *stubMuseChatPlugin) StartMuseChatSend(accountID string, req provider.MuseChatSendRequest) (*provider.MuseChatSendTask, error) {
+	s.lastSendReq = req
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, context.DeadlineExceeded
 	}
@@ -81,6 +108,7 @@ func (s *stubMuseChatPlugin) MaterializeMuseChatVideo(_ context.Context, _ strin
 }
 
 func (s *stubMuseChatPlugin) ConfirmMuseChat(_ context.Context, accountID string, req provider.MuseChatConfirmRequest) (*provider.MuseChatConfirmResult, error) {
+	s.lastConfirmReq = req
 	cp := *s.confirmRes
 	cp.AccountID = accountID
 	if req.SessionID != "" {
@@ -271,5 +299,178 @@ func TestAdminMuseChatEndpoints(t *testing.T) {
 	router.ServeHTTP(wClose, httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/muse_1/muse-chat/close", nil))
 	if wClose.Code != http.StatusOK || stub.closedID != "muse_1" {
 		t.Fatalf("expected 200 and closedID=muse_1, got %d closedID=%q", wClose.Code, stub.closedID)
+	}
+}
+
+func TestAdminMuseChatAnchorContextAndProvenanceChain(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	pool := accounts.NewPool(nil)
+	proxyPool := proxy.NewPool(nil)
+	cfg := &config.Config{}
+	reg := provider.NewRegistry()
+	chatgptPlugin := provider.NewChatGPTProvider(pool, proxyPool, cfg, nil)
+	provider.RegisterDefaultProviders(reg, chatgptPlugin)
+
+	stub := &stubMuseChatPlugin{
+		MetaMuseProvider: provider.NewMetaMuseProvider(nil, ""),
+		sessions: []provider.MuseChatSession{
+			{SessionID: "sess-anchor", Title: "主对话", IsPrimary: true, CanSendMessages: true},
+		},
+		historyRes: &provider.MuseChatHistoryResult{
+			SessionID: "sess-anchor",
+			Messages: []provider.MuseChatMessage{
+				{MessageID: "m10", Seq: 10, Role: "user", Text: "秋风落叶"},
+				{MessageID: "m11", Seq: 11, Role: "assistant", Text: "已生成", Videos: []provider.MuseChatVideo{{Label: "v1.mp4", Path: "/workspace/muse video/v1.mp4"}}},
+			},
+		},
+		sendTask: &provider.MuseChatSendTask{
+			TaskID:    "mchat_anchor_send",
+			SessionID: "sess-anchor",
+			Status:    "SUCCEEDED",
+			Progress:  100,
+		},
+		confirmRes: &provider.MuseChatConfirmResult{
+			OK:            true,
+			AccountEmail:  "muse-active@meta.local",
+			SessionID:     "sess-anchor",
+			MessageID:     "m13",
+			SessionClosed: true,
+			Video: &provider.MuseChatVideo{
+				Label:    "v2.mp4",
+				Path:     "/workspace/muse video/v2.mp4",
+				LocalURL: "/v1/videos/files/muse_chat_v2",
+				ByteLen:  3333333,
+			},
+			Message: "已确认最终视频结果并完成本轮交互",
+		},
+	}
+	reg.Register(stub)
+
+	vh := NewVideoHandler(reg, nil)
+	// 先注册原片 v1 任务（含上游锚点元数据）
+	v1 := vh.RegisterConfirmedMuseVideoWithProvenance(MuseConfirmedVideoParams{
+		TaskID:       "vtask_orig_v1",
+		Prompt:       "秋风落叶小径",
+		LocalURL:     "/v1/videos/files/vtask_orig_v1",
+		AccountEmail: "muse-orig@meta.local",
+		SessionID:    "sess-anchor",
+		MessageID:    "m11",
+		UpstreamSeq:  11,
+		AssetPath:    "/workspace/muse video/v1.mp4",
+		ByteLen:      2000000,
+		Duration:     5,
+	})
+	if v1 == nil || v1.Revision != 1 {
+		t.Fatalf("expected v1 task with revision=1, got %+v", v1)
+	}
+
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: pool,
+		ProxyPool:   proxyPool,
+		Registry:    reg,
+		Config:      cfg,
+	})
+
+	// 1. 按 video_task_id 拉取锚点上下文，验证服务端自动补全上游元数据
+	wAnchor := httptest.NewRecorder()
+	router.ServeHTTP(wAnchor, httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/meta_muse/accounts/muse_1/muse-chat/anchor-context?video_task_id=vtask_orig_v1&before_count=3&after_limit=6", nil))
+	if wAnchor.Code != http.StatusOK {
+		t.Fatalf("expected 200 on anchor-context, got %d: %s", wAnchor.Code, wAnchor.Body.String())
+	}
+	if stub.lastAnchorQ.UpstreamSeq != 11 || stub.lastAnchorQ.UpstreamAssetPath != "/workspace/muse video/v1.mp4" || stub.lastAnchorQ.SessionID != "sess-anchor" {
+		t.Fatalf("expected anchor query hydrated from video task, got %+v", stub.lastAnchorQ)
+	}
+
+	// 2. 跨账号兜底发送微调指令时自动补全原片 video_url 与锚点信息
+	crossSendBody, _ := json.Marshal(map[string]any{
+		"prompt":            "增加暖阳逆光",
+		"parent_task_id":    "vtask_orig_v1",
+		"cross_account_ref": true,
+	})
+	reqCross := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/muse_backup/muse-chat/send", bytes.NewReader(crossSendBody))
+	reqCross.Header.Set("Content-Type", "application/json")
+	wCross := httptest.NewRecorder()
+	router.ServeHTTP(wCross, reqCross)
+	if wCross.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on cross-account send, got %d: %s", wCross.Code, wCross.Body.String())
+	}
+	if stub.lastSendReq.VideoURL != "/v1/videos/files/vtask_orig_v1" || stub.lastSendReq.AnchorVideoPath != "/workspace/muse video/v1.mp4" || stub.lastSendReq.AnchorPrompt != "秋风落叶小径" {
+		t.Fatalf("expected cross-account send enriched with original local video & anchor prompt, got %+v", stub.lastSendReq)
+	}
+
+	// 3. 确认定稿 v2 与二次微调 v3，验证原片 v1 保留不覆盖且建立版本链
+	confV2Body, _ := json.Marshal(map[string]any{
+		"session_id":     "sess-anchor",
+		"message_id":     "m13",
+		"upstream_seq":   13,
+		"local_url":      "/v1/videos/files/muse_chat_v2",
+		"prompt":         "秋风落叶小径（增加暖阳逆光）",
+		"parent_task_id": "vtask_orig_v1",
+	})
+	reqConfV2 := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/muse_backup/muse-chat/confirm", bytes.NewReader(confV2Body))
+	reqConfV2.Header.Set("Content-Type", "application/json")
+	wConfV2 := httptest.NewRecorder()
+	router.ServeHTTP(wConfV2, reqConfV2)
+	if wConfV2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on v2 confirm, got %d: %s", wConfV2.Code, wConfV2.Body.String())
+	}
+	var confV2Resp struct {
+		RegisteredTaskID string     `json:"registered_task_id"`
+		RegisteredTask   *VideoTask `json:"registered_task"`
+	}
+	if err := json.Unmarshal(wConfV2.Body.Bytes(), &confV2Resp); err != nil {
+		t.Fatalf("unmarshal v2 confirm resp: %v", err)
+	}
+	if confV2Resp.RegisteredTask == nil || confV2Resp.RegisteredTask.ParentTaskID != "vtask_orig_v1" || confV2Resp.RegisteredTask.RootTaskID != "vtask_orig_v1" || confV2Resp.RegisteredTask.Revision != 2 {
+		t.Fatalf("unexpected v2 provenance task: %+v", confV2Resp.RegisteredTask)
+	}
+
+	// 二次微调 v3（基于 v2，且即使 local_url 相同也不得覆盖 v2 或 v1）
+	confV3Body, _ := json.Marshal(map[string]any{
+		"session_id":     "sess-anchor",
+		"message_id":     "m15",
+		"upstream_seq":   15,
+		"local_url":      "/v1/videos/files/muse_chat_v2",
+		"prompt":         "秋风落叶小径（二次微调）",
+		"parent_task_id": confV2Resp.RegisteredTaskID,
+	})
+	reqConfV3 := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/muse_backup/muse-chat/confirm", bytes.NewReader(confV3Body))
+	reqConfV3.Header.Set("Content-Type", "application/json")
+	wConfV3 := httptest.NewRecorder()
+	router.ServeHTTP(wConfV3, reqConfV3)
+	if wConfV3.Code != http.StatusOK {
+		t.Fatalf("expected 200 on v3 confirm, got %d: %s", wConfV3.Code, wConfV3.Body.String())
+	}
+	var confV3Resp struct {
+		RegisteredTaskID string     `json:"registered_task_id"`
+		RegisteredTask   *VideoTask `json:"registered_task"`
+	}
+	if err := json.Unmarshal(wConfV3.Body.Bytes(), &confV3Resp); err != nil {
+		t.Fatalf("unmarshal v3 confirm resp: %v", err)
+	}
+	if confV3Resp.RegisteredTask == nil || confV3Resp.RegisteredTask.TaskID == confV2Resp.RegisteredTaskID || confV3Resp.RegisteredTask.ParentTaskID != confV2Resp.RegisteredTaskID || confV3Resp.RegisteredTask.RootTaskID != "vtask_orig_v1" || confV3Resp.RegisteredTask.Revision != 3 {
+		t.Fatalf("unexpected v3 provenance task: %+v", confV3Resp.RegisteredTask)
+	}
+
+	// 验证原片 v1、v2、v3 全部保留在视频任务列表中，且 v3 置顶在最前
+	wList := httptest.NewRecorder()
+	router.ServeHTTP(wList, httptest.NewRequest(http.MethodGet, "/admin/api/v1/multimodal/video-tasks", nil))
+	if wList.Code != http.StatusOK {
+		t.Fatalf("expected 200 on video-tasks list, got %d", wList.Code)
+	}
+	var listResp struct {
+		Tasks []VideoTask `json:"tasks"`
+		Total int         `json:"total"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal video-tasks list: %v", err)
+	}
+	if listResp.Total != 3 || listResp.Tasks[0].TaskID != confV3Resp.RegisteredTaskID || listResp.Tasks[2].TaskID != "vtask_orig_v1" {
+		t.Fatalf("expected 3 tasks ordered v3 -> v2 -> v1, got %+v", listResp.Tasks)
 	}
 }

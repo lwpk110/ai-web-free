@@ -347,3 +347,154 @@ func TestMetaMuseProvider_InteractiveChatWorkflow(t *testing.T) {
 		t.Fatalf("expected FAILED task with noise rpc timeout, got %+v", failedTask)
 	}
 }
+
+func TestBuildMuseFollowupPromptWithAnchor(t *testing.T) {
+	got := buildMuseFollowupPromptWithAnchor("把主角表情改成微笑\n镜头稍微推近", 5, "16:9", "1080p", false, false, museFollowupAnchor{
+		VideoPath:      "sandbox://workspace/muse video/clip_01.mp4",
+		MessageID:      "msg-anchor-1",
+		Seq:            42,
+		VidID:          "VID-ANCHOR01",
+		OriginalPrompt: "秋日落叶小径慢镜头",
+	})
+	if strings.Contains(got, "\n") {
+		t.Fatalf("anchored prompt must be single-line, got %q", got)
+	}
+	for _, want := range []string{
+		"[锚定视频微调]",
+		`/workspace/muse video/clip_01.mp4`,
+		"#42",
+		"msg-anchor-1",
+		"VID-ANCHOR01",
+		"秋日落叶小径慢镜头",
+		"把主角表情改成微笑 镜头稍微推近",
+		"严禁误改或替换同会话中的其他短片",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in anchored prompt %q", want, got)
+		}
+	}
+
+	crossGot := buildMuseFollowupPromptWithAnchor("色调偏暖一些", 5, "", "", false, false, museFollowupAnchor{
+		VideoPath:       "/workspace/muse video/old_clip.mp4",
+		OriginalPrompt:  "雨夜霓虹",
+		HasRefVideo:     true,
+		CrossAccountRef: true,
+	})
+	for _, want := range []string{"[锚定参考视频微调]", "上传的参考视频文件", "色调偏暖一些"} {
+		if !strings.Contains(crossGot, want) {
+			t.Fatalf("expected %q in cross-account prompt %q", want, crossGot)
+		}
+	}
+}
+
+func TestFetchMuseChatAnchorContext_DualWindowNoiseFilterAndFuzzyFallback(t *testing.T) {
+	tmpHome := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpHome, DataRoot: tmpHome, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	baseMs := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixMilli()
+	p := NewMetaMuseProvider(nil, "")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_anchor_acct",
+			Email:     "anchor@example.com",
+			Cookie:    "hatch_sess=sess_ok",
+			Status:    "active",
+		},
+	}
+
+	msgs := []MuseChatMessage{
+		{MessageID: "m1", Seq: 1, SessionID: "sess-main", Role: "user", Text: "无关历史开场", CreatedAtMs: baseMs - 600000},
+		{MessageID: "m2", Seq: 2, SessionID: "sess-main", Role: "assistant", Text: "你好", CreatedAtMs: baseMs - 590000},
+		{MessageID: "m3", Seq: 3, SessionID: "sess-main", Role: "user", Text: "上传参考图准备生成古风雨夜"},
+		{MessageID: "m4", Seq: 4, SessionID: "sess-main", Role: "user", Text: "请在“muse video”工作空间中完成本次视频生成。画面要求：古风雨夜剑客立于竹林（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-TARGET01）", CreatedAtMs: baseMs - 10000},
+		{MessageID: "m5", Seq: 5, SessionID: "sess-main", Role: "assistant", Text: "已生成 VID-TARGET01", CreatedAtMs: baseMs, Videos: []MuseChatVideo{{Label: "bamboo.mp4", Path: "workspace/muse video/bamboo_v1.mp4", ByteLen: 3000000}}},
+		// 后续微调 1
+		{MessageID: "m6", Seq: 6, SessionID: "sess-main", Role: "user", Text: "[锚定视频微调] 请仅针对本会话中指定的目标短片（视频文件 \"/workspace/muse video/bamboo_v1.mp4\"，消息序号 #5）：把雨点加大", CreatedAtMs: baseMs + 20000},
+		{MessageID: "m7", Seq: 7, SessionID: "sess-main", Role: "assistant", Text: "已加大雨势", Videos: []MuseChatVideo{{Label: "bamboo_v2.mp4", Path: "workspace/muse video/bamboo_v2.mp4", ByteLen: 3200000}}},
+		// 穿插的无关短片噪音
+		{MessageID: "m8", Seq: 8, SessionID: "sess-main", Role: "user", Text: "请在“muse video”工作空间中完成本次视频生成。画面要求：太空飞船穿越星云（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-OTHER99）", CreatedAtMs: baseMs + 40000},
+		{MessageID: "m9", Seq: 9, SessionID: "sess-main", Role: "assistant", Text: "已生成 VID-OTHER99", Videos: []MuseChatVideo{{Label: "space.mp4", Path: "workspace/muse video/space.mp4", ByteLen: 4000000}}},
+		// 后续微调 2..4（基于锚点继续微调）
+		{MessageID: "m10", Seq: 10, SessionID: "sess-main", Role: "user", Text: "[锚定视频微调] 请仅针对本会话中指定的目标短片（视频文件 \"/workspace/muse video/bamboo_v2.mp4\"）：镜头缓慢推进", CreatedAtMs: baseMs + 60000},
+		{MessageID: "m11", Seq: 11, SessionID: "sess-main", Role: "assistant", Text: "已推进镜头", Videos: []MuseChatVideo{{Label: "bamboo_v3.mp4", Path: "workspace/muse video/bamboo_v3.mp4"}}},
+		{MessageID: "m12", Seq: 12, SessionID: "sess-main", Role: "user", Text: "再把灯笼光效调暖一点"},
+		{MessageID: "m13", Seq: 13, SessionID: "sess-main", Role: "assistant", Text: "已调暖光效"},
+		{MessageID: "m14", Seq: 14, SessionID: "sess-main", Role: "user", Text: "再加一点雾气"},
+		{MessageID: "m15", Seq: 15, SessionID: "sess-main", Role: "assistant", Text: "已加雾气", Videos: []MuseChatVideo{{Label: "bamboo_v4.mp4", Path: "workspace/muse video/bamboo_v4.mp4"}}},
+	}
+
+	p.chatTransport = &mockMuseChatTransport{
+		sessions: []MuseChatSession{
+			{SessionID: "sess-main", Title: "主对话", IsPrimary: true, CanSendMessages: true},
+		},
+		pagesByCursor: map[int64][]MuseChatMessage{
+			0: msgs,
+		},
+	}
+
+	// 1. 精确锚定 + 双段窗口（前 3 条 + 锚点 m5 + 过滤 m8/m9 无关短片 + 后续最新 6 条）
+	res, err := p.FetchMuseChatAnchorContext(context.Background(), "muse_anchor_acct", MuseAnchorContextQuery{
+		UpstreamSeq:       5,
+		UpstreamAssetPath: "/workspace/muse video/bamboo_v1.mp4",
+		VidID:             "VID-TARGET01",
+		BeforeCount:       3,
+		AfterLimit:        6,
+		IncludeSessions:   true,
+	})
+	if err != nil {
+		t.Fatalf("FetchMuseChatAnchorContext failed: %v", err)
+	}
+	if !res.AnchorFound || res.AnchorMessageID != "m5" || res.AnchorSeq != 5 {
+		t.Fatalf("unexpected anchor metadata: %+v", res)
+	}
+	if res.FilteredNoiseCount < 2 {
+		t.Fatalf("expected unrelated VID-OTHER99 turn filtered (>=2), got %d", res.FilteredNoiseCount)
+	}
+	// 期望窗口：m2,m3,m4 (前3) + m5 (锚点) + m7,m10,m11,m12,m13,m14,m15 中的最新6条 (m10..m15)
+	if len(res.Messages) != 10 {
+		t.Fatalf("expected 10 messages (3 before + 1 anchor + 6 after), got %d", len(res.Messages))
+	}
+	if res.Messages[0].MessageID != "m2" || res.Messages[3].MessageID != "m5" || res.Messages[9].MessageID != "m15" {
+		t.Fatalf("unexpected window boundaries: first=%s anchor=%s last=%s", res.Messages[0].MessageID, res.Messages[3].MessageID, res.Messages[9].MessageID)
+	}
+	for _, m := range res.Messages {
+		if m.MessageID == "m8" || m.MessageID == "m9" {
+			t.Fatalf("unrelated noise message %s leaked into anchor window", m.MessageID)
+		}
+	}
+
+	// 2. 情形 A：老记录缺少 upstream_seq / upstream_asset_path，按原 Prompt 与创建时间模糊匹配
+	fuzzyRes, err := p.FetchMuseChatAnchorContext(context.Background(), "muse_anchor_acct", MuseAnchorContextQuery{
+		Prompt:      "古风雨夜剑客立于竹林",
+		CreatedAtMs: baseMs + 5000,
+		BeforeCount: 2,
+		AfterLimit:  6,
+	})
+	if err != nil {
+		t.Fatalf("fuzzy FetchMuseChatAnchorContext failed: %v", err)
+	}
+	if !fuzzyRes.AnchorFound || fuzzyRes.MatchMethod != "fuzzy_prompt_time" || fuzzyRes.AnchorMessageID != "m5" {
+		t.Fatalf("expected fuzzy_prompt_time matching m5, got %+v", fuzzyRes)
+	}
+
+	// 3. 情形 B：本地相对视频路径 /v1/videos/files/... 解析支持（跨账号续调上传参考原片）
+	vidDir := filepath.Join(tmpHome, "data", "videos")
+	if mkErr := os.MkdirAll(vidDir, 0755); mkErr != nil {
+		t.Fatalf("mkdir videos: %v", mkErr)
+	}
+	localVid := filepath.Join(vidDir, "vtask_ref_01.mp4")
+	if wErr := os.WriteFile(localVid, []byte("FAKE_MP4_DATA"), 0644); wErr != nil {
+		t.Fatalf("write local video: %v", wErr)
+	}
+	resolvedPath, cleanup, prepErr := prepareMuseReferenceMediaFile(context.Background(), "/v1/videos/files/vtask_ref_01", ".mp4")
+	if prepErr != nil {
+		t.Fatalf("prepareMuseReferenceMediaFile failed for local video: %v", prepErr)
+	}
+	defer cleanup()
+	if resolvedPath != localVid {
+		t.Fatalf("expected resolved local video path %q, got %q", localVid, resolvedPath)
+	}
+}

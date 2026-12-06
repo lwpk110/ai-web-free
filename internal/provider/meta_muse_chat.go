@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -82,13 +83,57 @@ type MuseChatHistoryResult struct {
 
 // MuseChatSendRequest 表示在指定 Muse Chat 上下文中继续发送调整消息的请求。
 type MuseChatSendRequest struct {
-	SessionID   string `json:"session_id,omitempty"`
-	Prompt      string `json:"prompt"`
-	Duration    int    `json:"duration,omitempty"`
-	AspectRatio string `json:"aspect_ratio,omitempty"`
-	Resolution  string `json:"resolution,omitempty"`
-	ImageURL    string `json:"image_url,omitempty"`
-	AudioURL    string `json:"audio_url,omitempty"`
+	SessionID        string `json:"session_id,omitempty"`
+	Prompt           string `json:"prompt"`
+	Duration         int    `json:"duration,omitempty"`
+	AspectRatio      string `json:"aspect_ratio,omitempty"`
+	Resolution       string `json:"resolution,omitempty"`
+	ImageURL         string `json:"image_url,omitempty"`
+	AudioURL         string `json:"audio_url,omitempty"`
+	VideoURL         string `json:"video_url,omitempty"`
+	AnchorVideoPath  string `json:"anchor_video_path,omitempty"`
+	AnchorVideoLabel string `json:"anchor_video_label,omitempty"`
+	AnchorMessageID  string `json:"anchor_message_id,omitempty"`
+	AnchorSeq        int64  `json:"anchor_seq,omitempty"`
+	AnchorPrompt     string `json:"anchor_prompt,omitempty"`
+	AnchorVidID      string `json:"anchor_vid_id,omitempty"`
+	ParentTaskID     string `json:"parent_task_id,omitempty"`
+	CrossAccountRef  bool   `json:"cross_account_ref,omitempty"`
+}
+
+// MuseAnchorContextQuery 描述按视频任务锚点拉取 Muse Chat 双段聚焦上下文的查询参数。
+type MuseAnchorContextQuery struct {
+	SessionID         string `json:"session_id,omitempty"`
+	VideoTaskID       string `json:"video_task_id,omitempty"`
+	VidID             string `json:"vid_id,omitempty"`
+	UpstreamMsgID     string `json:"upstream_msg_id,omitempty"`
+	UpstreamSeq       int64  `json:"upstream_seq,omitempty"`
+	UpstreamAssetPath string `json:"upstream_asset_path,omitempty"`
+	UpstreamAssetURL  string `json:"upstream_asset_url,omitempty"`
+	Prompt            string `json:"prompt,omitempty"`
+	CreatedAtMs       int64  `json:"created_at_ms,omitempty"`
+	BeforeCount       int    `json:"before_count,omitempty"`
+	AfterLimit        int    `json:"after_limit,omitempty"`
+	IncludeSessions   bool   `json:"include_sessions"`
+}
+
+// MuseAnchorContextResult 表示锚点聚焦双段窗口提取后的会话消息上下文。
+type MuseAnchorContextResult struct {
+	AccountID          string            `json:"account_id"`
+	AccountEmail       string            `json:"account_email,omitempty"`
+	SessionID          string            `json:"session_id,omitempty"`
+	AnchorFound        bool              `json:"anchor_found"`
+	MatchMethod        string            `json:"match_method,omitempty"`
+	AnchorMessageID    string            `json:"anchor_message_id,omitempty"`
+	AnchorSeq          int64             `json:"anchor_seq,omitempty"`
+	AnchorVideo        *MuseChatVideo    `json:"anchor_video,omitempty"`
+	BeforeCount        int               `json:"before_count"`
+	AfterLimit         int               `json:"after_limit"`
+	FilteredNoiseCount int               `json:"filtered_noise_count"`
+	HasMoreBefore      bool              `json:"has_more_before"`
+	HasMoreAfter       bool              `json:"has_more_after"`
+	Sessions           []MuseChatSession `json:"sessions,omitempty"`
+	Messages           []MuseChatMessage `json:"messages"`
 }
 
 // MuseChatSendTask 表示一次交互式继续对话/调整视频的异步任务状态。
@@ -112,12 +157,20 @@ type MuseChatSendTask struct {
 type MuseChatConfirmRequest struct {
 	SessionID    string `json:"session_id,omitempty"`
 	MessageID    string `json:"message_id,omitempty"`
+	UpstreamSeq  int64  `json:"upstream_seq,omitempty"`
 	VideoPath    string `json:"video_path,omitempty"`
 	OriginalURL  string `json:"original_url,omitempty"`
 	LocalURL     string `json:"local_url,omitempty"`
 	Label        string `json:"label,omitempty"`
 	ByteLen      int64  `json:"byte_len,omitempty"`
 	Prompt       string `json:"prompt,omitempty"`
+	ParentTaskID string `json:"parent_task_id,omitempty"`
+	RootTaskID   string `json:"root_task_id,omitempty"`
+	Duration     int    `json:"duration,omitempty"`
+	AspectRatio  string `json:"aspect_ratio,omitempty"`
+	Resolution   string `json:"resolution,omitempty"`
+	ImageURL     string `json:"image_url,omitempty"`
+	AudioURL     string `json:"audio_url,omitempty"`
 	CloseSession *bool  `json:"close_session,omitempty"`
 }
 
@@ -125,6 +178,7 @@ type MuseChatConfirmRequest struct {
 type MuseChatConfirmResult struct {
 	OK            bool           `json:"ok"`
 	AccountID     string         `json:"account_id"`
+	AccountEmail  string         `json:"account_email,omitempty"`
 	SessionID     string         `json:"session_id,omitempty"`
 	MessageID     string         `json:"message_id,omitempty"`
 	Video         *MuseChatVideo `json:"video,omitempty"`
@@ -678,9 +732,38 @@ func mergeAndLimitMuseChatMessages(pages [][]MuseChatMessage, accountID string, 
 	return merged
 }
 
+type museFollowupAnchor struct {
+	VideoPath       string
+	VideoLabel      string
+	MessageID       string
+	Seq             int64
+	OriginalPrompt  string
+	VidID           string
+	HasRefVideo     bool
+	CrossAccountRef bool
+}
+
+func cleanMuseSingleLine(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "..."
+}
+
 func buildMuseFollowupPrompt(prompt string, duration int, aspectRatio, resolution string, hasRefImage, hasRefAudio bool) string {
-	cleanPrompt := strings.ReplaceAll(strings.TrimSpace(prompt), "\r\n", " ")
-	cleanPrompt = strings.ReplaceAll(cleanPrompt, "\n", " ")
+	return buildMuseFollowupPromptWithAnchor(prompt, duration, aspectRatio, resolution, hasRefImage, hasRefAudio, museFollowupAnchor{})
+}
+
+func buildMuseFollowupPromptWithAnchor(prompt string, duration int, aspectRatio, resolution string, hasRefImage, hasRefAudio bool, anchor museFollowupAnchor) string {
+	cleanPrompt := cleanMuseSingleLine(prompt)
 	var extras []string
 	if duration > 0 {
 		extras = append(extras, fmt.Sprintf("视频时长 %d 秒", duration))
@@ -691,19 +774,554 @@ func buildMuseFollowupPrompt(prompt string, duration int, aspectRatio, resolutio
 	if res := NormalizeVideoResolution(resolution); res != "" {
 		extras = append(extras, fmt.Sprintf("分辨率 %s", res))
 	}
+	if anchor.HasRefVideo {
+		extras = append(extras, "请结合我上传的参考视频执行微调")
+	}
 	if hasRefImage {
 		extras = append(extras, "请结合我上传的参考图像执行调整")
 	}
 	if hasRefAudio {
 		extras = append(extras, "请结合我上传的参考音频执行音画调整")
 	}
-	if len(extras) == 0 {
-		return cleanPrompt
+
+	normPath := normalizeMuseWorkspacePath(anchor.VideoPath, "")
+	cleanLabel := cleanMuseSingleLine(anchor.VideoLabel)
+	cleanMsgID := cleanMuseSingleLine(anchor.MessageID)
+	cleanOrigPrompt := truncateRunes(cleanMuseSingleLine(anchor.OriginalPrompt), 140)
+	cleanVidID := cleanMuseSingleLine(anchor.VidID)
+
+	var anchorRefs []string
+	if normPath != "" {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("视频文件 %q", normPath))
+	} else if cleanLabel != "" {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("视频 %q", cleanLabel))
 	}
-	if cleanPrompt == "" {
-		return strings.Join(extras, "，")
+	if anchor.Seq > 0 {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("消息序号 #%d", anchor.Seq))
 	}
-	return fmt.Sprintf("%s（%s）", cleanPrompt, strings.Join(extras, "，"))
+	if cleanMsgID != "" {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("消息ID %s", cleanMsgID))
+	}
+	if cleanVidID != "" {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("VID=%s", cleanVidID))
+	}
+	if cleanOrigPrompt != "" {
+		anchorRefs = append(anchorRefs, fmt.Sprintf("原提示词「%s」", cleanOrigPrompt))
+	}
+
+	body := cleanPrompt
+	if len(extras) > 0 {
+		if body == "" {
+			body = strings.Join(extras, "，")
+		} else {
+			body = fmt.Sprintf("%s（%s）", body, strings.Join(extras, "，"))
+		}
+	}
+
+	if len(anchorRefs) > 0 || anchor.HasRefVideo || anchor.CrossAccountRef {
+		refDesc := strings.Join(anchorRefs, "，")
+		var prefix string
+		if anchor.CrossAccountRef && anchor.HasRefVideo {
+			if refDesc != "" {
+				prefix = fmt.Sprintf("[锚定参考视频微调] 请严格基于我随本消息上传的参考视频文件（%s）继续微调并生成新视频，保持主体与连续性一致，不要虚构无关画面：", refDesc)
+			} else {
+				prefix = "[锚定参考视频微调] 请严格基于我随本消息上传的参考视频文件继续微调并生成新视频："
+			}
+		} else if refDesc != "" {
+			prefix = fmt.Sprintf("[锚定视频微调] 请仅针对本会话中指定的目标短片（%s）进行局部微调并重新生成，严禁误改或替换同会话中的其他短片：", refDesc)
+		} else {
+			prefix = "[锚定视频微调] 请仅针对当前锚定的目标短片进行微调并重新生成："
+		}
+		if body == "" {
+			return prefix
+		}
+		return prefix + " " + body
+	}
+	return body
+}
+
+var (
+	museVidRegex     = regexp.MustCompile(`\bVID-[A-Z0-9]{6,}\b`)
+	museWsPathRegex  = regexp.MustCompile(`(?i)(?:sandbox://)?/?workspace/[^\s"'）)]+\.mp4`)
+	museSeqTagRegex  = regexp.MustCompile(`消息序号\s*#(\d+)`)
+)
+
+func stripMusePromptWrapper(raw string) string {
+	s := cleanMuseSingleLine(raw)
+	if idx := strings.Index(s, "画面要求："); idx >= 0 {
+		s = strings.TrimSpace(s[idx+len("画面要求："):])
+		if vIdx := strings.Index(s, "（注意：请在生成完成后的文字回复中"); vIdx >= 0 {
+			s = strings.TrimSpace(s[:vIdx])
+		}
+	}
+	if strings.HasPrefix(s, "[锚定") {
+		if cIdx := strings.Index(s, "："); cIdx >= 0 {
+			s = strings.TrimSpace(s[cIdx+len("："):])
+		}
+	}
+	return s
+}
+
+func messageTextMatchesPrompt(candidateText, normTargetPath, targetVid string, targetMsgID string, targetSeq int64) bool {
+	if normTargetPath != "" && strings.Contains(strings.ToLower(candidateText), strings.ToLower(normTargetPath)) {
+		return true
+	}
+	if targetVid != "" && strings.Contains(strings.ToUpper(candidateText), strings.ToUpper(targetVid)) {
+		return true
+	}
+	if targetMsgID != "" && strings.Contains(candidateText, targetMsgID) {
+		return true
+	}
+	if targetSeq > 0 && strings.Contains(candidateText, fmt.Sprintf("#%d", targetSeq)) {
+		return true
+	}
+	return false
+}
+
+func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int, string) {
+	if len(msgs) == 0 {
+		return -1, "fallback_latest"
+	}
+
+	resolveForwardVideoIdx := func(idx int) int {
+		if idx < 0 || idx >= len(msgs) {
+			return idx
+		}
+		if len(msgs[idx].Videos) > 0 || msgs[idx].Role != "user" {
+			return idx
+		}
+		for j := idx + 1; j < len(msgs) && j <= idx+4; j++ {
+			if msgs[j].Role == "user" {
+				break
+			}
+			if len(msgs[j].Videos) > 0 {
+				return j
+			}
+		}
+		return idx
+	}
+
+	targetNormPath := normalizeMuseWorkspacePath(q.UpstreamAssetPath, q.UpstreamAssetURL)
+	targetAssetURL := strings.TrimSpace(q.UpstreamAssetURL)
+	if targetNormPath != "" || targetAssetURL != "" {
+		// 优先同时匹配 message_id 或 seq 的视频消息
+		if q.UpstreamMsgID != "" {
+			for i, m := range msgs {
+				if m.MessageID == q.UpstreamMsgID {
+					for _, v := range m.Videos {
+						if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
+							(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
+							return i, "asset_path"
+						}
+					}
+				}
+			}
+		}
+		if q.UpstreamSeq > 0 {
+			for i, m := range msgs {
+				if m.Seq == q.UpstreamSeq {
+					for _, v := range m.Videos {
+						if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
+							(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
+							return i, "asset_path"
+						}
+					}
+				}
+			}
+		}
+		for i, m := range msgs {
+			for _, v := range m.Videos {
+				if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
+					(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
+					return i, "asset_path"
+				}
+			}
+		}
+	}
+
+	if q.UpstreamSeq > 0 {
+		for i, m := range msgs {
+			if m.Seq == q.UpstreamSeq {
+				return resolveForwardVideoIdx(i), "seq"
+			}
+		}
+	}
+
+	if strings.TrimSpace(q.UpstreamMsgID) != "" {
+		targetID := strings.TrimSpace(q.UpstreamMsgID)
+		for i, m := range msgs {
+			if m.MessageID == targetID {
+				return resolveForwardVideoIdx(i), "msg_id"
+			}
+		}
+	}
+
+	if strings.TrimSpace(q.VidID) != "" {
+		vid := strings.ToUpper(strings.TrimSpace(q.VidID))
+		for i, m := range msgs {
+			if len(m.Videos) > 0 && strings.Contains(strings.ToUpper(m.Text), vid) {
+				return i, "vid_id"
+			}
+		}
+		for i, m := range msgs {
+			if strings.Contains(strings.ToUpper(m.Text), vid) {
+				return resolveForwardVideoIdx(i), "vid_id"
+			}
+		}
+	}
+
+	// 情形 A 兜底：老记录缺少 upstream_seq / upstream_asset_path 时，按原 Prompt 与创建时间模糊匹配最相关视频消息
+	corePrompt := strings.ToLower(stripMusePromptWrapper(q.Prompt))
+	keywords := extractPromptKeywords(corePrompt)
+	prefixRunes := []rune(corePrompt)
+	prefix := ""
+	if len(prefixRunes) >= 4 {
+		prefix = string(prefixRunes[:min(12, len(prefixRunes))])
+	}
+
+	bestIdx := -1
+	bestScore := 0
+	var bestDiff int64 = 1<<62 - 1
+	lastUserIdx := -1
+	lastUserText := ""
+
+	for i, m := range msgs {
+		if m.Role == "user" {
+			lastUserIdx = i
+			lastUserText = strings.ToLower(stripMusePromptWrapper(m.Text))
+			continue
+		}
+		if len(m.Videos) == 0 {
+			continue
+		}
+		combined := strings.ToLower(stripMusePromptWrapper(m.Text))
+		if lastUserIdx >= 0 && i-lastUserIdx <= 4 && lastUserText != "" {
+			combined = strings.TrimSpace(lastUserText + " " + combined)
+		}
+
+		textScore := 0
+		if corePrompt != "" && combined != "" {
+			if len([]rune(corePrompt)) >= 4 && strings.Contains(combined, corePrompt) {
+				textScore += 60
+			} else if prefix != "" && strings.Contains(combined, prefix) {
+				textScore += 35
+			}
+			kwHits := 0
+			for _, kw := range keywords {
+				if kw != "" && strings.Contains(combined, strings.ToLower(kw)) {
+					kwHits++
+				}
+			}
+			textScore += min(48, kwHits*12)
+		}
+
+		timeScore := 0
+		var diffMs int64 = 1<<62 - 1
+		if q.CreatedAtMs > 0 && m.CreatedAtMs > 0 {
+			diffMs = m.CreatedAtMs - q.CreatedAtMs
+			if diffMs < 0 {
+				diffMs = -diffMs
+			}
+			switch {
+			case diffMs <= 5*60*1000:
+				timeScore = 40
+			case diffMs <= 30*60*1000:
+				timeScore = 25
+			case diffMs <= 2*3600*1000:
+				timeScore = 15
+			case diffMs <= 24*3600*1000:
+				timeScore = 5
+			case diffMs > 7*24*3600*1000:
+				timeScore = -10
+			}
+		}
+
+		hasEvidence := textScore > 0 || (q.CreatedAtMs > 0 && diffMs <= 2*3600*1000)
+		if !hasEvidence {
+			continue
+		}
+		total := textScore + timeScore
+		if total > bestScore || (total == bestScore && diffMs < bestDiff) {
+			bestScore = total
+			bestDiff = diffMs
+			bestIdx = i
+		}
+	}
+
+	if bestIdx >= 0 {
+		return bestIdx, "fuzzy_prompt_time"
+	}
+	return -1, "fallback_latest"
+}
+
+func filterAnchorFollowupMessages(afterMsgs []MuseChatMessage, beforeMsgs []MuseChatMessage, anchorMsg MuseChatMessage, q MuseAnchorContextQuery) ([]MuseChatMessage, int) {
+	if len(afterMsgs) == 0 {
+		return nil, 0
+	}
+
+	knownMsgIDs := make(map[string]bool)
+	knownPaths := make(map[string]bool)
+	knownSeqs := make(map[int64]bool)
+
+	if anchorMsg.MessageID != "" {
+		knownMsgIDs[anchorMsg.MessageID] = true
+	}
+	if anchorMsg.Seq > 0 {
+		knownSeqs[anchorMsg.Seq] = true
+	}
+	for _, v := range anchorMsg.Videos {
+		if np := normalizeMuseWorkspacePath(v.Path, v.OriginalURL); np != "" {
+			knownPaths[strings.ToLower(np)] = true
+		}
+	}
+	if np := normalizeMuseWorkspacePath(q.UpstreamAssetPath, q.UpstreamAssetURL); np != "" {
+		knownPaths[strings.ToLower(np)] = true
+	}
+
+	anchorVid := strings.ToUpper(strings.TrimSpace(q.VidID))
+	if anchorVid == "" {
+		if m := museVidRegex.FindString(strings.ToUpper(anchorMsg.Text)); m != "" {
+			anchorVid = m
+		} else {
+			for i := len(beforeMsgs) - 1; i >= 0; i-- {
+				if m := museVidRegex.FindString(strings.ToUpper(beforeMsgs[i].Text)); m != "" {
+					anchorVid = m
+					break
+				}
+			}
+		}
+	}
+
+	kept := make([]MuseChatMessage, 0, len(afterMsgs))
+	filteredCount := 0
+	inUnrelatedTurn := false
+
+	for _, m := range afterMsgs {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		upperText := strings.ToUpper(m.Text)
+		vidsInMsg := museVidRegex.FindAllString(upperText, -1)
+
+		if role == "user" {
+			// 1. 是否显式引用了当前锚点视频链上的任意消息/路径/序号/VID
+			explicitAnchorHit := false
+			if m.ReplyToMessageID != "" && knownMsgIDs[m.ReplyToMessageID] {
+				explicitAnchorHit = true
+			}
+			if !explicitAnchorHit && anchorVid != "" && strings.Contains(upperText, anchorVid) {
+				explicitAnchorHit = true
+			}
+			if !explicitAnchorHit && anchorMsg.MessageID != "" && strings.Contains(m.Text, anchorMsg.MessageID) {
+				explicitAnchorHit = true
+			}
+			if !explicitAnchorHit {
+				for seq := range knownSeqs {
+					if seq > 0 && strings.Contains(m.Text, fmt.Sprintf("#%d", seq)) {
+						explicitAnchorHit = true
+						break
+					}
+				}
+			}
+			if !explicitAnchorHit {
+				for kp := range knownPaths {
+					if kp != "" && strings.Contains(strings.ToLower(m.Text), kp) {
+						explicitAnchorHit = true
+						break
+					}
+				}
+			}
+
+			if explicitAnchorHit {
+				inUnrelatedTurn = false
+				if m.MessageID != "" {
+					knownMsgIDs[m.MessageID] = true
+				}
+				if m.Seq > 0 {
+					knownSeqs[m.Seq] = true
+				}
+				kept = append(kept, m)
+				continue
+			}
+
+			// 2. 是否显式指向了另一个不相关的 VID-* 或另一条锚定视频文件
+			targetsOther := false
+			for _, v := range vidsInMsg {
+				if anchorVid == "" || v != anchorVid {
+					targetsOther = true
+					break
+				}
+			}
+			if !targetsOther && (strings.Contains(m.Text, "[锚定视频微调]") || strings.Contains(m.Text, "[锚定参考视频微调]")) {
+				// 有锚定前缀但既未命中已知路径/序号/MSGID，则检查是否显式指定了其他路径或序号
+				if pathMatch := museWsPathRegex.FindString(m.Text); pathMatch != "" {
+					np := strings.ToLower(normalizeMuseWorkspacePath(pathMatch, ""))
+					if np != "" && !knownPaths[np] {
+						targetsOther = true
+					}
+				}
+				if !targetsOther {
+					if seqMatch := museSeqTagRegex.FindStringSubmatch(m.Text); len(seqMatch) == 2 {
+						var parsedSeq int64
+						fmt.Sscanf(seqMatch[1], "%d", &parsedSeq)
+						if parsedSeq > 0 && !knownSeqs[parsedSeq] {
+							targetsOther = true
+						}
+					}
+				}
+			}
+
+			if targetsOther {
+				inUnrelatedTurn = true
+				filteredCount++
+				continue
+			}
+
+			if inUnrelatedTurn {
+				filteredCount++
+				continue
+			}
+
+			if m.MessageID != "" {
+				knownMsgIDs[m.MessageID] = true
+			}
+			if m.Seq > 0 {
+				knownSeqs[m.Seq] = true
+			}
+			kept = append(kept, m)
+			continue
+		}
+
+		// assistant / system 消息
+		if m.ReplyToMessageID != "" && knownMsgIDs[m.ReplyToMessageID] {
+			inUnrelatedTurn = false
+			if m.MessageID != "" {
+				knownMsgIDs[m.MessageID] = true
+			}
+			if m.Seq > 0 {
+				knownSeqs[m.Seq] = true
+			}
+			for _, v := range m.Videos {
+				if np := normalizeMuseWorkspacePath(v.Path, v.OriginalURL); np != "" {
+					knownPaths[strings.ToLower(np)] = true
+				}
+			}
+			kept = append(kept, m)
+			continue
+		}
+
+		hasOtherVid := false
+		for _, v := range vidsInMsg {
+			if anchorVid == "" || v != anchorVid {
+				hasOtherVid = true
+				break
+			}
+		}
+		if hasOtherVid {
+			inUnrelatedTurn = true
+			filteredCount++
+			continue
+		}
+		if inUnrelatedTurn {
+			filteredCount++
+			continue
+		}
+		if m.MessageID != "" {
+			knownMsgIDs[m.MessageID] = true
+		}
+		if m.Seq > 0 {
+			knownSeqs[m.Seq] = true
+		}
+		for _, v := range m.Videos {
+			if np := normalizeMuseWorkspacePath(v.Path, v.OriginalURL); np != "" {
+				knownPaths[strings.ToLower(np)] = true
+			}
+		}
+		kept = append(kept, m)
+	}
+
+	return kept, filteredCount
+}
+
+func extractMuseAnchorWindow(allMsgs []MuseChatMessage, accountID string, q MuseAnchorContextQuery) *MuseAnchorContextResult {
+	beforeCount := q.BeforeCount
+	if beforeCount <= 0 {
+		beforeCount = 3
+	}
+	if beforeCount > 10 {
+		beforeCount = 10
+	}
+	afterLimit := q.AfterLimit
+	if afterLimit <= 0 {
+		afterLimit = 6
+	}
+	if afterLimit > 50 {
+		afterLimit = 50
+	}
+
+	sorted := mergeAndLimitMuseChatMessages([][]MuseChatMessage{allMsgs}, accountID, 0)
+	anchorIdx, matchMethod := findMuseAnchorIndex(sorted, q)
+	res := &MuseAnchorContextResult{
+		MatchMethod: matchMethod,
+		BeforeCount: beforeCount,
+		AfterLimit:  afterLimit,
+	}
+
+	if anchorIdx < 0 || anchorIdx >= len(sorted) {
+		res.AnchorFound = false
+		fallbackLimit := beforeCount + 1 + afterLimit
+		if len(sorted) > fallbackLimit {
+			res.HasMoreBefore = true
+			res.Messages = append([]MuseChatMessage(nil), sorted[len(sorted)-fallbackLimit:]...)
+		} else {
+			res.Messages = append([]MuseChatMessage(nil), sorted...)
+		}
+		return res
+	}
+
+	res.AnchorFound = true
+	anchorMsg := sorted[anchorIdx]
+	res.AnchorMessageID = anchorMsg.MessageID
+	res.AnchorSeq = anchorMsg.Seq
+	if len(anchorMsg.Videos) > 0 {
+		targetNorm := normalizeMuseWorkspacePath(q.UpstreamAssetPath, q.UpstreamAssetURL)
+		picked := anchorMsg.Videos[0]
+		if targetNorm != "" {
+			for _, v := range anchorMsg.Videos {
+				if normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNorm {
+					picked = v
+					break
+				}
+			}
+		}
+		if picked.LocalURL == "" {
+			picked.LocalURL = lookupLocalMuseChatVideoURL(accountID, picked)
+		}
+		cpVid := picked
+		res.AnchorVideo = &cpVid
+	}
+
+	beforeStart := anchorIdx - beforeCount
+	if beforeStart < 0 {
+		beforeStart = 0
+	} else if beforeStart > 0 {
+		res.HasMoreBefore = true
+	}
+	beforeMsgs := append([]MuseChatMessage(nil), sorted[beforeStart:anchorIdx]...)
+
+	rawAfter := sorted[anchorIdx+1:]
+	filteredAfter, filteredCount := filterAnchorFollowupMessages(rawAfter, beforeMsgs, anchorMsg, q)
+	res.FilteredNoiseCount = filteredCount
+
+	if len(filteredAfter) > afterLimit {
+		res.HasMoreAfter = true
+		filteredAfter = filteredAfter[len(filteredAfter)-afterLimit:]
+	}
+
+	window := make([]MuseChatMessage, 0, len(beforeMsgs)+1+len(filteredAfter))
+	window = append(window, beforeMsgs...)
+	window = append(window, anchorMsg)
+	window = append(window, filteredAfter...)
+	res.Messages = window
+	return res
 }
 
 func saveMuseChatBase64Video(accountID string, video MuseChatVideo, dataURL string) (MuseChatVideo, int64, error) {
@@ -760,8 +1378,8 @@ func (p *MetaMuseProvider) findActiveMuseAccount(id string) (*metaMuseSession, i
 	if target == nil {
 		return nil, -1, fmt.Errorf("未找到 Muse 账号: %s", id)
 	}
-	if target.Status == "disabled" {
-		return nil, -1, errors.New("该 Muse 账号已被停用，请先启用")
+	if target.Status == "disabled" || target.Status == "banned" || target.Status == "expired" || target.Status == "error" {
+		return nil, -1, fmt.Errorf("该 Muse 账号状态不可用 (%s)，请切换其他活跃账号或重新授权", target.Status)
 	}
 	if strings.TrimSpace(target.Cookie) == "" || !strings.Contains(target.Cookie, "hatch_sess=") {
 		return nil, -1, errors.New("该 Muse 账号缺少核心 hatch_sess Cookie，请先完成授权或更新凭据")
@@ -843,9 +1461,100 @@ func (p *MetaMuseProvider) FetchMuseChatMessages(ctx context.Context, accountID,
 	return out, nil
 }
 
+// FetchMuseChatAnchorContext 按视频任务锚点提取 Muse Chat 双段窗口上下文（锚点前 2~3 条 + 锚点本身 + 后续最新 N 条微调），过滤无关短片噪音并兜底老数据。
+func (p *MetaMuseProvider) FetchMuseChatAnchorContext(ctx context.Context, accountID string, query MuseAnchorContextQuery) (*MuseAnchorContextResult, error) {
+	sess, _, err := p.findActiveMuseAccount(accountID)
+	if err != nil {
+		return nil, err
+	}
+	transport := p.getChatTransport()
+	sessionID := strings.TrimSpace(query.SessionID)
+	isPrimary := sessionID == ""
+
+	var sessions []MuseChatSession
+	if query.IncludeSessions || sessionID != "" {
+		if listed, sErr := transport.ListSessions(ctx, sess); sErr == nil {
+			sessions = listed
+			if sessionID == "" {
+				for _, item := range listed {
+					if item.IsPrimary {
+						sessionID = item.SessionID
+						isPrimary = true
+						break
+					}
+				}
+			} else {
+				for _, item := range listed {
+					if item.SessionID == sessionID {
+						isPrimary = item.IsPrimary
+						break
+					}
+				}
+			}
+		}
+	}
+
+	beforeCount := query.BeforeCount
+	if beforeCount <= 0 {
+		beforeCount = 3
+	}
+	if beforeCount > 10 {
+		beforeCount = 10
+	}
+
+	var pages [][]MuseChatMessage
+	var cursor int64
+	hasOlderPages := false
+
+	for pageIdx := 0; pageIdx < 3; pageIdx++ {
+		msgs, pageHasMore, fErr := transport.FetchMessages(ctx, sess, sessionID, isPrimary, 80, cursor)
+		if fErr != nil {
+			if len(pages) > 0 {
+				break
+			}
+			return nil, fErr
+		}
+		hasOlderPages = pageHasMore
+		if len(msgs) == 0 {
+			break
+		}
+		pages = append(pages, msgs)
+		merged := mergeAndLimitMuseChatMessages(pages, sess.SessionID, 0)
+		idx, _ := findMuseAnchorIndex(merged, query)
+		if idx >= beforeCount || !pageHasMore {
+			break
+		}
+		minSeq := merged[0].Seq
+		if minSeq <= 1 || minSeq == cursor {
+			break
+		}
+		cursor = minSeq
+	}
+
+	allMsgs := mergeAndLimitMuseChatMessages(pages, sess.SessionID, 0)
+	res := extractMuseAnchorWindow(allMsgs, sess.SessionID, query)
+	if hasOlderPages {
+		res.HasMoreBefore = true
+	}
+	res.AccountID = sess.SessionID
+	res.AccountEmail = sess.Email
+	res.SessionID = sessionID
+	if query.IncludeSessions {
+		res.Sessions = sessions
+	}
+	for i := range res.Messages {
+		for j := range res.Messages[i].Videos {
+			if res.Messages[i].Videos[j].LocalURL == "" {
+				res.Messages[i].Videos[j].LocalURL = lookupLocalMuseChatVideoURL(sess.SessionID, res.Messages[i].Videos[j])
+			}
+		}
+	}
+	return res, nil
+}
+
 // StartMuseChatSend 在指定 Muse Chat 上下文中异步发送调整提示词并追踪回复与新视频产物。
 func (p *MetaMuseProvider) StartMuseChatSend(accountID string, req MuseChatSendRequest) (*MuseChatSendTask, error) {
-	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.ImageURL) == "" && strings.TrimSpace(req.AudioURL) == "" {
+	if strings.TrimSpace(req.Prompt) == "" && strings.TrimSpace(req.ImageURL) == "" && strings.TrimSpace(req.AudioURL) == "" && strings.TrimSpace(req.VideoURL) == "" {
 		return nil, errors.New("请输入提示词或提供参考媒体")
 	}
 	sess, sessIdx, err := p.findActiveMuseAccount(accountID)
@@ -1034,6 +1743,7 @@ func (p *MetaMuseProvider) ConfirmMuseChat(ctx context.Context, accountID string
 	return &MuseChatConfirmResult{
 		OK:            true,
 		AccountID:     sess.SessionID,
+		AccountEmail:  sess.Email,
 		SessionID:     strings.TrimSpace(req.SessionID),
 		MessageID:     strings.TrimSpace(req.MessageID),
 		Video:         confirmedVideo,
@@ -1542,8 +2252,12 @@ func (t *cdpMuseChatTransport) SendAndWait(
 		return nil
 	}
 
+	hasVid := strings.TrimSpace(req.VideoURL) != ""
 	hasImg := strings.TrimSpace(req.ImageURL) != ""
 	hasAud := strings.TrimSpace(req.AudioURL) != ""
+	if err := uploadMedia(req.VideoURL, ".mp4", "参考视频"); err != nil {
+		return nil, err
+	}
 	if err := uploadMedia(req.ImageURL, ".png", "参考图像"); err != nil {
 		return nil, err
 	}
@@ -1555,7 +2269,16 @@ func (t *cdpMuseChatTransport) SendAndWait(
 	if onProgress != nil {
 		onProgress(25, "正在发送调整指令...", nil)
 	}
-	submitPrompt := buildMuseFollowupPrompt(req.Prompt, req.Duration, req.AspectRatio, req.Resolution, hasImg, hasAud)
+	submitPrompt := buildMuseFollowupPromptWithAnchor(req.Prompt, req.Duration, req.AspectRatio, req.Resolution, hasImg, hasAud, museFollowupAnchor{
+		VideoPath:       req.AnchorVideoPath,
+		VideoLabel:      req.AnchorVideoLabel,
+		MessageID:       req.AnchorMessageID,
+		Seq:             req.AnchorSeq,
+		OriginalPrompt:  req.AnchorPrompt,
+		VidID:           req.AnchorVidID,
+		HasRefVideo:     hasVid,
+		CrossAccountRef: req.CrossAccountRef,
+	})
 	sendSelector := `button[aria-label="发送"], button[aria-label="Send"]`
 	if err := chromedp.Do(bCtx,
 		chromedp.Focus(museInputSelector),

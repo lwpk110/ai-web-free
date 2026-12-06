@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 
 	"github.com/gin-gonic/gin"
@@ -15,6 +16,7 @@ import (
 type museChatProvider interface {
 	ListMuseChatSessions(ctx context.Context, accountID string) ([]provider.MuseChatSession, error)
 	FetchMuseChatMessages(ctx context.Context, accountID, sessionID string, limit int, beforeSeq int64, includeSessions bool) (*provider.MuseChatHistoryResult, error)
+	FetchMuseChatAnchorContext(ctx context.Context, accountID string, query provider.MuseAnchorContextQuery) (*provider.MuseAnchorContextResult, error)
 	StartMuseChatSend(accountID string, req provider.MuseChatSendRequest) (*provider.MuseChatSendTask, error)
 	GetMuseChatTask(accountID, taskID string) (*provider.MuseChatSendTask, bool)
 	MaterializeMuseChatVideo(ctx context.Context, accountID string, video provider.MuseChatVideo) (provider.MuseChatVideo, error)
@@ -116,6 +118,126 @@ func (h *AdminHandler) MuseChatFetchMessages(c *gin.Context) {
 	})
 }
 
+// MuseChatAnchorContext 按视频任务锚点拉取 Muse Chat 双段聚焦上下文:
+// GET /admin/api/v1/providers/:provider/accounts/:id/muse-chat/anchor-context?video_task_id=...&before_count=3&after_limit=6
+func (h *AdminHandler) MuseChatAnchorContext(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+
+	beforeCount := 3
+	if raw := strings.TrimSpace(c.Query("before_count")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "before_count 参数必须为正整数"}})
+			return
+		}
+		beforeCount = parsed
+	}
+	afterLimit := 6
+	if raw := strings.TrimSpace(c.Query("after_limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "after_limit 参数必须为正整数"}})
+			return
+		}
+		afterLimit = parsed
+	}
+
+	var anchorSeq int64
+	if raw := strings.TrimSpace(c.Query("anchor_seq")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "anchor_seq 参数无效"}})
+			return
+		}
+		anchorSeq = parsed
+	}
+	var createdAtMs int64
+	if raw := strings.TrimSpace(c.Query("created_at_ms")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			createdAtMs = parsed
+		}
+	}
+
+	includeSessions := true
+	if rawInc := strings.TrimSpace(c.Query("include_sessions")); rawInc != "" {
+		includeSessions = rawInc != "false" && rawInc != "0"
+	}
+
+	query := provider.MuseAnchorContextQuery{
+		SessionID:         strings.TrimSpace(c.Query("session_id")),
+		VideoTaskID:       strings.TrimSpace(c.Query("video_task_id")),
+		VidID:             strings.TrimSpace(c.Query("vid_id")),
+		UpstreamMsgID:     strings.TrimSpace(c.Query("anchor_msg_id")),
+		UpstreamSeq:       anchorSeq,
+		UpstreamAssetPath: strings.TrimSpace(c.Query("anchor_asset_path")),
+		UpstreamAssetURL:  strings.TrimSpace(c.Query("anchor_asset_url")),
+		Prompt:            strings.TrimSpace(c.Query("anchor_prompt")),
+		CreatedAtMs:       createdAtMs,
+		BeforeCount:       beforeCount,
+		AfterLimit:        afterLimit,
+		IncludeSessions:   includeSessions,
+	}
+
+	if query.VideoTaskID != "" && h.videoHandler != nil {
+		if task, exists := h.videoHandler.GetVideoTaskInternal(query.VideoTaskID); exists && task != nil {
+			if query.SessionID == "" {
+				query.SessionID = task.UpstreamSessionID
+			}
+			if query.VidID == "" {
+				query.VidID = task.VidID
+			}
+			if query.UpstreamMsgID == "" {
+				query.UpstreamMsgID = task.UpstreamMsgID
+			}
+			if query.UpstreamSeq == 0 {
+				query.UpstreamSeq = task.UpstreamSeq
+			}
+			if query.UpstreamAssetPath == "" {
+				query.UpstreamAssetPath = task.UpstreamAssetPath
+			}
+			if query.UpstreamAssetURL == "" {
+				query.UpstreamAssetURL = task.UpstreamAssetURL
+			}
+			if query.Prompt == "" {
+				query.Prompt = task.Prompt
+			}
+			if query.CreatedAtMs == 0 && !task.CreatedAt.IsZero() {
+				query.CreatedAtMs = task.CreatedAt.UnixMilli()
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 75*time.Second)
+	defer cancel()
+
+	res, err := mp.FetchMuseChatAnchorContext(ctx, accountID, query)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"provider":             providerID,
+		"account_id":           res.AccountID,
+		"account_email":        res.AccountEmail,
+		"session_id":           res.SessionID,
+		"anchor_found":         res.AnchorFound,
+		"match_method":         res.MatchMethod,
+		"anchor_message_id":    res.AnchorMessageID,
+		"anchor_seq":           res.AnchorSeq,
+		"anchor_video":         res.AnchorVideo,
+		"before_count":         res.BeforeCount,
+		"after_limit":          res.AfterLimit,
+		"filtered_noise_count": res.FilteredNoiseCount,
+		"has_more_before":      res.HasMoreBefore,
+		"has_more_after":       res.HasMoreAfter,
+		"sessions":             res.Sessions,
+		"messages":             res.Messages,
+	})
+}
+
 // MuseChatSendMessage 在指定 Muse Chat 上下文中发送调整指令并异步跟踪视频生成:
 // POST /admin/api/v1/providers/:provider/accounts/:id/muse-chat/send
 func (h *AdminHandler) MuseChatSendMessage(c *gin.Context) {
@@ -128,6 +250,55 @@ func (h *AdminHandler) MuseChatSendMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
 		return
 	}
+
+	if h.videoHandler != nil {
+		if strings.TrimSpace(req.ParentTaskID) != "" {
+			if pt, exists := h.videoHandler.GetVideoTaskInternal(strings.TrimSpace(req.ParentTaskID)); exists && pt != nil {
+				if req.AnchorPrompt == "" {
+					req.AnchorPrompt = pt.Prompt
+				}
+				if req.AnchorVideoPath == "" {
+					req.AnchorVideoPath = pt.UpstreamAssetPath
+				}
+				if req.AnchorMessageID == "" {
+					req.AnchorMessageID = pt.UpstreamMsgID
+				}
+				if req.AnchorSeq == 0 {
+					req.AnchorSeq = pt.UpstreamSeq
+				}
+				if req.AnchorVidID == "" {
+					req.AnchorVidID = pt.VidID
+				}
+				if req.CrossAccountRef {
+					if strings.TrimSpace(req.VideoURL) == "" {
+						if art, artErr := h.videoHandler.EnsureVideoLocal(c.Request.Context(), pt.TaskID); artErr == nil && art != nil && art.LocalURL != "" {
+							req.VideoURL = art.LocalURL
+						} else if pt.LocalURL != "" {
+							req.VideoURL = pt.LocalURL
+						} else if pt.VideoURL != "" {
+							req.VideoURL = pt.VideoURL
+						}
+					}
+					if strings.TrimSpace(req.VideoURL) == "" && strings.TrimSpace(req.ImageURL) == "" && pt.ImageURL != "" {
+						req.ImageURL = pt.ImageURL
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(req.VideoURL), "/v1/videos/files/") {
+			vidFileID := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(req.VideoURL), "/v1/videos/files/"), ".mp4")
+			if q := strings.IndexAny(vidFileID, "?#"); q >= 0 {
+				vidFileID = vidFileID[:q]
+			}
+			if vidFileID != "" {
+				_, _ = h.videoHandler.EnsureVideoLocal(c.Request.Context(), vidFileID)
+			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(req.ImageURL), "/storage/") {
+			req.ImageURL = ResolveMediaURLToDataURI(req.ImageURL, h.videoHandler.storageEngine, db.GetDB())
+		}
+	}
+
 	task, err := mp.StartMuseChatSend(accountID, req)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
@@ -216,6 +387,7 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 	}
 
 	var registeredTaskID string
+	var registeredTask *VideoTask
 	if h.videoHandler != nil && res.Video != nil && res.Video.LocalURL != "" {
 		prompt := strings.TrimSpace(req.Prompt)
 		if prompt == "" {
@@ -224,19 +396,31 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 		if prompt == "" {
 			prompt = "Muse Chat 确认成片"
 		}
-		vt := h.videoHandler.RegisterConfirmedMuseVideo(
-			"",
-			prompt,
-			res.Video.LocalURL,
-			res.AccountID,
-			res.SessionID,
-			res.MessageID,
-			res.Video.Path,
-			res.Video.OriginalURL,
-			res.Video.ByteLen,
-		)
+		acctEmail := strings.TrimSpace(res.AccountEmail)
+		if acctEmail == "" {
+			acctEmail = res.AccountID
+		}
+		vt := h.videoHandler.RegisterConfirmedMuseVideoWithProvenance(MuseConfirmedVideoParams{
+			Prompt:       prompt,
+			LocalURL:     res.Video.LocalURL,
+			AccountEmail: acctEmail,
+			SessionID:    res.SessionID,
+			MessageID:    res.MessageID,
+			UpstreamSeq:  req.UpstreamSeq,
+			AssetPath:    res.Video.Path,
+			AssetURL:     res.Video.OriginalURL,
+			ByteLen:      res.Video.ByteLen,
+			ParentTaskID: req.ParentTaskID,
+			RootTaskID:   req.RootTaskID,
+			Duration:     req.Duration,
+			AspectRatio:  req.AspectRatio,
+			Resolution:   req.Resolution,
+			ImageURL:     req.ImageURL,
+			AudioURL:     req.AudioURL,
+		})
 		if vt != nil {
 			registeredTaskID = vt.TaskID
+			registeredTask = vt
 		}
 	}
 
@@ -244,6 +428,7 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 		"provider":           providerID,
 		"result":             res,
 		"registered_task_id": registeredTaskID,
+		"registered_task":    registeredTask,
 	})
 }
 
