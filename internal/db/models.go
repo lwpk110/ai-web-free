@@ -95,19 +95,28 @@ type PromptFavorite struct {
 
 // VideoTaskRecord 视频生成任务持久化模型
 type VideoTaskRecord struct {
-	ID           string     `gorm:"primaryKey;size:64" json:"id"`
-	TaskID       string     `gorm:"size:64;index" json:"task_id"`
-	VidID        string     `gorm:"size:64;index" json:"vid_id,omitempty"`
-	AccountEmail string     `gorm:"size:128;index" json:"account_email,omitempty"`
-	Provider     string     `gorm:"size:64;index" json:"provider"`
-	Model       string     `gorm:"size:64;index" json:"model"`
-	Prompt      string     `gorm:"type:text;not null" json:"prompt"`
-	ImageURL    string     `gorm:"type:text" json:"image_url,omitempty"`
-	AudioURL    string     `gorm:"type:text" json:"audio_url,omitempty"`
-	Duration    int        `gorm:"default:5" json:"duration"`
-	Status      string     `gorm:"size:32;index" json:"status"` // PENDING | RUNNING | SUCCEEDED | FAILED
-	Progress    int        `gorm:"default:0" json:"progress"`
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`
+	TaskID            string     `gorm:"size:64;index" json:"task_id"`
+	VidID             string     `gorm:"size:64;index" json:"vid_id,omitempty"`
+	AccountEmail      string     `gorm:"size:128;index" json:"account_email,omitempty"`
+	Provider          string     `gorm:"size:64;index" json:"provider"`
+	Model             string     `gorm:"size:64;index" json:"model"`
+	Prompt            string     `gorm:"type:text;not null" json:"prompt"`
+	ImageURL          string     `gorm:"type:text" json:"image_url,omitempty"`
+	AudioURL          string     `gorm:"type:text" json:"audio_url,omitempty"`
+	Duration          int        `gorm:"default:5" json:"duration"`
+	AspectRatio       string     `gorm:"size:32" json:"aspect_ratio,omitempty"`
+	Resolution        string     `gorm:"size:64" json:"resolution,omitempty"`
+	Status            string     `gorm:"size:32;index" json:"status"` // PENDING | RUNNING | SUCCEEDED | FAILED
+	Progress          int        `gorm:"default:0" json:"progress"`
 	VideoURL          string     `gorm:"type:text" json:"video_url,omitempty"`
+	LocalFilePath     string     `gorm:"type:text" json:"local_file_path,omitempty"`
+	StorageURL        string     `gorm:"type:text" json:"storage_url,omitempty"`
+	FileSize          int64      `gorm:"default:0" json:"file_size,omitempty"`
+	Width             int        `gorm:"default:0" json:"width,omitempty"`
+	Height            int        `gorm:"default:0" json:"height,omitempty"`
+	DurationSec       float64    `gorm:"default:0" json:"duration_sec,omitempty"`
+	CoverPath         string     `gorm:"type:text" json:"cover_path,omitempty"`
 	ErrorMsg          string     `gorm:"type:text" json:"error_msg,omitempty"`
 	UpstreamSessionID string     `gorm:"size:128;index" json:"upstream_session_id,omitempty"`
 	UpstreamMsgID     string     `gorm:"size:128;index" json:"upstream_msg_id,omitempty"`

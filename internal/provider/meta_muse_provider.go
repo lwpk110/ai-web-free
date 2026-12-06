@@ -1858,6 +1858,11 @@ func (p *MetaMuseProvider) PeekNextProxy() string {
 
 // SubmitVideoTask 提交 Meta Muse 视频生成或口型合成任务
 func (p *MetaMuseProvider) SubmitVideoTask(ctx context.Context, model, prompt, imageURL, audioURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, model, prompt, imageURL, audioURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 提交 Meta Muse 视频生成或口型合成任务，支持画幅与分辨率参数。
+func (p *MetaMuseProvider) SubmitVideoTaskWithOptions(ctx context.Context, model, prompt, imageURL, audioURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	if model == "" {
 		model = "muse-video"
 	}
@@ -1881,6 +1886,12 @@ func (p *MetaMuseProvider) SubmitVideoTask(ctx context.Context, model, prompt, i
 			"image_url": imageURL,
 			"audio_url": audioURL,
 			"duration":  duration,
+		}
+		if ar := NormalizeVideoAspectRatio(opts.AspectRatio); ar != "" {
+			reqBody["aspect_ratio"] = ar
+		}
+		if res := NormalizeVideoResolution(opts.Resolution); res != "" {
+			reqBody["resolution"] = res
 		}
 		bodyBytes, err := json.Marshal(reqBody)
 		if err != nil {
@@ -1964,7 +1975,7 @@ func (p *MetaMuseProvider) SubmitVideoTask(ctx context.Context, model, prompt, i
 	p.videoTasksMu.Unlock()
 
 	// 异步启动 CDP 自动化出片
-	go p.runCDPVideoGeneration(taskID, vidID, prompt, imageURL, duration, sess, sessIdx)
+	go p.runCDPVideoGeneration(taskID, vidID, prompt, imageURL, audioURL, duration, opts, sess, sessIdx)
 
 	return taskID, nil
 }
@@ -2207,14 +2218,27 @@ func extractPromptKeywords(prompt string) []string {
 }
 
 func buildMuseVideoPrompt(prompt, vidID string, duration int, hasRefImage bool) string {
+	return buildMuseVideoPromptWithOptions(prompt, vidID, duration, hasRefImage, false, VideoSubmitOptions{})
+}
+
+func buildMuseVideoPromptWithOptions(prompt, vidID string, duration int, hasRefImage, hasRefAudio bool, opts VideoSubmitOptions) string {
 	cleanPrompt := strings.ReplaceAll(strings.TrimSpace(prompt), "\r\n", " ")
 	cleanPrompt = strings.ReplaceAll(cleanPrompt, "\n", " ")
 	var extras []string
 	if duration > 0 {
 		extras = append(extras, fmt.Sprintf("视频时长严格生成为 %d 秒", duration))
 	}
+	if ar := NormalizeVideoAspectRatio(opts.AspectRatio); ar != "" {
+		extras = append(extras, fmt.Sprintf("画面比例 %s", ar))
+	}
+	if res := NormalizeVideoResolution(opts.Resolution); res != "" {
+		extras = append(extras, fmt.Sprintf("分辨率 %s", res))
+	}
 	if hasRefImage {
 		extras = append(extras, "请结合我上传的参考图像执行图生视频")
+	}
+	if hasRefAudio {
+		extras = append(extras, "请结合我上传的参考音频执行对口型或音画同步生成")
 	}
 	extraClause := ""
 	if len(extras) > 0 {
@@ -2227,18 +2251,25 @@ func buildMuseVideoPrompt(prompt, vidID string, duration int, hasRefImage bool) 
 }
 
 func prepareMuseReferenceImageFile(ctx context.Context, imageURL string) (string, func(), error) {
-	trimmed := strings.TrimSpace(imageURL)
+	return prepareMuseReferenceMediaFile(ctx, imageURL, ".png")
+}
+
+func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt string) (string, func(), error) {
+	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", func() {}, nil
 	}
 
-	var imgBytes []byte
-	ext := ".png"
+	var mediaBytes []byte
+	ext := defaultExt
+	if ext == "" {
+		ext = ".bin"
+	}
 
 	if strings.HasPrefix(trimmed, "data:") {
 		commaIdx := strings.Index(trimmed, ",")
 		if commaIdx <= 0 {
-			return "", nil, fmt.Errorf("invalid data URL for reference image")
+			return "", nil, fmt.Errorf("invalid data URL for reference media")
 		}
 		meta := strings.ToLower(trimmed[:commaIdx])
 		switch {
@@ -2248,12 +2279,20 @@ func prepareMuseReferenceImageFile(ctx context.Context, imageURL string) (string
 			ext = ".webp"
 		case strings.Contains(meta, "image/gif"):
 			ext = ".gif"
+		case strings.Contains(meta, "image/png"):
+			ext = ".png"
+		case strings.Contains(meta, "audio/wav"), strings.Contains(meta, "audio/x-wav"):
+			ext = ".wav"
+		case strings.Contains(meta, "audio/mpeg"), strings.Contains(meta, "audio/mp3"):
+			ext = ".mp3"
+		case strings.Contains(meta, "audio/ogg"):
+			ext = ".ogg"
 		}
 		decoded, err := base64.StdEncoding.DecodeString(trimmed[commaIdx+1:])
 		if err != nil {
-			return "", nil, fmt.Errorf("decode base64 reference image failed: %w", err)
+			return "", nil, fmt.Errorf("decode base64 reference media failed: %w", err)
 		}
-		imgBytes = decoded
+		mediaBytes = decoded
 	} else if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
 		dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -2263,25 +2302,34 @@ func prepareMuseReferenceImageFile(ctx context.Context, imageURL string) (string
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return "", nil, fmt.Errorf("download reference image failed: %w", err)
+			return "", nil, fmt.Errorf("download reference media failed: %w", err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return "", nil, fmt.Errorf("download reference image HTTP %d", resp.StatusCode)
+			return "", nil, fmt.Errorf("download reference media HTTP %d", resp.StatusCode)
 		}
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if strings.Contains(ct, "jpeg") || strings.Contains(ct, "jpg") {
+		switch {
+		case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):
 			ext = ".jpg"
-		} else if strings.Contains(ct, "webp") {
+		case strings.Contains(ct, "webp"):
 			ext = ".webp"
+		case strings.Contains(ct, "png"):
+			ext = ".png"
+		case strings.Contains(ct, "wav"):
+			ext = ".wav"
+		case strings.Contains(ct, "mpeg"), strings.Contains(ct, "mp3"):
+			ext = ".mp3"
+		case strings.Contains(ct, "ogg"):
+			ext = ".ogg"
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 		if err != nil {
 			return "", nil, err
 		}
-		imgBytes = data
+		mediaBytes = data
 	} else {
-		return "", nil, fmt.Errorf("unsupported reference image scheme")
+		return "", nil, fmt.Errorf("unsupported reference media scheme")
 	}
 
 	tmpFile, err := os.CreateTemp("", "muse-ref-*"+ext)
@@ -2289,7 +2337,7 @@ func prepareMuseReferenceImageFile(ctx context.Context, imageURL string) (string
 		return "", nil, err
 	}
 	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(imgBytes); err != nil {
+	if _, err := tmpFile.Write(mediaBytes); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
 		return "", nil, err
@@ -2298,7 +2346,7 @@ func prepareMuseReferenceImageFile(ctx context.Context, imageURL string) (string
 	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
-func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL string, duration int, sess *metaMuseSession, sessIdx int) {
+func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL, audioURL string, duration int, submitOpts VideoSubmitOptions, sess *metaMuseSession, sessIdx int) {
 	// 同一个 Muse 账号串行进入官网对话流，避免多提示词近距离并发时互相抢占同一会话与 WebSocket 出片
 	unlockSess := p.acquireSessionLock(sess.Email)
 	defer unlockSess()
@@ -2417,18 +2465,20 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 
 	p.updateCDPTask(taskID, "RUNNING", 50, "", "")
 
-	// 4.5 若提供了参考图像（支持 Ctrl+V 粘贴的 DataURL 或远程 URL），自动上传至 Muse 对话输入区（图生视频）
-	hasRefImage := strings.TrimSpace(imageURL) != ""
-	if hasRefImage {
-		imgPath, cleanupImg, imgErr := prepareMuseReferenceImageFile(ctx, imageURL)
-		if imgErr != nil {
-			errMsg := "准备图生视频参考图失败: " + imgErr.Error()
+	// 4.5 若提供了参考图像或参考音频，自动上传至 Muse 对话输入区
+	uploadRefMedia := func(mediaURL, defaultExt, label string) bool {
+		if strings.TrimSpace(mediaURL) == "" {
+			return false
+		}
+		mediaPath, cleanupMedia, mediaErr := prepareMuseReferenceMediaFile(ctx, mediaURL, defaultExt)
+		if mediaErr != nil {
+			errMsg := fmt.Sprintf("准备%s失败: %v", label, mediaErr)
 			log.Printf("[MetaMuse CDP %s] %s", taskID, errMsg)
 			p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 			p.reportStatus(sessIdx, false, false, errMsg)
-			return
+			return false
 		}
-		defer cleanupImg()
+		defer cleanupMedia()
 
 		hasFileInput, _ := chromedp.Run(ctx, chromedp.Evaluate[bool](`document.querySelector('input[type="file"]') !== null`))
 		if !hasFileInput {
@@ -2439,22 +2489,32 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			})()`))
 			time.Sleep(600 * time.Millisecond)
 		}
-		if upErr := chromedp.Do(ctx, chromedp.SetUploadFiles(`input[type="file"]`, []string{imgPath})); upErr != nil {
-			errMsg := "向 Muse 上传参考图失败: " + upErr.Error()
+		if upErr := chromedp.Do(ctx, chromedp.SetUploadFiles(`input[type="file"]`, []string{mediaPath})); upErr != nil {
+			errMsg := fmt.Sprintf("向 Muse 上传%s失败: %v", label, upErr)
 			log.Printf("[MetaMuse CDP %s] %s", taskID, errMsg)
 			p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 			p.reportStatus(sessIdx, false, false, errMsg)
-			return
+			return false
 		}
-		log.Printf("[MetaMuse CDP %s] 已将参考图注入 Muse 文件上传控件 (%s)，等待缩略图挂载...", taskID, filepath.Base(imgPath))
+		log.Printf("[MetaMuse CDP %s] 已将%s注入 Muse 文件上传控件 (%s)，等待挂载...", taskID, label, filepath.Base(mediaPath))
 		time.Sleep(2 * time.Second)
+		return true
+	}
+
+	hasRefImage := strings.TrimSpace(imageURL) != ""
+	if hasRefImage && !uploadRefMedia(imageURL, ".png", "参考图") {
+		return
+	}
+	hasRefAudio := strings.TrimSpace(audioURL) != ""
+	if hasRefAudio && !uploadRefMedia(audioURL, ".mp3", "参考音频") {
+		return
 	}
 
 	// 5. 注入包含唯一动态视频ID的提示词（要求创建/使用 muse video 工作空间、指定时长，并在回复中必须包含该动态视频ID）
 	if vidID == "" {
 		vidID = "VID-" + strings.ToUpper(strings.TrimPrefix(taskID, "muse_"))
 	}
-	submitPrompt := buildMuseVideoPrompt(prompt, vidID, duration, hasRefImage)
+	submitPrompt := buildMuseVideoPromptWithOptions(prompt, vidID, duration, hasRefImage, hasRefAudio, submitOpts)
 
 	// 聚焦输入框并注入提示词，模拟点击发送（兼容中英文 aria-label）
 	sendSelector := `button[aria-label="发送"], button[aria-label="Send"]`

@@ -1379,3 +1379,73 @@ func (e *Engine) finishRun(state *activeRunState, status, msg string, revision i
 		Revision:  revision,
 	})
 }
+
+// RenderProjectMP4Sync 同步触发可选外部 FFmpeg 渲染服务（render.mp4）并将产物写回工程。
+func (e *Engine) RenderProjectMP4Sync(ctx context.Context, projectID string) (*DramaProject, bool, string, error) {
+	lk := e.getProjectLock(projectID)
+	lk.Lock()
+	proj, _, _, err := e.LoadOrMigrateProject(projectID)
+	if err != nil {
+		lk.Unlock()
+		return nil, false, "", err
+	}
+	if len(proj.Timeline.Tracks) == 0 && len(proj.Shots) > 0 {
+		proj.Timeline = AssembleTimeline(proj)
+	}
+	projSnap, cloneErr := proj.Clone()
+	lk.Unlock()
+	if cloneErr != nil {
+		return nil, false, "", cloneErr
+	}
+
+	re, ok := e.executor.(RenderExecutor)
+	if !ok || re == nil {
+		return projSnap, true, "未配置外部渲染器，请使用前端 Canvas 合成导出", nil
+	}
+	asset, degraded, statusNote, rErr := re.RenderMP4(ctx, projSnap)
+	if rErr != nil {
+		return nil, degraded, statusNote, rErr
+	}
+
+	lk.Lock()
+	defer lk.Unlock()
+	latestProj, layout, rec, loadErr := e.LoadOrMigrateProject(projectID)
+	if loadErr != nil {
+		return nil, degraded, statusNote, loadErr
+	}
+	if len(latestProj.Timeline.Tracks) == 0 && len(latestProj.Shots) > 0 {
+		latestProj.Timeline = AssembleTimeline(latestProj)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	outputID := ""
+	if asset.URL != "" {
+		if asset.ID == "" {
+			asset.ID = "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		}
+		if asset.CreatedAt == "" {
+			asset.CreatedAt = now
+		}
+		latestProj.Assets[asset.ID] = asset
+		outputID = asset.ID
+		latestProj.Timeline.RenderedMP4 = asset.URL
+	}
+	st := StatusReady
+	modelUsed := "ffmpeg-render-service"
+	if degraded || outputID == "" {
+		st = StatusDegraded
+		modelUsed = "browser_canvas"
+	}
+	latestProj.Nodes[RenderMP4NodeKey()] = &NodeState{
+		Status:     st,
+		InputHash:  ComputeNodeInputHash(latestProj, RenderMP4NodeKey()),
+		Output:     outputID,
+		ModelUsed:  modelUsed,
+		StatusNote: statusNote,
+		UpdatedAt:  now,
+	}
+	latestProj.Revision++
+	if saveErr := e.saveProjectLocked(rec, latestProj, layout); saveErr != nil {
+		return nil, degraded, statusNote, saveErr
+	}
+	return latestProj, degraded, statusNote, nil
+}

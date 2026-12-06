@@ -375,6 +375,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/drama/projects/:id/nodes/:nodeKey/retry", dramaHandler.RetryNode)
 		adminGroup.POST("/drama/projects/:id/assets/select", dramaHandler.SelectProjectAsset)
 		adminGroup.POST("/drama/projects/:id/assets/prune", dramaHandler.PruneProjectAssets)
+		adminGroup.POST("/drama/projects/:id/export-mp4", dramaHandler.ExportProjectMP4HTTP)
 		adminGroup.POST("/drama/mcp", mcpHandler.HandleDramaMCP)
 		adminGroup.POST("/drama/media/cache", dramaHandler.CacheMedia)
 

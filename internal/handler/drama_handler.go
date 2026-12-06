@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
 	"ai-web-free/internal/provider"
@@ -207,6 +209,13 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		}
 	}
 
+	videoModelsDetail := make([]VideoModelInfo, len(SupportedVideoModels))
+	for i, vm := range SupportedVideoModels {
+		active, _ := h.providerActive(vm.Provider)
+		vm.Available = active
+		videoModelsDetail[i] = vm
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"llm": gin.H{
 			"available": llmAvailable,
@@ -260,12 +269,16 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 			"available":         videoAvailable,
 			"lipsync_available": museActive > 0,
 			"providers":         videoProviders,
+			"models_detail":     videoModelsDetail,
 			"reason": func() string {
 				if videoAvailable {
 					return ""
 				}
 				return "暂无可用视频大模型凭据（CogVideoX / 通义万相 / Meta Muse / 即梦），将自动切换高清关键帧 Ken Burns 运镜合成成片"
 			}(),
+		},
+		"video_models": gin.H{
+			"models": videoModelsDetail,
 		},
 		"recommended": gin.H{
 			"free_first": gin.H{
@@ -451,7 +464,8 @@ func (h *DramaHandler) GetProject(c *gin.Context) {
 		if rErr := h.db.Where("project_id = ?", id).Order("created_at desc").First(&latestRec).Error; rErr == nil {
 			latestRun = hydrateRunRecord(latestRec)
 		}
-		c.JSON(http.StatusOK, gin.H{
+		renderedLocalPath, _ := h.ResolveRenderedMP4LocalPath(proj.Timeline.RenderedMP4)
+		respPayload := gin.H{
 			"id":             rec.ID,
 			"title":          rec.Title,
 			"genre":          rec.Genre,
@@ -470,7 +484,11 @@ func (h *DramaHandler) GetProject(c *gin.Context) {
 			"layout":         layout,
 			"active_run_id":  h.engine.GetActiveRunID(id),
 			"latest_run":     latestRun,
-		})
+		}
+		if renderedLocalPath != "" {
+			respPayload["rendered_mp4_local_path"] = renderedLocalPath
+		}
+		c.JSON(http.StatusOK, respPayload)
 		return
 	}
 
@@ -1454,4 +1472,225 @@ func (h *DramaHandler) PruneProjectAssets(c *gin.Context) {
 		"skipped_referenced_files": skippedFiles,
 		"project":                  proj,
 	})
+}
+
+// ResolveRenderedMP4LocalPath 在不触发网络下载的前提下解析站内成片 URL 对应的本地绝对路径。
+func (h *DramaHandler) ResolveRenderedMP4LocalPath(renderedURL string) (string, bool) {
+	u := strings.TrimSpace(renderedURL)
+	if u == "" {
+		return "", false
+	}
+	if strings.HasPrefix(u, "/storage/videos/") {
+		filename := filepath.Base(strings.TrimPrefix(u, "/storage/videos/"))
+		if filename != "" && filename != "." && !strings.Contains(filename, "..") {
+			if lpr, ok := h.storageEngine.(storage.LocalPathResolver); ok && lpr != nil {
+				if fp, exists := lpr.LocalFilePath("videos/" + filename); exists {
+					if abs, err := filepath.Abs(fp); err == nil {
+						return filepath.Clean(abs), true
+					}
+				}
+			}
+			direct := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", filename))
+			if info, err := os.Stat(direct); err == nil && !info.IsDir() && info.Size() > 0 {
+				if abs, err := filepath.Abs(direct); err == nil {
+					return filepath.Clean(abs), true
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(u, "/v1/videos/files/") {
+		id := strings.TrimSuffix(filepath.Base(strings.TrimPrefix(u, "/v1/videos/files/")), ".mp4")
+		if id != "" && id != "." && !strings.Contains(id, "..") {
+			if lpr, ok := h.storageEngine.(storage.LocalPathResolver); ok && lpr != nil {
+				if fp, exists := lpr.LocalFilePath("videos/" + id + ".mp4"); exists {
+					if abs, err := filepath.Abs(fp); err == nil {
+						return filepath.Clean(abs), true
+					}
+				}
+			}
+			direct := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos", id+".mp4"))
+			if info, err := os.Stat(direct); err == nil && !info.IsDir() && info.Size() > 0 {
+				if abs, err := filepath.Abs(direct); err == nil {
+					return filepath.Clean(abs), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func (h *DramaHandler) materializeDramaVideoLocal(ctx context.Context, projectID, renderedURL string) (absPath, localURL, storageURL string, err error) {
+	if p, ok := h.ResolveRenderedMP4LocalPath(renderedURL); ok {
+		return p, renderedURL, renderedURL, nil
+	}
+	u := strings.TrimSpace(renderedURL)
+	var data []byte
+	idHint := fmt.Sprintf("drama_mp4_%s_%d", projectID, time.Now().UnixMilli())
+	if strings.HasPrefix(u, "/storage/") {
+		if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+			rel := strings.TrimPrefix(u, "/storage/")
+			data, _ = mse.Read(ctx, rel)
+			idHint = strings.TrimSuffix(filepath.Base(rel), ".mp4")
+		}
+	} else if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+		fetchCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		req, rErr := http.NewRequestWithContext(fetchCtx, http.MethodGet, u, nil)
+		if rErr != nil {
+			return "", "", "", rErr
+		}
+		client := &http.Client{Timeout: 120 * time.Second}
+		resp, dErr := client.Do(req)
+		if dErr != nil {
+			return "", "", "", dErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", "", "", fmt.Errorf("download rendered MP4 HTTP %d", resp.StatusCode)
+		}
+		readBytes, rdErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+		if rdErr != nil || len(readBytes) == 0 {
+			return "", "", "", fmt.Errorf("read rendered MP4 failed: %v", rdErr)
+		}
+		data = readBytes
+	}
+	if len(data) == 0 {
+		return "", "", "", fmt.Errorf("rendered MP4 is not available locally (url=%q)", u)
+	}
+	if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+		if savedURL, relPath, sErr := mse.SaveInCategory(ctx, "videos", idHint, data, "video/mp4"); sErr == nil {
+			storageURL = savedURL
+			localURL = savedURL
+			if lpr, okLPR := h.storageEngine.(storage.LocalPathResolver); okLPR && lpr != nil {
+				if fp, exists := lpr.LocalFilePath(relPath); exists {
+					if abs, aErr := filepath.Abs(fp); aErr == nil {
+						return filepath.Clean(abs), localURL, storageURL, nil
+					}
+				}
+			}
+		}
+	}
+	outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
+	if mkErr := os.MkdirAll(outDir, 0755); mkErr != nil {
+		return "", "", "", mkErr
+	}
+	outPath := filepath.Join(outDir, idHint+".mp4")
+	if wErr := os.WriteFile(outPath, data, 0644); wErr != nil {
+		return "", "", "", wErr
+	}
+	abs, aErr := filepath.Abs(outPath)
+	if aErr != nil {
+		abs = filepath.Clean(outPath)
+	} else {
+		abs = filepath.Clean(abs)
+	}
+	if localURL == "" {
+		localURL = "/v1/videos/files/" + idHint
+	}
+	return abs, localURL, storageURL, nil
+}
+
+// ExportProjectMP4 解析或同步渲染指定短剧工程的最终 MP4 成片，并返回校验后的本地绝对路径与 MP4 元数据。
+func (h *DramaHandler) ExportProjectMP4(ctx context.Context, projectID string, renderIfMissing bool) (map[string]interface{}, error) {
+	if h.engine == nil {
+		return nil, fmt.Errorf("drama engine not initialized")
+	}
+	pid := strings.TrimSpace(projectID)
+	proj, _, _, err := h.engine.LoadOrMigrateProject(pid)
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(proj.Timeline.RenderedMP4) == "" {
+		if strings.TrimSpace(os.Getenv("RENDER_SERVICE_URL")) == "" {
+			return map[string]interface{}{
+				"project_id":     proj.ID,
+				"status":         "not_configured",
+				"local_exists":   false,
+				"timeline_ready": len(proj.Timeline.Tracks) > 0,
+				"duration_sec":   proj.Timeline.DurationSec,
+				"aspect_ratio":   proj.Script.AspectRatio,
+				"message":        "RENDER_SERVICE_URL is not configured and no local rendered MP4 exists; configure RENDER_SERVICE_URL to render server-side MP4 or export via browser Canvas+MediaRecorder",
+			}, nil
+		}
+		if !renderIfMissing {
+			return map[string]interface{}{
+				"project_id":     proj.ID,
+				"status":         "not_rendered",
+				"local_exists":   false,
+				"timeline_ready": len(proj.Timeline.Tracks) > 0,
+				"duration_sec":   proj.Timeline.DurationSec,
+				"aspect_ratio":   proj.Script.AspectRatio,
+				"message":        "rendered_mp4 is empty; pass render_if_missing=true or run render.mp4 first",
+			}, nil
+		}
+		renderedProj, degraded, statusNote, rErr := h.engine.RenderProjectMP4Sync(ctx, pid)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if degraded || renderedProj == nil || strings.TrimSpace(renderedProj.Timeline.RenderedMP4) == "" {
+			return map[string]interface{}{
+				"project_id":   proj.ID,
+				"status":       "degraded",
+				"local_exists": false,
+				"aspect_ratio": proj.Script.AspectRatio,
+				"message":      statusNote,
+			}, nil
+		}
+		proj = renderedProj
+	}
+
+	absPath, localURL, storageURL, matErr := h.materializeDramaVideoLocal(ctx, proj.ID, proj.Timeline.RenderedMP4)
+	if matErr != nil {
+		return nil, matErr
+	}
+	info, statErr := os.Stat(absPath)
+	if statErr != nil || info.IsDir() || info.Size() <= 0 {
+		return nil, fmt.Errorf("rendered MP4 missing or empty at %q", absPath)
+	}
+	meta, _ := InspectMP4File(absPath)
+	durSec := meta.DurationSec
+	if durSec <= 0 {
+		durSec = proj.Timeline.DurationSec
+	}
+	return map[string]interface{}{
+		"project_id":      proj.ID,
+		"status":          "ready",
+		"local_file_path": absPath,
+		"local_exists":    true,
+		"local_url":       localURL,
+		"storage_url":     storageURL,
+		"file_size":       info.Size(),
+		"width":           meta.Width,
+		"height":          meta.Height,
+		"resolution":      meta.Resolution,
+		"aspect_ratio":    proj.Script.AspectRatio,
+		"duration_sec":    durSec,
+		"srt":             proj.Timeline.SRT,
+	}, nil
+}
+
+// ExportProjectMP4HTTP POST /admin/api/v1/drama/projects/:id/export-mp4
+func (h *DramaHandler) ExportProjectMP4HTTP(c *gin.Context) {
+	pid := strings.TrimSpace(c.Param("id"))
+	var req struct {
+		RenderIfMissing *bool `json:"render_if_missing"`
+	}
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	renderIfMissing := true
+	if req.RenderIfMissing != nil {
+		renderIfMissing = *req.RenderIfMissing
+	}
+	res, err := h.ExportProjectMP4(c.Request.Context(), pid, renderIfMissing)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, res)
 }

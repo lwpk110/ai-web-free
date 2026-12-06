@@ -156,11 +156,12 @@ type TimelineTrackItem struct {
 }
 
 type TimelineSpec struct {
-	DurationSec   float64             `json:"duration_sec,omitempty"`
-	Tracks        []TimelineTrackItem `json:"tracks,omitempty"`
-	SRT           string              `json:"srt,omitempty"`
-	JianyingDraft json.RawMessage     `json:"jianying_draft,omitempty"`
-	RenderedMP4   string              `json:"rendered_mp4,omitempty"`
+	DurationSec          float64             `json:"duration_sec,omitempty"`
+	Tracks               []TimelineTrackItem `json:"tracks,omitempty"`
+	SRT                  string              `json:"srt,omitempty"`
+	JianyingDraft        json.RawMessage     `json:"jianying_draft,omitempty"`
+	RenderedMP4          string              `json:"rendered_mp4,omitempty"`
+	RenderedMP4LocalPath string              `json:"rendered_mp4_local_path,omitempty"`
 }
 
 type NodePosition struct {
