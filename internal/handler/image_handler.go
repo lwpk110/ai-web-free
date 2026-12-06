@@ -88,6 +88,133 @@ func (h *ImageHandler) getGrokProvider() *provider.GrokProvider {
 	return nil
 }
 
+func (h *ImageHandler) getGeminiProvider() *provider.GeminiProvider {
+	if h.registry == nil {
+		return nil
+	}
+	if p, ok := h.registry.Get("gemini"); ok {
+		if casted, ok := p.(*provider.GeminiProvider); ok {
+			return casted
+		}
+	}
+	return nil
+}
+
+func isGeminiImageModel(modelLower string) bool {
+	return strings.Contains(modelLower, "imagen") ||
+		strings.Contains(modelLower, "nano-banana") ||
+		(strings.Contains(modelLower, "gemini") && strings.Contains(modelLower, "image"))
+}
+
+func (h *ImageHandler) handleGeminiImageHTTP(
+	c *gin.Context,
+	prompt, model, size string,
+	n int,
+	responseFormat string,
+	stream bool,
+	isEditFlow bool,
+	refs []provider.GeminiImageInput,
+) {
+	gem := h.getGeminiProvider()
+	if gem == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": gin.H{
+				"message": "Gemini provider not configured or unavailable",
+				"type":    "provider_unavailable",
+				"param":   "model",
+				"code":    "provider_unavailable",
+			},
+		})
+		return
+	}
+
+	res, err := gem.GenerateImageAsset(c.Request.Context(), prompt, model, size, n, refs)
+	rt := h.ensureRuntime()
+	failoverRes := FailoverResult{
+		Account:    &accounts.Account{ID: res.AccountID, Email: res.Email, Proxy: res.Proxy},
+		Attempts:   res.Attempts,
+		Trace:      res.Trace,
+		DurationMs: res.DurationMs,
+	}
+
+	if err != nil {
+		// 严格在写出任何 HTTP Header 或 SSE 首包前完成 Failover 并返回错误
+		rt.RecordAudit(c, model, failoverRes, http.StatusBadGateway, err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{
+			"message": err.Error(),
+			"type":    "image_generation_error",
+			"param":   nil,
+			"code":    "gemini_image_error",
+		}})
+		return
+	}
+
+	rt.RecordAudit(c, model, failoverRes, http.StatusOK, nil)
+	c.Header("X-Image-Provider", "gemini")
+
+	data := make([]officialtypes.ImageGenerationData, 0, len(res.Images))
+	for _, img := range res.Images {
+		item := officialtypes.ImageGenerationData{
+			RevisedPrompt: img.RevisedPrompt,
+		}
+		mimeType := img.MimeType
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		if responseFormat == "b64_json" {
+			item.B64JSON = img.B64JSON
+			if item.B64JSON == "" {
+				item.URL = img.URL
+			}
+		} else {
+			if h.runtime != nil && h.runtime.StorageEngine != nil && img.B64JSON != "" {
+				if rawBytes, decErr := base64.StdEncoding.DecodeString(img.B64JSON); decErr == nil && len(rawBytes) > 0 {
+					idHint := "gemini-" + uuid.NewString()[:8]
+					if savedURL, _, sErr := h.runtime.StorageEngine.Save(c.Request.Context(), idHint, rawBytes, mimeType); sErr == nil && savedURL != "" {
+						item.URL = savedURL
+					}
+				}
+			}
+			if item.URL == "" {
+				if img.B64JSON != "" {
+					item.URL = "data:" + mimeType + ";base64," + img.B64JSON
+				} else {
+					item.URL = img.URL
+				}
+			}
+		}
+		data = append(data, item)
+	}
+
+	if stream {
+		writeImageStreamHeader(c)
+		for i, item := range data {
+			writeImageStreamEvent(c, "image.generation.result", imageStreamResult{
+				Object:  "image.generation.result",
+				Index:   i,
+				Total:   len(data),
+				Created: time.Now().Unix(),
+				Model:   model,
+				Data:    []officialtypes.ImageGenerationData{item},
+			})
+		}
+		writeImageStreamEvent(c, "image.generation.completed", imageStreamCompleted{
+			Object:  "image.generation.completed",
+			Created: time.Now().Unix(),
+			Model:   model,
+			Data:    data,
+		})
+		writeImageStreamDone(c)
+		return
+	}
+
+	if isEditFlow {
+		c.JSON(http.StatusOK, officialtypes.NewImageEditResponse(data))
+		return
+	}
+	c.JSON(http.StatusOK, officialtypes.NewImageGenerationResponse(data))
+}
+
 // SetRuntime 注入网关共享的容灾、代理健康与审计运行时。
 func (h *ImageHandler) SetRuntime(rt *GatewayRuntime) {
 	h.runtime = rt
@@ -226,6 +353,10 @@ func (h *ImageHandler) Generations(c *gin.Context) {
 	}
 
 	modelLower := strings.ToLower(strings.TrimSpace(imageRequest.Model))
+	if isGeminiImageModel(modelLower) {
+		h.handleGeminiImageHTTP(c, imageRequest.Prompt, imageRequest.Model, imageRequest.Size, imageRequest.N, imageRequest.ResponseFormat, requestStreamFlag(c, imageRequest.Stream), false, nil)
+		return
+	}
 	if strings.Contains(modelLower, "grok") {
 		gr := h.getGrokProvider()
 		if gr == nil {
@@ -1232,6 +1363,46 @@ func (h *ImageHandler) runImageEditFlow(c *gin.Context, asVariation bool) {
 	}
 
 	modelLower := strings.ToLower(strings.TrimSpace(model))
+	if isGeminiImageModel(modelLower) {
+		if len(imageSources) == 0 {
+			c.JSON(400, gin.H{"error": gin.H{
+				"message": "Missing required image input. Provide multipart 'image'/'images' field, or JSON 'image'/'images' field with image_url.",
+				"type":    "invalid_request_error",
+				"param":   "image",
+				"code":    "missing_required_parameter",
+			}})
+			return
+		}
+		if !asVariation && prompt == "" {
+			c.JSON(400, gin.H{"error": gin.H{
+				"message": "Missing required parameter: prompt",
+				"type":    "invalid_request_error",
+				"param":   "prompt",
+				"code":    "missing_required_parameter",
+			}})
+			return
+		}
+		if n <= 0 {
+			n = 1
+		}
+		if n > 10 {
+			n = 10
+		}
+		if responseFormat == "" {
+			responseFormat = "b64_json"
+		}
+		stream = requestStreamFlag(c, stream)
+		refs := make([]provider.GeminiImageInput, 0, len(imageSources))
+		for _, src := range imageSources {
+			refs = append(refs, provider.GeminiImageInput{
+				Data:        src.Data,
+				Filename:    src.Filename,
+				ContentType: src.ContentType,
+			})
+		}
+		h.handleGeminiImageHTTP(c, prompt, model, "", n, responseFormat, stream, true, refs)
+		return
+	}
 	if strings.Contains(modelLower, "grok") {
 		c.JSON(400, gin.H{"error": gin.H{
 			"message": "Grok does not support image editing or variation",
@@ -1298,6 +1469,20 @@ func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, siz
 		size = "1024x1024"
 	}
 	modelLower := strings.ToLower(strings.TrimSpace(model))
+	if isGeminiImageModel(modelLower) {
+		gem := h.getGeminiProvider()
+		if gem == nil {
+			return "", "", "", fmt.Errorf("Gemini provider not configured or unavailable")
+		}
+		res, genErr := gem.GenerateImageAsset(ctx, prompt, model, size, 1, nil)
+		if genErr != nil {
+			return "", "", "", genErr
+		}
+		if len(res.Images) == 0 {
+			return "", "", "", fmt.Errorf("Gemini returned no images")
+		}
+		return res.Images[0].URL, res.Images[0].B64JSON, model, nil
+	}
 	if strings.Contains(modelLower, "wanx") || strings.Contains(modelLower, "jimeng") || strings.Contains(modelLower, "flux") || strings.Contains(modelLower, "grok") {
 		var genErr error
 		if strings.Contains(modelLower, "wanx") {
@@ -1356,6 +1541,28 @@ func (h *ImageHandler) EditImageData(ctx context.Context, prompt, model, size st
 	}
 	if model == "" {
 		model = "gpt-image-1"
+	}
+	if isGeminiImageModel(strings.ToLower(strings.TrimSpace(model))) {
+		gem := h.getGeminiProvider()
+		if gem == nil {
+			return "", "", "", fmt.Errorf("Gemini provider not configured or unavailable")
+		}
+		refs := make([]provider.GeminiImageInput, 0, len(sources))
+		for _, src := range sources {
+			refs = append(refs, provider.GeminiImageInput{
+				Data:        src.Data,
+				Filename:    src.Filename,
+				ContentType: src.ContentType,
+			})
+		}
+		res, genErr := gem.GenerateImageAsset(ctx, prompt, model, size, 1, refs)
+		if genErr != nil {
+			return "", "", "", genErr
+		}
+		if len(res.Images) == 0 {
+			return "", "", "", fmt.Errorf("Gemini returned no edited images")
+		}
+		return res.Images[0].URL, res.Images[0].B64JSON, model, nil
 	}
 	return h.runImagePipelineData(imagePipelineSpec{
 		Capability:     accounts.CapImageEdit.Name,

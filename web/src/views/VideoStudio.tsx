@@ -608,6 +608,13 @@ export function VideoStudio(): React.JSX.Element {
                 <optgroup label="字节即梦 AI (Seedance · 电影级)">
                   <option value="jimeng-video-2.0">字节即梦 2.0 (每日积分 · 复杂运动运镜)</option>
                 </optgroup>
+                <optgroup label="Google Gemini / Flow (Veo 2 / Veo 3)">
+                  <option value="veo-3">Google Veo 3 (Flow / Gemini Pro 旗舰视频)</option>
+                  <option value="veo-3-fast">Google Veo 3 Fast (极速出片)</option>
+                  <option value="veo-2">Google Veo 2 (物理一致性稳定版)</option>
+                  <option value="veo-3-flow">Google Flow Veo 3 (Labs 专属)</option>
+                  <option value="veo-2-flow">Google Flow Veo 2 (Labs 专属)</option>
+                </optgroup>
               </select>
               {currentModelMeta?.description && (
                 <p className="text-[11px] z-text-muted mt-1 leading-normal">

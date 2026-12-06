@@ -554,6 +554,9 @@ const SUGGESTED_MODELS = [
   "deepseek-reasoner",
   "claude-3-7-sonnet",
   "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-3-flash",
+  "gemini-3-pro",
   "grok-3",
   "auto",
 ];

@@ -801,6 +801,7 @@ export type AccountActionType =
   | "update_remark"
   | "sync_profile"
   | "open_web"
+  | "open_flow"
   | "login";
 
 export async function executeAccountAction(
@@ -813,8 +814,11 @@ export async function executeAccountAction(
   stats: PoolStats;
   result: {
     id?: string;
+    target_id?: string;
     ok?: boolean;
     status?: string;
+    tier?: string;
+    flow_access?: boolean;
     latency_ms?: number;
     models_count?: number;
     models?: string[];

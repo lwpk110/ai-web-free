@@ -9,6 +9,7 @@ import (
 	"ai-web-free/internal/authresolver"
 	"ai-web-free/internal/chatgpt"
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/provider"
 	officialtypes "ai-web-free/typings/official"
 
 	"github.com/gin-gonic/gin"
@@ -17,10 +18,16 @@ import (
 type ModelsHandler struct {
 	accountPool *accounts.Pool
 	cfg         *config.Config
+	registry    *provider.Registry
 }
 
 func NewModelsHandler(pool *accounts.Pool, cfg *config.Config) *ModelsHandler {
 	return &ModelsHandler{accountPool: pool, cfg: cfg}
+}
+
+// SetRegistry 注入多供应商插件注册中心，以便 /v1/models 聚合已启用插件模型目录。
+func (h *ModelsHandler) SetRegistry(reg *provider.Registry) {
+	h.registry = reg
 }
 
 func buildOpenAIModelsResponse(slugs []string) (officialtypes.ModelsResponse, []string) {
@@ -51,6 +58,11 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 	}
 	account, status, err := h.resolveAccount(c)
 	if err != nil {
+		if provModels := h.mergeRegisteredProviderModels(nil); len(provModels) > 0 {
+			result, _ := buildOpenAIModelsResponse(provModels)
+			c.JSON(http.StatusOK, filterModelsForGateway(c, result))
+			return
+		}
 		respondError(c, status, err)
 		return
 	}
@@ -74,8 +86,8 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 
 	if useCache && !account.IsTemporary && !hasTeamOverride && h.accountPool != nil {
 		if cached, _ := h.accountPool.CachedModels(); len(cached) > 0 {
-			result, _ := buildOpenAIModelsResponse(cached)
-			c.JSON(http.StatusOK, result)
+			result, _ := buildOpenAIModelsResponse(h.mergeRegisteredProviderModels(cached))
+			c.JSON(http.StatusOK, filterModelsForGateway(c, result))
 			return
 		}
 	}
@@ -85,6 +97,11 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 		if status == http.StatusUnauthorized {
 			h.accountPool.ReportFailure(account)
 		}
+		if provModels := h.mergeRegisteredProviderModels(nil); len(provModels) > 0 {
+			result, _ := buildOpenAIModelsResponse(provModels)
+			c.JSON(http.StatusOK, filterModelsForGateway(c, result))
+			return
+		}
 		respondError(c, status, err)
 		return
 	}
@@ -93,11 +110,37 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 	for _, model := range models {
 		rawSlugs = append(rawSlugs, model.Slug)
 	}
-	result, upstreamSlugs := buildOpenAIModelsResponse(rawSlugs)
+	result, upstreamSlugs := buildOpenAIModelsResponse(h.mergeRegisteredProviderModels(rawSlugs))
 	if h.accountPool != nil && !hasTeamOverride && len(upstreamSlugs) > 0 {
 		h.accountPool.RecordAccountModels(account.ID, upstreamSlugs)
 	}
 	c.JSON(http.StatusOK, filterModelsForGateway(c, result))
+}
+
+func (h *ModelsHandler) mergeRegisteredProviderModels(base []string) []string {
+	out := make([]string, 0, len(base)+20)
+	out = append(out, base...)
+	if h.registry == nil {
+		return out
+	}
+	for _, desc := range h.registry.ListDescriptors() {
+		if desc.Status != "enabled" {
+			continue
+		}
+		p, ok := h.registry.Get(desc.ID)
+		if !ok || p == nil {
+			continue
+		}
+		cat, ok := p.(provider.ModelCatalogProvider)
+		if !ok {
+			continue
+		}
+		if p.Stats().Active <= 0 {
+			continue
+		}
+		out = append(out, cat.CachedModels()...)
+	}
+	return out
 }
 
 func (h *ModelsHandler) resolveAccount(c *gin.Context) (*accounts.Account, int, error) {

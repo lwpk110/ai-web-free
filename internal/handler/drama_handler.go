@@ -81,6 +81,7 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 	_, jmActive := h.providerActive("jimeng")
 	_, museActive := h.providerActive("meta_muse")
 	_, grokActive := h.providerActive("grok")
+	_, geminiActive := h.providerActive("gemini")
 	localConfigured, localActive := h.providerActive("local_tts")
 
 	imageProviderCatalog := dramaModelCatalog(h.pool, h.registry, "image_generation", nil)
@@ -126,10 +127,17 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 			"supports_i2v": true,
 			"supports_a2v": false,
 		},
+		"gemini": {
+			"available":    geminiActive > 0,
+			"active":       geminiActive,
+			"models":       []string{"veo-3", "veo-3-fast", "veo-2", "veo-3-flow", "veo-2-flow"},
+			"supports_i2v": true,
+			"supports_a2v": false,
+		},
 	}
 
-	imageAvailable := cgptActive > 0 || sfActive > 0 || dsActive > 0 || jmActive > 0 || grokActive > 0
-	videoAvailable := sfActive > 0 || dsActive > 0 || museActive > 0 || jmActive > 0
+	imageAvailable := cgptActive > 0 || sfActive > 0 || dsActive > 0 || jmActive > 0 || grokActive > 0 || geminiActive > 0
+	videoAvailable := sfActive > 0 || dsActive > 0 || museActive > 0 || jmActive > 0 || geminiActive > 0
 
 	pickVideo := func(order ...string) string {
 		for _, candidate := range order {
@@ -148,6 +156,10 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 				}
 			case "jimeng-video-2.0":
 				if jmActive > 0 {
+					return candidate
+				}
+			case "veo-3", "veo-3-fast", "veo-2", "veo-3-flow", "veo-2-flow":
+				if geminiActive > 0 {
 					return candidate
 				}
 			}
@@ -172,6 +184,10 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 				}
 			case "jimeng-4.5":
 				if jmActive > 0 {
+					return candidate
+				}
+			case "gemini-2.5-flash-image", "gemini-3-pro-image", "imagen-4", "imagen-3", "nano-banana":
+				if geminiActive > 0 {
 					return candidate
 				}
 			}
@@ -231,14 +247,14 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		},
 		"image": gin.H{
 			"available":      imageAvailable,
-			"edit_available": cgptActive > 0,
+			"edit_available": cgptActive > 0 || geminiActive > 0,
 			"default_model":  defaultImageModel,
 			"providers":      imageProviders,
 			"reason": func() string {
 				if imageAvailable {
 					return ""
 				}
-				return "暂无已激活生图供应商，请在账号/密钥池配置 SiliconFlow、百炼、即梦或 ChatGPT 账号"
+				return "暂无已激活生图供应商，请在账号/密钥池配置 SiliconFlow、百炼、即梦、Gemini 或 ChatGPT 账号"
 			}(),
 		},
 		"tts": gin.H{
@@ -274,7 +290,7 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 				if videoAvailable {
 					return ""
 				}
-				return "暂无可用视频大模型凭据（CogVideoX / 通义万相 / Meta Muse / 即梦），将自动切换高清关键帧 Ken Burns 运镜合成成片"
+				return "暂无可用视频大模型凭据（CogVideoX / 通义万相 / Meta Muse / 即梦 / Google Veo），将自动切换高清关键帧 Ken Burns 运镜合成成片"
 			}(),
 		},
 		"video_models": gin.H{
@@ -283,23 +299,23 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		"recommended": gin.H{
 			"free_first": gin.H{
 				"llm_model":     "gpt-4o",
-				"image_model":   pickImage("flux-schnell", "jimeng-4.5", "wanx-v1", "gpt-image-1"),
+				"image_model":   pickImage("flux-schnell", "gemini-2.5-flash-image", "jimeng-4.5", "wanx-v1", "gpt-image-1"),
 				"tts_voice":     "zh-CN-YunxiNeural",
-				"video_model":   pickVideo("THUDM/CogVideoX-5b", "wan-video-v1", "jimeng-video-2.0", "muse-video"),
+				"video_model":   pickVideo("THUDM/CogVideoX-5b", "veo-3-fast", "wan-video-v1", "jimeng-video-2.0", "muse-video"),
 				"fallback_mode": "ken_burns",
 			},
 			"quality_first": gin.H{
 				"llm_model":     "gpt-4o",
-				"image_model":   pickImage("gpt-image-1", "jimeng-4.5", "flux-schnell", "wanx-v1"),
+				"image_model":   pickImage("gpt-image-1", "gemini-3-pro-image", "jimeng-4.5", "flux-schnell", "wanx-v1"),
 				"tts_voice":     "zh-CN-XiaoxiaoNeural",
-				"video_model":   pickVideo("muse-talk", "jimeng-video-2.0", "THUDM/CogVideoX-5b", "wan-video-v1"),
+				"video_model":   pickVideo("muse-talk", "veo-3", "jimeng-video-2.0", "THUDM/CogVideoX-5b", "wan-video-v1"),
 				"fallback_mode": "ken_burns",
 			},
 			"fast": gin.H{
 				"llm_model":     "gpt-4o",
-				"image_model":   pickImage("flux-schnell", "wanx-v1", "jimeng-4.5", "gpt-image-1"),
+				"image_model":   pickImage("flux-schnell", "gemini-2.5-flash-image", "wanx-v1", "jimeng-4.5", "gpt-image-1"),
 				"tts_voice":     "zh-CN-YunxiNeural",
-				"video_model":   pickVideo("THUDM/CogVideoX-2b", "wan-video-v1", "muse-video", "jimeng-video-2.0"),
+				"video_model":   pickVideo("THUDM/CogVideoX-2b", "veo-3-fast", "wan-video-v1", "muse-video", "jimeng-video-2.0"),
 				"fallback_mode": "ken_burns",
 			},
 		},

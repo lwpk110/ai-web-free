@@ -42,7 +42,7 @@ func looksLikeTextModel(model string) bool {
 	if m == "" || m == "auto" {
 		return false
 	}
-	for _, part := range []string{"image", "dall-e", "tts", "transcribe", "whisper", "sora", "imagen", "wanx", "flux", "jimeng", "muse", "video"} {
+	for _, part := range []string{"image", "dall-e", "tts", "transcribe", "whisper", "sora", "imagen", "nano-banana", "veo", "wanx", "flux", "jimeng", "muse", "video"} {
 		if strings.Contains(m, part) {
 			return false
 		}
@@ -55,7 +55,7 @@ func looksLikeImageModel(model string) bool {
 	if m == "" {
 		return false
 	}
-	for _, part := range []string{"image", "dall-e", "imagen", "wanx", "flux", "jimeng"} {
+	for _, part := range []string{"image", "dall-e", "imagen", "nano-banana", "wanx", "flux", "jimeng"} {
 		if strings.Contains(m, part) {
 			return true
 		}
@@ -96,6 +96,8 @@ func dramaModelsForProvider(providerID string, featured []string, cachedChatGPT 
 			return []string{"muse-video", "muse-talk"}
 		case "jimeng":
 			return []string{"jimeng-video-2.0"}
+		case "gemini":
+			return []string{"veo-3", "veo-3-fast", "veo-2", "veo-3-flow", "veo-2-flow"}
 		default:
 			return nil
 		}
@@ -132,6 +134,11 @@ func dramaModelsForProvider(providerID string, featured []string, cachedChatGPT 
 			return filter(featured)
 		}
 		return []string{"grok-2-image"}
+	case "gemini":
+		if textOnly {
+			return []string{"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash", "gemini-3-pro"}
+		}
+		return []string{"gemini-2.5-flash-image", "gemini-3-pro-image", "imagen-4", "imagen-3", "nano-banana"}
 	default:
 		return filter(featured)
 	}

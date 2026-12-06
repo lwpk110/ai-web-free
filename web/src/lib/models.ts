@@ -253,11 +253,55 @@ const BUILTIN_MODEL_META: Record<
     category: "chat",
     subtitle: "Google 极速低延迟多模态对话",
     tag: "极速",
+    provider: "gemini",
   },
   "gemini-2.5-pro": {
     category: "chat",
     subtitle: "Google 旗舰深度长文本与推理",
     tag: "旗舰",
+    provider: "gemini",
+  },
+  "gemini-3-flash": {
+    category: "chat",
+    subtitle: "Google Gemini 3 极速对话",
+    tag: "极速",
+    provider: "gemini",
+  },
+  "gemini-3-pro": {
+    category: "chat",
+    subtitle: "Google Gemini 3 旗舰推理",
+    tag: "旗舰",
+    provider: "gemini",
+  },
+  "gemini-2.5-flash-image": {
+    category: "image",
+    subtitle: "Google Nano Banana 快速生图与编辑",
+    tag: "生图",
+    provider: "gemini",
+  },
+  "gemini-3-pro-image": {
+    category: "image",
+    subtitle: "Google Nano Banana Pro 高精度生图与编辑",
+    tag: "精绘",
+    provider: "gemini",
+  },
+  "imagen-4": {
+    category: "image",
+    subtitle: "Google Imagen 4 高清图像生成",
+    tag: "Imagen",
+    provider: "gemini",
+  },
+  "imagen-3": {
+    category: "image",
+    subtitle: "Google Imagen 3 图像生成",
+    tag: "Imagen",
+    provider: "gemini",
+  },
+  "nano-banana": {
+    category: "image",
+    subtitle: "Google Gemini 原生图像编辑模型",
+    tag: "生图",
+    provider: "gemini",
   },
 };
 
@@ -296,6 +340,20 @@ const STATIC_PROVIDER_BASELINES: Record<
     name: "Grok (xAI Web 逆向)",
     models: ["grok-3", "grok-3-mini", "grok-2", "grok-2-image", "grok-beta"],
   },
+  gemini: {
+    name: "Google Gemini & Flow",
+    models: [
+      "gemini-2.5-flash",
+      "gemini-2.5-pro",
+      "gemini-3-flash",
+      "gemini-3-pro",
+      "gemini-2.5-flash-image",
+      "gemini-3-pro-image",
+      "imagen-4",
+      "imagen-3",
+      "nano-banana",
+    ],
+  },
   local_tts: {
     name: "Local TTS (本地语音引擎)",
     models: ["tts-1", "tts-1-hd"],
@@ -312,6 +370,10 @@ export const DEFAULT_CHAT_MODELS: string[] = [
   "o1",
   "grok-3",
   "grok-3-mini",
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-3-flash",
+  "gemini-3-pro",
   "gpt-6",
   "research",
   "auto",
@@ -330,6 +392,11 @@ export const FALLBACK_CATALOG_IDS: string[] = [
   "gpt-image-1",
   "dall-e-3",
   "grok-2-image",
+  "gemini-2.5-flash-image",
+  "gemini-3-pro-image",
+  "imagen-4",
+  "imagen-3",
+  "nano-banana",
   "gpt-4o-mini-tts",
   "tts-1",
   "tts-1-hd",
@@ -340,6 +407,7 @@ export const FALLBACK_CATALOG_IDS: string[] = [
 export function guessProviderForModel(id: string): string {
   const lower = id.toLowerCase().trim();
   if (lower.startsWith("grok")) return "grok";
+  if (lower.startsWith("gemini") || lower.startsWith("imagen") || lower.startsWith("nano-banana") || lower.startsWith("veo")) return "gemini";
   if (lower.startsWith("wan-video") || lower.includes("video")) return "video";
   return "chatgpt";
 }
@@ -355,6 +423,8 @@ export function classifyModel(
   if (!known) {
     if (
       lower.includes("image") ||
+      lower.includes("imagen") ||
+      lower.includes("nano-banana") ||
       lower.includes("dall-e") ||
       lower.includes("dalle")
     ) {

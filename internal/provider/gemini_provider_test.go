@@ -1,0 +1,516 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"ai-web-free/httpclient"
+	"ai-web-free/internal/config"
+	"ai-web-free/internal/db"
+	"ai-web-free/internal/proxy"
+	officialtypes "ai-web-free/typings/official"
+)
+
+type roundTripHTTPClient struct {
+	std *http.Client
+}
+
+func (c *roundTripHTTPClient) Request(method httpclient.HttpMethod, reqURL string, headers httpclient.Headers, cookies []*http.Cookie, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(string(method), reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	for _, ck := range cookies {
+		req.AddCookie(ck)
+	}
+	return c.std.Do(req)
+}
+
+func (c *roundTripHTTPClient) SetProxy(proxyUrl string) error                 { return nil }
+func (c *roundTripHTTPClient) SetCookies(rawUrl string, cookies []*http.Cookie) {}
+func (c *roundTripHTTPClient) GetCookies(rawUrl string) []*http.Cookie          { return nil }
+
+func TestGeminiParseCookiesAndImport(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	t.Cleanup(func() {
+		db.SetDB(nil)
+	})
+	db.SetDB(testDB)
+
+	pPool := proxy.NewPool([]string{"http://127.0.0.1:7890", "http://127.0.0.1:7891"})
+	gp := NewGeminiProvider(pPool)
+	gp.dbOverride = testDB
+
+	// 1. Cookie-Editor JSON array import
+	cookieEditorJSON := `[
+		{"name":"__Secure-1PSID","value":"psid_json_1","domain":".google.com"},
+		{"name":"__Secure-1PSIDTS","value":"psidts_json_1","domain":".google.com"},
+		{"name":"SID","value":"sid_json_1","domain":".google.com"},
+		{"name":"unrelated","value":"skip_me","domain":".example.com"}
+	]`
+	res, err := gp.ImportCredentials(ImportRequest{
+		CredentialType: "cookie",
+		RawText:        cookieEditorJSON,
+		Remark:         "JSON导入主号",
+		Persist:        true,
+	})
+	if err != nil || res.Added != 1 {
+		t.Fatalf("expected 1 added from Cookie-Editor JSON, got res=%+v err=%v", res, err)
+	}
+
+	// 2. 4-segment import with explicit proxy and Cookie: prefix + multi-line email----[Cookie-Editor JSON]
+	multilineJSON := "multiline@gmail.com----[\n  {\"name\":\"__Secure-1PSID\",\"value\":\"psid_ml\",\"domain\":\".google.com\"},\n  {\"name\":\"SID\",\"value\":\"sid_ml\",\"domain\":\".google.com\"}\n]"
+	res2, err := gp.ImportCredentials(ImportRequest{
+		CredentialType: "cookie",
+		RawText:        "alice@gmail.com----Cookie: __Secure-1PSID=psid_alice; SID=sid_alice; SAPISID=sap_alice----http://127.0.0.1:7891----主号备注\nbad@gmail.com----only_foo=bar",
+		Persist:        true,
+	})
+	if err != nil || res2.Added != 1 || res2.Skipped != 1 {
+		t.Fatalf("unexpected 4-segment import result: %+v err=%v", res2, err)
+	}
+	resML, err := gp.ImportCredentials(ImportRequest{
+		CredentialType: "cookie",
+		RawText:        multilineJSON,
+		Persist:        true,
+	})
+	if err != nil || resML.Added != 1 {
+		t.Fatalf("expected multi-line email----JSON import to succeed, got res=%+v err=%v", resML, err)
+	}
+
+	snaps := gp.ListAccounts("", "", "")
+	if len(snaps) != 3 {
+		t.Fatalf("expected 3 accounts, got %d", len(snaps))
+	}
+	var aliceSnapFound bool
+	for _, s := range snaps {
+		if s.Proxy == "" {
+			t.Fatalf("expected sticky proxy assigned to %s", s.ID)
+		}
+		if s.TLSProfile == "" {
+			t.Fatalf("expected TLSProfile assigned to %s", s.ID)
+		}
+		if s.Email == "alice@gmail.com" {
+			aliceSnapFound = true
+			if s.Proxy != "http://127.0.0.1:7891" || s.Remark != "主号备注" {
+				t.Fatalf("unexpected alice snapshot: %+v", s)
+			}
+		}
+	}
+	if !aliceSnapFound {
+		t.Fatalf("alice@gmail.com not found in snapshots: %+v", snaps)
+	}
+
+	// 3. Reload from DB preserves sticky proxy, TLS profile & remark
+	gp2 := NewGeminiProvider(pPool)
+	gp2.dbOverride = testDB
+	gp2.loadFromDatabase()
+	snaps2 := gp2.ListAccounts("", "", "alice")
+	if len(snaps2) != 1 || snaps2[0].Remark != "主号备注" || snaps2[0].Proxy != "http://127.0.0.1:7891" {
+		t.Fatalf("expected DB reload to preserve alice metadata, got %+v", snaps2)
+	}
+}
+
+func TestGeminiBrowserActionsAndProfileCleanup(t *testing.T) {
+	tmpRoot := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpRoot, DataRoot: tmpRoot, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	gp := NewGeminiProvider(proxy.NewPool([]string{"http://127.0.0.1:7890", "http://127.0.0.1:7891"}))
+	gp.skipDB = true
+
+	gp.browserLoginFn = func(ctx context.Context, accountID, targetURL, proxyURL string) (geminiBrowserLoginResult, error) {
+		pDir := geminiProfileDir(accountID)
+		if err := os.MkdirAll(pDir, 0755); err != nil {
+			return geminiBrowserLoginResult{}, err
+		}
+		meta := buildGeminiProfileMeta("browser_login", &geminiAccount{
+			ID:         accountID,
+			Tier:       "pro",
+			FlowAccess: true,
+			ProfileDir: pDir,
+			Proxy:      proxyURL,
+		})
+		return geminiBrowserLoginResult{
+			AccountID:  accountID,
+			Cookie:     "__Secure-1PSID=psid_browser; __Secure-1PSIDTS=ts_1; SID=s1; SAPISID=sp1",
+			Count:      4,
+			ProfileDir: pDir,
+			Profile: geminiProfileInfo{
+				Email:       "user@gmail.com",
+				AccountName: "Gemini User",
+				Tier:        "pro",
+				FlowAccess:  true,
+				ProfileMeta: meta,
+			},
+		}, nil
+	}
+
+	loginRes, err := gp.ExecuteAccountActionWithOpts("current", "browser_login", false)
+	if err != nil || loginRes["ok"] != true {
+		t.Fatalf("browser_login failed: res=%+v err=%v", loginRes, err)
+	}
+	targetID, _ := loginRes["target_id"].(string)
+	loginProxy, _ := loginRes["proxy"].(string)
+	loginMeta, _ := loginRes["profile_meta"].(string)
+	if targetID == "" || loginProxy == "" || loginMeta == "" {
+		t.Fatalf("expected non-empty target_id, proxy, profile_meta from browser_login: %+v", loginRes)
+	}
+
+	// Import using the returned target_id + metadata preserves sticky proxy from browser_login
+	impRes, err := gp.ImportCredentials(ImportRequest{
+		CredentialType: "cookie",
+		RawText:        "user@gmail.com----" + loginRes["cookie"].(string),
+		TargetID:       targetID,
+		AccountName:    "Gemini User",
+		ProfileMeta:    loginMeta,
+		Remark:         "不可覆盖备注",
+	})
+	if err != nil || impRes.Added != 1 {
+		t.Fatalf("import after browser_login failed: res=%+v err=%v", impRes, err)
+	}
+	snapsAfterImp := gp.ListAccounts("", "", "user@gmail.com")
+	if len(snapsAfterImp) != 1 || snapsAfterImp[0].Proxy != loginProxy {
+		t.Fatalf("expected imported account to preserve browser_login sticky proxy %q, got %+v", loginProxy, snapsAfterImp)
+	}
+
+	var openedURLs []string
+	gp.openBrowserFn = func(ctx context.Context, acct *geminiAccount, targetURL string) (string, error) {
+		openedURLs = append(openedURLs, targetURL)
+		return targetURL, nil
+	}
+	openWebRes, err := gp.ExecuteAccountAction(targetID, "open_web")
+	if err != nil || openWebRes["ok"] != true {
+		t.Fatalf("open_web failed: %+v err=%v", openWebRes, err)
+	}
+	openFlowRes, err := gp.ExecuteAccountAction(targetID, "open_flow")
+	if err != nil || openFlowRes["ok"] != true {
+		t.Fatalf("open_flow failed: %+v err=%v", openFlowRes, err)
+	}
+	if len(openedURLs) != 2 || !strings.Contains(openedURLs[0], "gemini.google.com") || !strings.Contains(openedURLs[1], "labs.google/fx/tools/flow") {
+		t.Fatalf("unexpected openedURLs: %+v", openedURLs)
+	}
+
+	// Delete removes persistent profile directory
+	profPath := geminiProfileDir(targetID)
+	if _, statErr := os.Stat(profPath); statErr != nil {
+		t.Fatalf("expected profile dir %s to exist before delete: %v", profPath, statErr)
+	}
+	if _, err := gp.ExecuteAccountAction(targetID, "delete"); err != nil {
+		t.Fatalf("delete failed: %v", err)
+	}
+	if _, statErr := os.Stat(profPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected profile dir %s to be deleted", profPath)
+	}
+	_ = filepath.Clean(profPath)
+}
+
+func TestGeminiStickyProxyCircuitBreakAndChatImageFlowFailover(t *testing.T) {
+	var acct1Calls int32
+	var acct2Calls int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		switch {
+		case r.URL.Path == "/app":
+			if strings.Contains(cookie, "psid_1") {
+				atomic.AddInt32(&acct1Calls, 1)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			atomic.AddInt32(&acct2Calls, 1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html>"SNlM0e":"token_abc123","cfb2h":"bl_test","FdrFJe":"999","is_plus":true,"owner":"pro@gmail.com"</html>`))
+		case r.URL.Path == "/RotateCookies":
+			w.Header().Add("Set-Cookie", "__Secure-1PSIDTS=rotated_ts_999; Path=/; Secure; HttpOnly")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasPrefix(r.URL.Path, "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"):
+			_ = r.ParseForm()
+			fReq := r.FormValue("f.req")
+			if strings.Contains(fReq, "Edit the attached reference") || strings.Contains(fReq, "Generate an image") {
+				innerJSON, _ := json.Marshal([]interface{}{
+					nil, nil, nil, nil,
+					[]interface{}{[]interface{}{"rc_1", []interface{}{"Here is your image: https://lh3.googleusercontent.com/mock_img=s0"}}},
+				})
+				outerJSON, _ := json.Marshal([][]interface{}{{"wrb.fr", nil, string(innerJSON)}})
+				_, _ = w.Write([]byte(")]}'\n" + string(outerJSON) + "\n"))
+				return
+			}
+			innerJSON, _ := json.Marshal([]interface{}{
+				nil, nil, nil, nil,
+				[]interface{}{[]interface{}{"rc_1", []interface{}{"Hello from Gemini Web"}}},
+			})
+			outerJSON, _ := json.Marshal([][]interface{}{{"wrb.fr", nil, string(innerJSON)}})
+			_, _ = w.Write([]byte(")]}'\n" + string(outerJSON) + "\n"))
+		case r.URL.Path == "/upload/":
+			_, _ = w.Write([]byte("/contrib_service/ttl_1d/uploaded_ref_123"))
+		case r.URL.Path == "/mock_img=s0":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNG_BYTES_OK"))
+		case r.URL.Path == "/fx/api/auth/session":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"access_token": "ya29.flow_test_token",
+				"user":         map[string]string{"email": "pro@gmail.com", "name": "Pro User"},
+			})
+		case r.URL.Path == "/v1/video:batchAsyncGenerateVideoText" || r.URL.Path == "/v1/video:batchAsyncGenerateVideoStartImage":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"operations": []map[string]interface{}{
+					{"operation": map[string]string{"name": "op_veo_1"}, "sceneId": "scene_1"},
+				},
+			})
+		case r.URL.Path == "/v1:uploadUserImage":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"mediaGenerationId": map[string]string{"mediaGenerationId": "media_ref_1"},
+			})
+		case r.URL.Path == "/v1/video:batchCheckAsyncVideoGenerationStatus":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"operations": []map[string]interface{}{
+					{
+						"status": "MEDIA_GENERATION_STATUS_SUCCESSFUL",
+						"operation": map[string]interface{}{
+							"metadata": map[string]interface{}{
+								"video": map[string]interface{}{
+									"fifeUrl": r.Host, // handled below
+								},
+							},
+						},
+					},
+				},
+			})
+		case r.URL.Path == "/video.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("FAKE_MP4_STREAM"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Wrap fifeUrl cleanly with a second muxed handler that knows srv.URL
+	var vidSrv *httptest.Server
+	vidSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/video:batchCheckAsyncVideoGenerationStatus":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"operations": []map[string]interface{}{
+					{
+						"status": "MEDIA_GENERATION_STATUS_SUCCESSFUL",
+						"operation": map[string]interface{}{
+							"metadata": map[string]interface{}{
+								"video": map[string]interface{}{
+									"fifeUrl": vidSrv.URL + "/video.mp4",
+								},
+							},
+						},
+					},
+				},
+			})
+		case "/video.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("FAKE_MP4_STREAM"))
+		case "/mock_img=s0":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("PNG_BYTES_OK"))
+		default:
+			srv.Config.Handler.ServeHTTP(w, r)
+		}
+	}))
+	defer vidSrv.Close()
+
+	pPool := proxy.NewPool([]string{"http://bad-proxy:8080", "http://good-proxy:8080"})
+	gp := NewGeminiProvider(pPool)
+	gp.skipDB = true
+	gp.geminiBaseURL = vidSrv.URL
+	gp.rotateBaseURL = vidSrv.URL
+	gp.uploadBaseURL = vidSrv.URL
+	gp.flowBaseURL = vidSrv.URL + "/fx"
+	gp.flowAPIBaseURL = vidSrv.URL
+	gp.flowRecaptchaFn = func(ctx context.Context, acct *geminiAccount, flowURL, siteKey, action string) (string, error) {
+		return "rc_tok_123", nil
+	}
+
+	var transportFailedOnce int32
+	gp.httpClientFn = func(proxyURL, tlsProfile string) (httpclient.HttpClient, error) {
+		return &failFirstProxyClient{
+			proxyURL: proxyURL,
+			std:      vidSrv.Client(),
+			failBad: func(u string) bool {
+				return proxyURL == "http://bad-proxy:8080" && atomic.LoadInt32(&transportFailedOnce) < 4
+			},
+		}, nil
+	}
+
+	_, _ = gp.ImportCredentials(ImportRequest{
+		RawText: "acct1@gmail.com----__Secure-1PSID=psid_1; SID=s1; SAPISID=sp1----http://good-proxy:8080\n" +
+			"acct2@gmail.com----__Secure-1PSID=psid_2; SID=s2; SAPISID=sp2----http://good-proxy:8080",
+	})
+
+	// Rewrite image URL in StreamGenerate to hit our test server
+	origHandler := vidSrv.Config.Handler
+	vidSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate") {
+			_ = r.ParseForm()
+			fReq := r.FormValue("f.req")
+			if strings.Contains(fReq, "Edit the attached reference") || strings.Contains(fReq, "Generate an image") {
+				innerJSON, _ := json.Marshal([]interface{}{
+					nil, nil, nil, nil,
+					[]interface{}{[]interface{}{"rc_1", []interface{}{"Here is your image: https://lh3.googleusercontent.com/mock_img=s0"}}},
+				})
+				outerJSON, _ := json.Marshal([][]interface{}{{"wrb.fr", nil, string(innerJSON)}})
+				_, _ = w.Write([]byte(")]}'\n" + string(outerJSON) + "\n"))
+				return
+			}
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+
+	// 1. ChatCompletion: acct1 returns 401 -> fails over to acct2 before returning stream
+	chatRes, err := gp.ChatCompletion(context.Background(), officialtypes.APIRequest{
+		Model:    "gemini-2.5-flash",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "Hi"}}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion failover failed: %v", err)
+	}
+	defer chatRes.Cancel()
+	var sb strings.Builder
+	for tok := range chatRes.TokenChan {
+		sb.WriteString(tok)
+	}
+	if sb.String() != "Hello from Gemini Web" || chatRes.Attempts != 2 {
+		t.Fatalf("unexpected chat result: text=%q attempts=%d trace=%s", sb.String(), chatRes.Attempts, chatRes.Trace)
+	}
+
+	// 2. Probe syncs FlowAccess + rotates PSIDTS
+	probeRes, err := gp.ExecuteAccountAction("acct2@gmail.com", "probe")
+	if err != nil || probeRes["ok"] != true || probeRes["flow_access"] != true {
+		t.Fatalf("expected probe ok and flow_access=true, got %+v err=%v", probeRes, err)
+	}
+
+	// 3. Flow Veo T2V & I2V
+	vidRes, err := gp.GenerateVideoWithOptions(context.Background(), "vtask_1", "veo-3-flow", "a cat running", "", 5, VideoSubmitOptions{AspectRatio: "16:9"}, nil)
+	if err != nil || string(vidRes.VideoBytes) != "FAKE_MP4_STREAM" {
+		t.Fatalf("expected Flow Veo video bytes, got err=%v bytes=%q", err, string(vidRes.VideoBytes))
+	}
+	vidI2V, err := gp.GenerateVideoWithOptions(context.Background(), "vtask_2", "veo-3-flow", "animate frame", "data:image/png;base64,iVBORw0KGgo=", 5, VideoSubmitOptions{AspectRatio: "9:16"}, nil)
+	if err != nil || string(vidI2V.VideoBytes) != "FAKE_MP4_STREAM" {
+		t.Fatalf("expected Flow Veo I2V video bytes, got err=%v", err)
+	}
+
+	// 4. Image Edit upload + generation (mock download via redirect to local server)
+	gp.httpClientFn = func(proxyURL, tlsProfile string) (httpclient.HttpClient, error) {
+		return &rewriteHostClient{std: vidSrv.Client(), rewriteBase: vidSrv.URL}, nil
+	}
+	gp.mu.Lock()
+	for _, a := range gp.accounts {
+		a.client = nil
+	}
+	gp.mu.Unlock()
+
+	imgRes, err := gp.GenerateImageAsset(context.Background(), "make it cyberpunk", "gemini-2.5-flash-image", "1024x1024", 1, []GeminiImageInput{
+		{Data: []byte("REF_PNG"), Filename: "ref.png", ContentType: "image/png"},
+	})
+	if err != nil || len(imgRes.Images) != 1 || imgRes.Images[0].B64JSON == "" {
+		t.Fatalf("expected edited image result, got %+v err=%v", imgRes, err)
+	}
+
+	// 5. Sticky proxy circuit breaker: 3 failures on bad-proxy trigger migration to good-proxy
+	atomic.StoreInt32(&transportFailedOnce, 0)
+	gp.httpClientFn = func(proxyURL, tlsProfile string) (httpclient.HttpClient, error) {
+		if proxyURL == "http://bad-proxy:8080" {
+			return &alwaysFailClient{}, nil
+		}
+		return &roundTripHTTPClient{std: vidSrv.Client()}, nil
+	}
+	_, _ = gp.BulkUpdateAccountProxy([]string{"acct2@gmail.com"}, "http://bad-proxy:8080")
+	// Trigger 2 failures directly on proxyPool so the 3rd failure inside doRequestWithStickyProxy trips the breaker
+	pPool.ReportFailure("http://bad-proxy:8080", "dial error 1")
+	pPool.ReportFailure("http://bad-proxy:8080", "dial error 2")
+
+	gp.mu.RLock()
+	acct2, _ := gp.findAccountLocked("acct2@gmail.com")
+	acct2Copy := *acct2
+	gp.mu.RUnlock()
+
+	resp, effectiveProxy, err := gp.doRequestWithStickyProxy(context.Background(), &acct2Copy, func() (httpclient.HttpMethod, string, httpclient.Headers, []*http.Cookie, []byte, error) {
+		return http.MethodGet, vidSrv.URL + "/app", httpclient.Headers{"Cookie": acct2Copy.Cookie}, nil, nil, nil
+	})
+	if err != nil {
+		t.Fatalf("expected circuit breaker migration to succeed, got err=%v", err)
+	}
+	_ = resp.Body.Close()
+	if effectiveProxy != "http://good-proxy:8080" {
+		t.Fatalf("expected migrated proxy http://good-proxy:8080, got %s", effectiveProxy)
+	}
+}
+
+type failFirstProxyClient struct {
+	proxyURL string
+	std      *http.Client
+	failBad  func(string) bool
+}
+
+func (c *failFirstProxyClient) Request(method httpclient.HttpMethod, reqURL string, headers httpclient.Headers, cookies []*http.Cookie, body io.Reader) (*http.Response, error) {
+	if c.failBad != nil && c.failBad(reqURL) {
+		return nil, errors.New("proxyconnect dial tcp: connection refused")
+	}
+	req, err := http.NewRequest(string(method), reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return c.std.Do(req)
+}
+
+func (c *failFirstProxyClient) SetProxy(proxyUrl string) error                 { return nil }
+func (c *failFirstProxyClient) SetCookies(rawUrl string, cookies []*http.Cookie) {}
+func (c *failFirstProxyClient) GetCookies(rawUrl string) []*http.Cookie          { return nil }
+
+type alwaysFailClient struct{}
+
+func (c *alwaysFailClient) Request(method httpclient.HttpMethod, reqURL string, headers httpclient.Headers, cookies []*http.Cookie, body io.Reader) (*http.Response, error) {
+	return nil, errors.New("proxyconnect dial tcp: connection refused")
+}
+func (c *alwaysFailClient) SetProxy(proxyUrl string) error                 { return nil }
+func (c *alwaysFailClient) SetCookies(rawUrl string, cookies []*http.Cookie) {}
+func (c *alwaysFailClient) GetCookies(rawUrl string) []*http.Cookie          { return nil }
+
+type rewriteHostClient struct {
+	std         *http.Client
+	rewriteBase string
+}
+
+func (c *rewriteHostClient) Request(method httpclient.HttpMethod, reqURL string, headers httpclient.Headers, cookies []*http.Cookie, body io.Reader) (*http.Response, error) {
+	if strings.Contains(reqURL, "lh3.googleusercontent.com") {
+		reqURL = c.rewriteBase + "/mock_img=s0"
+	}
+	req, err := http.NewRequest(string(method), reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return c.std.Do(req)
+}
+func (c *rewriteHostClient) SetProxy(proxyUrl string) error                 { return nil }
+func (c *rewriteHostClient) SetCookies(rawUrl string, cookies []*http.Cookie) {}
+func (c *rewriteHostClient) GetCookies(rawUrl string) []*http.Cookie          { return nil }
