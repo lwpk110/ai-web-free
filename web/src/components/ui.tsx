@@ -1,4 +1,14 @@
-import React, { Component, useEffect, useId, useMemo, useState } from "react";
+import React, {
+  Component,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   Check,
@@ -10,6 +20,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  MoreHorizontal,
   Search,
   Sparkles,
   X,
@@ -1319,6 +1330,225 @@ export const LogDetailModal: React.FC<{
         <TraceInspectorPanel entry={entry} />
       </div>
     </div>
+  );
+};
+
+export interface ActionMenuItem {
+  key: string;
+  label: string;
+  icon?: React.ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  loading?: boolean;
+  danger?: boolean;
+  title?: string;
+}
+
+export interface ActionMenuSection {
+  key: string;
+  items: ActionMenuItem[];
+}
+
+/**
+ * Portal-rendered dropdown action menu anchored to its trigger button.
+ * Escapes overflow-hidden/overflow-x-auto table containers and flips upward near viewport bottom.
+ */
+export const ActionMenu: React.FC<{
+  sections: ActionMenuSection[];
+  triggerLabel?: string;
+  ariaLabel?: string;
+  busy?: boolean;
+  disabled?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}> = ({
+  sections,
+  triggerLabel = "更多",
+  ariaLabel = "更多操作",
+  busy = false,
+  disabled = false,
+  onOpenChange,
+}) => {
+  const [open, setOpenState] = useState(false);
+  const [coords, setCoords] = useState<{ top: number; left: number }>({
+    top: -9999,
+    left: -9999,
+  });
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleSections = useMemo(
+    () => sections.filter((section) => section.items.length > 0),
+    [sections]
+  );
+
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setOpenState(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange]
+  );
+
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  useEffect(() => {
+    return () => {
+      onOpenChangeRef.current?.(false);
+    };
+  }, []);
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const menuEl = menuRef.current;
+    const menuWidth = menuEl?.offsetWidth || 176;
+    const menuHeight = menuEl?.offsetHeight || 200;
+    const margin = 8;
+    const gap = 6;
+
+    const spaceBelow = window.innerHeight - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openUpward =
+      spaceBelow < menuHeight + gap && spaceAbove > spaceBelow;
+
+    const top = openUpward
+      ? Math.max(margin, rect.top - gap - menuHeight)
+      : Math.min(
+          rect.bottom + gap,
+          Math.max(margin, window.innerHeight - menuHeight - margin)
+        );
+    const left = Math.max(
+      margin,
+      Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - margin)
+    );
+
+    setCoords({ top, left });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+  }, [open, visibleSections, updatePosition]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        (triggerRef.current && triggerRef.current.contains(target)) ||
+        (menuRef.current && menuRef.current.contains(target))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+
+    const handleViewportChange = () => {
+      setOpen(false);
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleViewportChange, true);
+    window.addEventListener("resize", handleViewportChange);
+
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("resize", handleViewportChange);
+    };
+  }, [open, setOpen]);
+
+  if (visibleSections.length === 0) return null;
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        onClick={() => setOpen(!open)}
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md z-text-sec hover:z-text hover:bg-zinc-500/10 cursor-pointer disabled:opacity-50 transition-colors ${
+          open ? "bg-zinc-500/10 z-text" : ""
+        }`}
+        title={ariaLabel}
+      >
+        {busy ? (
+          <Loader2 size={12} className="animate-spin shrink-0" />
+        ) : (
+          <MoreHorizontal size={13} className="shrink-0" />
+        )}
+        <span>{triggerLabel}</span>
+      </button>
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{ top: `${coords.top}px`, left: `${coords.left}px` }}
+            className="fixed z-50 min-w-[172px] py-1.5 rounded-xl p-surface z-text shadow-xl text-xs select-none"
+          >
+            {visibleSections.map((section, sectionIdx) => (
+              <React.Fragment key={section.key}>
+                {sectionIdx > 0 && (
+                  <div className="my-1 border-t z-border" role="separator" />
+                )}
+                <div className="px-1">
+                  {section.items.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      role="menuitem"
+                      disabled={item.disabled}
+                      title={item.title}
+                      onClick={() => {
+                        if (item.disabled) return;
+                        setOpen(false);
+                        item.onClick();
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                        item.danger
+                          ? "hover:bg-rose-500/10"
+                          : "z-text-sec hover:bg-zinc-500/10 hover:z-text"
+                      }`}
+                      style={
+                        item.danger
+                          ? { color: "var(--pill-danger-text)" }
+                          : undefined
+                      }
+                    >
+                      <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                        {item.loading ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          item.icon
+                        )}
+                      </span>
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </React.Fragment>
+            ))}
+          </div>,
+          document.body
+        )}
+    </>
   );
 };
 
