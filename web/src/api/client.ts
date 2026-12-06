@@ -797,12 +797,60 @@ export type AccountActionType =
   | "extract_chrome"
   | "browser_login"
   | "get_cookie"
+  | "get_auth_info"
   | "update_cookie"
   | "update_remark"
   | "sync_profile"
   | "open_web"
   | "open_flow"
   | "login";
+
+export interface LocalChromeProfile {
+  browser: string;
+  browser_label: string;
+  user_data_dir: string;
+  profile_dir: string;
+  display_name: string;
+  email?: string;
+  gaia_name?: string;
+  is_active?: boolean;
+}
+
+export interface GeminiProfileMeta {
+  source?: string;
+  tier?: string;
+  flow_access?: boolean;
+  flow_credits?: number;
+  profile_dir?: string;
+  profile_dir_exists?: boolean;
+  tls_profile?: string;
+  sticky_proxy?: string;
+  psidts_rotated_at?: string;
+  synced_at?: string;
+  has_1psid?: boolean;
+  has_1psidts?: boolean;
+  has_1psidcc?: boolean;
+  has_sid?: boolean;
+  has_sapisid?: boolean;
+  has_labs_session?: boolean;
+  snlm0e_ready?: boolean;
+  snlm0e_synced_at?: string;
+  bl_present?: boolean;
+  fsid_present?: boolean;
+}
+
+export function parseGeminiProfileMeta(raw?: string): GeminiProfileMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return parsed as GeminiProfileMeta;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
 
 export async function executeAccountAction(
   provider: string,
@@ -838,6 +886,16 @@ export async function executeAccountAction(
     task_id?: string;
     task?: KamiLoginTask;
     cookie?: string;
+    cookie_editor_json?: string;
+    token_preview?: string;
+    profile_dir?: string;
+    tls_profile?: string;
+    proxy?: string;
+    plan_type?: string;
+    flow_credits?: number;
+    created?: boolean;
+    launch_command?: string;
+    hint?: string;
     count?: number;
     url?: string;
     proxy_bound?: boolean;
@@ -1039,9 +1097,17 @@ export async function importAccounts(params: {
   return data;
 }
 
+export type ExportPoolFormat =
+  | "sub2api_json"
+  | "access_tokens"
+  | "kami"
+  | "gemini_json"
+  | "cookie_editor_json"
+  | "cookie_txt";
+
 export async function exportAccounts(params: {
   provider?: string;
-  format: "sub2api_json" | "access_tokens" | "kami";
+  format: ExportPoolFormat;
   includeSecrets?: boolean;
   download?: boolean;
 }): Promise<{
@@ -1069,13 +1135,81 @@ export async function exportAccounts(params: {
   const content = contentType.includes("application/json")
     ? JSON.stringify(JSON.parse(raw), null, 2)
     : raw;
-  const filename =
-    params.format === "sub2api_json"
-      ? "ai_web_free_sub2api.json"
-      : params.format === "access_tokens"
-        ? "access_tokens.txt"
-        : "kami_accounts.txt";
+  const filenameMap: Record<ExportPoolFormat, string> = {
+    sub2api_json: "ai_web_free_sub2api.json",
+    access_tokens: "access_tokens.txt",
+    kami: "kami_accounts.txt",
+    gemini_json: "gemini_pool_accounts.json",
+    cookie_editor_json: "gemini_cookie_editor.json",
+    cookie_txt: "gemini_cookies.txt",
+  };
+  const filename = filenameMap[params.format] || "pool_export.txt";
   return { filename, content, contentType, redacted };
+}
+
+export async function fetchChromeProfiles(provider = "gemini"): Promise<{
+  provider: string;
+  profiles: LocalChromeProfile[];
+  launch_command: string;
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/chrome-profiles`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Fetch Chrome profiles failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function extractFromChromeCDP(
+  provider = "gemini",
+  payload: {
+    debug_url?: string;
+    browser?: string;
+    user_data_dir?: string;
+    profile_dir?: string;
+    target_id?: string;
+    remark?: string;
+  }
+): Promise<{
+  provider: string;
+  stats: PoolStats;
+  result: {
+    ok?: boolean;
+    id?: string;
+    target_id?: string;
+    created?: boolean;
+    email?: string;
+    account_name?: string;
+    plan_type?: string;
+    tier?: string;
+    flow_access?: boolean;
+    proxy?: string;
+    tls_profile?: string;
+    profile_dir?: string;
+    profile_meta?: string;
+    token_preview?: string;
+    count?: number;
+    message?: string;
+    error?: string;
+    launch_command?: string;
+    hint?: string;
+  };
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/extract-cdp`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Chrome CDP extract failed: HTTP ${res.status}`);
+  }
+  return data;
 }
 
 export async function fetchProxies(profile?: string): Promise<{

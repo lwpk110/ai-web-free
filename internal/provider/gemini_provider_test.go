@@ -514,3 +514,221 @@ func (c *rewriteHostClient) Request(method httpclient.HttpMethod, reqURL string,
 func (c *rewriteHostClient) SetProxy(proxyUrl string) error                 { return nil }
 func (c *rewriteHostClient) SetCookies(rawUrl string, cookies []*http.Cookie) {}
 func (c *rewriteHostClient) GetCookies(rawUrl string) []*http.Cookie          { return nil }
+
+func TestGeminiAuthInfoDiagnosticsGetCookieAndExportPool(t *testing.T) {
+	tmpRoot := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpRoot, DataRoot: tmpRoot, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	gp := NewGeminiProvider(proxy.NewPool([]string{"http://127.0.0.1:7890"}))
+	gp.skipDB = true
+
+	secretPSID := "secret_psid_value_9988776655"
+	secretTS := "secret_psidts_value_44332211"
+	secretLabs := "secret_nextauth_token_112233"
+	rawCookie := "__Secure-1PSID=" + secretPSID + "; __Secure-1PSIDTS=" + secretTS + "; __Secure-1PSIDCC=cc_val; SID=sid_val; SAPISID=sap_val; __Secure-next-auth.session-token=" + secretLabs
+
+	impRes, err := gp.ImportCredentials(ImportRequest{
+		CredentialType: "cookie",
+		RawText:        "diag@gmail.com----" + rawCookie + "----http://127.0.0.1:7890----诊断测试号",
+	})
+	if err != nil || impRes.Added != 1 {
+		t.Fatalf("import failed: res=%+v err=%v", impRes, err)
+	}
+
+	// Mark SNlM0e & Flow via probe mock server
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html>"SNlM0e":"sn_diag_1","cfb2h":"bl_diag_1","FdrFJe":"fs_diag_1","is_plus":true</html>`))
+		case "/RotateCookies":
+			_, _ = w.Write([]byte(`{}`))
+		case "/fx/api/auth/session":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"access_token": "ya29.diag",
+				"user":         map[string]string{"email": "diag@gmail.com", "name": "Diag User"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	gp.SetTestOverrides(srv.URL, srv.URL, srv.URL, srv.URL+"/fx", srv.URL, nil, func(proxyURL, tlsProfile string) (httpclient.HttpClient, error) {
+		return &roundTripHTTPClient{std: srv.Client()}, nil
+	})
+	if _, err := gp.ExecuteAccountAction("diag@gmail.com", "probe"); err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+
+	// 1. ListAccounts populates CreatedAt, Capabilities, non-secret ProfileMeta, and NEVER leaks plaintext secrets
+	snaps := gp.ListAccounts("", "", "diag@gmail.com")
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(snaps))
+	}
+	snap := snaps[0]
+	if snap.CreatedAt == "" {
+		t.Fatalf("expected non-empty CreatedAt on Gemini AccountSnapshot")
+	}
+	if len(snap.Capabilities) < 4 || !strings.Contains(strings.Join(snap.Capabilities, ","), "video_generation") {
+		t.Fatalf("expected video_generation capability for Flow/Pro account, got %+v", snap.Capabilities)
+	}
+	snapJSON, _ := json.Marshal(snap)
+	for _, secret := range []string{secretPSID, secretTS, secretLabs} {
+		if strings.Contains(string(snapJSON), secret) {
+			t.Fatalf("plaintext secret %q leaked in ListAccounts snapshot: %s", secret, string(snapJSON))
+		}
+	}
+	var meta geminiProfileMetaPayload
+	if err := json.Unmarshal([]byte(snap.ProfileMeta), &meta); err != nil {
+		t.Fatalf("unmarshal ProfileMeta: %v", err)
+	}
+	if !meta.Has1PSID || !meta.Has1PSIDTS || !meta.Has1PSIDCC || !meta.HasSID || !meta.HasSAPISID || !meta.HasLabsSession {
+		t.Fatalf("expected all 6 cookie health flags true, got %+v", meta)
+	}
+	if !meta.SNlM0eReady || !meta.BLPresent || !meta.FSIDPresent || !meta.FlowAccess {
+		t.Fatalf("expected SNlM0e/BL/FSID/Flow ready flags true, got %+v", meta)
+	}
+
+	// 2. get_cookie / get_auth_info returns plaintext cookie + valid Cookie-Editor JSON on explicit admin request
+	for _, act := range []string{"get_cookie", "get_auth_info"} {
+		res, err := gp.ExecuteAccountAction(snap.ID, act)
+		if err != nil || res["ok"] != true {
+			t.Fatalf("%s failed: res=%+v err=%v", act, res, err)
+		}
+		cookieOut, _ := res["cookie"].(string)
+		ceJSON, _ := res["cookie_editor_json"].(string)
+		if !strings.Contains(cookieOut, secretPSID) {
+			t.Fatalf("%s missing plaintext cookie", act)
+		}
+		var ceItems []geminiCookieEditorItem
+		if err := json.Unmarshal([]byte(ceJSON), &ceItems); err != nil || len(ceItems) < 5 {
+			t.Fatalf("%s invalid cookie_editor_json: %v %s", act, err, ceJSON)
+		}
+		var hasGoogleDomain, hasLabsDomain bool
+		for _, it := range ceItems {
+			if it.Domain == ".google.com" && it.Name == "__Secure-1PSID" {
+				hasGoogleDomain = true
+			}
+			if it.Domain == ".labs.google" && strings.Contains(it.Name, "next-auth") {
+				hasLabsDomain = true
+			}
+		}
+		if !hasGoogleDomain || !hasLabsDomain {
+			t.Fatalf("expected both .google.com and .labs.google domains in Cookie-Editor JSON: %+v", ceItems)
+		}
+	}
+
+	// 3. ExportPool redacts secrets by default and includes plaintext only when includeSecrets=true
+	for _, fmtName := range []string{"gemini_json", "cookie_editor_json", "cookie_txt"} {
+		_, _, maskedBytes, redacted, err := gp.ExportPool(fmtName, false)
+		if err != nil || !redacted {
+			t.Fatalf("ExportPool(%s, false) failed: redacted=%v err=%v", fmtName, redacted, err)
+		}
+		if strings.Contains(string(maskedBytes), secretPSID) || strings.Contains(string(maskedBytes), secretLabs) {
+			t.Fatalf("ExportPool(%s, false) leaked plaintext secret: %s", fmtName, string(maskedBytes))
+		}
+		_, _, plainBytes, redacted2, err := gp.ExportPool(fmtName, true)
+		if err != nil || redacted2 {
+			t.Fatalf("ExportPool(%s, true) failed: redacted=%v err=%v", fmtName, redacted2, err)
+		}
+		if !strings.Contains(string(plainBytes), secretPSID) {
+			t.Fatalf("ExportPool(%s, true) missing plaintext secret", fmtName)
+		}
+	}
+}
+
+func TestChromeLocalStateScannerAndCDPOnboarding(t *testing.T) {
+	tmpRoot := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpRoot, DataRoot: tmpRoot, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	// Build synthetic Chrome User Data directory with Local State (never touches %LOCALAPPDATA%)
+	chromeUD := filepath.Join(tmpRoot, "FakeChrome", "User Data")
+	if err := os.MkdirAll(filepath.Join(chromeUD, "Default"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(chromeUD, "Profile 1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	localStateJSON := `{
+		"profile": {
+			"last_used": "Profile 1",
+			"info_cache": {
+				"Default": { "name": "Work", "user_name": "work@gmail.com", "gaia_name": "Work User" },
+				"Profile 1": { "name": "Personal", "user_name": "personal@gmail.com", "gaia_name": "Personal User" }
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(chromeUD, "Local State"), []byte(localStateJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	profiles := ScanChromeProfilesFromUserDataDirs([]ChromeUserDataRoot{
+		{Browser: "chrome", BrowserLabel: "Google Chrome", UserDataDir: chromeUD},
+	})
+	if len(profiles) != 2 {
+		t.Fatalf("expected 2 synthetic Chrome profiles, got %+v", profiles)
+	}
+	if profiles[0].ProfileDir != "Default" || profiles[0].Email != "work@gmail.com" || profiles[0].IsActive {
+		t.Fatalf("unexpected Default profile: %+v", profiles[0])
+	}
+	if profiles[1].ProfileDir != "Profile 1" || profiles[1].Email != "personal@gmail.com" || !profiles[1].IsActive {
+		t.Fatalf("unexpected Profile 1: %+v", profiles[1])
+	}
+
+	// Test CDP extraction onboarding + fallback hint on error
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.SetDB(nil)
+	db.SetDB(testDB)
+
+	gp := NewGeminiProvider(proxy.NewPool([]string{"http://127.0.0.1:7890"}))
+	gp.dbOverride = testDB
+	gp.listChromeProfilesFn = func() []LocalChromeProfile { return profiles }
+
+	if got := gp.ListChromeProfiles(); len(got) != 2 {
+		t.Fatalf("expected 2 profiles from provider, got %d", len(got))
+	}
+
+	gp.extractCDPFn = func(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error) {
+		return geminiBrowserLoginResult{
+			Cookie: "__Secure-1PSID=cdp_psid_1; __Secure-1PSIDTS=cdp_ts_1; SID=cdp_sid; SAPISID=cdp_sap",
+			Count:  4,
+			Profile: geminiProfileInfo{
+				Email:       "cdp-user@gmail.com",
+				AccountName: "CDP User",
+				Tier:        "pro",
+				FlowAccess:  true,
+				SNlM0eReady: true,
+				BLPresent:   true,
+				FSIDPresent: true,
+			},
+		}, nil
+	}
+
+	res, err := gp.ExtractFromChromeCDP(GeminiCDPExtractRequest{
+		DebugURL: "http://127.0.0.1:9222",
+		Remark:   "CDP导入主号",
+	})
+	if err != nil || res["ok"] != true || res["email"] != "cdp-user@gmail.com" {
+		t.Fatalf("ExtractFromChromeCDP debug port failed: res=%+v err=%v", res, err)
+	}
+
+	// Verify profile-mode error returns actionable launch_command & hint
+	gp.extractProfileCDPFn = func(ctx context.Context, browser, userDataDir, profileDir string) (geminiBrowserLoginResult, error) {
+		return geminiBrowserLoginResult{}, errors.New("Chrome 正在运行占用目录")
+	}
+	errRes, err := gp.ExtractFromChromeCDP(GeminiCDPExtractRequest{
+		Browser:     "chrome",
+		UserDataDir: chromeUD,
+		ProfileDir:  "Profile 1",
+	})
+	if err != nil || errRes["ok"] != false || errRes["launch_command"] == "" || errRes["hint"] == "" {
+		t.Fatalf("expected structured error with launch_command & hint, got res=%+v err=%v", errRes, err)
+	}
+}

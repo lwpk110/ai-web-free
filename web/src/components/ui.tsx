@@ -30,6 +30,7 @@ import {
   fetchAuthStatus,
   setStoredAdminToken,
   type AuditEntry,
+  type ExportPoolFormat,
 } from "../api/client";
 import { recordFrontendOpsLog } from "../lib/ops-logger";
 
@@ -904,7 +905,7 @@ export const ExportPoolModal: React.FC<{
   if (!open) return null;
 
   const handleRun = async (
-    format: "sub2api_json" | "access_tokens" | "kami",
+    format: ExportPoolFormat,
     download: boolean
   ) => {
     setLoadingFmt(`${format}:${download ? "dl" : "prev"}`);
@@ -942,31 +943,54 @@ export const ExportPoolModal: React.FC<{
     }
   };
 
+  const isGemini = provider.toLowerCase() === "gemini";
+
   const options: Array<{
-    format: "sub2api_json" | "access_tokens" | "kami";
+    format: ExportPoolFormat;
     title: string;
     desc: string;
     actionLabel: string;
-  }> = [
-    {
-      format: "sub2api_json",
-      title: "Sub2API 标准数据包 (sub2api_json)",
-      desc: "兼容 Sub2API 导入，包含 access_token、过期时间与账号扩展元数据。",
-      actionLabel: "下载 JSON",
-    },
-    {
-      format: "access_tokens",
-      title: "Access Tokens 纯净行 (access_tokens.txt)",
-      desc: "每行一条有效 JWT，可直接同步给其他反代节点或 CLI。",
-      actionLabel: "导出 TXT",
-    },
-    {
-      format: "kami",
-      title: "干净卡密清单 (kami_accounts.txt)",
-      desc: "统一格式为 email----password----totp_secret（支持默认脱敏）。",
-      actionLabel: "导出卡密",
-    },
-  ];
+  }> = isGemini
+    ? [
+        {
+          format: "gemini_json",
+          title: "Gemini 号池完整清单 (gemini_pool_accounts.json)",
+          desc: "包含邮箱、Tier、Flow 权限、代理、Profile 元数据及可选明文 Cookie。",
+          actionLabel: "下载 JSON",
+        },
+        {
+          format: "cookie_editor_json",
+          title: "Cookie-Editor 标准数组 (gemini_cookie_editor.json)",
+          desc: "按账号导出 .google.com 与 .labs.google Cookie-Editor 兼容 JSON。",
+          actionLabel: "导出 JSON",
+        },
+        {
+          format: "cookie_txt",
+          title: "四段式 Cookie 清单 (gemini_cookies.txt)",
+          desc: "格式为 email----cookie----proxy----remark，可直接二次批量导入。",
+          actionLabel: "导出 TXT",
+        },
+      ]
+    : [
+        {
+          format: "sub2api_json",
+          title: "Sub2API 标准数据包 (sub2api_json)",
+          desc: "兼容 Sub2API 导入，包含 access_token、过期时间与账号扩展元数据。",
+          actionLabel: "下载 JSON",
+        },
+        {
+          format: "access_tokens",
+          title: "Access Tokens 纯净行 (access_tokens.txt)",
+          desc: "每行一条有效 JWT，可直接同步给其他反代节点或 CLI。",
+          actionLabel: "导出 TXT",
+        },
+        {
+          format: "kami",
+          title: "干净卡密清单 (kami_accounts.txt)",
+          desc: "统一格式为 email----password----totp_secret（支持默认脱敏）。",
+          actionLabel: "导出卡密",
+        },
+      ];
 
   return (
     <div
@@ -1003,7 +1027,11 @@ export const ExportPoolModal: React.FC<{
             onChange={(e) => setIncludeSecrets(e.target.checked)}
             className="accent-zinc-900 dark:accent-zinc-100"
           />
-          <span>包含明文密码与 2FA TOTP 密钥（include_secrets=true）</span>
+          <span>
+            {isGemini
+              ? "包含明文 Google Cookie（include_secrets=true）"
+              : "包含明文密码与 2FA TOTP 密钥（include_secrets=true）"}
+          </span>
         </label>
 
         {error && <NoticeBanner type="error" text={error} />}
