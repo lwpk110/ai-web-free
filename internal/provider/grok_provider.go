@@ -1672,6 +1672,50 @@ func (p *GrokProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL stri
 	return updated, nil
 }
 
+// PurgeBannedAccounts 一键清理 Grok 号池中所有封禁账号及其关联持久化数据。
+func (p *GrokProvider) PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error) {
+	res := BannedDataPurgeResult{Provider: "grok"}
+	if p == nil {
+		return res, nil
+	}
+
+	p.mu.Lock()
+	kept := make([]*grokAccount, 0, len(p.accounts))
+	var idents []string
+	for _, a := range p.accounts {
+		if a == nil {
+			continue
+		}
+		if a.Status == accounts.StatusBanned {
+			res.RemovedMemory++
+			idents = append(idents, a.ID, a.Email)
+			continue
+		}
+		kept = append(kept, a)
+	}
+	p.accounts = kept
+	gdb := p.grokCredentialPatternDB
+	if gdb == nil {
+		gdb = db.GetDB()
+	}
+	p.mu.Unlock()
+
+	if res.RemovedMemory > 0 {
+		p.persistToDisk()
+		p.Rebalance()
+	}
+
+	dbRes, err := db.PurgeBannedPoolData(gdb, "grok", idents, clearRestrictions)
+	if err != nil {
+		return res, err
+	}
+	res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+	res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+	res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+	res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+	return res, nil
+}
+
 // UpdateAccountCookie 更新单个账号 Cookie
 func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interface{}, error) {
 	p.mu.Lock()

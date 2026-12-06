@@ -66,9 +66,15 @@ func MaterializePostgresToSQLite(pgDB *gorm.DB, localSQLitePath string) error {
 	// 1. PoolAccountRecord
 	var accounts []PoolAccountRecord
 	if err := pgDB.Find(&accounts).Error; err == nil && len(accounts) > 0 {
-		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(accounts, 100).Error
-		summary["号池账号 (PoolAccountRecord)"] = len(accounts)
+		banned := LoadRestrictionsFromDB(pgDB, "banned")
+		disabled := LoadRestrictionsFromDB(pgDB, "disabled")
+		dedupedAccounts, _ := DeduplicatePoolAccountSlice(accounts, banned, disabled)
+		if len(dedupedAccounts) > 0 {
+			_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(dedupedAccounts, 100).Error
+			summary["号池账号 (PoolAccountRecord)"] = len(dedupedAccounts)
+		}
 	}
+	_ = EnsurePoolAccountUniqueIndexes(sqliteDB)
 
 	// 2. ProxyNodeRecord & AccountProfileProxyRecord
 	var proxies []ProxyNodeRecord

@@ -1319,6 +1319,79 @@ func TestAdminSystemSettingsLifecycleAndHotReload(t *testing.T) {
 	}
 }
 
+func TestCleanBannedAccountsEndpoint(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	prevDB := db.GetDB()
+	db.SetDB(testDB)
+	t.Cleanup(func() { db.SetDB(prevDB) })
+
+	router, pool, _, auditLog := setupTestAdminRouter(t, "", []string{"http://127.0.0.1:8080"})
+
+	banAcct := accounts.CreateAccount("ban-tok", accounts.TypeFree, accounts.DefaultProfiles)
+	banAcct.ID = "acc-clean-ban-1"
+	banAcct.Email = "clean-ban1@example.com"
+	banAcct.ChatGPTAccountID = "org-clean-ban-1"
+	banAcct.Status = accounts.StatusBanned
+	banAcct.LastError = "account_deactivated"
+	pool.AddAccount(banAcct)
+
+	_ = accounts.SaveAccountToDB(testDB, pool.GetByID("acc-admin-1"))
+	_ = accounts.SaveAccountToDB(testDB, banAcct)
+	_ = db.SaveRestrictionToDB(testDB, "clean-ban1@example.com", "banned", "account_deactivated")
+	_ = db.SaveRestrictionToDB(testDB, "org-clean-ban-1", "banned", "account_deactivated")
+	_ = db.SaveAccountProfileProxy(testDB, "home", "clean-ban1@example.com", "http://127.0.0.1:8080")
+	_ = testDB.Create(&db.AccountRuntimeState{AccountID: "clean-ban1@example.com", Status: "banned", UpdatedAt: time.Now().UTC()}).Error
+
+	// 1. 缺少 confirm=true 必须返回 400
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/clean-banned", strings.NewReader(`{"confirm":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 2. 未知供应商返回 404
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/not_exists/accounts/clean-banned", strings.NewReader(`{"confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown provider, got %d", w.Code)
+	}
+
+	// 3. confirm=true 清理封禁账号及关联 DB 数据
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/clean-banned", strings.NewReader(`{"confirm":true,"clear_restrictions":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on clean-banned, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		OK     bool                           `json:"ok"`
+		Result provider.BannedDataPurgeResult `json:"result"`
+		Stats  accounts.PoolStats             `json:"stats"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response failed: %v", err)
+	}
+	if !resp.OK || resp.Result.RemovedMemory != 1 || resp.Result.PoolRecordsDeleted != 1 || resp.Result.RestrictionsDeleted != 2 || resp.Result.ProfileProxiesDeleted != 1 || resp.Result.RuntimeStatesDeleted != 1 {
+		t.Fatalf("unexpected purge response: %+v", resp)
+	}
+	if resp.Stats.Banned != 0 || resp.Stats.Total != 1 {
+		t.Fatalf("expected only active account remaining, got stats=%+v", resp.Stats)
+	}
+	entries, _ := auditLog.Query("all", "/admin/api/v1/providers/chatgpt/accounts/clean-banned", 10)
+	if len(entries) == 0 {
+		t.Fatalf("expected clean_banned audit event recorded")
+	}
+}
+
 func TestAdminUpdateRemarkAcrossProviders(t *testing.T) {
 	testDB, err := db.InitDB(":memory:")
 	if err != nil {

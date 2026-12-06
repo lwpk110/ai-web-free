@@ -42,11 +42,16 @@ func AutoMigrateSQLiteToPostgres(localSQLitePath string, targetPG *gorm.DB) erro
 
 	migratedSummary := make(map[string]int)
 
-	// 1. 迁移号池账号记录 (PoolAccountRecord)
+	// 1. 迁移号池账号记录 (PoolAccountRecord)，先按 (provider, normalized email) 去重防碰撞
 	var poolAccounts []PoolAccountRecord
 	if err := srcDB.Find(&poolAccounts).Error; err == nil && len(poolAccounts) > 0 {
-		_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(poolAccounts, 100).Error
-		migratedSummary["号池账号 (PoolAccountRecord)"] = len(poolAccounts)
+		banned := LoadRestrictionsFromDB(srcDB, "banned")
+		disabled := LoadRestrictionsFromDB(srcDB, "disabled")
+		dedupedAccounts, _ := DeduplicatePoolAccountSlice(poolAccounts, banned, disabled)
+		if len(dedupedAccounts) > 0 {
+			_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(dedupedAccounts, 100).Error
+			migratedSummary["号池账号 (PoolAccountRecord)"] = len(dedupedAccounts)
+		}
 	}
 
 	// 2. 迁移代理节点 (ProxyNodeRecord) 与多环境粘性代理映射 (AccountProfileProxyRecord)

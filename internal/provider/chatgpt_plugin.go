@@ -802,6 +802,57 @@ func (p *ChatGPTProvider) PersistAccessTokens() error {
 	return accounts.BatchSaveAccountsToDB(db.GetDB(), p.pool.AllPersistentAccounts())
 }
 
+// PurgeBannedAccounts 一键彻底清理 ChatGPT 号池中所有封禁账号及其关联持久化数据（DB 记录、粘性代理、运行态与可选封禁黑名单）。
+func (p *ChatGPTProvider) PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error) {
+	res := BannedDataPurgeResult{Provider: "chatgpt"}
+	if p == nil || p.pool == nil {
+		return res, nil
+	}
+
+	var idents []string
+	for _, snap := range p.pool.ListSnapshots("", "", "") {
+		if snap.Status == "banned" || chatgpt.LooksLikeAccountBanned(0, snap.LastError) {
+			if removed, ok := p.pool.RemoveByID(snap.ID); ok && removed != nil {
+				res.RemovedMemory++
+				idents = append(idents, removed.ID, removed.Email, removed.ChatGPTAccountID)
+			} else {
+				idents = append(idents, snap.ID, snap.Email, snap.ChatGPTAccountID)
+			}
+		}
+	}
+
+	dbRes, err := db.PurgeBannedPoolData(db.GetDB(), "chatgpt", idents, clearRestrictions)
+	if err != nil {
+		return res, err
+	}
+	res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+	res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+	res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+	res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+
+	if clearRestrictions {
+		bannedPath := config.ActiveRuntimePaths().ResolvePath("banned_accounts.txt")
+		if _, statErr := os.Stat(bannedPath); statErr == nil {
+			existing := accounts.LoadBannedFromFile(bannedPath)
+			for _, ident := range dbRes.CleanedIdentifiers {
+				if _, exists := existing[ident]; exists {
+					if remErr := accounts.RemoveBannedFromFile(bannedPath, ident); remErr == nil {
+						res.FileEntriesRemoved++
+					}
+				}
+			}
+		}
+	}
+
+	if res.RemovedMemory > 0 {
+		_ = p.PersistAccessTokens()
+		_ = p.PersistKamiAccounts()
+		p.pool.Rebalance()
+	}
+
+	return res, nil
+}
+
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp")

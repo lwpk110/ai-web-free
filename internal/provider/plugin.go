@@ -88,6 +88,22 @@ type ModelCatalogProvider interface {
 	RefreshModels(ctx context.Context) ([]string, error)
 }
 
+// BannedDataPurgeResult 记录一次一键清理封禁账号及关联数据的执行结果。
+type BannedDataPurgeResult struct {
+	Provider              string `json:"provider"`
+	RemovedMemory         int    `json:"removed_memory"`
+	PoolRecordsDeleted    int64  `json:"pool_records_deleted"`
+	RestrictionsDeleted   int64  `json:"restrictions_deleted"`
+	ProfileProxiesDeleted int64  `json:"profile_proxies_deleted"`
+	RuntimeStatesDeleted  int64  `json:"runtime_states_deleted"`
+	FileEntriesRemoved    int    `json:"file_entries_removed"`
+}
+
+// BannedDataCleaner 允许供应商插件支持一键彻底清理封禁账号及关联持久化数据。
+type BannedDataCleaner interface {
+	PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error)
+}
+
 // Registry 供应商插件注册中心
 type Registry struct {
 	mu        sync.RWMutex

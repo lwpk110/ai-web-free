@@ -737,6 +737,53 @@ export async function cancelBulkActionTask(
   return res.json();
 }
 
+export interface BannedDataPurgeResult {
+  provider: string;
+  removed_memory: number;
+  pool_records_deleted: number;
+  restrictions_deleted: number;
+  profile_proxies_deleted: number;
+  runtime_states_deleted: number;
+  file_entries_removed: number;
+}
+
+export async function cleanBannedAccounts(
+  provider: string,
+  options?: { confirm?: boolean; clearRestrictions?: boolean }
+): Promise<{
+  ok: boolean;
+  provider: string;
+  result: BannedDataPurgeResult;
+  summary: string;
+  stats: PoolStats;
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/clean-banned`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirm: options?.confirm ?? true,
+        clear_restrictions: options?.clearRestrictions ?? true,
+      }),
+    }
+  );
+  if (!res.ok) {
+    let errMessage = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      errMessage = data?.error?.message || errMessage;
+    } catch {
+      const text = await res.text().catch(() => "");
+      if (text) {
+        errMessage = text.length > 120 ? text.slice(0, 120) + "..." : text;
+      }
+    }
+    throw new Error(errMessage);
+  }
+  return res.json();
+}
+
 export type AccountActionType =
   | "probe"
   | "refresh"

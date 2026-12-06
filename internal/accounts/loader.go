@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"ai-web-free/internal/db"
+
 	"github.com/google/uuid"
 )
 
@@ -252,9 +254,16 @@ func SetAccountProxyInFile(path, identifier, proxyURL string) error {
 	return SaveAccountProxiesToFile(path, bindings)
 }
 
-// CreateAccount 从原始 token 创建 Account，分配粘性画像指纹但不初始化 Client
+// CreateAccount 从原始 token 创建 Account，分配确定性 ID（若含邮箱/ChatGPTAccountID）与粘性画像指纹但不初始化 Client
 func CreateAccount(token string, acctType AccountType, profilePool []FingerprintProfile) *Account {
-	acct := NewAccount(uuid.NewString(), acctType, token)
+	acct := NewAccount("", acctType, token)
+	if strings.TrimSpace(acct.Email) != "" || strings.TrimSpace(acct.ChatGPTAccountID) != "" {
+		acct.ID = db.DeterministicPoolAccountID("chatgpt", acct.Email, acct.ChatGPTAccountID)
+	} else {
+		uid := uuid.NewString()
+		acct.ID = uid
+		acct.ephemeralID = uid
+	}
 	seedKey := acct.Email
 	if seedKey == "" {
 		seedKey = acct.ChatGPTAccountID
