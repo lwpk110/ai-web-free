@@ -44,6 +44,7 @@ import {
   fetchOverview,
   fetchProxies,
   importAccounts,
+  launchDebugChrome,
   loginKamiAccounts,
   parseGeminiProfileMeta,
   probeAllAccounts,
@@ -212,12 +213,17 @@ export const PoolConsole: React.FC<{
   const [chromeDebugUrl, setChromeDebugUrl] = useState("http://127.0.0.1:9222");
   const [chromeProfiles, setChromeProfiles] = useState<LocalChromeProfile[]>([]);
   const [chromeLaunchCommand, setChromeLaunchCommand] = useState("");
+  const [chromeLaunchPowerShellCommand, setChromeLaunchPowerShellCommand] = useState("");
   const [loadingChromeProfiles, setLoadingChromeProfiles] = useState(false);
+  const [launchingDebugChrome, setLaunchingDebugChrome] = useState(false);
+  const [showManualDebugCommands, setShowManualDebugCommands] = useState(false);
+  const [cdpDebugLaunchNote, setCdpDebugLaunchNote] = useState<string | null>(null);
   const [extractingCdpKey, setExtractingCdpKey] = useState<string | null>(null);
   const [cdpExtractError, setCdpExtractError] = useState<{
     error: string;
     hint?: string;
     launchCommand?: string;
+    launchCommandPowerShell?: string;
   } | null>(null);
   const [authInfoAccount, setAuthInfoAccount] = useState<AccountView | null>(null);
   const [revealedAuthSecrets, setRevealedAuthSecrets] = useState<{
@@ -426,6 +432,9 @@ export const PoolConsole: React.FC<{
       if (res.launch_command) {
         setChromeLaunchCommand(res.launch_command);
       }
+      if (res.launch_command_powershell) {
+        setChromeLaunchPowerShellCommand(res.launch_command_powershell);
+      }
     } catch {
       // ignore non-fatal scan failure
     } finally {
@@ -436,6 +445,8 @@ export const PoolConsole: React.FC<{
   useEffect(() => {
     if (showOAuthGuide && activeProvider === "gemini") {
       setCdpExtractError(null);
+      setCdpDebugLaunchNote(null);
+      setShowManualDebugCommands(false);
       void loadLocalChromeProfiles();
     }
   }, [showOAuthGuide, activeProvider, loadLocalChromeProfiles]);
@@ -1416,6 +1427,101 @@ export const PoolConsole: React.FC<{
     }
   };
 
+  const handleLaunchDebugChrome = async () => {
+    setLaunchingDebugChrome(true);
+    setCdpExtractError(null);
+    setCdpDebugLaunchNote(null);
+    try {
+      const res = await launchDebugChrome("gemini", {
+        target_id: oauthTargetAccountId || undefined,
+      });
+      if (res.result?.ok) {
+        if (res.result.debug_url) {
+          setChromeDebugUrl(res.result.debug_url);
+        }
+        setCdpDebugLaunchNote(
+          res.result.message ||
+            "已就绪独立调试浏览器窗口，请在该窗口登录 gemini.google.com 后点击「连接调试端口并入池」"
+        );
+      } else {
+        setShowManualDebugCommands(true);
+        setCdpExtractError({
+          error: res.result?.error || "后台拉起调试浏览器失败",
+          hint: res.result?.hint,
+          launchCommand: res.result?.launch_command || chromeLaunchCommand,
+          launchCommandPowerShell:
+            res.result?.launch_command_powershell || chromeLaunchPowerShellCommand,
+        });
+      }
+    } catch (e: any) {
+      setShowManualDebugCommands(true);
+      setCdpExtractError({
+        error: e?.message || "后台拉起调试浏览器失败",
+        launchCommand: chromeLaunchCommand,
+        launchCommandPowerShell: chromeLaunchPowerShellCommand,
+      });
+    } finally {
+      setLaunchingDebugChrome(false);
+    }
+  };
+
+  const renderChromeDebugCommandBox = (
+    keyPrefix: string,
+    cmdText?: string,
+    psText?: string
+  ) => {
+    const cmdVal = (cmdText || "").trim();
+    const psVal = (psText || "").trim();
+    if (!cmdVal && !psVal) return null;
+    return (
+      <div className="space-y-2 pt-1">
+        <div className="px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-[11px] font-medium leading-relaxed">
+          ⚠️ 请在 PowerShell / CMD / Win+R 运行框执行，切勿粘贴到 Chrome 浏览器地址栏
+        </div>
+        {psVal && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] z-text-muted">
+              <span>Windows PowerShell（使用 &amp; 调用）：</span>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(`${keyPrefix}_ps`, psVal)}
+                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer shrink-0 font-medium"
+              >
+                {copiedId === `${keyPrefix}_ps` ? <Check size={11} /> : <Copy size={11} />}
+                <span>
+                  {copiedId === `${keyPrefix}_ps` ? "已复制 PowerShell 命令" : "复制 PowerShell 命令"}
+                </span>
+              </button>
+            </div>
+            <pre className="p-2 rounded-lg p-code-box font-mono-num text-[10.5px] overflow-x-auto whitespace-pre-wrap break-all">
+              {psVal}
+            </pre>
+          </div>
+        )}
+        {cmdVal && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] z-text-muted">
+              <span>CMD 命令提示符 / Win+R 运行框：</span>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(`${keyPrefix}_cmd`, cmdVal)}
+                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer shrink-0 font-medium"
+              >
+                {copiedId === `${keyPrefix}_cmd` ? <Check size={11} /> : <Copy size={11} />}
+                <span>
+                  {copiedId === `${keyPrefix}_cmd` ? "已复制 CMD / Win+R 命令" : "复制 CMD / Win+R 命令"}
+                </span>
+              </button>
+            </div>
+            <pre className="p-2 rounded-lg p-code-box font-mono-num text-[10.5px] overflow-x-auto whitespace-pre-wrap break-all">
+              {cmdVal}
+            </pre>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const handleExtractGeminiCDP = async (opts: {
     key: string;
     debugUrl?: string;
@@ -1453,12 +1559,15 @@ export const PoolConsole: React.FC<{
           error: res.result?.error || "提取 Chrome 认证信息失败",
           hint: res.result?.hint,
           launchCommand: res.result?.launch_command || chromeLaunchCommand,
+          launchCommandPowerShell:
+            res.result?.launch_command_powershell || chromeLaunchPowerShellCommand,
         });
       }
     } catch (e: any) {
       setCdpExtractError({
         error: e?.message || "连接本机 Chrome 失败",
         launchCommand: chromeLaunchCommand,
+        launchCommandPowerShell: chromeLaunchPowerShellCommand,
       });
     } finally {
       setExtractingCdpKey(null);
@@ -4050,178 +4159,227 @@ export const PoolConsole: React.FC<{
             {/* 步骤向导 */}
             <div className="space-y-3 text-xs">
               {activeProvider === "gemini" && (
-                <div className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                      <Sparkles size={13} />
-                      <span>方式 A：从本机已登录 Chrome 直接接入（绕过 Windows v20 加密）</span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={loadingChromeProfiles}
-                      onClick={() => void loadLocalChromeProfiles()}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-surface z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw size={11} className={loadingChromeProfiles ? "animate-spin" : ""} />
-                      <span>重新扫描 Profile</span>
-                    </button>
-                  </div>
-
-                  {/* 子区 1：连接本机 Chrome 调试端口 */}
-                  <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2">
-                    <div className="font-medium z-text flex items-center gap-1.5">
-                      <Terminal size={12} className="text-emerald-600 dark:text-emerald-400" />
-                      <span>1) 连接本机 Chrome 远程调试端口</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={chromeDebugUrl}
-                        onChange={(e) => setChromeDebugUrl(e.target.value)}
-                        placeholder="http://127.0.0.1:9222"
-                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg p-code-box font-mono-num text-xs focus:outline-none"
-                      />
+                <>
+                  {/* 最简推荐：1 步一键启动授权浏览器登录（免终端、独立持久化 Profile） */}
+                  <div className="p-3.5 rounded-xl border border-blue-500/30 bg-blue-500/8 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
+                        <LogIn size={14} />
+                        <span>推荐首选（1 步免终端）：启动授权浏览器登录</span>
+                      </div>
                       <button
                         type="button"
-                        disabled={Boolean(extractingCdpKey)}
-                        onClick={() =>
-                          void handleExtractGeminiCDP({
-                            key: "debug_port",
-                            debugUrl: chromeDebugUrl,
-                          })
-                        }
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        disabled={extractingChrome || browserLoggingIn || launchingDebugChrome}
+                        onClick={handleBrowserLoginMuseCookie}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium cursor-pointer disabled:opacity-60 shrink-0"
+                        title="由后端直接弹出带独立持久化 Profile 与粘性代理的 Chrome 窗口，登录后自动捕获完整 Cookie"
                       >
-                        {extractingCdpKey === "debug_port" ? (
+                        {browserLoggingIn ? (
                           <Loader2 size={12} className="animate-spin" />
                         ) : (
-                          <Sparkles size={12} />
+                          <LogIn size={12} />
                         )}
-                        <span>
-                          {extractingCdpKey === "debug_port"
-                            ? "正在提取..."
-                            : "连接调试端口并入池"}
-                        </span>
+                        <span>{browserLoggingIn ? "等待浏览器登录..." : "启动授权浏览器登录"}</span>
                       </button>
                     </div>
-                    {chromeLaunchCommand && (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px] z-text-muted">
-                          <span>未开启调试端口时，可先复制命令拉起带调试端口的 Chrome：</span>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyText("chrome_cmd", chromeLaunchCommand)}
-                            className="inline-flex items-center gap-1 text-blue-500 hover:underline cursor-pointer"
-                          >
-                            {copiedId === "chrome_cmd" ? <Check size={11} /> : <Copy size={11} />}
-                            <span>{copiedId === "chrome_cmd" ? "已复制命令" : "复制启动命令"}</span>
-                          </button>
-                        </div>
-                        <pre className="p-2 rounded-lg p-code-box font-mono-num text-[11px] overflow-x-auto whitespace-pre-wrap break-all">
-                          {chromeLaunchCommand}
-                        </pre>
-                      </div>
-                    )}
+                    <p className="z-text-muted leading-relaxed">
+                      系统自动为该账号创建独立持久化 <code className="px-1 py-0.5 rounded bg-muted font-mono">user-data-dir</code> 并绑定粘性代理，您在弹出窗口登录 Google 后会自动捕获 <code className="px-1 py-0.5 rounded bg-muted font-mono">__Secure-1PSID</code> 等 HttpOnly Cookie，无需手动敲命令。
+                    </p>
                   </div>
 
-                  {/* 子区 2：扫描本机 Chrome/Edge Profiles */}
-                  <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2">
-                    <div className="font-medium z-text">
-                      2) 扫描本机 Chrome / Edge Profiles（不解密磁盘 SQLite）
+                  {/* 备选方式：连接本机 Chrome 远程调试端口提取 */}
+                  <div className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                        <Sparkles size={13} />
+                        <span>备选方式：连接本机 Chrome 调试端口提取（绕过 v20 加密）</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={loadingChromeProfiles}
+                        onClick={() => void loadLocalChromeProfiles()}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-surface z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={11} className={loadingChromeProfiles ? "animate-spin" : ""} />
+                        <span>重新扫描 Profile</span>
+                      </button>
                     </div>
-                    {loadingChromeProfiles ? (
-                      <div className="flex items-center gap-1.5 z-text-muted py-1">
-                        <Loader2 size={12} className="animate-spin" />
-                        <span>正在扫描本机 Local State 配置目录...</span>
-                      </div>
-                    ) : chromeProfiles.length === 0 ? (
-                      <div className="z-text-muted text-[11px]">
-                        未在本机默认目录检测到 Chrome / Edge Profile，可使用上方「连接调试端口」或下方「启动授权浏览器登录」。
-                      </div>
-                    ) : (
-                      <div className="max-h-40 overflow-y-auto divide-y z-border rounded-lg border z-border">
-                        {chromeProfiles.map((prof) => {
-                          const rowKey = `prof:${prof.browser}:${prof.profile_dir}`;
-                          const busy = extractingCdpKey === rowKey;
-                          return (
-                            <div
-                              key={`${prof.user_data_dir}:${prof.profile_dir}`}
-                              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 font-medium z-text">
-                                  <span className="truncate">
-                                    {prof.display_name || prof.profile_dir}
-                                  </span>
-                                  <span className="px-1.5 py-0.25 rounded border z-border z-muted font-mono-num text-[10px]">
-                                    {prof.browser_label} · {prof.profile_dir}
-                                  </span>
-                                  {prof.is_active && (
-                                    <span className="px-1 py-0.25 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px]">
-                                      最近使用
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="z-text-muted font-mono-num truncate">
-                                  {prof.email || "未记录登录邮箱"}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                disabled={Boolean(extractingCdpKey)}
-                                onClick={() =>
-                                  void handleExtractGeminiCDP({
-                                    key: rowKey,
-                                    profile: prof,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                              >
-                                {busy ? (
-                                  <Loader2 size={11} className="animate-spin" />
-                                ) : (
-                                  <LogIn size={11} />
-                                )}
-                                <span>{busy ? "提取中..." : "从此 Profile 提取"}</span>
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
 
-                  {cdpExtractError && (
-                    <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1.5 text-[11px]">
-                      <div className="font-medium">{cdpExtractError.error}</div>
-                      {cdpExtractError.hint && (
-                        <div className="opacity-90 leading-relaxed">{cdpExtractError.hint}</div>
+                    {/* 子区 1：一键拉起调试窗口 & 连接调试端口 */}
+                    <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-medium z-text flex items-center gap-1.5">
+                          <Terminal size={12} className="text-emerald-600 dark:text-emerald-400" />
+                          <span>1) 连接本机 Chrome 调试端口提取</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={launchingDebugChrome || Boolean(extractingCdpKey)}
+                          onClick={() => void handleLaunchDebugChrome()}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/25 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {launchingDebugChrome ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Play size={12} />
+                          )}
+                          <span>
+                            {launchingDebugChrome ? "正在拉起窗口..." : "一键后台拉起调试浏览器"}
+                          </span>
+                        </button>
+                      </div>
+
+                      <p className="text-[11px] z-text-muted leading-relaxed">
+                        Chrome 136+ 禁止在默认 <code className="px-1 py-0.5 rounded bg-muted font-mono">User Data</code> 目录直接开启 <code className="px-1 py-0.5 rounded bg-muted font-mono">--remote-debugging-port</code>，需使用独立隔离的 <code className="px-1 py-0.5 rounded bg-muted font-mono">--user-data-dir</code>。点击上方按钮可直接由后端拉起独立调试窗口，在新窗口登录 <code className="px-1 py-0.5 rounded bg-muted font-mono">gemini.google.com</code> 后再点击下方提取。
+                      </p>
+
+                      {cdpDebugLaunchNote && (
+                        <div className="px-2.5 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] leading-relaxed">
+                          {cdpDebugLaunchNote}
+                        </div>
                       )}
-                      {cdpExtractError.launchCommand && (
-                        <div className="space-y-1">
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={chromeDebugUrl}
+                          onChange={(e) => setChromeDebugUrl(e.target.value)}
+                          placeholder="http://127.0.0.1:9222"
+                          className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg p-code-box font-mono-num text-xs focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={Boolean(extractingCdpKey) || launchingDebugChrome}
+                          onClick={() =>
+                            void handleExtractGeminiCDP({
+                              key: "debug_port",
+                              debugUrl: chromeDebugUrl,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {extractingCdpKey === "debug_port" ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : (
+                            <Sparkles size={12} />
+                          )}
+                          <span>
+                            {extractingCdpKey === "debug_port"
+                              ? "正在提取..."
+                              : "连接调试端口并入池"}
+                          </span>
+                        </button>
+                      </div>
+
+                      {(chromeLaunchCommand || chromeLaunchPowerShellCommand) && (
+                        <div className="border-t z-border pt-2 space-y-1.5">
                           <button
                             type="button"
-                            onClick={() =>
-                              void handleCopyText(
-                                "cdp_err_cmd",
-                                cdpExtractError.launchCommand || ""
-                              )
-                            }
-                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                            onClick={() => setShowManualDebugCommands((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] z-text-sec hover:underline cursor-pointer font-medium"
                           >
-                            {copiedId === "cdp_err_cmd" ? <Check size={11} /> : <Copy size={11} />}
+                            {showManualDebugCommands ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                             <span>
-                              {copiedId === "cdp_err_cmd" ? "已复制调试命令" : "复制调试启动命令"}
+                              {showManualDebugCommands
+                                ? "收起手动终端启动命令（PowerShell / CMD）"
+                                : "展开手动终端启动命令（如无法后台拉起时使用）"}
                             </span>
                           </button>
-                          <pre className="p-2 rounded bg-black/10 dark:bg-black/30 font-mono-num text-[10px] overflow-x-auto whitespace-pre-wrap break-all">
-                            {cdpExtractError.launchCommand}
-                          </pre>
+                          {showManualDebugCommands &&
+                            renderChromeDebugCommandBox(
+                              "chrome_manual",
+                              chromeLaunchCommand,
+                              chromeLaunchPowerShellCommand
+                            )}
                         </div>
                       )}
                     </div>
-                  )}
-                </div>
+
+                    {/* 子区 2：扫描本机 Chrome/Edge Profiles */}
+                    <div className="p-2.5 rounded-lg border z-border bg-background/70 space-y-2">
+                      <div className="font-medium z-text">
+                        2) 扫描本机 Chrome / Edge Profiles（不解密磁盘 SQLite）
+                      </div>
+                      <p className="text-[11px] z-text-muted leading-relaxed">
+                        注：Windows Chrome 136+ 会拦截默认 <code className="px-1 py-0.5 rounded bg-muted font-mono">User Data</code> 目录的远程调试端口（且运行中会锁定目录）；若当前 Profile 提取失败，请使用上方「启动授权浏览器登录」或「一键后台拉起调试浏览器」。
+                      </p>
+                      {loadingChromeProfiles ? (
+                        <div className="flex items-center gap-1.5 z-text-muted py-1">
+                          <Loader2 size={12} className="animate-spin" />
+                          <span>正在扫描本机 Local State 配置目录...</span>
+                        </div>
+                      ) : chromeProfiles.length === 0 ? (
+                        <div className="z-text-muted text-[11px]">
+                          未在本机默认目录检测到 Chrome / Edge Profile，请使用上方「启动授权浏览器登录」或「一键后台拉起调试浏览器」。
+                        </div>
+                      ) : (
+                        <div className="max-h-40 overflow-y-auto divide-y z-border rounded-lg border z-border">
+                          {chromeProfiles.map((prof) => {
+                            const rowKey = `prof:${prof.browser}:${prof.profile_dir}`;
+                            const busy = extractingCdpKey === rowKey;
+                            return (
+                              <div
+                                key={`${prof.user_data_dir}:${prof.profile_dir}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 font-medium z-text">
+                                    <span className="truncate">
+                                      {prof.display_name || prof.profile_dir}
+                                    </span>
+                                    <span className="px-1.5 py-0.25 rounded border z-border z-muted font-mono-num text-[10px]">
+                                      {prof.browser_label} · {prof.profile_dir}
+                                    </span>
+                                    {prof.is_active && (
+                                      <span className="px-1 py-0.25 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px]">
+                                        最近使用
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="z-text-muted font-mono-num truncate">
+                                    {prof.email || "未记录登录邮箱"}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(extractingCdpKey)}
+                                  onClick={() =>
+                                    void handleExtractGeminiCDP({
+                                      key: rowKey,
+                                      profile: prof,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                                >
+                                  {busy ? (
+                                    <Loader2 size={11} className="animate-spin" />
+                                  ) : (
+                                    <LogIn size={11} />
+                                  )}
+                                  <span>{busy ? "提取中..." : "从此 Profile 提取"}</span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {cdpExtractError && (
+                      <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1.5 text-[11px]">
+                        <div className="font-medium">{cdpExtractError.error}</div>
+                        {cdpExtractError.hint && (
+                          <div className="opacity-90 leading-relaxed">{cdpExtractError.hint}</div>
+                        )}
+                        {renderChromeDebugCommandBox(
+                          "cdp_err",
+                          cdpExtractError.launchCommand,
+                          cdpExtractError.launchCommandPowerShell
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
 
               <div className="p-3 rounded-xl border border-blue-500/20 bg-blue-500/5 space-y-2">

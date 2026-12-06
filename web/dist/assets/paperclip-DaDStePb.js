@@ -1,6 +1,0 @@
-import{c as o}from"./GenerativeWorkbench-BKzYL_Ev.js";import"./react-vendor-BPyEI7Lh.js";import"./index-_obg0yXX.js";import"./assetBridge-CBkxtsPW.js";import"./mediaUrl-BdB9HA1J.js";import"./file-text-Bk5JuoDL.js";import"./external-link-BszetfIs.js";import"./storage-BFFJMPbu.js";import"./MarkdownContent-D-d7tXNu.js";import"./shield-check-D6c-A2vk.js";import"./triangle-alert-CljpiXJn.js";import"./maximize-2-DtpWrbhB.js";import"./zoom-out-C9FOLGma.js";import"./d3-interpolate-oYYIhWL3.js";import"./dramaCanvasBridge-BbYwWDNg.js";import"./play-2WIPs0jy.js";import"./models-Cp1t2ekr.js";import"./activity-CrnEIJ1a.js";import"./refresh-cw-ghUTm6Uu.js";import"./shield-alert-BFeiWDWa.js";import"./trash-2-BpiW3h-M.js";import"./plus-DUjjrBqI.js";import"./upload-C6QcbpZL.js";import"./message-square-KiehTdeY.js";import"./rotate-ccw-uxmTY-fy.js";import"./layers-Bma4-Hyy.js";import"./square-BXg370Ia.js";import"./chevron-down-C93nazXo.js";import"./clapperboard-D7JcX6fQ.js";/**
- * @license lucide-react v0.562.0 - ISC
- *
- * This source code is licensed under the ISC license.
- * See the LICENSE file in the root directory of this source tree.
- */const p=[["path",{d:"m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551",key:"1miecu"}]],A=o("paperclip",p);export{p as __iconNode,A as default};

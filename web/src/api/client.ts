@@ -801,6 +801,7 @@ export type AccountActionType =
   | "sync_chrome"
   | "extract_chrome"
   | "browser_login"
+  | "launch_debug_chrome"
   | "get_cookie"
   | "get_auth_info"
   | "update_cookie"
@@ -900,6 +901,7 @@ export async function executeAccountAction(
     flow_credits?: number;
     created?: boolean;
     launch_command?: string;
+    launch_command_powershell?: string;
     hint?: string;
     count?: number;
     url?: string;
@@ -1152,17 +1154,62 @@ export async function exportAccounts(params: {
   return { filename, content, contentType, redacted };
 }
 
-export async function fetchChromeProfiles(provider = "gemini"): Promise<{
+export interface LocalChromeProfilesResponse {
   provider: string;
   profiles: LocalChromeProfile[];
   launch_command: string;
-}> {
+  launch_command_powershell?: string;
+}
+
+export async function fetchChromeProfiles(
+  provider = "gemini"
+): Promise<LocalChromeProfilesResponse> {
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/chrome-profiles`
   );
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Fetch Chrome profiles failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function launchDebugChrome(
+  provider = "gemini",
+  payload?: {
+    browser?: string;
+    port?: number;
+    target_url?: string;
+    user_data_dir?: string;
+    proxy?: string;
+    target_id?: string;
+  }
+): Promise<{
+  provider: string;
+  result: {
+    ok?: boolean;
+    debug_url?: string;
+    port?: number;
+    user_data_dir?: string;
+    already_running?: boolean;
+    message?: string;
+    error?: string;
+    launch_command?: string;
+    launch_command_powershell?: string;
+    hint?: string;
+  };
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/launch-debug-chrome`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Launch debug Chrome failed: HTTP ${res.status}`);
   }
   return data;
 }
@@ -1199,6 +1246,7 @@ export async function extractFromChromeCDP(
     message?: string;
     error?: string;
     launch_command?: string;
+    launch_command_powershell?: string;
     hint?: string;
   };
 }> {

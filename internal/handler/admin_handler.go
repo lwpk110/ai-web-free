@@ -1816,10 +1816,53 @@ func (h *AdminHandler) ListChromeProfiles(c *gin.Context) {
 		return
 	}
 	profiles := lister.ListChromeProfiles()
+	cmds := provider.BuildChromeDebugLaunchCommands("chrome", "")
 	c.JSON(http.StatusOK, gin.H{
-		"provider":       providerID,
-		"profiles":       profiles,
-		"launch_command": provider.BuildChromeDebugLaunchCommand("chrome", ""),
+		"provider":                  providerID,
+		"profiles":                  profiles,
+		"launch_command":            cmds.CMD,
+		"launch_command_powershell": cmds.PowerShell,
+	})
+}
+
+// LaunchDebugChrome 后台一键拉起独立 user-data-dir 且开启远程调试端口的可见 Chrome 窗口。
+func (h *AdminHandler) LaunchDebugChrome(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type debugChromeLauncher interface {
+		LaunchDebugChrome(req provider.GeminiLaunchDebugChromeRequest) (map[string]interface{}, error)
+	}
+	launcher, ok := p.(debugChromeLauncher)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持后台拉起调试浏览器", providerID)}})
+		return
+	}
+	var req provider.GeminiLaunchDebugChromeRequest
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+	result, err := launcher.LaunchDebugChrome(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		note := "chrome_debug_launch"
+		if okFlag, _ := result["ok"].(bool); !okFlag {
+			note = "chrome_debug_launch_failed"
+		}
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+"/launch-debug-chrome", "", "", note, "")
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"provider": providerID,
+		"result":   result,
 	})
 }
 

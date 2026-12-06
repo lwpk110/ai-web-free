@@ -248,8 +248,37 @@ func FindBrowserExecutable(browser string) (string, error) {
 	return resolveChromeExecutable()
 }
 
-// BuildChromeDebugLaunchCommand 生成用于启动带远程调试端口浏览器的可复制命令行提示。
-func BuildChromeDebugLaunchCommand(browser, profileDir string) string {
+// ChromeDebugLaunchCommands 同时提供适用于 Windows CMD / Win+R（或 Unix Shell）与 Windows PowerShell 的调试启动命令。
+type ChromeDebugLaunchCommands struct {
+	CMD        string `json:"cmd"`
+	PowerShell string `json:"powershell"`
+}
+
+func resolveChromeDebugTempDir() string {
+	tempBase := strings.TrimSpace(os.TempDir())
+	if tempBase == "" {
+		if runtime.GOOS == "windows" {
+			tempBase = `C:\Windows\Temp`
+		} else {
+			tempBase = "/tmp"
+		}
+	}
+	return filepath.Join(tempBase, "ai-web-free-chrome-debug")
+}
+
+func escapeCMDArgValue(v string) string {
+	return strings.ReplaceAll(strings.TrimSpace(v), `"`, `\"`)
+}
+
+func escapePowerShellDoubleQuoted(v string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(v), "`", "``")
+	s = strings.ReplaceAll(s, `"`, "`\"")
+	s = strings.ReplaceAll(s, "$", "`$")
+	return s
+}
+
+// BuildChromeDebugLaunchCommands 生成同时兼容 CMD / Win+R 与 PowerShell 的带远程调试端口浏览器启动命令。
+func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunchCommands {
 	exe, err := FindBrowserExecutable(browser)
 	if err != nil || strings.TrimSpace(exe) == "" {
 		if runtime.GOOS == "windows" {
@@ -262,12 +291,37 @@ func BuildChromeDebugLaunchCommand(browser, profileDir string) string {
 			exe = "google-chrome"
 		}
 	}
-	profFlag := ""
-	if strings.TrimSpace(profileDir) != "" {
-		profFlag = fmt.Sprintf(` --profile-directory="%s"`, strings.TrimSpace(profileDir))
+
+	debugDir := resolveChromeDebugTempDir()
+	trimmedProf := strings.TrimSpace(profileDir)
+
+	cmdProfFlag := ""
+	psProfFlag := ""
+	if trimmedProf != "" {
+		cmdProfFlag = fmt.Sprintf(` --profile-directory="%s"`, escapeCMDArgValue(trimmedProf))
+		psProfFlag = fmt.Sprintf(` --profile-directory="%s"`, escapePowerShellDoubleQuoted(trimmedProf))
 	}
-	if runtime.GOOS == "windows" {
-		return fmt.Sprintf(`"%s" --remote-debugging-port=9222 --user-data-dir="%%TEMP%%\ai-web-free-chrome-debug"%s https://gemini.google.com/app`, exe, profFlag)
+
+	cmdStr := fmt.Sprintf(
+		`"%s" --remote-debugging-port=9222 --user-data-dir="%s"%s https://gemini.google.com/app`,
+		escapeCMDArgValue(exe),
+		escapeCMDArgValue(debugDir),
+		cmdProfFlag,
+	)
+	psStr := fmt.Sprintf(
+		`& "%s" --remote-debugging-port=9222 --user-data-dir="%s"%s https://gemini.google.com/app`,
+		escapePowerShellDoubleQuoted(exe),
+		escapePowerShellDoubleQuoted(debugDir),
+		psProfFlag,
+	)
+
+	return ChromeDebugLaunchCommands{
+		CMD:        cmdStr,
+		PowerShell: psStr,
 	}
-	return fmt.Sprintf(`"%s" --remote-debugging-port=9222 --user-data-dir="/tmp/ai-web-free-chrome-debug"%s https://gemini.google.com/app`, exe, profFlag)
+}
+
+// BuildChromeDebugLaunchCommand 生成用于启动带远程调试端口浏览器的可复制命令行提示（CMD / Win+R / Shell 格式）。
+func BuildChromeDebugLaunchCommand(browser, profileDir string) string {
+	return BuildChromeDebugLaunchCommands(browser, profileDir).CMD
 }
