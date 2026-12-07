@@ -31,6 +31,12 @@ import (
 	"gorm.io/gorm"
 )
 
+func stripAdminAuthorizationHeader(c *gin.Context) {
+	// 清除管理台 Bearer 头，避免后续号池解析把 ADMIN_TOKEN 误当成上游 ChatGPT 令牌。
+	c.Request.Header.Del("Authorization")
+	c.Next()
+}
+
 func optionsHandler(c *gin.Context) {
 	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("Access-Control-Allow-Methods", "POST")
@@ -407,7 +413,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/audio/voices/custom/:id/clone", audioHandler.CloneCustomVoice)
 		adminGroup.DELETE("/audio/voices/custom/:id", audioHandler.DeleteCustomVoice)
 
-		// 语音工坊与视频工坊管理台直连路由（走 AdminAuthorization，不受 /v1/* 对外 API Authorization 密钥拦截）
+		// 语音工坊、视频工坊与图像工坊管理台直连路由（走 AdminAuthorization，不受 /v1/* 对外 API Authorization 密钥拦截）
 		adminGroup.GET("/audio/voices", audioHandler.ListVoices)
 		adminGroup.GET("/audio/voices/:id/preview", audioHandler.PreviewVoice)
 		adminGroup.GET("/audio/voice-preview", audioHandler.PreviewVoice)
@@ -422,6 +428,8 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/videos/models", videoHandler.ListModels)
 		adminGroup.POST("/videos/generations", videoHandler.Generations)
 		adminGroup.GET("/videos/tasks/:id", videoHandler.GetTask)
+		adminGroup.POST("/images/generations", stripAdminAuthorizationHeader, imageHandler.Generations)
+		adminGroup.POST("/images/edits", stripAdminAuthorizationHeader, imageHandler.Edits)
 
 		// AI 羊毛与福利线报（4小时定时更新与热度排序）
 		dealsHandler := NewDealsHandler(nil)

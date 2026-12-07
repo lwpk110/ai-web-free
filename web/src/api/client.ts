@@ -1402,7 +1402,10 @@ export interface ModelsCatalogResult {
   warning?: string;
 }
 
-async function parseCatalogError(res: Response): Promise<string> {
+async function parseGatewayApiError(
+  res: Response,
+  hasCustomApiKey = false
+): Promise<string> {
   let errMsg = `HTTP ${res.status}`;
   try {
     const errBody = await res.json();
@@ -1411,6 +1414,13 @@ async function parseCatalogError(res: Response): Promise<string> {
       (typeof errBody?.error === "string" ? errBody.error : errMsg);
   } catch {
     // ignore non-json error body
+  }
+  if (
+    res.status === 401 &&
+    hasCustomApiKey &&
+    (errMsg === "Unauthorized" || errMsg === "invalid API key")
+  ) {
+    return `网关鉴权失败 (${errMsg})：请检查自定义网关 API Key 是否正确，或留空以走管理台直连`;
   }
   return errMsg;
 }
@@ -1426,7 +1436,7 @@ export async function fetchAdminModelsCatalog(options?: {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
     if (!res.ok) {
-      throw new Error(await parseCatalogError(res));
+      throw new Error(await parseGatewayApiError(res, true));
     }
     const data = await res.json();
     return {
@@ -1459,7 +1469,7 @@ export async function fetchAdminModelsCatalog(options?: {
 
   const res = await fetch(`/v1/models${useCacheParam}`);
   if (!res.ok) {
-    throw new Error(await parseCatalogError(res));
+    throw new Error(await parseGatewayApiError(res, false));
   }
   const data = await res.json();
   return {
@@ -1476,6 +1486,27 @@ export async function fetchModelsCatalog(
   return res.data;
 }
 
+async function postImageEndpoint<T>(
+  adminPath: string,
+  gatewayPath: string,
+  init: RequestInit,
+  apiKey?: string
+): Promise<T> {
+  const customKey = apiKey?.trim();
+  let res: Response;
+  if (customKey) {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${customKey}`);
+    res = await fetch(gatewayPath, { ...init, headers });
+  } else {
+    res = await adminFetch(adminPath, init);
+  }
+  if (!res.ok) {
+    throw new Error(await parseGatewayApiError(res, Boolean(customKey)));
+  }
+  return res.json();
+}
+
 export async function generateImage(params: {
   prompt: string;
   model: string;
@@ -1484,28 +1515,22 @@ export async function generateImage(params: {
   n?: number;
   apiKey?: string;
 }): Promise<{ data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }> }> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (params.apiKey) {
-    headers["Authorization"] = `Bearer ${params.apiKey}`;
-  }
-  const res = await fetch("/v1/images/generations", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      prompt: params.prompt,
-      model: params.model,
-      size: params.size,
-      quality: params.quality,
-      n: params.n || 1,
-    }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
-  }
-  return data;
+  return postImageEndpoint(
+    "/admin/api/v1/images/generations",
+    "/v1/images/generations",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: params.prompt,
+        model: params.model,
+        size: params.size,
+        quality: params.quality,
+        n: params.n || 1,
+      }),
+    },
+    params.apiKey
+  );
 }
 
 export async function editImageWithReferences(params: {
@@ -1521,20 +1546,15 @@ export async function editImageWithReferences(params: {
   form.append("size", params.size);
   params.files.forEach((f) => form.append("image", f));
 
-  const headers: Record<string, string> = {};
-  if (params.apiKey) {
-    headers["Authorization"] = `Bearer ${params.apiKey}`;
-  }
-  const res = await fetch("/v1/images/edits", {
-    method: "POST",
-    headers,
-    body: form,
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || data?.error || `HTTP ${res.status}`);
-  }
-  return data;
+  return postImageEndpoint(
+    "/admin/api/v1/images/edits",
+    "/v1/images/edits",
+    {
+      method: "POST",
+      body: form,
+    },
+    params.apiKey
+  );
 }
 
 export type OpenAIChatContentPart =
