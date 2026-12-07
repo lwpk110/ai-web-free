@@ -136,22 +136,27 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	videoHandler := NewVideoHandler(registry, deps.AuditLog)
 	videoHandler.SetStorageEngine(rt.StorageEngine)
 	adminHandler.SetVideoHandler(videoHandler)
+	mediaLibraryHandler := NewMediaLibraryHandler(audioHandler, galleryHandler, videoHandler, rt.StorageEngine)
+	assetVaultHandler := NewAssetVaultHandler(rt.DB, rt.StorageEngine, rt.PromptPlaza, videoHandler, audioHandler)
+	assetVaultHandler.SetGatewayDeps(rt, accountPool, cfg, registry)
 	dramaHandler := NewDramaHandler(rt.DB, accountPool, registry, rt.StorageEngine)
+	dramaHandler.SetAssetVault(assetVaultHandler)
+	dramaHandler.SetGalleryHandler(galleryHandler)
 	dramaExecutor := NewGatewayDramaExecutor(
 		rt.DB, accountPool, registry, rt.StorageEngine,
 		imageHandler, audioHandler, videoHandler,
 		NewPoolChatExecutor(rt, accountPool, cfg, registry),
 	)
+	dramaExecutor.SetGalleryHandler(galleryHandler)
+	dramaExecutor.SetAssetVault(assetVaultHandler)
 	dramaEngine := drama.NewEngine(rt.DB, dramaExecutor, dramaExecutor.AvailableImageConcurrency)
 	dramaHandler.SetEngine(dramaEngine)
 	dramaEngine.ResumeInterruptedRuns(context.Background())
-	mediaLibraryHandler := NewMediaLibraryHandler(audioHandler, galleryHandler, videoHandler, rt.StorageEngine)
-	assetVaultHandler := NewAssetVaultHandler(rt.DB, rt.StorageEngine, rt.PromptPlaza, videoHandler, audioHandler)
-	assetVaultHandler.SetGatewayDeps(rt, accountPool, cfg, registry)
 	mcpHandler := NewMCPHandler(MCPDeps{
 		Admin:        adminHandler,
 		Drama:        dramaHandler,
 		Gallery:      galleryHandler,
+		Image:        imageHandler,
 		Audio:        audioHandler,
 		Video:        videoHandler,
 		MediaLibrary: mediaLibraryHandler,
@@ -397,7 +402,10 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/drama/projects/:id/nodes/:nodeKey/retry", dramaHandler.RetryNode)
 		adminGroup.POST("/drama/projects/:id/assets/select", dramaHandler.SelectProjectAsset)
 		adminGroup.POST("/drama/projects/:id/assets/prune", dramaHandler.PruneProjectAssets)
+		adminGroup.POST("/drama/projects/:id/validate", dramaHandler.ValidateProjectHTTP)
+		adminGroup.GET("/drama/projects/:id/validate", dramaHandler.ValidateProjectHTTP)
 		adminGroup.POST("/drama/projects/:id/export-mp4", dramaHandler.ExportProjectMP4HTTP)
+		adminGroup.POST("/drama/projects/:id/export-jianying", dramaHandler.ExportProjectJianyingDraftHTTP)
 		adminGroup.POST("/drama/mcp", mcpHandler.HandleDramaMCP)
 		adminGroup.POST("/drama/media/cache", dramaHandler.CacheMedia)
 

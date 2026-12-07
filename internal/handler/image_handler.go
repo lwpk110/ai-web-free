@@ -25,14 +25,25 @@ import (
 )
 
 type ImageHandler struct {
-	accountPool *accounts.Pool
-	cfg         *config.Config
-	runtime     *GatewayRuntime
-	registry    *provider.Registry
+	accountPool      *accounts.Pool
+	cfg              *config.Config
+	runtime          *GatewayRuntime
+	registry         *provider.Registry
+	testGenerateHook func(ctx context.Context, prompt, model, size string) (string, string, string, error)
+	testEditHook     func(ctx context.Context, prompt, model, size string, sources []editImageInput) (string, string, string, error)
 }
 
 func NewImageHandler(pool *accounts.Pool, cfg *config.Config) *ImageHandler {
 	return &ImageHandler{accountPool: pool, cfg: cfg}
+}
+
+// SetTestImageHooks 供单元测试注入确定性文生图与图生图执行器。
+func (h *ImageHandler) SetTestImageHooks(
+	genFn func(ctx context.Context, prompt, model, size string) (string, string, string, error),
+	editFn func(ctx context.Context, prompt, model, size string, sources []editImageInput) (string, string, string, error),
+) {
+	h.testGenerateHook = genFn
+	h.testEditHook = editFn
 }
 
 // SetRegistry 注入多供应商插件注册中心
@@ -1462,6 +1473,9 @@ func (h *ImageHandler) runImageEditFlow(c *gin.Context, asVariation bool) {
 
 // GenerateImageData 供内部后台服务（如短剧 DAG 引擎）直接调用生图并返回 URL 或 Base64。
 func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, size string) (imgURL, b64JSON, usedModel string, err error) {
+	if h.testGenerateHook != nil {
+		return h.testGenerateHook(ctx, prompt, model, size)
+	}
 	if strings.TrimSpace(prompt) == "" {
 		return "", "", "", fmt.Errorf("prompt is required")
 	}
@@ -1536,6 +1550,9 @@ func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, siz
 
 // EditImageData 供内部后台服务直接调用多参考图生图（图生图/角色一致性锁定）。
 func (h *ImageHandler) EditImageData(ctx context.Context, prompt, model, size string, sources []editImageInput) (imgURL, b64JSON, usedModel string, err error) {
+	if h.testEditHook != nil {
+		return h.testEditHook(ctx, prompt, model, size, sources)
+	}
 	if strings.TrimSpace(prompt) == "" {
 		return "", "", "", fmt.Errorf("prompt is required")
 	}

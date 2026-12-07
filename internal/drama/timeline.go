@@ -1,8 +1,11 @@
 package drama
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -323,4 +326,115 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 		JianyingDraft:     draftBytes,
 		JianyingDraftMeta: draftMetaBytes,
 	}
+}
+
+// JianyingExportResult 描述剪映草稿目录导出的结构化结果与校验摘要。
+type JianyingExportResult struct {
+	ProjectID        string  `json:"project_id"`
+	Title            string  `json:"title"`
+	OutputDir        string  `json:"output_dir"`
+	DraftContentPath string  `json:"draft_content_path"`
+	DraftMetaPath    string  `json:"draft_meta_path"`
+	SRTPath          string  `json:"srt_path,omitempty"`
+	DurationSec      float64 `json:"duration_sec"`
+	ShotCount        int     `json:"shot_count"`
+	TrackCount       int     `json:"track_count"`
+	SubtitleCount    int     `json:"subtitle_count"`
+	VideoMaterialCnt int     `json:"video_materials"`
+	AudioMaterialCnt int     `json:"audio_materials"`
+}
+
+func prettyJSONBytes(raw json.RawMessage) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return raw, nil
+	}
+	return buf.Bytes(), nil
+}
+
+// ExportJianyingDraftDir 将短剧工程的时间线与字幕轨导出为本地剪映草稿目录（draft_content.json + draft_meta_info.json + subtitles.srt）。
+func ExportJianyingDraftDir(proj *DramaProject, outputDir string) (*JianyingExportResult, error) {
+	if proj == nil {
+		return nil, fmt.Errorf("project is nil")
+	}
+	dir := strings.TrimSpace(outputDir)
+	if dir == "" {
+		return nil, fmt.Errorf("output_dir is required")
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve output_dir: %w", err)
+	}
+	if mkErr := os.MkdirAll(absDir, 0755); mkErr != nil {
+		return nil, fmt.Errorf("create jianying draft dir: %w", mkErr)
+	}
+
+	tl := proj.Timeline
+	if len(tl.JianyingDraft) == 0 || len(tl.JianyingDraftMeta) == 0 {
+		tl = AssembleTimeline(proj)
+	}
+
+	var draftMap map[string]interface{}
+	if err := json.Unmarshal(tl.JianyingDraft, &draftMap); err != nil {
+		return nil, fmt.Errorf("invalid jianying draft json: %w", err)
+	}
+	var metaMap map[string]interface{}
+	if err := json.Unmarshal(tl.JianyingDraftMeta, &metaMap); err != nil {
+		return nil, fmt.Errorf("invalid jianying meta json: %w", err)
+	}
+	metaMap["draft_fold_path"] = absDir
+	metaMap["draft_root_path"] = filepath.Dir(absDir)
+	updatedMetaRaw, _ := json.Marshal(metaMap)
+
+	draftPretty, _ := prettyJSONBytes(tl.JianyingDraft)
+	metaPretty, _ := prettyJSONBytes(updatedMetaRaw)
+
+	draftPath := filepath.Join(absDir, "draft_content.json")
+	if err := os.WriteFile(draftPath, draftPretty, 0644); err != nil {
+		return nil, fmt.Errorf("write draft_content.json: %w", err)
+	}
+	metaPath := filepath.Join(absDir, "draft_meta_info.json")
+	if err := os.WriteFile(metaPath, metaPretty, 0644); err != nil {
+		return nil, fmt.Errorf("write draft_meta_info.json: %w", err)
+	}
+
+	srtPath := ""
+	if strings.TrimSpace(tl.SRT) != "" {
+		srtPath = filepath.Join(absDir, "subtitles.srt")
+		if err := os.WriteFile(srtPath, []byte(tl.SRT), 0644); err != nil {
+			return nil, fmt.Errorf("write subtitles.srt: %w", err)
+		}
+	}
+
+	trackCount := 0
+	if tracks, ok := draftMap["tracks"].([]interface{}); ok {
+		trackCount = len(tracks)
+	}
+	subtitleCount, videoMatCnt, audioMatCnt := 0, 0, 0
+	if mats, ok := draftMap["materials"].(map[string]interface{}); ok {
+		if texts, ok := mats["texts"].([]interface{}); ok {
+			subtitleCount = len(texts)
+		}
+		if vids, ok := mats["videos"].([]interface{}); ok {
+			videoMatCnt = len(vids)
+		}
+		if auds, ok := mats["audios"].([]interface{}); ok {
+			audioMatCnt = len(auds)
+		}
+	}
+
+	return &JianyingExportResult{
+		ProjectID:        proj.ID,
+		Title:            proj.Script.Title,
+		OutputDir:        absDir,
+		DraftContentPath: draftPath,
+		DraftMetaPath:    metaPath,
+		SRTPath:          srtPath,
+		DurationSec:      tl.DurationSec,
+		ShotCount:        len(proj.Shots),
+		TrackCount:       trackCount,
+		SubtitleCount:    subtitleCount,
+		VideoMaterialCnt: videoMatCnt,
+		AudioMaterialCnt: audioMatCnt,
+	}, nil
 }

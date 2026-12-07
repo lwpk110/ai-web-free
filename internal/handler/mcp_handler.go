@@ -27,6 +27,7 @@ type MCPDeps struct {
 	Admin        *AdminHandler
 	Drama        *DramaHandler
 	Gallery      *GalleryHandler
+	Image        *ImageHandler
 	Audio        *AudioHandler
 	Video        *VideoHandler
 	MediaLibrary *MediaLibraryHandler
@@ -756,7 +757,7 @@ func (h *MCPHandler) registerDramaTools() {
 				"locked":     map[string]interface{}{"type": "boolean"},
 			},
 		},
-		Handler: func(_ context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
+		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
 			if dh == nil || dh.engine == nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
 			}
@@ -768,7 +769,7 @@ func (h *MCPHandler) registerDramaTools() {
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
-			proj, err := dh.engine.SetNodeLocked(strings.TrimSpace(p.ProjectID), strings.TrimSpace(p.NodeKey), p.Locked)
+			proj, err := dh.SetNodeLockedInternal(ctx, strings.TrimSpace(p.ProjectID), strings.TrimSpace(p.NodeKey), p.Locked)
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
 			}
@@ -854,6 +855,8 @@ func (h *MCPHandler) registerDramaTools() {
 		},
 	})
 
+	h.registerExtendedDramaTools()
+
 	r.RegisterResource(mcp.ResourceDef{
 		URI:         "ai-web-free://drama/capabilities",
 		Name:        "Drama Capabilities",
@@ -886,7 +889,6 @@ func (h *MCPHandler) registerStudioTools() {
 	video := h.deps.Video
 	audio := h.deps.Audio
 	chatWB := h.deps.ChatWork
-	assets := h.deps.Assets
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_gallery",
@@ -1373,7 +1375,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_asset_vault",
-		Description: "统一用户收藏与创意资产库：list / search / get / create / fetch_url / update / delete / list_collections / create_collection（delete 需 confirm=true）",
+		Description: "统一用户收藏与创意资产库：list / search / get / create / fetch_url / update / delete / list_collections / create_collection（支持 scene/prop、local_path、image_base64、gallery_work_id、sub_images 复合图组与 bind_to_drama；delete 需 confirm=true）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "User Asset Vault", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -1383,7 +1385,7 @@ func (h *MCPHandler) registerStudioTools() {
 			"properties": map[string]interface{}{
 				"action":          map[string]interface{}{"type": "string", "enum": []string{"list", "search", "get", "create", "fetch_url", "update", "delete", "list_collections", "create_collection"}},
 				"id":              map[string]interface{}{"type": "string"},
-				"type":            map[string]interface{}{"type": "string", "enum": []string{"all", "prompt", "image", "video", "audio", "character", "text", "file"}},
+				"type":            map[string]interface{}{"type": "string", "enum": []string{"all", "prompt", "image", "video", "audio", "character", "scene", "prop", "text", "file"}},
 				"sub_type":        map[string]interface{}{"type": "string"},
 				"title":           map[string]interface{}{"type": "string"},
 				"description":     map[string]interface{}{"type": "string"},
@@ -1392,9 +1394,16 @@ func (h *MCPHandler) registerStudioTools() {
 				"variables_json":  map[string]interface{}{"type": "string"},
 				"meta_json":       map[string]interface{}{"type": "string"},
 				"collection_id":   map[string]interface{}{"type": "string"},
+				"collection_name": map[string]interface{}{"type": "string"},
 				"name":            map[string]interface{}{"type": "string"},
 				"tags":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 				"url":             map[string]interface{}{"type": "string"},
+				"local_path":      map[string]interface{}{"type": "string"},
+				"image_base64":    map[string]interface{}{"type": "string"},
+				"b64_json":        map[string]interface{}{"type": "string"},
+				"gallery_work_id": map[string]interface{}{"type": "string"},
+				"sub_images":      map[string]interface{}{"type": "array"},
+				"bind_to_drama":   map[string]interface{}{"type": "object"},
 				"query":           map[string]interface{}{"type": "string"},
 				"pinned":          map[string]interface{}{"type": "boolean"},
 				"favorite":        map[string]interface{}{"type": "boolean"},
@@ -1403,149 +1412,11 @@ func (h *MCPHandler) registerStudioTools() {
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
-			if assets == nil {
-				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "asset vault handler not initialized")
-			}
-			var p struct {
-				Action         string   `json:"action"`
-				ID             string   `json:"id"`
-				Type           string   `json:"type"`
-				SubType        string   `json:"sub_type"`
-				Title          string   `json:"title"`
-				Description    string   `json:"description"`
-				Content        string   `json:"content"`
-				NegativePrompt string   `json:"negative_prompt"`
-				VariablesJSON  string   `json:"variables_json"`
-				MetaJSON       string   `json:"meta_json"`
-				CollectionID   string   `json:"collection_id"`
-				Name           string   `json:"name"`
-				Tags           []string `json:"tags"`
-				URL            string   `json:"url"`
-				Query          string   `json:"query"`
-				Pinned         *bool    `json:"pinned"`
-				Favorite       *bool    `json:"favorite"`
-				Limit          int      `json:"limit"`
-				Confirm        bool     `json:"confirm"`
-			}
-			if err := json.Unmarshal(args, &p); err != nil {
-				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
-			}
-			switch p.Action {
-			case "list", "search":
-				q := url.Values{}
-				if p.Query != "" {
-					q.Set("q", p.Query)
-				}
-				if p.Type != "" {
-					q.Set("type", p.Type)
-				}
-				if p.SubType != "" {
-					q.Set("sub_type", p.SubType)
-				}
-				if p.CollectionID != "" {
-					q.Set("collection_id", p.CollectionID)
-				}
-				if p.Pinned != nil && *p.Pinned {
-					q.Set("pinned", "true")
-				}
-				if p.Favorite != nil && *p.Favorite {
-					q.Set("favorite", "true")
-				}
-				if p.Limit > 0 {
-					q.Set("page_size", fmt.Sprintf("%d", p.Limit))
-				}
-				return invokeGinJSON(ctx, assets.ListAssets, http.MethodGet, "/admin/api/v1/assets", nil, q, nil)
-			case "get":
-				if strings.TrimSpace(p.ID) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
-				}
-				return invokeGinJSON(ctx, assets.GetAsset, http.MethodGet, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
-			case "create":
-				body := map[string]interface{}{
-					"type":            p.Type,
-					"sub_type":        p.SubType,
-					"title":           p.Title,
-					"description":     p.Description,
-					"content":         p.Content,
-					"negative_prompt": p.NegativePrompt,
-					"variables_json":  p.VariablesJSON,
-					"meta_json":       p.MetaJSON,
-					"collection_id":   p.CollectionID,
-					"tags":            p.Tags,
-					"url":             p.URL,
-					"source":          "copilot",
-				}
-				if p.Pinned != nil {
-					body["is_pinned"] = *p.Pinned
-				}
-				if p.Favorite != nil {
-					body["is_favorite"] = *p.Favorite
-				}
-				return invokeGinJSON(ctx, assets.CreateAsset, http.MethodPost, "/admin/api/v1/assets", nil, nil, body)
-			case "fetch_url":
-				if strings.TrimSpace(p.URL) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "url is required")
-				}
-				body := map[string]interface{}{
-					"url":           p.URL,
-					"type":          p.Type,
-					"sub_type":      p.SubType,
-					"title":         p.Title,
-					"description":   p.Description,
-					"collection_id": p.CollectionID,
-					"tags":          p.Tags,
-				}
-				return invokeGinJSON(ctx, assets.FetchURLAsset, http.MethodPost, "/admin/api/v1/assets/fetch-url", nil, nil, body)
-			case "update":
-				if strings.TrimSpace(p.ID) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
-				}
-				body := map[string]interface{}{}
-				if p.Title != "" {
-					body["title"] = p.Title
-				}
-				if p.Description != "" {
-					body["description"] = p.Description
-				}
-				if p.Content != "" {
-					body["content"] = p.Content
-				}
-				if p.NegativePrompt != "" {
-					body["negative_prompt"] = p.NegativePrompt
-				}
-				if p.CollectionID != "" {
-					body["collection_id"] = p.CollectionID
-				}
-				if p.Tags != nil {
-					body["tags"] = p.Tags
-				}
-				if p.Pinned != nil {
-					body["is_pinned"] = *p.Pinned
-				}
-				if p.Favorite != nil {
-					body["is_favorite"] = *p.Favorite
-				}
-				return invokeGinJSON(ctx, assets.UpdateAsset, http.MethodPut, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, body)
-			case "delete":
-				if strings.TrimSpace(p.ID) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
-				}
-				if err := mcp.RequireConfirm(p.Confirm, "studio_asset_vault:delete:"+p.ID); err != nil {
-					return nil, err
-				}
-				return invokeGinJSON(ctx, assets.DeleteAsset, http.MethodDelete, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
-			case "list_collections":
-				return invokeGinJSON(ctx, assets.ListCollections, http.MethodGet, "/admin/api/v1/asset-collections", nil, nil, nil)
-			case "create_collection":
-				return invokeGinJSON(ctx, assets.CreateCollection, http.MethodPost, "/admin/api/v1/asset-collections", nil, nil, map[string]interface{}{
-					"name":        firstNonEmptyString(p.Name, p.Title),
-					"description": p.Description,
-				})
-			default:
-				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "unknown action: %s", p.Action)
-			}
+			return h.handleStudioAssetVaultTool(ctx, args)
 		},
 	})
+
+	h.registerStudioImageTools()
 
 	// 创作域只读 Resources
 	r.RegisterResource(mcp.ResourceDef{

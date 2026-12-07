@@ -216,9 +216,9 @@ func handleMCPStdio() {
 	flags := flag.NewFlagSet("mcp-stdio", flag.ContinueOnError)
 	defaultURL := strings.TrimSpace(os.Getenv("MCP_URL"))
 	if defaultURL == "" {
-		defaultURL = "http://127.0.0.1:18080/admin/api/v1/mcp?scope=studio&mode=full"
+		defaultURL = "http://127.0.0.1:18080/admin/api/v1/mcp?scope=all&mode=full"
 	}
-	mcpURL := flags.String("url", defaultURL, "目标 HTTP MCP 端点 URL（可带 ?scope=studio&mode=full 或 ?scope=all）")
+	mcpURL := flags.String("url", defaultURL, "目标 HTTP MCP 端点 URL（默认 ?scope=all&mode=full，也可指定 scope=ops|studio|drama）")
 	token := flags.String("token", os.Getenv("ADMIN_TOKEN"), "管理端令牌 ADMIN_TOKEN（默认读取环境变量 ADMIN_TOKEN）")
 	timeout := flags.Duration("timeout", 360*time.Second, "单次 MCP 请求转发超时时间")
 	if err := flags.Parse(os.Args[2:]); err != nil {
