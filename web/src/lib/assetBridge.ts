@@ -15,6 +15,8 @@ export type AssetDispatchAction =
   | "system_prompt"
   | "voice"
   | "character"
+  | "scene"
+  | "prop"
   | "script";
 
 export interface AssetDispatchPayload {
@@ -63,7 +65,7 @@ export function resolveDefaultTargetForAsset(asset: UserAsset): AssetDispatchTar
   if (asset.type === "image") return "image";
   if (asset.type === "video") return "video";
   if (asset.type === "audio") return "tts";
-  if (asset.type === "character") return "drama";
+  if (asset.type === "character" || asset.type === "scene" || asset.type === "prop") return "drama";
   return "chat";
 }
 

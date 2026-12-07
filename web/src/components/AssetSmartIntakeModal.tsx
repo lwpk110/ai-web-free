@@ -66,6 +66,8 @@ const ALL_INTAKE_TYPES: UserAssetType[] = [
   "prompt",
   "image",
   "character",
+  "scene",
+  "prop",
   "video",
   "audio",
   "text",
@@ -687,9 +689,9 @@ export const AssetSmartIntakeModal: React.FC<AssetSmartIntakeModalProps> = ({
         (im) => selectedCandidateUrls[im.url]
       );
 
-      // Case 1: 复合资产（提示词 / 角色卡 + 关联效果图画廊或勾选的网页候选图）
+      // Case 1: 复合资产（提示词 / 角色卡 / 场景 / 道具 + 关联效果图画廊或勾选的网页候选图）
       if (
-        (draft.type === "prompt" || draft.type === "character") &&
+        (draft.type === "prompt" || draft.type === "character" || draft.type === "scene" || draft.type === "prop") &&
         (galleryItems.length > 0 || selectedCandidateList.length > 0)
       ) {
         if (!draft.title.trim() && !draft.content.trim()) {
@@ -1240,7 +1242,7 @@ export const AssetSmartIntakeModal: React.FC<AssetSmartIntakeModalProps> = ({
                 <Check size={13} />
               )}
               <span>
-                {(draft.type === "prompt" || draft.type === "character") &&
+                {(draft.type === "prompt" || draft.type === "character" || draft.type === "scene" || draft.type === "prop") &&
                 (galleryItems.length > 0 ||
                   Object.values(selectedCandidateUrls).some(Boolean))
                   ? "保存复合资产"

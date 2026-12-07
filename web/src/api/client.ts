@@ -2896,11 +2896,19 @@ export interface DramaProjectSchema {
     genre: string;
     aspect_ratio: string;
     style: string;
+    style_snapshot?: string;
+    negative_prompt?: string;
     target_duration_sec?: number;
     routing_policy: string;
     script_model_override?: string;
     image_model_override?: string;
     video_model_override?: string;
+    locked_image_provider?: string;
+    locked_image_model?: string;
+    locked_video_provider?: string;
+    locked_video_model?: string;
+    audio_route_default?: "hybrid" | "same_pass" | "separate" | string;
+    keyframe_candidates?: number;
     allowed_image_providers?: string[];
     allowed_video_providers?: string[];
     allowed_tts_providers?: string[];
@@ -2922,16 +2930,27 @@ export interface DramaProjectSchema {
     name: string;
     role: string;
     avatar_color?: string;
+    vault_asset_id?: string;
     appearance_bible: string;
+    continuity_locks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
     portrait_prompt?: string;
     voice: { engine: string; id: string; name?: string; speed?: number; pitch?: number };
     portrait?: string;
+    ref_images?: {
+      anchor_full?: string;
+      face_close?: string;
+      side_view?: string;
+      back_view?: string;
+    };
   }>;
   scenes: Array<{
     id: string;
     name: string;
+    vault_asset_id?: string;
     environment: string;
     lighting: string;
+    lighting_variant?: string;
+    visual_anchors?: string[];
     anchor?: string;
   }>;
   shots: Array<{
@@ -2945,12 +2964,17 @@ export interface DramaProjectSchema {
     camera_move: string;
     action: string;
     dialogue: string;
+    audio_route?: "same_pass" | "separate" | string;
+    blocking_note?: string;
     continuity_notes?: string;
     polished_video_prompt?: string;
     transition?: string;
     duration_sec: number;
     actual_audio_duration?: number;
     keyframe?: string;
+    end_frame?: string;
+    reference_asset_ids?: string[];
+    candidate_keyframes?: string[];
     audio?: string;
     video?: string;
   }>;
@@ -2961,6 +2985,7 @@ export interface DramaProjectSchema {
     tracks?: Array<Record<string, unknown>>;
     srt?: string;
     jianying_draft?: unknown;
+    jianying_draft_meta?: unknown;
     rendered_mp4?: string;
   };
 }
@@ -2993,6 +3018,7 @@ export interface DramaRunRecord {
   id: string;
   project_id: string;
   status: "running" | "completed" | "partial" | "failed" | "cancelled";
+  until?: string;
   error?: string;
   logs?: DramaRunLogEntry[];
   summary?: DramaRunSummary;
@@ -4123,6 +4149,8 @@ export type UserAssetType =
   | "video"
   | "audio"
   | "character"
+  | "scene"
+  | "prop"
   | "text"
   | "file";
 

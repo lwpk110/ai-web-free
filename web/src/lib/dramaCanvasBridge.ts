@@ -9,6 +9,7 @@ export type DramaImportAssetType =
 
 export interface DramaCanvasImportPayload {
   id?: string;
+  vaultAssetId?: string;
   type: DramaImportAssetType;
   title: string;
   sourceView: "chat" | "image" | "tts" | "video" | "drama";
@@ -19,6 +20,16 @@ export interface DramaCanvasImportPayload {
   videoUrl?: string;
   voiceId?: string;
   durationSec?: number;
+  lightingStyle?: string;
+  lightingVariant?: string;
+  visualAnchors?: string[];
+  refImages?: {
+    anchor_full?: string;
+    face_close?: string;
+    side_view?: string;
+    back_view?: string;
+  };
+  continuityLocks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
   metadata?: Record<string, unknown>;
   createdAt: number;
 }

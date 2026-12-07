@@ -616,6 +616,10 @@ func heuristicParseAssetText(rawText, titleHint, sourceURL, hintType string) Ass
 		switch {
 		case strings.Contains(lower, "角色设定") || strings.Contains(lower, "外貌特征") || strings.Contains(lower, "性格") || strings.Contains(lower, "appearance:") || strings.Contains(lower, "personality:"):
 			draftType = "character"
+		case strings.Contains(lower, "场景设定") || strings.Contains(lower, "视觉锚点") || strings.Contains(lower, "光照变体") || strings.Contains(lower, "lighting_variant"):
+			draftType = "scene"
+		case strings.Contains(lower, "叙事道具") || strings.Contains(lower, "道具设定") || strings.Contains(lower, "状态变体") || strings.Contains(lower, "尺度参照"):
+			draftType = "prop"
 		case strings.Contains(lower, "分镜") || strings.Contains(lower, "worldview") || strings.Contains(lower, "## ") && len(clean) > 400:
 			draftType = "text"
 		default:
@@ -637,6 +641,10 @@ func heuristicParseAssetText(rawText, titleHint, sourceURL, hintType string) Ass
 		}
 	case "character":
 		subType = "role_card"
+	case "scene":
+		subType = "location"
+	case "prop":
+		subType = "narrative_prop"
 	case "text":
 		subType = "note"
 	}
@@ -721,14 +729,14 @@ func (h *AssetVaultHandler) parseTextWithAIOrFallback(ctx context.Context, model
 	if trimmed == "" {
 		trimmed = titleHint
 	}
-	sysPrompt := `你是 AI 创意资产库结构化解析专家。请将用户输入（提示词、网页正文、角色设定或脚本文案）解析为一个严格合法的 JSON 对象，不要包含任何多余解释。
+	sysPrompt := `你是 AI 创意资产库结构化解析专家。请将用户输入（提示词、网页正文、角色设定、场景设定、道具设定或脚本文案）解析为一个严格合法的 JSON 对象，不要包含任何多余解释。
 JSON 字段规范：
 {
-  "type": "prompt | character | text | image | video | audio | file",
-  "sub_type": "如果是 prompt: image|video|chat_system|drama|general；如果是 character: persona|role_card；如果是 text: script|worldview|outline|note",
+  "type": "prompt | character | scene | prop | text | image | video | audio | file",
+  "sub_type": "如果是 prompt: image|video|chat_system|drama|general；如果是 character: persona|role_card；如果是 scene: location|interior|exterior；如果是 prop: narrative_prop|costume|artifact；如果是 text: script|worldview|outline|note",
   "title": "简明准确的中文标题（不超过28字）",
   "description": "一句话简介",
-  "content": "主正文（如果是生图/视频提示词，优先放英文提示词；若为角色设定则放背景/小传）",
+  "content": "主正文（如果是生图/视频提示词，优先放英文提示词；若为角色/场景/道具设定则放核心描述）",
   "content_zh": "如果是 prompt，提供自然准确的中文提示词对照",
   "negative_prompt": "负向提示词（若无则空字符串）",
   "tags": ["标签1", "标签2"],
@@ -741,7 +749,11 @@ JSON 字段规范：
     "appearance": "角色外貌(如是character)",
     "personality": "角色性格(如是character)",
     "voice_preference": "角色声线(如是character)",
-    "fixed_prompt": "角色生图固定外貌词(如是character)"
+    "fixed_prompt": "角色生图固定外貌词(如是character)",
+    "visual_anchors": "场景视觉锚点关键词(如是scene)",
+    "lighting_variant": "场景光照变体(如是scene)",
+    "state_variants": "道具状态变体(如是prop)",
+    "scale_ref": "道具尺度参照(如是prop)"
   }
 }`
 	var userBuilder strings.Builder

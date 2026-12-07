@@ -426,10 +426,10 @@ func (AssetCollection) TableName() string {
 	return "asset_collections"
 }
 
-// UserAsset 统一用户收藏与创意资产库模型（支持 prompt/image/video/audio/character/text/file）
+// UserAsset 统一用户收藏与创意资产库模型（支持 prompt/image/video/audio/character/scene/prop/text/file）
 type UserAsset struct {
 	ID             string     `gorm:"primaryKey;size:64" json:"id"`
-	Type           string     `gorm:"size:32;not null;index" json:"type"`                  // prompt | image | video | audio | character | text | file
+	Type           string     `gorm:"size:32;not null;index" json:"type"`                  // prompt | image | video | audio | character | scene | prop | text | file
 	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"`           // image | video | chat_system | general | reference | portrait | voice_sample | etc.
 	Title          string     `gorm:"size:255;not null;index" json:"title"`
 	Description    string     `gorm:"type:text" json:"description,omitempty"`

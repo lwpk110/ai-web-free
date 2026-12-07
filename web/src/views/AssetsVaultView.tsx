@@ -100,6 +100,8 @@ const ALL_TYPES: UserAssetType[] = [
   "video",
   "audio",
   "character",
+  "scene",
+  "prop",
   "text",
   "file",
 ];
@@ -1035,7 +1037,7 @@ export const AssetsVaultView: React.FC = () => {
                       : asset.attachments?.[0]
                         ? asset.attachments[0].thumb_url ||
                           toThumbImageUrl(asset.attachments[0].url || "", 480)
-                        : asset.type === "character" && asset.url
+                        : (asset.type === "character" || asset.type === "scene" || asset.type === "prop") && asset.url
                           ? toThumbImageUrl(asset.url, 480)
                           : "";
                 const defaultTarget = resolveDefaultTargetForAsset(asset);
@@ -1516,7 +1518,10 @@ export const AssetsVaultView: React.FC = () => {
               compact
               galleryItems={detailGalleryDrafts}
               onAddGalleryFiles={
-                activeAsset.type === "prompt" || activeAsset.type === "character"
+                activeAsset.type === "prompt" ||
+                activeAsset.type === "character" ||
+                activeAsset.type === "scene" ||
+                activeAsset.type === "prop"
                   ? (files) => void handleAddDetailGalleryFiles(files)
                   : undefined
               }

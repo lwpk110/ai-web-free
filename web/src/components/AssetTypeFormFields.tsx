@@ -75,6 +75,10 @@ export interface AssetDraftState {
     voice_preference?: string;
     fixed_prompt?: string;
     cover_frame_url?: string;
+    visual_anchors?: string;
+    lighting_variant?: string;
+    state_variants?: string;
+    scale_ref?: string;
     [key: string]: unknown;
   };
 }
@@ -106,6 +110,10 @@ export function defaultSubTypeForAssetType(t: UserAssetType): string {
       return "voice_sample";
     case "character":
       return "role_card";
+    case "scene":
+      return "location";
+    case "prop":
+      return "narrative_prop";
     case "text":
       return "note";
     case "file":
@@ -199,6 +207,12 @@ export function assetToDraftState(asset: UserAsset): AssetDraftState {
       voice_preference: str(parsedMeta.voice_preference),
       fixed_prompt: str(parsedMeta.fixed_prompt),
       cover_frame_url: str(parsedMeta.cover_frame_url),
+      visual_anchors: Array.isArray(parsedMeta.visual_anchors)
+        ? (parsedMeta.visual_anchors as string[]).join(", ")
+        : str(parsedMeta.visual_anchors),
+      lighting_variant: str(parsedMeta.lighting_variant),
+      state_variants: str(parsedMeta.state_variants),
+      scale_ref: str(parsedMeta.scale_ref),
     },
   };
 }
@@ -765,6 +779,8 @@ export const AssetTypeFormFields: React.FC<AssetTypeFormFieldsProps> = ({
       { id: "style_ref", label: "风格参考" },
       { id: "composition_ref", label: "构图参考" },
       { id: "character_ref", label: "角色立绘" },
+      { id: "scene_ref", label: "场景参考" },
+      { id: "prop_ref", label: "道具参考" },
       { id: "material_ref", label: "材质参考" },
     ];
     return (
@@ -1231,6 +1247,134 @@ export const AssetTypeFormFields: React.FC<AssetTypeFormFieldsProps> = ({
         {renderGalleryAttachmentZone(
           "角色多视图定妆照 / 立绘画廊",
           "支持上传正面/侧面/三视图或不同服饰立绘，设为封面后在角色卡片上展示。"
+        )}
+      </div>
+    );
+  }
+
+  // ─── 5.5 SCENE 专属表单（场景锚点、光照变体与空景画廊） ─────────────────
+  if (draft.type === "scene") {
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[11px] z-text-muted mr-1">场景分类:</span>
+          {[
+            { id: "location", label: "通用场景" },
+            { id: "interior", label: "室内建筑" },
+            { id: "exterior", label: "室外大景" },
+          ].map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => onChange({ ...draft, sub_type: opt.id })}
+              className={`px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer ${
+                draft.sub_type === opt.id ? "p-chip-active font-medium" : "z-border z-text-sec"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        {renderCommonTitleCollectionTags("场景名称（如：太虚仙宫大殿 / 深夜走廊）")}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium z-text-muted">空间视觉锚点（逗号分隔）</span>
+            <input
+              type="text"
+              value={draft.meta.visual_anchors || ""}
+              onChange={(e) => setMeta({ visual_anchors: e.target.value })}
+              placeholder="蟠龙金柱, 白玉丹墀, 悬空纱幔"
+              className="w-full rounded-xl p-input px-2.5 py-1.5"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium z-text-muted">光照与时辰变体</span>
+            <input
+              type="text"
+              value={draft.meta.lighting_variant || ""}
+              onChange={(e) => setMeta({ lighting_variant: e.target.value })}
+              placeholder="晨曦金光 / 暴雨冷蓝夜光"
+              className="w-full rounded-xl p-input px-2.5 py-1.5"
+            />
+          </label>
+        </div>
+        <label className="block space-y-1 text-xs">
+          <span className="text-[11px] font-medium z-text-muted">场景环境与建筑陈设描述</span>
+          <textarea
+            rows={4}
+            value={draft.content}
+            onChange={(e) => onChange({ ...draft, content: e.target.value })}
+            placeholder="描述空间结构、材质色调、天气氛围与不可变参照物..."
+            className="w-full rounded-xl p-input px-3 py-2 text-xs"
+          />
+        </label>
+        {renderGalleryAttachmentZone(
+          "场景空景图与多角度光照参考画廊",
+          "支持上传空景正视图、广角全景或昼夜光影变体，设为封面后一键导入短剧画布。"
+        )}
+      </div>
+    );
+  }
+
+  // ─── 5.6 PROP 专属表单（叙事道具、状态变体与尺度参照） ──────────────────
+  if (draft.type === "prop") {
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[11px] z-text-muted mr-1">道具分类:</span>
+          {[
+            { id: "narrative_prop", label: "关键道具" },
+            { id: "artifact", label: "法宝 / 器物" },
+            { id: "costume", label: "服饰 / 配饰" },
+          ].map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => onChange({ ...draft, sub_type: opt.id })}
+              className={`px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer ${
+                draft.sub_type === opt.id ? "p-chip-active font-medium" : "z-border z-text-sec"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        {renderCommonTitleCollectionTags("道具名称（如：青霜古剑 / 龙纹玉佩）")}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium z-text-muted">状态变体（完好/破损/激活）</span>
+            <input
+              type="text"
+              value={draft.meta.state_variants || ""}
+              onChange={(e) => setMeta({ state_variants: e.target.value })}
+              placeholder="未出鞘 / 灵力蓝光激活 / 裂纹"
+              className="w-full rounded-xl p-input px-2.5 py-1.5"
+            />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-[11px] font-medium z-text-muted">尺度与握持参照</span>
+            <input
+              type="text"
+              value={draft.meta.scale_ref || ""}
+              onChange={(e) => setMeta({ scale_ref: e.target.value })}
+              placeholder="单手持握，长约 1.05 米"
+              className="w-full rounded-xl p-input px-2.5 py-1.5"
+            />
+          </label>
+        </div>
+        <label className="block space-y-1 text-xs">
+          <span className="text-[11px] font-medium z-text-muted">道具外观材质与叙事细节描述</span>
+          <textarea
+            rows={4}
+            value={draft.content}
+            onChange={(e) => onChange({ ...draft, content: e.target.value })}
+            placeholder="描述器物材质、纹理刻字、配色锁定与剧情作用..."
+            className="w-full rounded-xl p-input px-3 py-2 text-xs"
+          />
+        </label>
+        {renderGalleryAttachmentZone(
+          "道具白底图 / 多状态参考画廊",
+          "支持上传道具白底三视图与激活态参考图，供分镜首帧直接引用。"
         )}
       </div>
     );

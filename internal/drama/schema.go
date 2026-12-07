@@ -40,11 +40,19 @@ type ScriptSpec struct {
 	Genre                 string   `json:"genre"`
 	AspectRatio           string   `json:"aspect_ratio"`
 	Style                 string   `json:"style"`
+	StyleSnapshot         string   `json:"style_snapshot,omitempty"`
+	NegativePrompt        string   `json:"negative_prompt,omitempty"`
 	TargetDurationSec     int      `json:"target_duration_sec,omitempty"`
 	RoutingPolicy         string   `json:"routing_policy"`
 	ScriptModelOverride   string   `json:"script_model_override,omitempty"`
 	ImageModelOverride    string   `json:"image_model_override,omitempty"`
 	VideoModelOverride    string   `json:"video_model_override,omitempty"`
+	LockedImageProvider   string   `json:"locked_image_provider,omitempty"`
+	LockedImageModel      string   `json:"locked_image_model,omitempty"`
+	LockedVideoProvider   string   `json:"locked_video_provider,omitempty"`
+	LockedVideoModel      string   `json:"locked_video_model,omitempty"`
+	AudioRouteDefault     string   `json:"audio_route_default,omitempty"` // hybrid | same_pass | separate
+	KeyframeCandidates    int      `json:"keyframe_candidates,omitempty"` // 1 (default) ~ 4
 	AllowedImageProviders []string `json:"allowed_image_providers,omitempty"`
 	AllowedVideoProviders []string `json:"allowed_video_providers,omitempty"`
 	AllowedTTSProviders   []string `json:"allowed_tts_providers,omitempty"`
@@ -70,15 +78,31 @@ type BeatSpec struct {
 	HookScore float64 `json:"hook_score,omitempty"`
 }
 
+type ContinuityLockSpec struct {
+	LockID string `json:"lock_id"`
+	Scope  string `json:"scope,omitempty"`
+	Phrase string `json:"phrase"`
+}
+
+type CharacterRefImages struct {
+	AnchorFull string `json:"anchor_full,omitempty"`
+	FaceClose  string `json:"face_close,omitempty"`
+	SideView   string `json:"side_view,omitempty"`
+	BackView   string `json:"back_view,omitempty"`
+}
+
 type CharacterSpec struct {
-	ID              string    `json:"id"`
-	Name            string    `json:"name"`
-	Role            string    `json:"role"`
-	AvatarColor     string    `json:"avatar_color,omitempty"`
-	AppearanceBible string    `json:"appearance_bible"`
-	PortraitPrompt  string    `json:"portrait_prompt,omitempty"`
-	Voice           VoiceSpec `json:"voice"`
-	Portrait        string    `json:"portrait,omitempty"` // asset_id
+	ID              string               `json:"id"`
+	Name            string               `json:"name"`
+	Role            string               `json:"role"`
+	AvatarColor     string               `json:"avatar_color,omitempty"`
+	VaultAssetID    string               `json:"vault_asset_id,omitempty"`
+	AppearanceBible string               `json:"appearance_bible"`
+	ContinuityLocks []ContinuityLockSpec `json:"continuity_locks,omitempty"`
+	PortraitPrompt  string               `json:"portrait_prompt,omitempty"`
+	Voice           VoiceSpec            `json:"voice"`
+	Portrait        string               `json:"portrait,omitempty"` // asset_id
+	RefImages       CharacterRefImages   `json:"ref_images,omitempty"`
 }
 
 type VoiceSpec struct {
@@ -90,32 +114,40 @@ type VoiceSpec struct {
 }
 
 type SceneSpec struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Environment string `json:"environment"`
-	Lighting    string `json:"lighting"`
-	Anchor      string `json:"anchor,omitempty"` // asset_id
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	VaultAssetID    string   `json:"vault_asset_id,omitempty"`
+	Environment     string   `json:"environment"`
+	Lighting        string   `json:"lighting"`
+	LightingVariant string   `json:"lighting_variant,omitempty"`
+	VisualAnchors   []string `json:"visual_anchors,omitempty"`
+	Anchor          string   `json:"anchor,omitempty"` // asset_id
 }
 
 type ShotSpec struct {
-	ID                  string  `json:"id"`
-	Index               int     `json:"index"`
-	BeatID              string  `json:"beat_id,omitempty"`
-	SceneID             string  `json:"scene_id,omitempty"`
-	SpeakerID           string  `json:"speaker_id,omitempty"`
-	Continuous          bool    `json:"continuous,omitempty"`
-	ShotType            string  `json:"shot_type"`
-	CameraMove          string  `json:"camera_move"`
-	Action              string  `json:"action"`
-	Dialogue            string  `json:"dialogue"`
-	ContinuityNotes     string  `json:"continuity_notes,omitempty"`
-	PolishedVideoPrompt string  `json:"polished_video_prompt,omitempty"`
-	Transition          string  `json:"transition,omitempty"`
-	DurationSec         float64 `json:"duration_sec"`
-	ActualAudioDuration float64 `json:"actual_audio_duration,omitempty"`
-	Keyframe            string  `json:"keyframe,omitempty"` // asset_id
-	Audio               string  `json:"audio,omitempty"`    // asset_id
-	Video               string  `json:"video,omitempty"`    // asset_id
+	ID                  string   `json:"id"`
+	Index               int      `json:"index"`
+	BeatID              string   `json:"beat_id,omitempty"`
+	SceneID             string   `json:"scene_id,omitempty"`
+	SpeakerID           string   `json:"speaker_id,omitempty"`
+	Continuous          bool     `json:"continuous,omitempty"`
+	ShotType            string   `json:"shot_type"`
+	CameraMove          string   `json:"camera_move"`
+	Action              string   `json:"action"`
+	Dialogue            string   `json:"dialogue"`
+	AudioRoute          string   `json:"audio_route,omitempty"` // same_pass | separate
+	BlockingNote        string   `json:"blocking_note,omitempty"`
+	ContinuityNotes     string   `json:"continuity_notes,omitempty"`
+	PolishedVideoPrompt string   `json:"polished_video_prompt,omitempty"`
+	Transition          string   `json:"transition,omitempty"`
+	DurationSec         float64  `json:"duration_sec"`
+	ActualAudioDuration float64  `json:"actual_audio_duration,omitempty"`
+	Keyframe            string   `json:"keyframe,omitempty"` // asset_id
+	EndFrame            string   `json:"end_frame,omitempty"` // asset_id
+	ReferenceAssetIDs   []string `json:"reference_asset_ids,omitempty"`
+	CandidateKeyframes  []string `json:"candidate_keyframes,omitempty"`
+	Audio               string   `json:"audio,omitempty"` // asset_id
+	Video               string   `json:"video,omitempty"` // asset_id
 }
 
 type AssetSpec struct {
@@ -150,6 +182,7 @@ type TimelineTrackItem struct {
 	RenderMode  string  `json:"render_mode"` // video | ken_burns
 	VisualURL   string  `json:"visual_url"`
 	AudioURL    string  `json:"audio_url,omitempty"`
+	AudioRoute  string  `json:"audio_route,omitempty"` // same_pass | separate
 	Dialogue    string  `json:"dialogue,omitempty"`
 	Transition  string  `json:"transition,omitempty"`
 	CameraMove  string  `json:"camera_move,omitempty"`
@@ -160,6 +193,7 @@ type TimelineSpec struct {
 	Tracks               []TimelineTrackItem `json:"tracks,omitempty"`
 	SRT                  string              `json:"srt,omitempty"`
 	JianyingDraft        json.RawMessage     `json:"jianying_draft,omitempty"`
+	JianyingDraftMeta    json.RawMessage     `json:"jianying_draft_meta,omitempty"`
 	RenderedMP4          string              `json:"rendered_mp4,omitempty"`
 	RenderedMP4LocalPath string              `json:"rendered_mp4_local_path,omitempty"`
 }

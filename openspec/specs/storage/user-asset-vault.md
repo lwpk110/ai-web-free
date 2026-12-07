@@ -28,10 +28,12 @@
 | 类型 (`type`) | 子类型 (`sub_type` 示例) | 核心字段与结构 | 主要目标工坊联动 |
 | :--- | :--- | :--- | :--- |
 | `prompt` | `image` / `video` / `chat_system` / `general` | `content`（正向提示词）、`negative_prompt`、`variables_json`（兼容 `PromptPlaza` 的 `[变量]` 槽位）、`meta_json`（`model` / `size` / `mode` / `provider` / `camera_style`） | `#/image`、`#/video`、`#/chat`、`#/drama` |
-| `image` | `reference` / `portrait` / `scene` / `storyboard` | 二进制托管路径 `url` + 缩略图 `thumb_url`（`?w=480`）、`mime_type`、`file_size` | `#/image`（参考图编辑）、`#/video`（首帧图生视频）、`#/drama`、`#/chat` |
+| `image` | `reference` / `portrait` / `scene` / `scene_ref` / `prop_ref` / `storyboard` | 二进制托管路径 `url` + 缩略图 `thumb_url`（`?w=480`）、`mime_type`、`file_size` | `#/image`（参考图编辑）、`#/video`（首帧图生视频）、`#/drama`、`#/chat` |
 | `video` | `clip` / `b_roll` / `motion` | 视频文件 `url`、`mime_type`、`meta_json`（`duration` / `aspect_ratio` / `model`） | `#/video`、`#/drama` |
 | `audio` | `voice_sample` / `dubbing` / `bgm` | 音频文件 `url`、`mime_type`、`meta_json`（`voice_id` / `transcript` / `locale` / `gender`） | `#/tts`（音色克隆/试听）、`#/video`（音视频参考）、`#/drama` |
-| `character` | `persona` / `role_card` | `content`（角色小传/设定）、`url`（可选立绘）、`meta_json`（`voice_id` / `appearance` / `personality`） | `#/drama`、`#/chat`、`#/image` |
+| `character` | `persona` / `role_card` | `content`（角色小传/设定）、`cover_url` / `attachments`（多视图定妆图）、`meta_json`（`voice_id` / `appearance` / `personality` / `ref_images`） | `#/drama`、`#/chat`、`#/image` |
+| `scene` | `location` / `interior` / `exterior` | `content`（空间环境建筑陈设）、`cover_url` / `attachments`（空景参考图组）、`meta_json`（`visual_anchors` / `lighting_variant`） | `#/drama`、`#/image`、`#/chat` |
+| `prop` | `narrative_prop` / `artifact` / `costume` | `content`（道具材质与叙事细节）、`cover_url` / `attachments`（白底图/状态图组）、`meta_json`（`state_variants` / `scale_ref`） | `#/drama`、`#/image`、`#/chat` |
 | `text` | `script` / `dialogue` / `snippet` | `content`（脚本文本/旁白/长文案） | `#/tts`、`#/drama`、`#/chat` |
 | `file` | `document` / `reference` / `data` | 上传文件 `url`、`file_path`、`mime_type`、`file_size` | `#/chat`、通用下载预览 |
 
@@ -150,5 +152,6 @@
      - **从资产库引用**：按目标工坊适配的资产类型过滤选择，一键填充提示词/变量/参考图/音色/角色设定/系统提示词。
 3. **v2 智能收纳与全类型差异化表单（`AssetSmartIntakeModal.tsx` & `AssetTypeFormFields.tsx`）**：
    - 统一智能收纳弹窗取代割裂的新建/上传/URL抓存弹窗，页面全局 `Ctrl+V` 与文件拖拽自动拉起弹窗并按内容类型触发 AI 解析、3 层 URL 抓取或图片深度反推。
-   - 全 7 类资产（`prompt`、`image`、`video`、`audio`、`character`、`text`、`file`）均渲染专属表单字段与交互面板（双语分栏、变量槽位编辑、效果画廊挂载与设封面、可折叠视觉推理链 `Reasoning Trace`、Markdown 编辑/预览切换等）。
+   - 全 9 类资产（`prompt`、`image`、`video`、`audio`、`character`、`scene`、`prop`、`text`、`file`）均渲染专属表单字段与交互面板（双语分栏、变量槽位编辑、效果画廊挂载与设封面、场景视觉锚点/光照变体、道具状态变体/尺度参照、可折叠视觉推理链 `Reasoning Trace`、Markdown 编辑/预览切换等）。
+   - 短剧工坊双向强绑定：`ShortDramaStudio` 导入 `character` / `scene` / `prop` 复合资产时完整拉取 `cover_url` 与 `attachments` 映射为多视图 `ref_images` / `visual_anchors` 并保留 `vault_asset_id` 强引用，同时支持在节点检视器一键同步更新回资产库 v2。
    - 卡片与详情抽屉双向联动：`prompt` / `character` 显示封面与 `+N 图` 角标及画廊轮播；`image` 子资产显示所属父提示词快捷跳转与「带提示词发送到生图工坊」按钮。

@@ -49,6 +49,16 @@ type RenderExecutor interface {
 	RenderMP4(ctx context.Context, proj *DramaProject) (asset AssetSpec, degraded bool, statusNote string, err error)
 }
 
+// ChannelLocker 可选的项目级单渠道锁定接口：在批量并发前确定性选定并锁定生图/视频渠道。
+type ChannelLocker interface {
+	EnsureLockedChannels(proj *DramaProject) (changed bool, logs []string)
+}
+
+// CandidateKeyframeExecutor 可选的多抽卡首帧生成接口（2~4 张候选图供选优）。
+type CandidateKeyframeExecutor interface {
+	GenerateKeyframeCandidates(ctx context.Context, proj *DramaProject, shot ShotSpec, refImageURLs []string, count int) (primary AssetSpec, extras []AssetSpec, modelUsed string, degraded bool, statusNote string, err error)
+}
+
 type RunOptions struct {
 	Targets          []string `json:"targets,omitempty"`
 	Force            []string `json:"force,omitempty"`
@@ -533,9 +543,9 @@ func stageOrder(key string) int {
 		return 3
 	case key == "storyboard.shots":
 		return 4
-	case strings.HasPrefix(key, "image.portrait:"), strings.HasPrefix(key, "image.scene:"):
+	case key == "cast", key == "after_cast", strings.HasPrefix(key, "image.portrait:"), strings.HasPrefix(key, "image.scene:"):
 		return 5
-	case strings.HasPrefix(key, "image.keyframe:"), strings.HasPrefix(key, "tts.line:"):
+	case key == "keyframes", key == "after_keyframes", strings.HasPrefix(key, "image.keyframe:"), strings.HasPrefix(key, "tts.line:"):
 		return 6
 	case strings.HasPrefix(key, "video.clip:"):
 		return 7
@@ -606,7 +616,7 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 			return nil
 		}
 		deps := []string{KeyframeNodeKey(shid)}
-		if strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "" {
+		if effectiveShotAudioRoute(proj, *sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
 			deps = append(deps, TTSNodeKey(shid))
 		}
 		return deps
@@ -614,7 +624,7 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		var deps []string
 		for _, sh := range proj.Shots {
 			deps = append(deps, VideoNodeKey(sh.ID))
-			if strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "" {
+			if effectiveShotAudioRoute(proj, sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
 				deps = append(deps, TTSNodeKey(sh.ID))
 			}
 		}
@@ -642,6 +652,14 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 		e.finishRun(state, "failed", err.Error(), 0)
 		return
 	}
+	var initialChannelLogs []string
+	if cl, ok := e.executor.(ChannelLocker); ok && cl != nil {
+		var changed bool
+		changed, initialChannelLogs = cl.EnsureLockedChannels(proj)
+		if changed {
+			proj.Revision++
+		}
+	}
 	SyncNodeHashesAndStates(proj, false)
 	// 上次遗留的 failed 节点在本次 Run 启动时重置为 pending，以便补跑
 	for _, st := range proj.Nodes {
@@ -652,6 +670,9 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	}
 	_ = e.saveProjectLocked(rec, proj, layout)
 	lk.Unlock()
+	for _, msg := range initialChannelLogs {
+		e.appendRunLog(state, "info", "", msg)
+	}
 
 	hasBreakdown := includesBreakdownTargets(opts.Targets)
 	maxStage := 99
@@ -957,13 +978,14 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 	execHash := ComputeNodeInputHash(projSnap, nodeKey)
 
 	var (
-		asset      AssetSpec
-		modelUsed  string
-		degraded   bool
-		statusNote string
-		durSec     float64
-		lastErr    error
-		attempts   int
+		asset       AssetSpec
+		extraAssets []AssetSpec
+		modelUsed   string
+		degraded    bool
+		statusNote  string
+		durSec      float64
+		lastErr     error
+		attempts    int
 
 		beatsOut    []BeatSpec
 		highlights  []string
@@ -1015,22 +1037,55 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 				lastErr = fmt.Errorf("shot %s not found", shid)
 				break
 			}
+			resolveRef := func(ref string) string {
+				trimmed := strings.TrimSpace(ref)
+				if trimmed == "" {
+					return ""
+				}
+				if a, ok := projSnap.Assets[trimmed]; ok && a.URL != "" {
+					return a.URL
+				}
+				if strings.HasPrefix(trimmed, "/storage/") || strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "data:") {
+					return trimmed
+				}
+				return ""
+			}
+			seenRefs := make(map[string]bool)
 			var refs []string
-			if ch := findChar(projSnap, sh.SpeakerID); ch != nil && ch.Portrait != "" {
-				if a, ok := projSnap.Assets[ch.Portrait]; ok && a.URL != "" {
-					refs = append(refs, a.URL)
+			appendRef := func(u string) {
+				if u != "" && !seenRefs[u] {
+					seenRefs[u] = true
+					refs = append(refs, u)
 				}
 			}
-			if sc := findScene(projSnap, sh.SceneID); sc != nil && sc.Anchor != "" {
-				if a, ok := projSnap.Assets[sc.Anchor]; ok && a.URL != "" {
-					refs = append(refs, a.URL)
+			if ch := findChar(projSnap, sh.SpeakerID); ch != nil {
+				// 优先使用单视角全身锚点与面部特写，避免将拼合三视图直接喂给下游模型
+				if ch.RefImages.AnchorFull != "" || ch.RefImages.FaceClose != "" {
+					appendRef(resolveRef(ch.RefImages.AnchorFull))
+					appendRef(resolveRef(ch.RefImages.FaceClose))
+				} else {
+					appendRef(resolveRef(ch.Portrait))
 				}
+			}
+			if sc := findScene(projSnap, sh.SceneID); sc != nil {
+				appendRef(resolveRef(sc.Anchor))
+				for _, va := range sc.VisualAnchors {
+					appendRef(resolveRef(va))
+				}
+			}
+			for _, refID := range sh.ReferenceAssetIDs {
+				appendRef(resolveRef(refID))
 			}
 			if sh.Continuous {
-				if prev := findPrevShot(projSnap, *sh); prev != nil && prev.Keyframe != "" {
-					if a, ok := projSnap.Assets[prev.Keyframe]; ok && a.URL != "" {
-						refs = append(refs, a.URL)
-					}
+				if prev := findPrevShot(projSnap, *sh); prev != nil {
+					appendRef(resolveRef(prev.Keyframe))
+				}
+			}
+			candCount := projSnap.Script.KeyframeCandidates
+			if candCount > 1 {
+				if cke, ok := e.executor.(CandidateKeyframeExecutor); ok && cke != nil {
+					asset, extraAssets, modelUsed, degraded, statusNote, lastErr = cke.GenerateKeyframeCandidates(ctx, projSnap, *sh, refs, candCount)
+					break
 				}
 			}
 			asset, modelUsed, degraded, statusNote, lastErr = e.executor.GenerateKeyframe(ctx, projSnap, *sh, refs)
@@ -1219,6 +1274,9 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 		for i := range latestProj.Characters {
 			if latestProj.Characters[i].ID == cid {
 				latestProj.Characters[i].Portrait = outputID
+				if latestProj.Characters[i].RefImages.AnchorFull == "" {
+					latestProj.Characters[i].RefImages.AnchorFull = outputID
+				}
 			}
 		}
 	case strings.HasPrefix(nodeKey, "image.scene:") && outputID != "":
@@ -1230,9 +1288,26 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 		}
 	case strings.HasPrefix(nodeKey, "image.keyframe:") && outputID != "":
 		shid := strings.TrimPrefix(nodeKey, "image.keyframe:")
+		candIDs := []string{outputID}
+		for _, ea := range extraAssets {
+			if ea.URL == "" {
+				continue
+			}
+			if ea.ID == "" {
+				ea.ID = "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+			}
+			if ea.CreatedAt == "" {
+				ea.CreatedAt = now
+			}
+			latestProj.Assets[ea.ID] = ea
+			candIDs = append(candIDs, ea.ID)
+		}
 		for i := range latestProj.Shots {
 			if latestProj.Shots[i].ID == shid {
 				latestProj.Shots[i].Keyframe = outputID
+				if len(candIDs) > 1 {
+					latestProj.Shots[i].CandidateKeyframes = candIDs
+				}
 			}
 		}
 	case strings.HasPrefix(nodeKey, "tts.line:") && outputID != "":

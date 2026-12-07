@@ -445,6 +445,10 @@ func normalizeAssetType(raw string) string {
 		return "audio"
 	case "character", "characters", "role", "persona":
 		return "character"
+	case "scene", "scenes", "location", "env", "environment":
+		return "scene"
+	case "prop", "props", "item", "object":
+		return "prop"
 	case "text", "texts", "script", "note":
 		return "text"
 	case "file", "files", "document", "doc":
@@ -1126,7 +1130,7 @@ func (h *AssetVaultHandler) CreateAsset(c *gin.Context) {
 	if strings.HasPrefix(rawURL, "data:") {
 		rawURL = ""
 	}
-	if assetType != "prompt" && assetType != "text" && assetType != "character" && len(binaryData) == 0 && rawURL == "" && strings.TrimSpace(req.Content) == "" {
+	if assetType != "prompt" && assetType != "text" && assetType != "character" && assetType != "scene" && assetType != "prop" && len(binaryData) == 0 && rawURL == "" && strings.TrimSpace(req.Content) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "media asset requires url, b64_json or content"})
 		return
 	}
@@ -1841,7 +1845,7 @@ func (h *AssetVaultHandler) CreateAssetBundle(c *gin.Context) {
 	if strings.HasPrefix(pURL, "data:") {
 		pURL = ""
 	}
-	if pType != "prompt" && pType != "text" && pType != "character" && len(pBin) == 0 && pURL == "" && strings.TrimSpace(req.Primary.Content) == "" {
+	if pType != "prompt" && pType != "text" && pType != "character" && pType != "scene" && pType != "prop" && len(pBin) == 0 && pURL == "" && strings.TrimSpace(req.Primary.Content) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "primary asset content, url or b64_json is required"})
 		return
 	}
