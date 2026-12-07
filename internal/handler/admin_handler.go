@@ -18,6 +18,7 @@ import (
 	"ai-web-free/internal/opslog"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/proxy"
+	"ai-web-free/internal/storage"
 	"ai-web-free/middlewares"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,7 @@ type AdminHandler struct {
 	proxyPool       *proxy.Pool
 	cfg             *config.Config
 	runtime         *GatewayRuntime
+	videoHandler    *VideoHandler
 	startedAt       time.Time
 	bulkTaskMu      sync.Mutex
 	currentBulkTask *BulkActionTask
@@ -49,9 +51,43 @@ func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.
 	}
 }
 
+type museVideoResolverTarget interface {
+	SetStorageEngine(storage.StorageEngine)
+	SetVideoTaskLookup(func() []provider.MuseVideoTaskHint)
+}
+
+func (h *AdminHandler) syncMuseVideoResolver() {
+	if h == nil || h.registry == nil {
+		return
+	}
+	p, ok := h.registry.Get("meta_muse")
+	if !ok || p == nil {
+		return
+	}
+	target, ok := p.(museVideoResolverTarget)
+	if !ok || target == nil {
+		return
+	}
+	if h.runtime != nil && h.runtime.StorageEngine != nil {
+		target.SetStorageEngine(h.runtime.StorageEngine)
+	} else if h.videoHandler != nil && h.videoHandler.storageEngine != nil {
+		target.SetStorageEngine(h.videoHandler.storageEngine)
+	}
+	if h.videoHandler != nil {
+		target.SetVideoTaskLookup(h.videoHandler.LookupMuseVideoHints)
+	}
+}
+
 // SetRuntime 注入运维句柄所需的号池、队列与审计运行态。
 func (h *AdminHandler) SetRuntime(rt *GatewayRuntime) {
 	h.runtime = rt
+	h.syncMuseVideoResolver()
+}
+
+// SetVideoHandler 注入视频处理器，以便 Muse Chat 确认成片后自动登记到视频库。
+func (h *AdminHandler) SetVideoHandler(vh *VideoHandler) {
+	h.videoHandler = vh
+	h.syncMuseVideoResolver()
 }
 
 func (h *AdminHandler) accountPool() *accounts.Pool {
@@ -600,6 +636,88 @@ func (h *AdminHandler) BulkAccountAction(c *gin.Context) {
 	})
 }
 
+// CleanBannedAccounts 一键彻底清理指定供应商下所有封禁账号及其关联持久化数据：
+// POST /admin/api/v1/providers/:provider/accounts/clean-banned
+func (h *AdminHandler) CleanBannedAccounts(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商: " + providerID}})
+		return
+	}
+	if p.Descriptor().Status != "enabled" {
+		c.JSON(http.StatusNotImplemented, gin.H{"error": gin.H{"message": provider.ErrProviderNotImplemented.Error()}})
+		return
+	}
+
+	var body struct {
+		Confirm           bool  `json:"confirm"`
+		ClearRestrictions *bool `json:"clear_restrictions"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "无效的请求参数"}})
+		return
+	}
+	if !body.Confirm {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "清理封号数据属于不可逆操作，请传入 confirm: true 确认执行"}})
+		return
+	}
+	clearRestrictions := true
+	if body.ClearRestrictions != nil {
+		clearRestrictions = *body.ClearRestrictions
+	}
+
+	var res provider.BannedDataPurgeResult
+	if cleaner, ok := p.(provider.BannedDataCleaner); ok {
+		var err error
+		res, err = cleaner.PurgeBannedAccounts(clearRestrictions)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "清理封号数据失败: " + err.Error()}})
+			return
+		}
+	} else {
+		res.Provider = providerID
+		var idents []string
+		for _, snap := range p.ListAccounts("", "banned", "") {
+			idents = append(idents, snap.ID, snap.Email, snap.ChatGPTAccountID)
+			if _, err := p.ExecuteAccountAction(snap.ID, "delete"); err == nil {
+				res.RemovedMemory++
+			}
+		}
+		dbRes, err := db.PurgeBannedPoolData(db.GetDB(), providerID, idents, clearRestrictions)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "清理封号数据失败: " + err.Error()}})
+			return
+		}
+		res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+		res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+		res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+		res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+	}
+
+	summary := fmt.Sprintf(
+		"已清理 %s 封禁账号：内存移除 %d 个，数据库账号 %d 条，代理绑定 %d 条，运行态 %d 条，黑名单记录 %d 条",
+		providerID, res.RemovedMemory, res.PoolRecordsDeleted, res.ProfileProxiesDeleted, res.RuntimeStatesDeleted, res.RestrictionsDeleted,
+	)
+	if auditLog := h.auditLog(); auditLog != nil {
+		auditLog.RecordEvent(
+			"/admin/api/v1/providers/"+providerID+"/accounts/clean-banned",
+			"",
+			"",
+			"clean_banned",
+			summary,
+		)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"provider": providerID,
+		"result":   res,
+		"summary":  summary,
+		"stats":    p.Stats(),
+	})
+}
+
 // ImportAccounts 批量导入账号凭据
 func (h *AdminHandler) ImportAccounts(c *gin.Context) {
 	providerID := c.Param("provider")
@@ -638,6 +756,7 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 		Action   string `json:"action"`
 		Headless *bool  `json:"headless"`
 		Cookie   string `json:"cookie"`
+		Remark   string `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Action == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "缺少 action 参数"}})
@@ -660,6 +779,12 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 			result, err = updater.UpdateAccountCookie(accountID, body.Cookie)
 		} else {
 			err = fmt.Errorf("供应商 %s 不支持在线编辑 Cookie", providerID)
+		}
+	} else if body.Action == "update_remark" {
+		if updater, ok := p.(provider.RemarkUpdater); ok {
+			result, err = updater.UpdateAccountRemark(accountID, body.Remark)
+		} else {
+			err = fmt.Errorf("供应商 %s 不支持编辑账号备注", providerID)
 		}
 	} else if runner, ok := p.(actionWithOpts); ok {
 		result, err = runner.ExecuteAccountActionWithOpts(accountID, body.Action, headless)
@@ -1704,11 +1829,146 @@ func (h *AdminHandler) ClearOpsLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"cleared": true})
 }
 
-// ExportAccounts 导出指定供应商账号池（支持 sub2api_json / access_tokens / kami，默认脱敏密钥）。
+// ListChromeProfiles 扫描本机 Chrome/Edge 已存在的 Profile 列表（不解密磁盘 Cookies）。
+func (h *AdminHandler) ListChromeProfiles(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type chromeProfileLister interface {
+		ListChromeProfiles() []provider.LocalChromeProfile
+	}
+	lister, ok := p.(chromeProfileLister)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持扫描本机 Chrome Profile", providerID)}})
+		return
+	}
+	profiles := lister.ListChromeProfiles()
+	cmds := provider.BuildChromeDebugLaunchCommands("chrome", "")
+	c.JSON(http.StatusOK, gin.H{
+		"provider":                  providerID,
+		"profiles":                  profiles,
+		"launch_command":            cmds.CMD,
+		"launch_command_powershell": cmds.PowerShell,
+	})
+}
+
+// LaunchDebugChrome 后台一键拉起独立 user-data-dir 且开启远程调试端口的可见 Chrome 窗口。
+func (h *AdminHandler) LaunchDebugChrome(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type debugChromeLauncher interface {
+		LaunchDebugChrome(req provider.GeminiLaunchDebugChromeRequest) (map[string]interface{}, error)
+	}
+	launcher, ok := p.(debugChromeLauncher)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持后台拉起调试浏览器", providerID)}})
+		return
+	}
+	var req provider.GeminiLaunchDebugChromeRequest
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+	result, err := launcher.LaunchDebugChrome(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		note := "chrome_debug_launch"
+		if okFlag, _ := result["ok"].(bool); !okFlag {
+			note = "chrome_debug_launch_failed"
+		}
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+"/launch-debug-chrome", "", "", note, "")
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"provider": providerID,
+		"result":   result,
+	})
+}
+
+// ExtractFromChromeCDP 通过本机 Chrome 远程调试端口或选定 Profile 提取登录态并入池。
+func (h *AdminHandler) ExtractFromChromeCDP(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type chromeCDPExtractor interface {
+		ExtractFromChromeCDP(req provider.GeminiCDPExtractRequest) (map[string]interface{}, error)
+	}
+	extractor, ok := p.(chromeCDPExtractor)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持 CDP 浏览器提取", providerID)}})
+		return
+	}
+	var req provider.GeminiCDPExtractRequest
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+	result, err := extractor.ExtractFromChromeCDP(req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		email, _ := result["email"].(string)
+		note := "chrome_cdp_extract"
+		if okFlag, _ := result["ok"].(bool); !okFlag {
+			note = "chrome_cdp_extract_failed"
+		}
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+"/extract-cdp", email, "", note, "")
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"provider": providerID,
+		"result":   result,
+		"stats":    p.Stats(),
+	})
+}
+
+// ExportAccounts 导出指定供应商账号池（支持 chatgpt 与实现了 PoolExporter 接口的供应商，默认脱敏密钥）。
 func (h *AdminHandler) ExportAccounts(c *gin.Context) {
 	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "sub2api_json")))
+	includeSecrets := c.Query("include_secrets") == "true" || c.Query("include_secrets") == "1"
+	download := c.Query("download") == "true" || c.Query("download") == "1"
+
 	if providerID != "chatgpt" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "当前仅支持导出 chatgpt 供应商号池"}})
+		p, ok := h.registry.Get(providerID)
+		if !ok {
+			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+			return
+		}
+		exporter, ok := p.(provider.PoolExporter)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("当前不支持导出 %s 供应商号池", providerID)}})
+			return
+		}
+		filename, contentType, body, redacted, err := exporter.ExportPool(format, includeSecrets)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		if redacted {
+			c.Header("X-Secrets-Redacted", "true")
+		}
+		if download && filename != "" {
+			c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		}
+		c.Data(http.StatusOK, contentType, body)
 		return
 	}
 	pool := h.accountPool()
@@ -1716,10 +1976,6 @@ func (h *AdminHandler) ExportAccounts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "号池运行时未初始化"}})
 		return
 	}
-
-	format := strings.ToLower(strings.TrimSpace(c.DefaultQuery("format", "sub2api_json")))
-	includeSecrets := c.Query("include_secrets") == "true" || c.Query("include_secrets") == "1"
-	download := c.Query("download") == "true" || c.Query("download") == "1"
 
 	switch format {
 	case "sub2api_json":

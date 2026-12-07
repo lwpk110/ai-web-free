@@ -48,6 +48,12 @@ func TestDramaModelCatalogAggregatesExecutableModels(t *testing.T) {
 	if chatgptModels := dramaModelsForProvider("chatgpt", nil, []string{"auto", "gpt-4o"}, "chat"); containsString(chatgptModels, "auto") || !containsString(chatgptModels, "gpt-4o") {
 		t.Fatalf("auto should be filtered from cached ChatGPT text models: %+v", chatgptModels)
 	}
+	if chatgptFallback := dramaModelsForProvider("chatgpt", []string{"auto", "gpt-6"}, nil, "chat"); containsString(chatgptFallback, "auto") || !containsString(chatgptFallback, "gpt-6") {
+		t.Fatalf("expected ChatGPT featured text fallback when cache is empty, got: %+v", chatgptFallback)
+	}
+	if chatgptImgModels := dramaModelsForProvider("chatgpt", nil, nil, "image_generation"); !containsString(chatgptImgModels, "gpt-image-1") {
+		t.Fatalf("expected gpt-image-1 fallback for ChatGPT image_generation, got: %+v", chatgptImgModels)
+	}
 
 	imageCatalog := dramaModelCatalog(nil, reg, "image_generation", nil)
 	var imageModels []string

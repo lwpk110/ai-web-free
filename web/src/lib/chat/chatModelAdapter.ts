@@ -7,6 +7,7 @@ import type {
 import {
   crawlMedia,
   editImageWithReferences,
+  executeMCPTool,
   fetchDiagnostics,
   generateImage,
   streamChatCompletion,
@@ -14,6 +15,8 @@ import {
   type CrawlerMediaKind,
   type DiagnosticsReport,
   type OpenAIChatContentPart,
+  type UserAsset,
+  type UserAssetListResponse,
 } from "../../api/client";
 import { containsOpenUIDSL } from "../../components/MarkdownContent";
 import { getProgressiveOpenUISystemPrompt } from "../openui-library";
@@ -56,6 +59,10 @@ const IMAGE_INTENT_RE = /(生图卡|image\s*studio|画一张|生成图片|文生
 const OPENUI_INTENT_RE = /(openui|交互卡片|交互式|仪表盘|看板|可视化|饼图|柱状图|折线图)/i;
 const MEDIA_CRAWL_INTENT_RE =
   /((爬虫|爬取|搜集|抓取|搜一个|找一个|找合适|采集).*(音色|声音|配音|克隆|声线|参考图|立绘|剧照|视频|素材))|((音色|参考图|视频素材).*(缓存|克隆|入库|系统库|复用))/i;
+const ASSET_VAULT_QUERY_RE =
+  /(查一下|搜索|列出|找一下|看看).*(资产库|收藏的提示词|收藏库|角色设定库|已收藏)/i;
+const ASSET_VAULT_SAVE_RE =
+  /(保存|存入|收藏|入库|写入).*(资产库|收藏库)/i;
 
 function formatSingleLinePrompt(text: string, maxLen: number, stripBrackets = false): string {
   let normalized = text.replace(/\s+/g, " ").trim();
@@ -69,7 +76,7 @@ export function generateSmartTitle(prompt: string): string {
   let clean = prompt.trim();
   clean = clean.replace(/^\/(image|diagnose|fix|openui|voice|crawl|clear)\s*/i, "");
   clean = clean.replace(
-    /^(gpt-image-[^\s]+|dall-e-[^\s]+|flux-[^\s]+|wanx-[^\s]+|jimeng-[^\s]+|auto)\s*/i,
+    /^(gpt-image-[^\s]+|dall-e-[^\s]+|flux-[^\s]+|wanx-[^\s]+|jimeng-[^\s]+|imagen-[^\s]+|nano-banana[^\s]*|gemini-[^\s]+-image|auto)\s*/i,
     ""
   );
   clean = clean.replace(
@@ -649,6 +656,165 @@ export function createChatModelAdapter(
               model: "crawler",
               openuiMode: true,
               skill: "media_crawl",
+              latencyMs: elapsedMs,
+            },
+          },
+        };
+        return;
+      }
+
+      // 2b. 用户收藏与资产库 Copilot 联动：/assets 或自然语言检索/代存资产库
+      const isAssetsCmd =
+        /^\/assets\b/i.test(rawUserText.trim()) ||
+        ASSET_VAULT_QUERY_RE.test(rawUserText) ||
+        ASSET_VAULT_SAVE_RE.test(rawUserText);
+      if (isAssetsCmd) {
+        const cleanBody = rawUserText.trim().replace(/^\/assets\b\s*/i, "").trim();
+        const wantsSave =
+          /^save\b/i.test(cleanBody) ||
+          /^(保存|存入|收藏|入库)\b/i.test(cleanBody) ||
+          ASSET_VAULT_SAVE_RE.test(rawUserText);
+
+        if (wantsSave) {
+          yield {
+            content: [{ type: "text", text: "⭐ 正在整理内容并保存到统一资产库..." }],
+            status: { type: "running" },
+          };
+          const saveInput = cleanBody
+            .replace(/^(save|保存|存入|收藏|入库)\s*/i, "")
+            .replace(/(请帮我|帮我|把这段|把这个|把上面|保存到资产库|存入资产库|收藏到资产库|到资产库)/g, " ")
+            .trim();
+          const lastAssistant = [...historyPlain]
+            .reverse()
+            .find((m) => m.role === "assistant" && m.content.trim());
+          const contentToSave =
+            saveInput.length >= 12 ? saveInput : lastAssistant?.content || saveInput;
+
+          if (!contentToSave) {
+            yield {
+              content: [
+                {
+                  type: "text",
+                  text: "未检测到可保存的正文内容。您可以输入 `/assets save <标题或提示词正文>`，或在对话回复下方点击「收藏」。",
+                },
+              ],
+              status: { type: "complete", reason: "stop" },
+            };
+            return;
+          }
+
+          let inferredType: "prompt" | "character" | "text" = "prompt";
+          if (/(角色|人设|character)/i.test(rawUserText)) inferredType = "character";
+          else if (/(脚本|文本|文章|script)/i.test(rawUserText)) inferredType = "text";
+
+          const titleLine =
+            contentToSave
+              .split("\n")[0]
+              .replace(/^#+\s*/, "")
+              .trim()
+              .slice(0, 42) || "Copilot 收藏资产";
+
+          const res = await executeMCPTool<{ asset?: UserAsset; deduplicated?: boolean }>(
+            "studio_asset_vault",
+            {
+              action: "create",
+              type: inferredType,
+              sub_type: inferredType === "prompt" ? "general" : "",
+              title: titleLine,
+              content: contentToSave,
+            },
+            "studio",
+            "full"
+          );
+          const saved = res?.asset;
+          const elapsedMs = Date.now() - startTime;
+          yield {
+            content: [
+              {
+                type: "text",
+                text: [
+                  saved
+                    ? `⭐ **已${res?.deduplicated ? "匹配去重并保留" : "成功保存"}到统一资产库** (${elapsedMs}ms)`
+                    : "✅ 资产库保存完成",
+                  saved ? `- **标题**：${saved.title}` : "",
+                  saved ? `- **类型**：\`${saved.type}\` · ID \`${saved.id}\`` : "",
+                  `- [前往收藏与资产库查看/分发到各工坊](#/assets)`,
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+              },
+            ],
+            status: { type: "complete", reason: "stop" },
+            metadata: {
+              custom: {
+                model: "asset-vault",
+                openuiMode: false,
+                skill: "assets",
+                latencyMs: elapsedMs,
+              },
+            },
+          };
+          return;
+        }
+
+        // 查询/检索资产库
+        yield {
+          content: [{ type: "text", text: "🗂️ 正在检索您的收藏与资产库..." }],
+          status: { type: "running" },
+        };
+        const searchKw = cleanBody
+          .replace(/(请帮我|帮我|查一下|搜索|列出|找一下|看看|我收藏的|我的|资产库|里的|提示词|素材)/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const res = await executeMCPTool<UserAssetListResponse>(
+          "studio_asset_vault",
+          {
+            action: "search",
+            query: searchKw,
+            limit: 12,
+          },
+          "studio",
+          "full"
+        );
+        const items = res?.items || [];
+        const elapsedMs = Date.now() - startTime;
+        const lines: string[] = [
+          `🗂️ **资产库检索结果**（共命中 **${items.length}** 项，库内总计 ${res?.total ?? items.length} 项 · ${elapsedMs}ms）`,
+          "",
+        ];
+        if (items.length === 0) {
+          lines.push(
+            `暂未检索到匹配的资产。您可以前往 [收藏与资产库](#/assets) 新增或同步既有作品。`
+          );
+        } else {
+          items.forEach((item, idx) => {
+            lines.push(
+              `${idx + 1}. **${item.title}** (\`${item.type}\`${item.sub_type ? ` / ${item.sub_type}` : ""})${
+                item.tags?.length ? ` · ${item.tags.map((t) => `#${t}`).join(" ")}` : ""
+              }`
+            );
+            if (item.content) {
+              const snippet =
+                item.content.length > 200
+                  ? `${item.content.slice(0, 200)}...`
+                  : item.content;
+              lines.push(`   > ${snippet.replace(/\n+/g, " ")}`);
+            }
+            if (item.url) {
+              lines.push(`   - 资源地址: ${item.url}`);
+            }
+          });
+          lines.push("", `- [在收藏与资产库中管理与跨工坊复用](#/assets)`);
+        }
+
+        yield {
+          content: [{ type: "text", text: lines.join("\n") }],
+          status: { type: "complete", reason: "stop" },
+          metadata: {
+            custom: {
+              model: "asset-vault",
+              openuiMode: false,
+              skill: "assets",
               latencyMs: elapsedMs,
             },
           },

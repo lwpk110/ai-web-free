@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"strings"
@@ -11,26 +10,7 @@ import (
 	"ai-web-free/internal/bootstrap"
 	"ai-web-free/internal/config"
 	"ai-web-free/internal/storage"
-
-	"github.com/joho/godotenv"
 )
-
-func loadDotEnv() {
-	content, err := os.ReadFile(".env")
-	if err != nil {
-		return
-	}
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
-	envMap, err := godotenv.Unmarshal(string(content))
-	if err != nil {
-		return
-	}
-	for k, v := range envMap {
-		if os.Getenv(k) == "" {
-			_ = os.Setenv(k, v)
-		}
-	}
-}
 
 func main() {
 	cmd := "push"
@@ -44,8 +24,12 @@ func main() {
 		}
 	}
 
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	defer config.ResetRuntimePaths()
+	_, _ = config.LoadDotEnv(rp)
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	if cfg.QiniuAccessKey == "" || cfg.QiniuSecretKey == "" {
 		fmt.Fprintf(os.Stderr, "初始化失败: 缺少 QINIU_ACCESS_KEY 或 QINIU_SECRET_KEY，请检查 .env 配置\n")
 		os.Exit(1)
@@ -67,13 +51,13 @@ func main() {
 			fmt.Printf("📦 已对齐 %d 个号池账号至数据库\n", count)
 		}
 		fmt.Printf("🚀 开始向七牛云存储桶 [%s] 推送数据...\n\n", cfg.QiniuBucket)
-		if err := storage.PushBackup(client, cfg.DatabaseURL, ".env", cfg.StorageDir, "data/videos"); err != nil {
+		if err := storage.PushBackup(client, cfg.DatabaseURL, rp.ResolvePath(".env"), cfg.StorageDir, rp.ResolvePath("data/videos")); err != nil {
 			fmt.Fprintf(os.Stderr, "备份推送失败: %v\n", err)
 			os.Exit(1)
 		}
 	case "pull", "restore":
 		fmt.Printf("🚀 开始从七牛云存储桶 [%s] 恢复数据...\n\n", cfg.QiniuBucket)
-		if err := storage.PullRestore(client, cfg.DatabaseURL, ".env", pullAll); err != nil {
+		if err := storage.PullRestore(client, cfg.DatabaseURL, rp.ResolvePath(".env"), pullAll); err != nil {
 			fmt.Fprintf(os.Stderr, "拉取恢复失败: %v\n", err)
 			os.Exit(1)
 		}

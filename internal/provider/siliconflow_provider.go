@@ -24,6 +24,7 @@ type siliconFlowKey struct {
 	CooldownUntil time.Time
 	TotalCalls    int64
 	FailedCalls   int64
+	Remark        string
 }
 
 // SiliconFlowProvider 硅基流动永久免费模型号池与多模态网关插件
@@ -63,13 +64,18 @@ func (p *SiliconFlowProvider) AddKeys(keys []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("siliconflow")
 	for _, raw := range keys {
 		trimmed := strings.TrimSpace(raw)
 		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
 		if trimmed != "" && !existing[trimmed] {
-			p.keys = append(p.keys, &siliconFlowKey{
+			item := &siliconFlowKey{
 				Key: trimmed,
-			})
+			}
+			if remarksMap != nil {
+				item.Remark = remarksMap[stableProviderCredID("siliconflow", trimmed)]
+			}
+			p.keys = append(p.keys, item)
 			existing[trimmed] = true
 			added++
 		}
@@ -174,6 +180,10 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.keys))
 	now := time.Now()
 	for i, k := range p.keys {
@@ -189,9 +199,22 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 			cooldown = k.CooldownUntil.Format(time.RFC3339)
 		}
 
+		id := fmt.Sprintf("siliconflow-key-%d", i+1)
+		email := fmt.Sprintf("siliconflow-%d@apikey.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "apikey" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, k.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:            fmt.Sprintf("siliconflow-key-%d", i+1),
-			Email:         fmt.Sprintf("siliconflow-%d@apikey.local", i+1),
+			ID:            id,
+			Email:         email,
+			Remark:        k.Remark,
 			Type:          "apikey",
 			Status:        st,
 			PlanType:      "permanent_free",
@@ -242,6 +265,43 @@ func (p *SiliconFlowProvider) ExecuteAccountAction(id, action string) (map[strin
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新硅基流动 API Key 备注并持久化至数据库。
+func (p *SiliconFlowProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *siliconFlowKey
+	var displayID, displayEmail string
+	for i, k := range p.keys {
+		rowID := fmt.Sprintf("siliconflow-key-%d", i+1)
+		rowEmail := fmt.Sprintf("siliconflow-%d@apikey.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("siliconflow", k.Key) == id {
+			k.Remark = trimmed
+			target = k
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("siliconflow", target.Key, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // ChatCompletionText 调用 OpenAI 兼容文本对话接口，供内部后台 DAG 使用。
@@ -310,6 +370,84 @@ func (p *SiliconFlowProvider) ChatCompletionText(ctx context.Context, systemProm
 	}
 	p.reportStatus(keyIdx, true, false)
 	return parsed.Choices[0].Message.Content, nil
+}
+
+// ChatCompletionVision 调用硅基流动 OpenAI 兼容多模态视觉接口（如 Qwen/Qwen2.5-VL-72B-Instruct）。
+func (p *SiliconFlowProvider) ChatCompletionVision(ctx context.Context, systemPrompt, userPrompt, model, imageDataURL string) (string, string, error) {
+	key, keyIdx, err := p.nextKey()
+	if err != nil {
+		return "", "", err
+	}
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "auto") {
+		model = "Qwen/Qwen2.5-VL-72B-Instruct"
+	}
+	messages := make([]map[string]interface{}, 0, 2)
+	if strings.TrimSpace(systemPrompt) != "" {
+		messages = append(messages, map[string]interface{}{"role": "system", "content": systemPrompt})
+	}
+	userParts := []map[string]interface{}{
+		{"type": "text", "text": userPrompt},
+	}
+	if strings.TrimSpace(imageDataURL) != "" {
+		userParts = append(userParts, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": imageDataURL},
+		})
+	}
+	messages = append(messages, map[string]interface{}{"role": "user", "content": userParts})
+	bodyBytes, err := json.Marshal(map[string]interface{}{
+		"model":      model,
+		"messages":   messages,
+		"stream":     false,
+		"max_tokens": 4096,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		p.reportStatus(keyIdx, false, true)
+		return "", "", errors.New("siliconflow vision rate limit (429)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", fmt.Errorf("siliconflow vision failed (status %d): %s", resp.StatusCode, string(data))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", errors.New("empty siliconflow vision response")
+	}
+	p.reportStatus(keyIdx, true, false)
+	return parsed.Choices[0].Message.Content, strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent), nil
 }
 
 // GenerateImage 使用 FLUX.1-schnell 极速文生图
@@ -523,6 +661,11 @@ func (p *SiliconFlowProvider) SynthesizeSpeechWithSpeed(ctx context.Context, tex
 
 // SubmitVideoTask 使用 CogVideoX 异步生成视频
 func (p *SiliconFlowProvider) SubmitVideoTask(ctx context.Context, model, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, model, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 使用 CogVideoX 异步生成视频，支持画幅与分辨率参数映射。
+func (p *SiliconFlowProvider) SubmitVideoTaskWithOptions(ctx context.Context, model, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	if model == "" {
 		model = "THUDM/CogVideoX-5b"
 	}
@@ -534,10 +677,11 @@ func (p *SiliconFlowProvider) SubmitVideoTask(ctx context.Context, model, prompt
 		return mockID, nil
 	}
 
+	imageSize := resolveSiliconFlowImageSize(opts)
 	reqBody := map[string]interface{}{
 		"model":      model,
 		"prompt":     prompt,
-		"image_size": "720x480",
+		"image_size": imageSize,
 	}
 	if imageURL != "" {
 		reqBody["image"] = imageURL

@@ -26,6 +26,11 @@ interface PromptChatRequest {
   context?: string;
 }
 
+export interface PromptChatAssistantProps extends PromptChatRequest {
+  className?: string;
+  iconSize?: number;
+}
+
 const PROMPT_CHAT_EVENT = "ai-web-free:open-prompt-chat";
 
 export function PromptChatAssistant({
@@ -35,7 +40,9 @@ export function PromptChatAssistant({
   value,
   onApply,
   context,
-}: PromptChatRequest): React.JSX.Element {
+  className,
+  iconSize = 13,
+}: PromptChatAssistantProps): React.JSX.Element {
   const handleOpen = () => {
     window.dispatchEvent(
       new CustomEvent<PromptChatRequest>(PROMPT_CHAT_EVENT, {
@@ -50,9 +57,12 @@ export function PromptChatAssistant({
       onClick={handleOpen}
       title={`和 AI 对话润色${targetLabel}`}
       aria-label={`和 AI 对话润色${targetLabel}`}
-      className="inline-flex shrink-0 items-center gap-1 rounded-md border z-border px-2 py-1 text-[11px] font-medium z-text-muted hover:bg-muted hover:z-text"
+      className={
+        className ||
+        "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border z-border px-2 py-1 text-[11px] font-medium z-text-muted hover:bg-muted hover:z-text cursor-pointer"
+      }
     >
-      <MessageCircle size={13} />
+      <MessageCircle size={iconSize} />
       <span>AI 对话</span>
     </button>
   );

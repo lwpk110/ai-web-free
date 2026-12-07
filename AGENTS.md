@@ -80,6 +80,9 @@ python3 -m unittest discover -s scripts -p "test_*.py" -v
 ### 本地调试提示
 
 - **配置模板**：环境变量参考 `env.template`（支持 `.env` 自动加载）。默认监听 `0.0.0.0:18080`；若需使用其他端口，可通过 `SERVER_PORT=19080 ./ai-web-free` 启动。
+- **Git Worktree 共享与隔离（`openspec/specs/gateway/worktree-runtime-data.md`）**：
+  - 在 linked worktree 中若本地无 `.env` 且主工作树存在运行态数据，后端会自动回退挂载主工作树的 `.env` 与 `data/`（`source=worktree_fallback`），并由 `<DataRoot>/data/.instance.lock` 防范多 worktree 并发双开写冲突；也可通过 `AI_WEB_FREE_HOME=<dir>` 外置固定数据目录。
+  - `make dev` 会自动执行 `worktree-init` 校验 `web/package-lock.json` 哈希并复用主工作树 `web/node_modules`；需独立实验环境时运行 `make dev-sandbox`（`AI_WEB_FREE_ISOLATED=true` 纯净空库，绝不读取主 `.env`）；需带主库数据测试迁移时运行 `make worktree-snapshot` 生成安全离线 SQLite 副本。
 - **Vite 开发代理**：`cd web && npm run dev` 默认将 `/admin`、`/v1`、`/auth`、`/backend-api` 代理至 `http://localhost:18080`（见 `web/vite.config.ts`，可通过 `VITE_API_TARGET` 覆盖）。
 - **卡密浏览器登录**：`internal/provider/kami_login.go` 会自动探测 `CHROME_PATH` 或系统中的 `google-chrome` / `chromium` / Playwright 缓存二进制。
 

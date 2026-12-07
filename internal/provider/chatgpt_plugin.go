@@ -92,19 +92,83 @@ func (p *ChatGPTProvider) reportProbeProxyFailure(acct *accounts.Account, errMsg
 	}
 }
 
+var defaultChatGPTImageModels = []string{
+	"gpt-image-2.5-sunburst",
+	"gpt-image-2.5-flare",
+	"gpt-image-2.5",
+	"gpt-image-2.6",
+	"gpt-image-1",
+	"dall-e-3",
+}
+
+func isChatGPTModelID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"gemini",
+		"imagen",
+		"nano-banana",
+		"veo",
+		"grok",
+		"wanx",
+		"wan-video",
+		"flux",
+		"black-forest-labs/",
+		"jimeng",
+		"muse",
+		"meta-muse",
+		"qwen",
+		"deepseek",
+		"claude",
+		"cosyvoice",
+		"thudm/",
+		"funaudiollm/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isChatGPTImageModelID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if !isChatGPTModelID(lower) {
+		return false
+	}
+	return strings.HasPrefix(lower, "gpt-image") || strings.HasPrefix(lower, "dall-e")
+}
+
 func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 	featured := []string{}
 	if p.pool != nil {
-		if cached, _ := p.pool.CachedModels(); len(cached) > 0 {
+		if cached, _ := p.pool.ProviderModels("chatgpt"); len(cached) > 0 {
 			seen := make(map[string]bool, len(cached))
 			merged := make([]string, 0, len(cached))
-			for _, id := range cached {
-				if id != "" && !seen[id] {
+			for _, raw := range cached {
+				id := strings.TrimSpace(raw)
+				if id != "" && isChatGPTModelID(id) && !seen[id] {
 					seen[id] = true
 					merged = append(merged, id)
 				}
 			}
 			featured = merged
+		}
+	}
+	imageModels := make([]string, 0, len(defaultChatGPTImageModels)+4)
+	seenImage := make(map[string]bool, len(defaultChatGPTImageModels)+4)
+	for _, id := range defaultChatGPTImageModels {
+		if !seenImage[id] {
+			seenImage[id] = true
+			imageModels = append(imageModels, id)
+		}
+	}
+	for _, id := range featured {
+		if isChatGPTImageModelID(id) && !seenImage[id] {
+			seenImage[id] = true
+			imageModels = append(imageModels, id)
 		}
 	}
 	return ProviderDescriptor{
@@ -140,6 +204,7 @@ func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 			"websocket",
 		},
 		FeaturedModels: featured,
+		ImageModels:    imageModels,
 		Tags:           MakeTags("daily-credits", "cookie-pool", "reverse-web"),
 		CostType:       "daily_credits",
 		AuthType:       "cookie",
@@ -482,6 +547,27 @@ func (p *ChatGPTProvider) ExecuteAccountAction(id, action string) (map[string]in
 	return p.ExecuteAccountActionWithOpts(id, action, false)
 }
 
+// UpdateAccountRemark 更新 ChatGPT 号池账号的备注信息并持久化到数据库。
+func (p *ChatGPTProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+	acct, ok := p.pool.SetRemark(id, trimmed)
+	if !ok || acct == nil {
+		return nil, errors.New("未找到对应账号")
+	}
+	if err := accounts.UpdateAccountRemarkInDB(db.GetDB(), acct); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      acct.ID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
+}
+
 // ExecuteAccountActionWithOpts 对单个账号执行运维操作，支持透传 headless 等扩展参数。
 func (p *ChatGPTProvider) ExecuteAccountActionWithOpts(id, action string, headless bool) (map[string]interface{}, error) {
 	action = strings.ToLower(strings.TrimSpace(action))
@@ -781,6 +867,57 @@ func (p *ChatGPTProvider) PersistAccessTokens() error {
 	return accounts.BatchSaveAccountsToDB(db.GetDB(), p.pool.AllPersistentAccounts())
 }
 
+// PurgeBannedAccounts 一键彻底清理 ChatGPT 号池中所有封禁账号及其关联持久化数据（DB 记录、粘性代理、运行态与可选封禁黑名单）。
+func (p *ChatGPTProvider) PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error) {
+	res := BannedDataPurgeResult{Provider: "chatgpt"}
+	if p == nil || p.pool == nil {
+		return res, nil
+	}
+
+	var idents []string
+	for _, snap := range p.pool.ListSnapshots("", "", "") {
+		if snap.Status == "banned" || chatgpt.LooksLikeAccountBanned(0, snap.LastError) {
+			if removed, ok := p.pool.RemoveByID(snap.ID); ok && removed != nil {
+				res.RemovedMemory++
+				idents = append(idents, removed.ID, removed.Email, removed.ChatGPTAccountID)
+			} else {
+				idents = append(idents, snap.ID, snap.Email, snap.ChatGPTAccountID)
+			}
+		}
+	}
+
+	dbRes, err := db.PurgeBannedPoolData(db.GetDB(), "chatgpt", idents, clearRestrictions)
+	if err != nil {
+		return res, err
+	}
+	res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+	res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+	res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+	res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+
+	if clearRestrictions {
+		bannedPath := config.ActiveRuntimePaths().ResolvePath("banned_accounts.txt")
+		if _, statErr := os.Stat(bannedPath); statErr == nil {
+			existing := accounts.LoadBannedFromFile(bannedPath)
+			for _, ident := range dbRes.CleanedIdentifiers {
+				if _, exists := existing[ident]; exists {
+					if remErr := accounts.RemoveBannedFromFile(bannedPath, ident); remErr == nil {
+						res.FileEntriesRemoved++
+					}
+				}
+			}
+		}
+	}
+
+	if res.RemovedMemory > 0 {
+		_ = p.PersistAccessTokens()
+		_ = p.PersistKamiAccounts()
+		p.pool.Rebalance()
+	}
+
+	return res, nil
+}
+
 func writeAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp")
@@ -859,18 +996,8 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		FeaturedModels:        []string{"claude-4-5-sonnet", "claude-4-5-haiku"},
 	}))
 
-	reg.Register(NewStubProvider(ProviderDescriptor{
-		ID:                    "gemini",
-		Name:                  "Gemini Web",
-		Vendor:                "Google",
-		Status:                "planned",
-		Version:               "0.1.0-alpha",
-		Description:           "Google Gemini Web (__Secure-1PSID) 免费号池插件（支持 Gemini 3 / Imagen 3 逆向生图与对话）",
-		SupportedAccountTypes: []string{"free", "advanced"},
-		CredentialFormats:     []string{"cookie_1psid"},
-		Capabilities:          []string{"chat", "image_generation", "file_upload"},
-		FeaturedModels:        []string{"gemini-3-pro", "gemini-3-flash", "imagen-3"},
-	}))
+	// 注册 Google Gemini Web & Labs Flow/Whisk 号池插件
+	reg.Register(NewGeminiProvider(pPool))
 
 	// 注册 xAI Grok Web 免费号池插件
 	polCfg := config.LoadPoolPolicy("grok", "free")
@@ -882,7 +1009,7 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		RotateRatio:    polCfg.RotateRatio,
 		ActivateBatch:  polCfg.ActivateBatch,
 	}
-	reg.Register(NewGrokProvider(pPool, "https://grok.com", "grok_accounts.txt", grokPolicy))
+	reg.Register(NewGrokProvider(pPool, "https://grok.com", config.ActiveRuntimePaths().ResolvePath("grok_accounts.txt"), grokPolicy))
 
 	reg.Register(NewStubProvider(ProviderDescriptor{
 		ID:                    "deepseek",

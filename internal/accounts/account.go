@@ -68,8 +68,9 @@ func (s AccountStatus) String() string {
 // Account 一个账号 = 完整隔离单元
 // 每个账号拥有独立的 TLS Client、代理 IP、浏览器指纹和 WSS 连接
 type Account struct {
-	ID   string
-	Type AccountType
+	ID          string
+	ephemeralID string
+	Type        AccountType
 
 	// 认证
 	Token        string // access_token 或 UUID
@@ -85,6 +86,7 @@ type Account struct {
 	Password         string // 卡密账号密码（用于 Playwright 登录提取/续期）
 	TOTPSecret       string // 卡密账号 2FA TOTP Base32 密钥
 	PlanType         string // 来自 JWT: chatgpt_plan_type (如 free / plus / team)
+	Remark           string // 管理员自定义备注
 
 	// 隔离单元（每个账号独立）
 	clientMu    sync.Mutex
@@ -132,6 +134,10 @@ type Account struct {
 	ActivatedAt time.Time // 最近一次进入热池的时间（用于轮换）
 	LastChecked time.Time
 	CreatedAt   time.Time
+}
+
+func (a *Account) hasEphemeralID() bool {
+	return a != nil && a.ephemeralID != "" && a.ID == a.ephemeralID
 }
 
 // IsInCooldown reports whether the account is currently in full-request cooldown.

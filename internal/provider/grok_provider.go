@@ -53,6 +53,7 @@ type grokAccount struct {
 	TotalCalls    int64                  `json:"total_calls"`
 	FailedCalls   int64                  `json:"failed_calls"`
 	LastError     string                 `json:"last_error"`
+	Remark        string                 `json:"remark,omitempty"`
 
 	ActiveAction      string    `json:"active_action,omitempty"`
 	ActionPhase       string    `json:"action_phase,omitempty"`
@@ -187,6 +188,9 @@ func (p *GrokProvider) loadFromDB() {
 				if matched.Cookie == "" && r.Token != "" {
 					matched.Cookie = r.Token
 				}
+				if matched.Remark == "" && r.Remark != "" {
+					matched.Remark = r.Remark
+				}
 				continue
 			}
 		}
@@ -205,6 +209,7 @@ func (p *GrokProvider) loadFromDB() {
 			TotalCalls:  r.TotalCalls,
 			FailedCalls: r.FailedCalls,
 			LastError:   r.LastError,
+			Remark:      r.Remark,
 		}
 		if acct.ID == "" {
 			acct.ID = uuid.NewString()
@@ -271,6 +276,7 @@ func (p *GrokProvider) persistToDB() {
 			SessionToken: a.LegacyToken,
 			Token:        a.Cookie,
 			Proxy:        a.Proxy,
+			Remark:       a.Remark,
 			Status:       a.Status.String(),
 			LastError:    a.LastError,
 			TotalCalls:   a.TotalCalls,
@@ -1154,7 +1160,7 @@ func (p *GrokProvider) ListAccounts(typeFilter, statusFilter, search string) []a
 			continue
 		}
 		if search != "" {
-			haystack := strings.ToLower(fmt.Sprintf("%s %s %s", a.ID, a.Email, a.Proxy))
+			haystack := strings.ToLower(fmt.Sprintf("%s %s %s %s", a.ID, a.Email, a.Proxy, a.Remark))
 			if !strings.Contains(haystack, search) {
 				continue
 			}
@@ -1191,6 +1197,7 @@ func (p *GrokProvider) ListAccounts(typeFilter, statusFilter, search string) []a
 		out = append(out, accounts.AccountSnapshot{
 			ID:                 a.ID,
 			Email:              a.Email,
+			Remark:             a.Remark,
 			Type:               accountType,
 			Status:             st,
 			PlanType:           "grok_free",
@@ -1665,6 +1672,50 @@ func (p *GrokProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL stri
 	return updated, nil
 }
 
+// PurgeBannedAccounts 一键清理 Grok 号池中所有封禁账号及其关联持久化数据。
+func (p *GrokProvider) PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error) {
+	res := BannedDataPurgeResult{Provider: "grok"}
+	if p == nil {
+		return res, nil
+	}
+
+	p.mu.Lock()
+	kept := make([]*grokAccount, 0, len(p.accounts))
+	var idents []string
+	for _, a := range p.accounts {
+		if a == nil {
+			continue
+		}
+		if a.Status == accounts.StatusBanned {
+			res.RemovedMemory++
+			idents = append(idents, a.ID, a.Email)
+			continue
+		}
+		kept = append(kept, a)
+	}
+	p.accounts = kept
+	gdb := p.grokCredentialPatternDB
+	if gdb == nil {
+		gdb = db.GetDB()
+	}
+	p.mu.Unlock()
+
+	if res.RemovedMemory > 0 {
+		p.persistToDisk()
+		p.Rebalance()
+	}
+
+	dbRes, err := db.PurgeBannedPoolData(gdb, "grok", idents, clearRestrictions)
+	if err != nil {
+		return res, err
+	}
+	res.PoolRecordsDeleted = dbRes.PoolRecordsDeleted
+	res.RestrictionsDeleted = dbRes.RestrictionsDeleted
+	res.ProfileProxiesDeleted = dbRes.ProfileProxiesDeleted
+	res.RuntimeStatesDeleted = dbRes.RuntimeStatesDeleted
+	return res, nil
+}
+
 // UpdateAccountCookie 更新单个账号 Cookie
 func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interface{}, error) {
 	p.mu.Lock()
@@ -1687,6 +1738,55 @@ func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interf
 		}
 	}
 	return nil, errors.New("账号不存在")
+}
+
+// UpdateAccountRemark 更新 Grok 账号备注并同步写入数据库。
+func (p *GrokProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *grokAccount
+	for _, a := range p.accounts {
+		if a.ID == id || (a.Email != "" && strings.EqualFold(a.Email, id)) {
+			a.Remark = trimmed
+			target = a
+			break
+		}
+	}
+	gdb := p.grokCredentialPatternDB
+	if gdb == nil {
+		gdb = db.GetDB()
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, errors.New("账号不存在")
+	}
+
+	if gdb != nil {
+		res := gdb.Model(&db.PoolAccountRecord{}).
+			Where("id = ? AND provider = ?", target.ID, "grok").
+			Updates(map[string]any{
+				"remark":     trimmed,
+				"updated_at": time.Now(),
+			})
+		if res.Error != nil {
+			return nil, fmt.Errorf("保存备注失败: %w", res.Error)
+		}
+		if res.RowsAffected == 0 {
+			p.persistToDB()
+		}
+	}
+
+	return map[string]interface{}{
+		"id":      target.ID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // ChatCompletion 对话实现（支持流式 SSE 与完整文本）

@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/db"
 )
 
@@ -273,5 +275,322 @@ func TestToMuseUpstreamMetaAndGetTaskFullMeta(t *testing.T) {
 	got := p.GetTaskFullMeta("t1")
 	if got.UpstreamSeq != 194 || got.ExpectedBytes != 2165681 || got.UpstreamAssetPath != res.Asset.Path {
 		t.Fatalf("unexpected GetTaskFullMeta: %+v", got)
+	}
+}
+
+func TestMetaMuseProvider_RemarkImportAndProfileSync(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	p := NewMetaMuseProvider(nil, "https://api.muse.test")
+
+	// 1. 4 段式导入 (email----cookie----proxy----remark) 与匿名 4 段式导入
+	res, err := p.ImportCredentials(ImportRequest{
+		RawText: strings.Join([]string{
+			"fixed@example.com----hatch_sess=sess_fixed; datr=d1----http://127.0.0.1:7890----固定主号",
+			"----hatch_sess=sess_anon; datr=d2--------匿名备号",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("ImportCredentials failed: %v", err)
+	}
+	if res.Added != 2 {
+		t.Fatalf("expected 2 added, got %d", res.Added)
+	}
+
+	// 2. 重导入不带备注的同邮箱账号，不应抹除已有 Remark
+	_, err = p.ImportCredentials(ImportRequest{
+		RawText: "fixed@example.com----hatch_sess=sess_fixed_v2; datr=d1",
+	})
+	if err != nil {
+		t.Fatalf("re-import failed: %v", err)
+	}
+
+	// 3. 验证搜索过滤（支持按备注搜索）
+	byRemark := p.ListAccounts("", "", "固定主号")
+	if len(byRemark) != 1 || byRemark[0].Email != "fixed@example.com" || byRemark[0].Remark != "固定主号" {
+		t.Fatalf("expected remark search hit fixed@example.com, got %+v", byRemark)
+	}
+	byAnonRemark := p.ListAccounts("", "", "匿名备号")
+	if len(byAnonRemark) != 1 || !isPlaceholderMuseEmail(byAnonRemark[0].Email) {
+		t.Fatalf("expected placeholder email with remark 匿名备号, got %+v", byAnonRemark)
+	}
+	anonID := byAnonRemark[0].ID
+	fixedID := byRemark[0].ID
+
+	// 4. 验证 sync_profile: 占位邮箱自动覆写为真实邮箱，真实邮箱保持不变，两者均保留 Remark
+	p.syncProfileFn = func(_ context.Context, sess *metaMuseSession) (museProfileInfo, error) {
+		if sess.SessionID == anonID {
+			return museProfileInfo{
+				Email:          "discovered@meta.ai",
+				AccountName:    "Muse Creator",
+				ExternalUserID: "uid_9001",
+				ProfileMeta:    `{"source":"test"}`,
+			}, nil
+		}
+		return museProfileInfo{
+			Email:          "other-ignored@meta.ai",
+			AccountName:    "Fixed User",
+			ExternalUserID: "uid_1001",
+			ProfileMeta:    `{"source":"test"}`,
+		}, nil
+	}
+
+	syncAnonRes, err := p.ExecuteAccountAction(anonID, "sync_profile")
+	if err != nil || syncAnonRes["ok"] != true {
+		t.Fatalf("sync_profile anon failed: res=%+v err=%v", syncAnonRes, err)
+	}
+	syncFixedRes, err := p.ExecuteAccountAction(fixedID, "sync_profile")
+	if err != nil || syncFixedRes["ok"] != true {
+		t.Fatalf("sync_profile fixed failed: res=%+v err=%v", syncFixedRes, err)
+	}
+
+	// 5. 验证 UpdateAccountRemark 与重启恢复（CreatedAt、Remark、AccountName、ExternalUserID）
+	if _, err := p.UpdateAccountRemark(fixedID, "更新后备注"); err != nil {
+		t.Fatalf("UpdateAccountRemark failed: %v", err)
+	}
+	if _, err := p.UpdateAccountRemark(fixedID, strings.Repeat("a", 501)); err == nil {
+		t.Fatalf("expected error for oversized remark")
+	}
+
+	pReloaded := NewMetaMuseProvider(nil, "https://api.muse.test")
+	snaps := pReloaded.ListAccounts("", "", "")
+	var gotAnon, gotFixed *accounts.AccountSnapshot
+	for i := range snaps {
+		switch snaps[i].ID {
+		case anonID:
+			gotAnon = &snaps[i]
+		case fixedID:
+			gotFixed = &snaps[i]
+		}
+	}
+	if gotAnon == nil || gotAnon.Email != "discovered@meta.ai" || gotAnon.AccountName != "Muse Creator" || gotAnon.ExternalUserID != "uid_9001" || gotAnon.Remark != "匿名备号" || gotAnon.LastChecked == "" {
+		t.Fatalf("unexpected reloaded anon snapshot: %+v", gotAnon)
+	}
+	if gotFixed == nil || gotFixed.Email != "fixed@example.com" || gotFixed.AccountName != "Fixed User" || gotFixed.ExternalUserID != "uid_1001" || gotFixed.Remark != "更新后备注" || gotFixed.CreatedAt == "" {
+		t.Fatalf("unexpected reloaded fixed snapshot: %+v", gotFixed)
+	}
+}
+
+func TestMetaMuseProvider_SyncProfileEmptyAndPartialExtraction(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	p := NewMetaMuseProvider(nil, "https://api.muse.test")
+	res, err := p.ImportCredentials(ImportRequest{
+		RawText: strings.Join([]string{
+			"hatch_sess=sess_empty_1; datr=d1",
+			"hatch_sess=sess_uid_only_2; datr=d2",
+			"hatch_sess=sess_real_3; datr=d3",
+		}, "\n"),
+	})
+	if err != nil || res.Added != 3 {
+		t.Fatalf("ImportCredentials failed: res=%+v err=%v", res, err)
+	}
+
+	snaps := p.ListAccounts("", "", "")
+	if len(snaps) != 3 {
+		t.Fatalf("expected 3 accounts, got %d", len(snaps))
+	}
+	emptyID := snaps[0].ID
+	uidOnlyID := snaps[1].ID
+	realID := snaps[2].ID
+
+	p.syncProfileFn = func(_ context.Context, sess *metaMuseSession) (museProfileInfo, error) {
+		switch sess.SessionID {
+		case emptyID:
+			return museProfileInfo{}, nil
+		case uidOnlyID:
+			return museProfileInfo{
+				ExternalUserID: "1438959935970813",
+				ProfileMeta:    `{"source":"sync_profile","viewer_id":"1438959935970813"}`,
+			}, nil
+		case realID:
+			return museProfileInfo{
+				Email:          "fusions-carbons-2d@icloud.com",
+				ExternalUserID: "1438959935970813",
+				ProfileMeta:    `{"source":"sync_profile","viewer_id":"1438959935970813"}`,
+			}, nil
+		default:
+			return museProfileInfo{}, nil
+		}
+	}
+
+	// 1. 全空提取不得静默返回 ok=true，且应保留占位邮箱并记录 LastError
+	emptyRes, err := p.ExecuteAccountAction(emptyID, "sync_profile")
+	if err != nil {
+		t.Fatalf("unexpected error on empty sync_profile: %v", err)
+	}
+	if emptyRes["ok"] != false {
+		t.Fatalf("expected ok=false on empty extraction, got %+v", emptyRes)
+	}
+	if errMsg, _ := emptyRes["error"].(string); errMsg == "" {
+		t.Fatalf("expected non-empty error on empty extraction, got %+v", emptyRes)
+	}
+
+	// 2. 仅提取到 UID 但仍为占位邮箱且无昵称：持久化 UID 与 ProfileMeta，同时返回 ok=false 提示未暴露邮箱
+	uidRes, err := p.ExecuteAccountAction(uidOnlyID, "sync_profile")
+	if err != nil {
+		t.Fatalf("unexpected error on uid-only sync_profile: %v", err)
+	}
+	if uidRes["ok"] != false || uidRes["external_user_id"] != "1438959935970813" {
+		t.Fatalf("expected ok=false with persisted UID, got %+v", uidRes)
+	}
+
+	// 3. 提取到真实邮箱：覆写占位邮箱并返回 ok=true
+	realRes, err := p.ExecuteAccountAction(realID, "sync_profile")
+	if err != nil {
+		t.Fatalf("unexpected error on real sync_profile: %v", err)
+	}
+	if realRes["ok"] != true || realRes["email"] != "fusions-carbons-2d@icloud.com" {
+		t.Fatalf("expected ok=true and replaced real email, got %+v", realRes)
+	}
+
+	// 4. 重载 DB 校验持久化状态
+	pReloaded := NewMetaMuseProvider(nil, "https://api.muse.test")
+	byID := make(map[string]accounts.AccountSnapshot)
+	for _, s := range pReloaded.ListAccounts("", "", "") {
+		byID[s.ID] = s
+	}
+	if !isPlaceholderMuseEmail(byID[emptyID].Email) || byID[emptyID].LastChecked == "" {
+		t.Fatalf("expected emptyID placeholder preserved with LastChecked, got %+v", byID[emptyID])
+	}
+	if !isPlaceholderMuseEmail(byID[uidOnlyID].Email) || byID[uidOnlyID].ExternalUserID != "1438959935970813" || byID[uidOnlyID].ProfileMeta == "" {
+		t.Fatalf("expected uidOnlyID to persist ExternalUserID and ProfileMeta, got %+v", byID[uidOnlyID])
+	}
+	if byID[realID].Email != "fusions-carbons-2d@icloud.com" || byID[realID].ExternalUserID != "1438959935970813" {
+		t.Fatalf("expected realID email replaced and persisted, got %+v", byID[realID])
+	}
+}
+
+func TestMetaMuseHelpers_AuthCheckURLMergeAndMeta(t *testing.T) {
+	viewerID, bindID, outcome, ok := parseMuseAuthCheckJSON([]byte(`{"ok":true,"access_token":"ABRA_TEST","session_binding_id":"bind_123","viewer_id":"1438959935970813","outcome":"validated"}`))
+	if !ok || viewerID != "1438959935970813" || bindID != "bind_123" || outcome != "validated" {
+		t.Fatalf("unexpected parseMuseAuthCheckJSON result: ok=%v viewer=%q bind=%q outcome=%q", ok, viewerID, bindID, outcome)
+	}
+	if _, _, _, ok := parseMuseAuthCheckJSON([]byte(`{"ok":false}`)); ok {
+		t.Fatalf("expected ok=false for failed auth check")
+	}
+
+	if !isMuseAuthOrLoginURL("") || !isMuseAuthOrLoginURL("https://auth.meta.com/oidc") || !isMuseAuthOrLoginURL("https://accountscenter.meta.com/") || !isMuseAuthOrLoginURL("https://muse.ai/login?next=/") || !isMuseAuthOrLoginURL("https://muse.ai/api/hatch/oauth/callback") {
+		t.Fatalf("expected auth/login URLs to be detected")
+	}
+	if isMuseAuthOrLoginURL("https://muse.ai/") || isMuseAuthOrLoginURL("https://www.muse.ai/?chat=123") {
+		t.Fatalf("expected authenticated muse.ai app URLs not to be treated as login URLs")
+	}
+
+	merged := mergeMuseProfileInfo(
+		museProfileInfo{Email: "muse-1@meta.local", ExternalUserID: "1438959935970813"},
+		museProfileInfo{Email: "real@icloud.com", AccountName: "Creator", ExternalUserID: "ignored_uid"},
+	)
+	if merged.Email != "real@icloud.com" || merged.AccountName != "Creator" || merged.ExternalUserID != "1438959935970813" {
+		t.Fatalf("unexpected mergeMuseProfileInfo result: %+v", merged)
+	}
+
+	if meta := buildMuseProfileMeta("sync_profile", "", "", "", "", museProfileInfo{Email: "muse-1@meta.local"}); meta != "" {
+		t.Fatalf("expected empty profile meta when only placeholder email exists, got %q", meta)
+	}
+	meta := buildMuseProfileMeta("sync_profile", "", "1438959935970813", "bind_123", "validated", museProfileInfo{ExternalUserID: "1438959935970813"})
+	if !strings.Contains(meta, `"viewer_id":"1438959935970813"`) || !strings.Contains(meta, `"session_binding_id":"bind_123"`) || !strings.Contains(meta, `"auth_outcome":"validated"`) {
+		t.Fatalf("unexpected buildMuseProfileMeta output: %q", meta)
+	}
+}
+
+func TestMetaMuseProvider_OpenAccountWeb(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	p := NewMetaMuseProvider(nil, "https://api.muse.test")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_empty",
+			Email:     "empty@meta.ai",
+			Status:    "error",
+		},
+		{
+			SessionID: "muse_partial",
+			Email:     "partial@meta.ai",
+			Cookie:    "datr=only_partial_cookie",
+			Status:    "active",
+		},
+		{
+			SessionID:   "muse_valid",
+			Email:       "muse-1@meta.local",
+			AccountName: "Muse Creator",
+			Cookie:      "hatch_sess=sess_secret_999; datr=d1",
+			Proxy:       "http://127.0.0.1:7890",
+			Status:      "active",
+		},
+	}
+
+	// 1. 不存在的账号返回 error
+	if _, err := p.ExecuteAccountAction("non_existent", "open_web"); err == nil {
+		t.Fatalf("expected error for non-existent account")
+	}
+
+	// 2. 空 Cookie 与缺少 hatch_sess 均返回 ok=false
+	emptyRes, err := p.ExecuteAccountAction("muse_empty", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on empty cookie open_web: %v", err)
+	}
+	if emptyRes["ok"] != false {
+		t.Fatalf("expected ok=false for empty cookie, got %+v", emptyRes)
+	}
+
+	partialRes, err := p.ExecuteAccountAction("muse_partial", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on partial cookie open_web: %v", err)
+	}
+	if partialRes["ok"] != false || !strings.Contains(partialRes["error"].(string), "hatch_sess") {
+		t.Fatalf("expected ok=false mentioning hatch_sess, got %+v", partialRes)
+	}
+
+	// 3. 有效凭据注入与代理透传，且返回值脱敏不得包含明文 Cookie
+	var capturedSess *metaMuseSession
+	var capturedURL string
+	p.openBrowserFn = func(_ context.Context, sess *metaMuseSession, targetURL string) (string, error) {
+		capturedSess = sess
+		capturedURL = targetURL
+		return targetURL, nil
+	}
+
+	res, err := p.ExecuteAccountAction("muse_valid", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error on valid open_web: %v", err)
+	}
+	if res["ok"] != true || res["url"] != "https://muse.ai/" || res["proxy_bound"] != true {
+		t.Fatalf("unexpected open_web success result: %+v", res)
+	}
+	if capturedSess == nil || capturedSess.Cookie != "hatch_sess=sess_secret_999; datr=d1" || capturedSess.Proxy != "http://127.0.0.1:7890" || capturedURL != "https://muse.ai/" {
+		t.Fatalf("unexpected captured browser launch args: sess=%+v url=%q", capturedSess, capturedURL)
+	}
+	if msg, _ := res["message"].(string); !strings.Contains(msg, "Muse Creator") || !strings.Contains(msg, "http://127.0.0.1:7890") {
+		t.Fatalf("expected account display name and proxy hint in message, got %q", msg)
+	}
+	rawJSON, _ := json.Marshal(res)
+	if strings.Contains(string(rawJSON), "sess_secret_999") {
+		t.Fatalf("open_web response must not expose raw cookie secret: %s", string(rawJSON))
+	}
+
+	// 4. 浏览器启动失败返回 ok=false 与错误摘要
+	p.openBrowserFn = func(_ context.Context, _ *metaMuseSession, _ string) (string, error) {
+		return "", errors.New("chrome binary missing")
+	}
+	failRes, err := p.ExecuteAccountAction("muse_valid", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error when openBrowserFn fails: %v", err)
+	}
+	if failRes["ok"] != false || !strings.Contains(failRes["error"].(string), "chrome binary missing") {
+		t.Fatalf("expected ok=false with failure detail, got %+v", failRes)
 	}
 }

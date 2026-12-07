@@ -61,6 +61,16 @@ func resolveExtForMime(category, mimeType string) string {
 		return ".ogg"
 	case "application/json":
 		return ".json"
+	case "text/markdown":
+		return ".md"
+	case "text/plain":
+		return ".txt"
+	case "text/csv":
+		return ".csv"
+	case "application/pdf":
+		return ".pdf"
+	case "application/zip":
+		return ".zip"
 	}
 	if exts, _ := mime.ExtensionsByType(lower); len(exts) > 0 && exts[0] != "" {
 		return exts[0]
@@ -72,6 +82,8 @@ func resolveExtForMime(category, mimeType string) string {
 		return ".mp3"
 	case "voices":
 		return ".json"
+	case "files":
+		return ".bin"
 	default:
 		return ".png"
 	}
@@ -87,6 +99,8 @@ func normalizeMediaCategory(category string) string {
 		return "voices"
 	case "voice_samples", "voices-samples":
 		return "voice_samples"
+	case "files", "file", "documents", "docs":
+		return "files"
 	default:
 		return "images"
 	}

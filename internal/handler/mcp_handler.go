@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"time"
 
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
@@ -30,6 +31,7 @@ type MCPDeps struct {
 	Video        *VideoHandler
 	MediaLibrary *MediaLibraryHandler
 	ChatWork     *ChatWorkbenchHandler
+	Assets       *AssetVaultHandler
 	OpsLog       *opslog.Buffer
 }
 
@@ -611,6 +613,11 @@ func (h *MCPHandler) registerDramaTools() {
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
 			}
+			if proj != nil && proj.Timeline.RenderedMP4 != "" {
+				if localPath, ok := dh.ResolveRenderedMP4LocalPath(proj.Timeline.RenderedMP4); ok {
+					proj.Timeline.RenderedMP4LocalPath = localPath
+				}
+			}
 			return proj, nil
 		},
 	})
@@ -806,6 +813,47 @@ func (h *MCPHandler) registerDramaTools() {
 		},
 	})
 
+	r.RegisterTool(mcp.ToolDef{
+		Name:        "drama_export_mp4",
+		Description: "导出短剧工程最终 MP4 成片：若已渲染则校验并落盘返回 local_file_path 与视频元数据；若未渲染且配置了 RENDER_SERVICE_URL 可同步渲染；未配置渲染器时返回明确提示",
+		Scope:       mcp.ScopeDrama,
+		ReadOnly:    false,
+		Annotations: &mcp.ToolAnnotations{Title: "Export Drama MP4", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},
+		InputSchema: map[string]interface{}{
+			"type":     "object",
+			"required": []string{"project_id"},
+			"properties": map[string]interface{}{
+				"project_id":        map[string]interface{}{"type": "string"},
+				"render_if_missing": map[string]interface{}{"type": "boolean", "default": true},
+			},
+		},
+		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
+			if dh == nil || dh.engine == nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
+			}
+			var p struct {
+				ProjectID       string `json:"project_id"`
+				RenderIfMissing *bool  `json:"render_if_missing"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
+			}
+			pid := strings.TrimSpace(p.ProjectID)
+			if pid == "" {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "project_id is required")
+			}
+			renderIfMissing := true
+			if p.RenderIfMissing != nil {
+				renderIfMissing = *p.RenderIfMissing
+			}
+			res, err := dh.ExportProjectMP4(ctx, pid, renderIfMissing)
+			if err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+			}
+			return res, nil
+		},
+	})
+
 	r.RegisterResource(mcp.ResourceDef{
 		URI:         "ai-web-free://drama/capabilities",
 		Name:        "Drama Capabilities",
@@ -838,6 +886,7 @@ func (h *MCPHandler) registerStudioTools() {
 	video := h.deps.Video
 	audio := h.deps.Audio
 	chatWB := h.deps.ChatWork
+	assets := h.deps.Assets
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_gallery",
@@ -1035,7 +1084,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_video_tasks",
-		Description: "多模态视频生成与任务管理：generate（异步返回 task_id）/ get_task / list / rescue / delete / clear（delete 与 clear 需 confirm=true）",
+		Description: "多模态视频生成与任务管理：generate / get_task / wait_task / export_artifact / list / list_models / rescue / delete / clear（delete 与 clear 需 confirm=true）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Video Generation & Tasks", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -1043,13 +1092,21 @@ func (h *MCPHandler) registerStudioTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action":  map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "list", "rescue", "delete", "clear"}},
-				"task_id": map[string]interface{}{"type": "string"},
-				"prompt":  map[string]interface{}{"type": "string"},
-				"model":   map[string]interface{}{"type": "string"},
-				"query":   map[string]interface{}{"type": "string"},
-				"limit":   map[string]interface{}{"type": "integer", "default": 20},
-				"confirm": map[string]interface{}{"type": "boolean"},
+				"action":           map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "wait_task", "export_artifact", "list", "list_models", "rescue", "delete", "clear"}},
+				"task_id":          map[string]interface{}{"type": "string"},
+				"prompt":           map[string]interface{}{"type": "string"},
+				"model":            map[string]interface{}{"type": "string"},
+				"image_url":        map[string]interface{}{"type": "string"},
+				"audio_url":        map[string]interface{}{"type": "string"},
+				"duration":         map[string]interface{}{"type": "integer"},
+				"aspect_ratio":     map[string]interface{}{"type": "string", "description": "如 9:16、16:9、1:1"},
+				"resolution":       map[string]interface{}{"type": "string", "description": "如 720x1280、1280x720、1024x1024"},
+				"no_mock_fallback": map[string]interface{}{"type": "boolean"},
+				"timeout_sec":      map[string]interface{}{"type": "integer", "default": 120},
+				"ensure_local":     map[string]interface{}{"type": "boolean", "default": false},
+				"query":            map[string]interface{}{"type": "string"},
+				"limit":            map[string]interface{}{"type": "integer", "default": 20},
+				"confirm":          map[string]interface{}{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -1057,39 +1114,112 @@ func (h *MCPHandler) registerStudioTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "video handler not initialized")
 			}
 			var p struct {
-				Action  string `json:"action"`
-				TaskID  string `json:"task_id"`
-				Prompt  string `json:"prompt"`
-				Model   string `json:"model"`
-				Query   string `json:"query"`
-				Limit   int    `json:"limit"`
-				Confirm bool   `json:"confirm"`
+				Action         string `json:"action"`
+				TaskID         string `json:"task_id"`
+				Prompt         string `json:"prompt"`
+				Model          string `json:"model"`
+				ImageURL       string `json:"image_url"`
+				AudioURL       string `json:"audio_url"`
+				Duration       int    `json:"duration"`
+				AspectRatio    string `json:"aspect_ratio"`
+				Resolution     string `json:"resolution"`
+				NoMockFallback bool   `json:"no_mock_fallback"`
+				TimeoutSec     int    `json:"timeout_sec"`
+				EnsureLocal    bool   `json:"ensure_local"`
+				Query          string `json:"query"`
+				Limit          int    `json:"limit"`
+				Confirm        bool   `json:"confirm"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
 			switch p.Action {
 			case "generate":
-				if strings.TrimSpace(p.Prompt) == "" {
-					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "prompt is required")
+				if strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.ImageURL) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "prompt or image_url is required")
 				}
 				task, err := video.SubmitVideoTaskInternal(VideoGenerationRequest{
-					Prompt: p.Prompt,
-					Model:  p.Model,
+					Prompt:         p.Prompt,
+					Model:          p.Model,
+					ImageURL:       p.ImageURL,
+					AudioURL:       p.AudioURL,
+					Duration:       p.Duration,
+					AspectRatio:    p.AspectRatio,
+					Resolution:     p.Resolution,
+					NoMockFallback: p.NoMockFallback,
 				})
 				if err != nil {
-					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+					if errors.Is(err, ErrNoVideoProvider) {
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+					}
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 				}
 				return task, nil
 			case "get_task":
 				if p.TaskID == "" {
 					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
 				}
-				task, ok := video.GetVideoTaskInternal(p.TaskID)
+				task, ok := video.GetVideoTaskEnriched(p.TaskID)
 				if !ok {
 					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task not found: %s", p.TaskID)
 				}
 				return task, nil
+			case "wait_task":
+				if p.TaskID == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
+				}
+				timeoutSec := p.TimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = 120
+				}
+				if timeoutSec > 300 {
+					timeoutSec = 300
+				}
+				waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+				defer cancel()
+				ticker := time.NewTicker(500 * time.Millisecond)
+				defer ticker.Stop()
+
+				for {
+					task, ok := video.GetVideoTaskEnriched(p.TaskID)
+					if !ok {
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task not found: %s", p.TaskID)
+					}
+					switch task.Status {
+					case "SUCCEEDED":
+						if p.EnsureLocal {
+							if _, err := video.EnsureVideoLocal(waitCtx, p.TaskID); err != nil {
+								return nil, mcp.ErrorWithCode(mcp.CodeToolError, "ensure local artifact failed: %v", err)
+							}
+							task, _ = video.GetVideoTaskEnriched(p.TaskID)
+						}
+						return task, nil
+					case "FAILED":
+						return nil, mcp.ErrorWithCode(mcp.CodeToolError, "video task failed: %s", task.ErrorMsg)
+					}
+					select {
+					case <-waitCtx.Done():
+						if ctx.Err() != nil {
+							return nil, mcp.ErrorWithCode(mcp.CodeToolError, "wait_task cancelled: %v", ctx.Err())
+						}
+						return map[string]interface{}{
+							"timed_out": true,
+							"task":      task,
+						}, nil
+					case <-ticker.C:
+					}
+				}
+			case "export_artifact":
+				if p.TaskID == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
+				}
+				art, err := video.EnsureVideoLocal(ctx, p.TaskID)
+				if err != nil {
+					return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+				}
+				return art, nil
+			case "list_models":
+				return map[string]interface{}{"models": video.BuildVideoModelsList()}, nil
 			case "list":
 				limit := p.Limit
 				if limit <= 0 {
@@ -1241,7 +1371,203 @@ func (h *MCPHandler) registerStudioTools() {
 		},
 	})
 
+	r.RegisterTool(mcp.ToolDef{
+		Name:        "studio_asset_vault",
+		Description: "统一用户收藏与创意资产库：list / search / get / create / fetch_url / update / delete / list_collections / create_collection（delete 需 confirm=true）",
+		Scope:       mcp.ScopeStudio,
+		ReadOnly:    false,
+		Annotations: &mcp.ToolAnnotations{Title: "User Asset Vault", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
+		InputSchema: map[string]interface{}{
+			"type":     "object",
+			"required": []string{"action"},
+			"properties": map[string]interface{}{
+				"action":          map[string]interface{}{"type": "string", "enum": []string{"list", "search", "get", "create", "fetch_url", "update", "delete", "list_collections", "create_collection"}},
+				"id":              map[string]interface{}{"type": "string"},
+				"type":            map[string]interface{}{"type": "string", "enum": []string{"all", "prompt", "image", "video", "audio", "character", "text", "file"}},
+				"sub_type":        map[string]interface{}{"type": "string"},
+				"title":           map[string]interface{}{"type": "string"},
+				"description":     map[string]interface{}{"type": "string"},
+				"content":         map[string]interface{}{"type": "string"},
+				"negative_prompt": map[string]interface{}{"type": "string"},
+				"variables_json":  map[string]interface{}{"type": "string"},
+				"meta_json":       map[string]interface{}{"type": "string"},
+				"collection_id":   map[string]interface{}{"type": "string"},
+				"name":            map[string]interface{}{"type": "string"},
+				"tags":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"url":             map[string]interface{}{"type": "string"},
+				"query":           map[string]interface{}{"type": "string"},
+				"pinned":          map[string]interface{}{"type": "boolean"},
+				"favorite":        map[string]interface{}{"type": "boolean"},
+				"limit":           map[string]interface{}{"type": "integer", "default": 20},
+				"confirm":         map[string]interface{}{"type": "boolean"},
+			},
+		},
+		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
+			if assets == nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "asset vault handler not initialized")
+			}
+			var p struct {
+				Action         string   `json:"action"`
+				ID             string   `json:"id"`
+				Type           string   `json:"type"`
+				SubType        string   `json:"sub_type"`
+				Title          string   `json:"title"`
+				Description    string   `json:"description"`
+				Content        string   `json:"content"`
+				NegativePrompt string   `json:"negative_prompt"`
+				VariablesJSON  string   `json:"variables_json"`
+				MetaJSON       string   `json:"meta_json"`
+				CollectionID   string   `json:"collection_id"`
+				Name           string   `json:"name"`
+				Tags           []string `json:"tags"`
+				URL            string   `json:"url"`
+				Query          string   `json:"query"`
+				Pinned         *bool    `json:"pinned"`
+				Favorite       *bool    `json:"favorite"`
+				Limit          int      `json:"limit"`
+				Confirm        bool     `json:"confirm"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
+			}
+			switch p.Action {
+			case "list", "search":
+				q := url.Values{}
+				if p.Query != "" {
+					q.Set("q", p.Query)
+				}
+				if p.Type != "" {
+					q.Set("type", p.Type)
+				}
+				if p.SubType != "" {
+					q.Set("sub_type", p.SubType)
+				}
+				if p.CollectionID != "" {
+					q.Set("collection_id", p.CollectionID)
+				}
+				if p.Pinned != nil && *p.Pinned {
+					q.Set("pinned", "true")
+				}
+				if p.Favorite != nil && *p.Favorite {
+					q.Set("favorite", "true")
+				}
+				if p.Limit > 0 {
+					q.Set("page_size", fmt.Sprintf("%d", p.Limit))
+				}
+				return invokeGinJSON(ctx, assets.ListAssets, http.MethodGet, "/admin/api/v1/assets", nil, q, nil)
+			case "get":
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
+				}
+				return invokeGinJSON(ctx, assets.GetAsset, http.MethodGet, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
+			case "create":
+				body := map[string]interface{}{
+					"type":            p.Type,
+					"sub_type":        p.SubType,
+					"title":           p.Title,
+					"description":     p.Description,
+					"content":         p.Content,
+					"negative_prompt": p.NegativePrompt,
+					"variables_json":  p.VariablesJSON,
+					"meta_json":       p.MetaJSON,
+					"collection_id":   p.CollectionID,
+					"tags":            p.Tags,
+					"url":             p.URL,
+					"source":          "copilot",
+				}
+				if p.Pinned != nil {
+					body["is_pinned"] = *p.Pinned
+				}
+				if p.Favorite != nil {
+					body["is_favorite"] = *p.Favorite
+				}
+				return invokeGinJSON(ctx, assets.CreateAsset, http.MethodPost, "/admin/api/v1/assets", nil, nil, body)
+			case "fetch_url":
+				if strings.TrimSpace(p.URL) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "url is required")
+				}
+				body := map[string]interface{}{
+					"url":           p.URL,
+					"type":          p.Type,
+					"sub_type":      p.SubType,
+					"title":         p.Title,
+					"description":   p.Description,
+					"collection_id": p.CollectionID,
+					"tags":          p.Tags,
+				}
+				return invokeGinJSON(ctx, assets.FetchURLAsset, http.MethodPost, "/admin/api/v1/assets/fetch-url", nil, nil, body)
+			case "update":
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
+				}
+				body := map[string]interface{}{}
+				if p.Title != "" {
+					body["title"] = p.Title
+				}
+				if p.Description != "" {
+					body["description"] = p.Description
+				}
+				if p.Content != "" {
+					body["content"] = p.Content
+				}
+				if p.NegativePrompt != "" {
+					body["negative_prompt"] = p.NegativePrompt
+				}
+				if p.CollectionID != "" {
+					body["collection_id"] = p.CollectionID
+				}
+				if p.Tags != nil {
+					body["tags"] = p.Tags
+				}
+				if p.Pinned != nil {
+					body["is_pinned"] = *p.Pinned
+				}
+				if p.Favorite != nil {
+					body["is_favorite"] = *p.Favorite
+				}
+				return invokeGinJSON(ctx, assets.UpdateAsset, http.MethodPut, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, body)
+			case "delete":
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
+				}
+				if err := mcp.RequireConfirm(p.Confirm, "studio_asset_vault:delete:"+p.ID); err != nil {
+					return nil, err
+				}
+				return invokeGinJSON(ctx, assets.DeleteAsset, http.MethodDelete, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
+			case "list_collections":
+				return invokeGinJSON(ctx, assets.ListCollections, http.MethodGet, "/admin/api/v1/asset-collections", nil, nil, nil)
+			case "create_collection":
+				return invokeGinJSON(ctx, assets.CreateCollection, http.MethodPost, "/admin/api/v1/asset-collections", nil, nil, map[string]interface{}{
+					"name":        firstNonEmptyString(p.Name, p.Title),
+					"description": p.Description,
+				})
+			default:
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "unknown action: %s", p.Action)
+			}
+		},
+	})
+
 	// 创作域只读 Resources
+	r.RegisterResource(mcp.ResourceDef{
+		URI:         "ai-web-free://studio/asset-vault",
+		Name:        "User Asset Vault",
+		Description: "统一用户收藏与创意资产库（提示词/图片/视频/音频/角色/文件）",
+		Scope:       mcp.ScopeStudio,
+		Handler: func(ctx context.Context, callCtx mcp.CallContext) (interface{}, string, error) {
+			res, err := r.CallTool(ctx, callCtx, "studio_asset_vault", json.RawMessage(`{"action":"list","limit":20}`))
+			return res, "application/json", err
+		},
+	})
+	r.RegisterResource(mcp.ResourceDef{
+		URI:         "ai-web-free://studio/asset-collections",
+		Name:        "User Asset Collections",
+		Description: "用户资产合集列表",
+		Scope:       mcp.ScopeStudio,
+		Handler: func(ctx context.Context, callCtx mcp.CallContext) (interface{}, string, error) {
+			res, err := r.CallTool(ctx, callCtx, "studio_asset_vault", json.RawMessage(`{"action":"list_collections"}`))
+			return res, "application/json", err
+		},
+	})
 	r.RegisterResource(mcp.ResourceDef{
 		URI:         "ai-web-free://studio/gallery",
 		Name:        "Gallery Works",

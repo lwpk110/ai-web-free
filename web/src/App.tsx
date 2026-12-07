@@ -4,6 +4,7 @@ import {
   Copy,
   Film,
   Flame,
+  FolderHeart,
   Globe,
   Image as ImageIcon,
   LayoutGrid,
@@ -85,6 +86,9 @@ const VideoStudio = lazy(() =>
 const DealsView = lazy(() =>
   import("./views/DealsView").then((m) => ({ default: m.DealsView }))
 );
+const AssetsVaultView = lazy(() =>
+  import("./views/AssetsVaultView").then((m) => ({ default: m.AssetsVaultView }))
+);
 
 const ViewLoadingFallback: React.FC = () => (
   <div className="flex-1 h-full min-h-[280px] flex items-center justify-center gap-2 text-xs z-text-muted">
@@ -119,6 +123,7 @@ function resolveRouteFromHash(): RouteKey {
   if (h.startsWith("tts")) return "tts";
   if (h.startsWith("video")) return "video";
   if (h.startsWith("drama") || h.startsWith("prototype")) return "drama";
+  if (h.startsWith("assets")) return "assets";
   return "overview";
 }
 
@@ -150,6 +155,8 @@ function renderNavIcon(id: RouteKey) {
       return <Video size={15} className="shrink-0" />;
     case "drama":
       return <Film size={15} className="shrink-0" />;
+    case "assets":
+      return <FolderHeart size={15} className="shrink-0" />;
   }
 }
 
@@ -306,7 +313,7 @@ export const App: React.FC = () => {
   const currentNav =
     NAV_ITEMS.find((n) => n.id === route) || NAV_ITEMS[0];
   const fullEdge =
-    route === "chat" || route === "image" || route === "drama" || route === "tts" || route === "video";
+    route === "chat" || route === "image" || route === "drama" || route === "tts" || route === "video" || route === "assets";
 
   const portHint = window.location.port ? `:${window.location.port}/v1` : "/v1";
 
@@ -710,6 +717,8 @@ export const App: React.FC = () => {
                     <TTSStudio />
                   ) : route === "video" ? (
                     <VideoStudio />
+                  ) : route === "assets" ? (
+                    <AssetsVaultView />
                   ) : (
                     <ShortDramaStudio />
                   )

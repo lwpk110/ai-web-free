@@ -210,3 +210,57 @@ func TestPoolSyncPersistentAccounts(t *testing.T) {
 		t.Fatalf("expected new PUID account initialized in pool, got %+v", gotNew)
 	}
 }
+
+func TestNewPoolAndSyncPersistentAccounts_DefensiveDedup(t *testing.T) {
+	a1 := CreateAccount("", TypeFree, DefaultProfiles)
+	a1.Email = "PoolDup@Example.com"
+	a1.Password = "pass-1"
+	a1.Status = StatusPending
+
+	a2 := CreateAccount("tok-fresh", TypeFree, DefaultProfiles)
+	a2.Email = "pooldup@example.com"
+	a2.Status = StatusActive
+	a2.ExpiresAt = time.Now().Add(8 * time.Hour)
+
+	p := NewPool([]*Account{a1, a2})
+	if got := p.Stats().Total; got != 1 {
+		t.Fatalf("NewPool expected 1 deduplicated account, got %d", got)
+	}
+	cur := p.FindByEmail("pooldup@example.com")
+	if cur == nil || cur.Password != "pass-1" || cur.Token != "tok-fresh" || cur.Status != StatusActive {
+		t.Fatalf("NewPool merged account mismatch: %+v", cur)
+	}
+
+	// AddAccount 重复邮箱应合并而非新增第 2 条
+	a3 := CreateAccount("", TypeFree, DefaultProfiles)
+	a3.Email = "POOLDUP@example.com"
+	a3.TOTPSecret = "TOTP-3"
+	p.AddAccount(a3)
+	if got := p.Stats().Total; got != 1 {
+		t.Fatalf("AddAccount expected pool total to stay 1, got %d", got)
+	}
+	if cur.TOTPSecret != "TOTP-3" {
+		t.Fatalf("expected TOTP merged into existing account, got %q", cur.TOTPSecret)
+	}
+
+	// SyncPersistentAccounts 传入含重复邮箱及新主键的快照，应去重且原位更新
+	incDup1 := CreateAccount("tok-sync-old", TypeFree, DefaultProfiles)
+	incDup1.ID = "migrated-det-id"
+	incDup1.Email = "pooldup@example.com"
+	incDup1.Status = StatusActive
+
+	incDup2 := CreateAccount("tok-sync-new", TypeFree, DefaultProfiles)
+	incDup2.ID = "migrated-det-id-2"
+	incDup2.Email = "PoolDup@example.com"
+	incDup2.Status = StatusBanned
+	incDup2.LastError = "account_deactivated"
+
+	_, updated, _ := p.SyncPersistentAccounts([]*Account{incDup1, incDup2})
+	if updated == 0 || p.Stats().Total != 1 {
+		t.Fatalf("SyncPersistentAccounts expected 1 updated account, total=%d updated=%d", p.Stats().Total, updated)
+	}
+	after := p.FindByEmail("pooldup@example.com")
+	if after != cur || after.Status != StatusBanned || after.LastError != "account_deactivated" {
+		t.Fatalf("expected in-place banned update preserving pointer, got %+v", after)
+	}
+}

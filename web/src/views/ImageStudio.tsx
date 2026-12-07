@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Flame,
+  FolderHeart,
   Globe,
   Heart,
   Image as ImageIcon,
@@ -42,12 +43,38 @@ import {
   type PromptSyncStatus,
   type PromptVariable,
   type ProviderDescriptor,
+  type UserAsset,
 } from "../api/client";
 import { NoticeBanner } from "../components/ui";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  parseAssetVariables,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
 import { dispatchChatRemix } from "../lib/chatRemixBridge";
 import { dispatchDramaCanvas } from "../lib/dramaCanvasBridge";
+import {
+  extractClipboardImageFiles,
+  isModalContextActive,
+  MAX_IMAGE_REFERENCE_FILES,
+  mergeReferenceFiles,
+  resolvePasteReferenceOutcome,
+  resolveReferenceUploadNotice,
+  supportsImageReferenceEdits,
+} from "../lib/imageReferencePaste";
+import {
+  buildChatGPTImageModelCards,
+  buildImageChannels,
+  isChatGPTImageModelId,
+} from "../lib/imageChannelModels";
 import { toThumbImageUrl } from "../lib/mediaUrl";
 import { useModelsCatalog } from "../lib/models";
 import {
@@ -88,9 +115,19 @@ const MODEL_CARDS = [
     tag: "预览",
   },
   {
+    id: "gpt-image-1",
+    desc: "OpenAI 标准文生图兼容别名",
+    tag: "兼容",
+  },
+  {
     id: "dall-e-3",
     desc: "OpenAI 标准兼容自动映射",
     tag: "兼容",
+  },
+  {
+    id: "grok-2-image",
+    desc: "xAI Aurora 原生文生图",
+    tag: "生图",
   },
   {
     id: "flux-schnell",
@@ -106,6 +143,31 @@ const MODEL_CARDS = [
     id: "jimeng-4.5",
     desc: "字节即梦 4.5 电影级质感生图",
     tag: "每日积分",
+  },
+  {
+    id: "gemini-2.5-flash-image",
+    desc: "Google Gemini Nano Banana 快速生图与多图参考编辑",
+    tag: "Gemini生图",
+  },
+  {
+    id: "gemini-3-pro-image",
+    desc: "Google Gemini 3 Pro Nano Banana 高精细节生图编辑",
+    tag: "Gemini旗舰",
+  },
+  {
+    id: "imagen-4",
+    desc: "Google Imagen 4 / Labs Whisk 高清摄影质感",
+    tag: "Imagen 4",
+  },
+  {
+    id: "imagen-3",
+    desc: "Google Imagen 3 均衡生图与创意排版",
+    tag: "Imagen 3",
+  },
+  {
+    id: "nano-banana",
+    desc: "Google Gemini 原生图像生成与参考编辑",
+    tag: "Nano Banana",
   },
 ];
 
@@ -149,6 +211,9 @@ const GALLERY_SOURCE_LABELS: Record<string, string> = {
 function galleryCategoryLabel(category?: string): string {
   return GALLERY_CATEGORIES.find((item) => item.value === category)?.label || "通用生图";
 }
+
+const PROMPT_TOOLBAR_BTN_CLS =
+  "inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border z-border z-canvas z-ghost-btn px-2 py-1 text-[11px] font-medium z-text-sec cursor-pointer disabled:opacity-45";
 
 const FALLBACK_PRESETS = [
   {
@@ -541,6 +606,7 @@ const PlazaPromptCard: React.FC<PlazaPromptCardProps> = ({
 export const ImageStudio: React.FC = () => {
   const {
     imageModels,
+    getImageModels,
     source: modelsSource,
     loading: modelsLoading,
     refresh: refreshModels,
@@ -571,46 +637,43 @@ export const ImageStudio: React.FC = () => {
     void loadImageProviders();
   }, [loadImageProviders]);
 
-  const modelCards = useMemo(() => {
-    if (imageModels.length > 0) {
-      return imageModels.map((m) => ({
-        id: m.id,
-        desc: m.subtitle,
-        tag: m.tag,
-      }));
-    }
-    return MODEL_CARDS.filter(
-      (m) => m.id.startsWith("gpt-image-") || m.id === "dall-e-3"
-    );
-  }, [imageModels]);
+  const chatgptFallbackCards = useMemo(
+    () => MODEL_CARDS.filter((m) => isChatGPTImageModelId(m.id)),
+    []
+  );
 
-  const imageChannels = useMemo(() => {
-    const channels = imageProviders
-      .map((provider) => {
-        const models =
-          provider.id === "chatgpt"
-            ? modelCards
-            : (provider.image_models || []).map((id) => ({
-                id,
-                desc: `${provider.name} 生图模型`,
-                tag: "生图",
-              }));
-        return { ...provider, models };
-      })
-      .filter((provider) => provider.models.length > 0)
-      .sort((a, b) => {
-        if (a.id === "chatgpt") return -1;
-        if (b.id === "chatgpt") return 1;
-        return a.name.localeCompare(b.name);
-      });
-    return channels;
-  }, [imageProviders, modelCards]);
+  const chatgptCatalogModels = useMemo(
+    () => getImageModels("chatgpt"),
+    [getImageModels]
+  );
+
+  const chatgptModelCards = useMemo(
+    () =>
+      buildChatGPTImageModelCards({
+        catalogModels: chatgptCatalogModels,
+        fallbackCards: chatgptFallbackCards,
+        knownCards: MODEL_CARDS,
+      }),
+    [chatgptCatalogModels, chatgptFallbackCards]
+  );
+
+  const imageChannels = useMemo(
+    () =>
+      buildImageChannels({
+        providers: imageProviders,
+        chatgptCatalogModels,
+        allImageCatalogModels: imageModels,
+        fallbackChatGPTCards: chatgptFallbackCards,
+        knownCards: MODEL_CARDS,
+      }),
+    [imageProviders, chatgptCatalogModels, imageModels, chatgptFallbackCards]
+  );
 
   const [mode, setMode] = useState<"generations" | "edits">("generations");
   const [imageProviderId, setImageProviderId] = useState("chatgpt");
   const [prompt, setPrompt] = useState(FALLBACK_PRESETS[0].prompt);
   const [model, setModel] = useState(
-    () => modelCards[0]?.id || "gpt-image-2.5-sunburst"
+    () => chatgptModelCards[0]?.id || "gpt-image-2.5-sunburst"
   );
   const [size, setSize] = useState("1024x1024");
   const [quality, setQuality] = useState("hd");
@@ -622,6 +685,9 @@ export const ImageStudio: React.FC = () => {
     const activeChannel = imageChannels.find((channel) => channel.id === imageProviderId);
     const channel = activeChannel || imageChannels[0];
     if (channel.id !== imageProviderId) setImageProviderId(channel.id);
+    if (!supportsImageReferenceEdits(channel.id)) {
+      setMode((prevMode) => (prevMode === "edits" ? "generations" : prevMode));
+    }
     setModel((prev) =>
       channel.models.some((item) => item.id === prev)
         ? prev
@@ -633,7 +699,9 @@ export const ImageStudio: React.FC = () => {
   const activeImageChannel = imageChannels.find(
     (channel) => channel.id === imageProviderId
   );
-  const activeModelCards = activeImageChannel?.models || modelCards;
+  const activeModelCards =
+    activeImageChannel?.models ||
+    (imageProviderId === "chatgpt" ? chatgptModelCards : []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -687,10 +755,13 @@ export const ImageStudio: React.FC = () => {
   const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
   const [expandingPrompt, setExpandingPrompt] = useState(false);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [activeTemplate, setActiveTemplate] =
     useState<ActiveTemplateState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const filesRef = useRef<File[]>(files);
+  filesRef.current = files;
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const syncPollTimerRef = useRef<number | null>(null);
   const warmupTimerRef = useRef<number | null>(null);
@@ -865,13 +936,78 @@ export const ImageStudio: React.FC = () => {
     };
   }, [files]);
 
-  const appendFiles = (incoming: FileList | File[]) => {
-    const valid = Array.from(incoming).filter((f) =>
-      f.type.startsWith("image/")
-    );
-    if (valid.length === 0) return;
-    setFiles((prev) => [...prev, ...valid].slice(0, 4));
-  };
+  const appendFiles = useCallback(
+    (
+      incoming: FileList | File[],
+      options?: { silentSuccess?: boolean }
+    ): number => {
+      const mergeResult = mergeReferenceFiles(
+        filesRef.current,
+        incoming,
+        MAX_IMAGE_REFERENCE_FILES
+      );
+      if (mergeResult.validCount === 0) return 0;
+
+      if (mergeResult.addedCount > 0) {
+        filesRef.current = mergeResult.nextFiles;
+        setFiles(mergeResult.nextFiles);
+      }
+
+      const uploadNotice = resolveReferenceUploadNotice(mergeResult, "upload");
+      if (
+        uploadNotice &&
+        (!options?.silentSuccess || uploadNotice.type !== "success")
+      ) {
+        setNotice(uploadNotice);
+      }
+      return mergeResult.addedCount;
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (
+        isModalContextActive({
+          cloudKeyModalOpen,
+          vaultPickerOpen,
+          hasLightboxItem: Boolean(lightboxItem),
+          target: e.target,
+          hasDialogInDom: Boolean(
+            document.querySelector('[role="dialog"], [aria-modal="true"]')
+          ),
+        })
+      ) {
+        return;
+      }
+
+      const pastedImages = extractClipboardImageFiles(e.clipboardData);
+      if (pastedImages.length === 0) return;
+
+      const outcome = resolvePasteReferenceOutcome({
+        currentFiles: filesRef.current,
+        pastedImages,
+        imageProviderId,
+        mode,
+        maxCount: MAX_IMAGE_REFERENCE_FILES,
+      });
+      if (!outcome.handled) return;
+
+      e.preventDefault();
+      if (outcome.nextFiles !== filesRef.current) {
+        filesRef.current = outcome.nextFiles;
+        setFiles(outcome.nextFiles);
+      }
+      if (outcome.nextMode !== mode) {
+        setMode(outcome.nextMode);
+      }
+      setError(null);
+      setNotice(outcome.notice);
+    };
+
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [cloudKeyModalOpen, vaultPickerOpen, lightboxItem, imageProviderId, mode]);
 
   const removeFileAt = (idx: number) => {
     setFiles((prev) => prev.filter((_, i) => i !== idx));
@@ -1018,11 +1154,14 @@ export const ImageStudio: React.FC = () => {
     size: string;
     mode: "generations" | "edits";
   } => {
-    const nextMode: "generations" | "edits" =
-      item.recommended_mode === "edits" ? "edits" : "generations";
     const recommendedChannel = imageChannels.find((channel) =>
       channel.models.some((m) => m.id === item.recommended_model)
     );
+    const targetChannelId = recommendedChannel?.id || imageProviderId;
+    const nextMode: "generations" | "edits" =
+      item.recommended_mode === "edits" && supportsImageReferenceEdits(targetChannelId)
+        ? "edits"
+        : "generations";
     const nextModel = recommendedChannel ? item.recommended_model : model;
     const nextSize = ASPECT_OPTIONS.some((a) => a.value === item.recommended_size)
       ? item.recommended_size
@@ -1115,6 +1254,9 @@ export const ImageStudio: React.FC = () => {
       if (recommendedChannel) {
         setImageProviderId(recommendedChannel.id);
         setModel(expanded.recommended_model);
+        if (!supportsImageReferenceEdits(recommendedChannel.id)) {
+          setMode("generations");
+        }
       }
       if (vars.length > 0) {
         setActiveTemplate({
@@ -1256,6 +1398,9 @@ export const ImageStudio: React.FC = () => {
     if (sourceChannel) {
       setImageProviderId(sourceChannel.id);
       setModel(item.model);
+      if (!supportsImageReferenceEdits(sourceChannel.id)) {
+        setMode("generations");
+      }
     }
     if (ASPECT_OPTIONS.some((a) => a.value === item.size)) {
       setSize(item.size);
@@ -1306,6 +1451,130 @@ export const ImageStudio: React.FC = () => {
     });
   };
 
+  const applyUserAssetToImageStudio = useCallback(
+    async (asset: UserAsset, action?: string) => {
+      const meta = parseAssetMeta(asset);
+      const modelId = typeof meta.model === "string" ? meta.model : "";
+      let effectiveProviderId = imageProviderId;
+      if (modelId) {
+        const ch = imageChannels.find((channel) =>
+          channel.models.some((m) => m.id === modelId)
+        );
+        if (ch) {
+          effectiveProviderId = ch.id;
+          setImageProviderId(ch.id);
+          setModel(modelId);
+          if (!supportsImageReferenceEdits(ch.id)) {
+            setMode("generations");
+          }
+        }
+      }
+      const sizeVal = typeof meta.size === "string" ? meta.size : "";
+      if (ASPECT_OPTIONS.some((a) => a.value === sizeVal)) {
+        setSize(sizeVal);
+      }
+
+      let addedCount = 0;
+      if (asset.type === "image" && asset.url) {
+        try {
+          const res = await fetch(asset.url);
+          if (res.ok) {
+            const blob = await res.blob();
+            const ext = blob.type.includes("jpeg")
+              ? "jpg"
+              : blob.type.includes("webp")
+                ? "webp"
+                : "png";
+            const file = new File([blob], `${asset.id}.${ext}`, {
+              type: blob.type || "image/png",
+            });
+            addedCount = appendFiles([file], { silentSuccess: true });
+            if (supportsImageReferenceEdits(effectiveProviderId)) {
+              setMode("edits");
+            }
+          }
+        } catch {
+          // ignore fetch error
+        }
+        const promptSource = asset.parent_asset?.content || asset.content || "";
+        if (promptSource && !prompt.trim()) {
+          setPrompt(promptSource);
+        }
+        if (addedCount > 0) {
+          setNotice({
+            type: "success",
+            text: `已从资产库加载参考图「${asset.title}」`,
+          });
+        }
+        return;
+      }
+
+      const textVal = (asset.content || asset.description || "").trim();
+      if (textVal) {
+        const vars = parseAssetVariables(asset);
+        if (vars.length > 0) {
+          const initialVals: Record<string, string> = {};
+          vars.forEach((v) => {
+            initialVals[v.key] = v.default_value;
+          });
+          setActiveTemplate({
+            title: asset.title,
+            template: textVal,
+            variables: vars,
+            values: initialVals,
+          });
+          setPrompt(renderTemplatePrompt(textVal, vars, initialVals));
+        } else {
+          setActiveTemplate(null);
+          setPrompt(textVal);
+        }
+      }
+      const attachRefUrl =
+        action === "bundle" ? asset.cover_url || asset.attachments?.[0]?.url || asset.url : "";
+      if (attachRefUrl) {
+        try {
+          const res = await fetch(attachRefUrl);
+          if (res.ok) {
+            const blob = await res.blob();
+            const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
+            const file = new File([blob], `${asset.id}-ref.${ext}`, {
+              type: blob.type || "image/png",
+            });
+            appendFiles([file]);
+            setMode("edits");
+          }
+        } catch {
+          // ignore fetch error
+        }
+      } else if (meta.mode === "edits" || meta.mode === "generations") {
+        setMode(meta.mode);
+      }
+      setNotice({
+        type: "success",
+        text: attachRefUrl
+          ? `已从资产库引用「${asset.title}」及封面参考图`
+          : `已从资产库引用「${asset.title}」`,
+      });
+    },
+    [appendFiles, imageChannels, imageProviderId, prompt]
+  );
+
+  useEffect(() => {
+    const pending = consumePendingAssetDispatch("image");
+    if (pending?.asset) {
+      void applyUserAssetToImageStudio(pending.asset, pending.action);
+    }
+    const onDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "image" && payload.asset) {
+        consumePendingAssetDispatch("image");
+        void applyUserAssetToImageStudio(payload.asset, payload.action);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+    return () => window.removeEventListener(ASSET_DISPATCH_EVENT, onDispatch);
+  }, [applyUserAssetToImageStudio]);
+
   const handleUseAsReference = async (item: HydratedImageItem) => {
     try {
       let blob = item.blob;
@@ -1319,12 +1588,16 @@ export const ImageStudio: React.FC = () => {
       }
       const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
       const file = new File([blob], `${item.id}.${ext}`, { type: blob.type || "image/png" });
-      appendFiles([file]);
-      setMode("edits");
+      const addedCount = appendFiles([file], { silentSuccess: true });
+      if (supportsImageReferenceEdits(imageProviderId)) {
+        setMode("edits");
+      }
       if (!prompt.trim() && (item.revisedPrompt || item.prompt)) {
         setPrompt(item.revisedPrompt || item.prompt);
       }
-      setNotice({ type: "success", text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为图生图参考图` });
+      if (addedCount > 0) {
+        setNotice({ type: "success", text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为图生图参考图` });
+      }
     } catch {
       setNotice({ type: "info", text: "加载参考图失败，请稍后重试" });
     }
@@ -1420,12 +1693,12 @@ export const ImageStudio: React.FC = () => {
                 setMode("edits");
                 setError(null);
               }}
-              disabled={imageProviderId !== "chatgpt"}
+              disabled={!supportsImageReferenceEdits(imageProviderId)}
               className={`inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg cursor-pointer transition-all ${
                 mode === "edits"
                   ? "p-seg-active font-semibold"
                   : "z-text-muted z-ghost-btn"
-              } ${imageProviderId !== "chatgpt" ? "opacity-45 cursor-not-allowed" : ""}`}
+              } ${!supportsImageReferenceEdits(imageProviderId) ? "opacity-45 cursor-not-allowed" : ""}`}
             >
               <Layers size={12} />
               <span>参考图编辑</span>
@@ -1444,7 +1717,7 @@ export const ImageStudio: React.FC = () => {
                     onClick={() => {
                       setImageProviderId(channel.id);
                       setModel(channel.models[0]?.id || "");
-                      if (channel.id !== "chatgpt") setMode("generations");
+                      if (!supportsImageReferenceEdits(channel.id)) setMode("generations");
                       setError(null);
                     }}
                     className={`min-w-0 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
@@ -1615,7 +1888,7 @@ export const ImageStudio: React.FC = () => {
           {mode === "edits" && (
             <div className="space-y-2">
               <label className="font-medium z-text-sec block">
-                参考图上传（最多 4 张）
+                参考图上传（最多 {MAX_IMAGE_REFERENCE_FILES} 张）
               </label>
               <input
                 ref={fileInputRef}
@@ -1647,8 +1920,10 @@ export const ImageStudio: React.FC = () => {
                 <div className="flex justify-center z-text-muted">
                   <UploadCloud size={18} />
                 </div>
-                <div className="font-medium">点击或拖拽参考图至此处</div>
-                <div className="z-text-muted">支持 PNG / JPG / WebP</div>
+                <div className="font-medium">点击、拖拽或 Ctrl+V 粘贴参考图至此处</div>
+                <div className="z-text-muted">
+                  支持 PNG / JPG / WebP · 最多 {MAX_IMAGE_REFERENCE_FILES} 张
+                </div>
               </div>
               <a
                 href="#/chat"
@@ -1687,20 +1962,22 @@ export const ImageStudio: React.FC = () => {
 
           {/* Prompt + AI Expand + Random + Interactive Variables */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label className="font-medium z-text-sec">Prompt 提示词</label>
-              <div className="flex items-center gap-1">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-medium z-text-sec">Prompt 提示词</label>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleExpandPrompt}
                   disabled={!prompt.trim() || expandingPrompt}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer disabled:opacity-45"
+                  className={PROMPT_TOOLBAR_BTN_CLS}
                   title="调用本机号池将简短想法扩写为大师级生图提示词"
                 >
                   {expandingPrompt ? (
-                    <Loader2 size={11} className="animate-spin" />
+                    <Loader2 size={12} className="animate-spin" />
                   ) : (
-                    <Sparkles size={11} />
+                    <Sparkles size={12} />
                   )}
                   <span>{expandingPrompt ? "扩写中..." : "AI 扩写"}</span>
                 </button>
@@ -1708,10 +1985,10 @@ export const ImageStudio: React.FC = () => {
                   type="button"
                   onClick={handleRandomInspiration}
                   disabled={plazaItems.length === 0}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] font-medium cursor-pointer disabled:opacity-45"
+                  className={PROMPT_TOOLBAR_BTN_CLS}
                   title="从提示词广场随机抽取一条高分灵感"
                 >
-                  <Dices size={11} />
+                  <Dices size={12} />
                   <span>随机灵感</span>
                 </button>
                 <PromptChatAssistant
@@ -1721,6 +1998,38 @@ export const ImageStudio: React.FC = () => {
                   value={prompt}
                   onApply={setPrompt}
                   context={`生成模型：${model}`}
+                  className={PROMPT_TOOLBAR_BTN_CLS}
+                  iconSize={12}
+                />
+                <button
+                  type="button"
+                  onClick={() => setVaultPickerOpen(true)}
+                  className={PROMPT_TOOLBAR_BTN_CLS}
+                  title="从统一收藏与资产库引用提示词或参考图"
+                >
+                  <FolderHeart size={12} className="text-indigo-500" />
+                  <span>资产库</span>
+                </button>
+                <QuickSaveAssetButton
+                  label="收藏"
+                  savedLabel="已存"
+                  className="h-7 rounded-lg"
+                  idleClassName="z-canvas z-ghost-btn z-text-sec"
+                  buildPayload={() => {
+                    const p = prompt.trim();
+                    if (!p) return null;
+                    return {
+                      type: "prompt",
+                      sub_type: "image",
+                      title: p.slice(0, 36),
+                      content: activeTemplate ? activeTemplate.template : p,
+                      variables_json: activeTemplate
+                        ? JSON.stringify(activeTemplate.variables)
+                        : undefined,
+                      meta_json: JSON.stringify({ model, size, mode }),
+                      source: "image_studio",
+                    };
+                  }}
                 />
               </div>
             </div>
@@ -2355,6 +2664,26 @@ export const ImageStudio: React.FC = () => {
                         >
                           <Clapperboard size={12} />
                         </button>
+                        <QuickSaveAssetButton
+                          label="入库"
+                          savedLabel="已存"
+                          buildPayload={() => ({
+                            type: "image",
+                            sub_type: item.category || "reference",
+                            title: (item.revisedPrompt || item.prompt || item.id).slice(0, 40),
+                            description: item.revisedPrompt || "",
+                            content: item.prompt,
+                            url: item.remoteUrl || item.url,
+                            meta_json: JSON.stringify({
+                              model: item.model,
+                              size: item.size,
+                              mode: item.mode,
+                            }),
+                            tags: item.tags,
+                            source: "image_studio",
+                            source_ref_id: item.id,
+                          })}
+                        />
                         <button
                           type="button"
                           onClick={() => handleCopyPromptOrUrl(item)}
@@ -2645,6 +2974,14 @@ export const ImageStudio: React.FC = () => {
         onSaved={(_prov, msg) => {
           setNotice({ type: "success", text: msg });
         }}
+      />
+
+      <AssetVaultPickerModal
+        open={vaultPickerOpen}
+        onClose={() => setVaultPickerOpen(false)}
+        onSelect={(asset) => void applyUserAssetToImageStudio(asset)}
+        allowedTypes={["prompt", "image", "character", "text"]}
+        title="从资产库引用提示词或参考图"
       />
     </div>
   );

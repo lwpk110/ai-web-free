@@ -42,11 +42,16 @@ func AutoMigrateSQLiteToPostgres(localSQLitePath string, targetPG *gorm.DB) erro
 
 	migratedSummary := make(map[string]int)
 
-	// 1. 迁移号池账号记录 (PoolAccountRecord)
+	// 1. 迁移号池账号记录 (PoolAccountRecord)，先按 (provider, normalized email) 去重防碰撞
 	var poolAccounts []PoolAccountRecord
 	if err := srcDB.Find(&poolAccounts).Error; err == nil && len(poolAccounts) > 0 {
-		_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(poolAccounts, 100).Error
-		migratedSummary["号池账号 (PoolAccountRecord)"] = len(poolAccounts)
+		banned := LoadRestrictionsFromDB(srcDB, "banned")
+		disabled := LoadRestrictionsFromDB(srcDB, "disabled")
+		dedupedAccounts, _ := DeduplicatePoolAccountSlice(poolAccounts, banned, disabled)
+		if len(dedupedAccounts) > 0 {
+			_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(dedupedAccounts, 100).Error
+			migratedSummary["号池账号 (PoolAccountRecord)"] = len(dedupedAccounts)
+		}
 	}
 
 	// 2. 迁移代理节点 (ProxyNodeRecord) 与多环境粘性代理映射 (AccountProfileProxyRecord)
@@ -137,6 +142,18 @@ func AutoMigrateSQLiteToPostgres(localSQLitePath string, targetPG *gorm.DB) erro
 	if err := srcDB.Find(&sysSettings).Error; err == nil && len(sysSettings) > 0 {
 		_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(sysSettings, 100).Error
 		migratedSummary["系统配置 (SystemSettingRecord)"] = len(sysSettings)
+	}
+
+	// 12. 迁移用户收藏与创意资产库 (AssetCollection & UserAsset)
+	var assetCollections []AssetCollection
+	if err := srcDB.Find(&assetCollections).Error; err == nil && len(assetCollections) > 0 {
+		_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(assetCollections, 100).Error
+		migratedSummary["资产合集 (AssetCollection)"] = len(assetCollections)
+	}
+	var userAssets []UserAsset
+	if err := srcDB.Find(&userAssets).Error; err == nil && len(userAssets) > 0 {
+		_ = targetPG.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(userAssets, 100).Error
+		migratedSummary["用户资产库 (UserAsset)"] = len(userAssets)
 	}
 
 	log.Printf("[DB Migration] ✅ 成功将本地 SQLite 历史数据全量灌入云端 PostgreSQL！迁移清单:")

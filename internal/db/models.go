@@ -95,19 +95,28 @@ type PromptFavorite struct {
 
 // VideoTaskRecord 视频生成任务持久化模型
 type VideoTaskRecord struct {
-	ID           string     `gorm:"primaryKey;size:64" json:"id"`
-	TaskID       string     `gorm:"size:64;index" json:"task_id"`
-	VidID        string     `gorm:"size:64;index" json:"vid_id,omitempty"`
-	AccountEmail string     `gorm:"size:128;index" json:"account_email,omitempty"`
-	Provider     string     `gorm:"size:64;index" json:"provider"`
-	Model       string     `gorm:"size:64;index" json:"model"`
-	Prompt      string     `gorm:"type:text;not null" json:"prompt"`
-	ImageURL    string     `gorm:"type:text" json:"image_url,omitempty"`
-	AudioURL    string     `gorm:"type:text" json:"audio_url,omitempty"`
-	Duration    int        `gorm:"default:5" json:"duration"`
-	Status      string     `gorm:"size:32;index" json:"status"` // PENDING | RUNNING | SUCCEEDED | FAILED
-	Progress    int        `gorm:"default:0" json:"progress"`
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`
+	TaskID            string     `gorm:"size:64;index" json:"task_id"`
+	VidID             string     `gorm:"size:64;index" json:"vid_id,omitempty"`
+	AccountEmail      string     `gorm:"size:128;index" json:"account_email,omitempty"`
+	Provider          string     `gorm:"size:64;index" json:"provider"`
+	Model             string     `gorm:"size:64;index" json:"model"`
+	Prompt            string     `gorm:"type:text;not null" json:"prompt"`
+	ImageURL          string     `gorm:"type:text" json:"image_url,omitempty"`
+	AudioURL          string     `gorm:"type:text" json:"audio_url,omitempty"`
+	Duration          int        `gorm:"default:5" json:"duration"`
+	AspectRatio       string     `gorm:"size:32" json:"aspect_ratio,omitempty"`
+	Resolution        string     `gorm:"size:64" json:"resolution,omitempty"`
+	Status            string     `gorm:"size:32;index" json:"status"` // PENDING | RUNNING | SUCCEEDED | FAILED
+	Progress          int        `gorm:"default:0" json:"progress"`
 	VideoURL          string     `gorm:"type:text" json:"video_url,omitempty"`
+	LocalFilePath     string     `gorm:"type:text" json:"local_file_path,omitempty"`
+	StorageURL        string     `gorm:"type:text" json:"storage_url,omitempty"`
+	FileSize          int64      `gorm:"default:0" json:"file_size,omitempty"`
+	Width             int        `gorm:"default:0" json:"width,omitempty"`
+	Height            int        `gorm:"default:0" json:"height,omitempty"`
+	DurationSec       float64    `gorm:"default:0" json:"duration_sec,omitempty"`
+	CoverPath         string     `gorm:"type:text" json:"cover_path,omitempty"`
 	ErrorMsg          string     `gorm:"type:text" json:"error_msg,omitempty"`
 	UpstreamSessionID string     `gorm:"size:128;index" json:"upstream_session_id,omitempty"`
 	UpstreamMsgID     string     `gorm:"size:128;index" json:"upstream_msg_id,omitempty"`
@@ -116,6 +125,9 @@ type VideoTaskRecord struct {
 	UpstreamAssetURL  string     `gorm:"type:text" json:"upstream_asset_url,omitempty"`
 	ExpectedBytes     int64      `gorm:"default:0" json:"expected_bytes,omitempty"`
 	UpstreamMeta      string     `gorm:"type:text" json:"upstream_meta,omitempty"`
+	ParentTaskID      string     `gorm:"size:64;index" json:"parent_task_id,omitempty"`
+	RootTaskID        string     `gorm:"size:64;index" json:"root_task_id,omitempty"`
+	Revision          int        `gorm:"default:1" json:"revision,omitempty"`
 	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
 	UpdatedAt         time.Time  `gorm:"index" json:"updated_at,omitempty"`
 	CompletedAt       *time.Time `json:"completed_at,omitempty"`
@@ -148,6 +160,7 @@ type PoolAccountRecord struct {
 	ChatGPTAccountID   string     `gorm:"column:chatgpt_account_id;size:128;index" json:"chatgpt_account_id,omitempty"`
 	PlanType           string     `gorm:"size:64" json:"plan_type,omitempty"`
 	Proxy              string     `gorm:"size:255" json:"proxy,omitempty"`
+	Remark             string     `gorm:"type:text" json:"remark,omitempty"`
 	Status             string     `gorm:"size:32;index" json:"status"` // active, standby, rate_limited, expired, banned, disabled, pending
 	LastError          string     `gorm:"type:text" json:"last_error,omitempty"`
 	RenewState         string     `gorm:"size:32" json:"renew_state,omitempty"`
@@ -274,20 +287,25 @@ type AudioGenerationRecord struct {
 	CreatedAt time.Time `gorm:"index" json:"created_at"`
 }
 
-// ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理与会话 Cookie 持久化
+// ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理、身份资料、备注与会话 Cookie 持久化
 type ProviderAccountRecord struct {
-	ID          string    `gorm:"primaryKey;size:128" json:"id"`
-	Provider    string    `gorm:"size:64;index" json:"provider"` // meta_muse, jimeng, etc.
-	Email       string    `gorm:"size:128;index" json:"email"`
-	Password    string    `gorm:"type:text" json:"password,omitempty"`
-	Cookie      string    `gorm:"type:text" json:"cookie,omitempty"`
-	Proxy       string    `gorm:"size:255" json:"proxy,omitempty"`
-	Status      string    `gorm:"size:32;index" json:"status"` // active, pending_login, failed, rate_limited
-	LastError   string    `gorm:"type:text" json:"last_error,omitempty"`
-	TotalCalls  int64     `gorm:"default:0" json:"total_calls"`
-	FailedCalls int64     `gorm:"default:0" json:"failed_calls"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
-	UpdatedAt   time.Time `gorm:"index" json:"updated_at"`
+	ID             string     `gorm:"primaryKey;size:128" json:"id"`
+	Provider       string     `gorm:"size:64;index" json:"provider"` // meta_muse, jimeng, etc.
+	Email          string     `gorm:"size:128;index" json:"email"`
+	AccountName    string     `gorm:"size:128" json:"account_name,omitempty"`
+	ExternalUserID string     `gorm:"size:128;index" json:"external_user_id,omitempty"`
+	ProfileMeta    string     `gorm:"type:text" json:"profile_meta,omitempty"`
+	Remark         string     `gorm:"type:text" json:"remark,omitempty"`
+	Password       string     `gorm:"type:text" json:"password,omitempty"`
+	Cookie         string     `gorm:"type:text" json:"cookie,omitempty"`
+	Proxy          string     `gorm:"size:255" json:"proxy,omitempty"`
+	Status         string     `gorm:"size:32;index" json:"status"` // active, pending_login, failed, rate_limited
+	LastError      string     `gorm:"type:text" json:"last_error,omitempty"`
+	TotalCalls     int64      `gorm:"default:0" json:"total_calls"`
+	FailedCalls    int64      `gorm:"default:0" json:"failed_calls"`
+	LastChecked    *time.Time `json:"last_checked,omitempty"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
 }
 
 // DramaProjectRecord 短剧工坊无限画布多工程持久化模型
@@ -391,4 +409,61 @@ type SystemSettingRecord struct {
 func (SystemSettingRecord) TableName() string {
 	return "system_setting_records"
 }
+
+// AssetCollection 用户创意资产合集/分组模型
+type AssetCollection struct {
+	ID          string    `gorm:"primaryKey;size:64" json:"id"`
+	Name        string    `gorm:"size:128;not null;index" json:"name"`
+	Description string    `gorm:"type:text" json:"description,omitempty"`
+	Color       string    `gorm:"size:32;default:'zinc'" json:"color,omitempty"`
+	Icon        string    `gorm:"size:64;default:'folder'" json:"icon,omitempty"`
+	SortOrder   int       `gorm:"default:0;index" json:"sort_order"`
+	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+	UpdatedAt   time.Time `gorm:"index" json:"updated_at"`
+}
+
+func (AssetCollection) TableName() string {
+	return "asset_collections"
+}
+
+// UserAsset 统一用户收藏与创意资产库模型（支持 prompt/image/video/audio/character/scene/prop/text/file）
+type UserAsset struct {
+	ID             string     `gorm:"primaryKey;size:64" json:"id"`
+	Type           string     `gorm:"size:32;not null;index" json:"type"`                  // prompt | image | video | audio | character | scene | prop | text | file
+	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"`           // image | video | chat_system | general | reference | portrait | voice_sample | etc.
+	Title          string     `gorm:"size:255;not null;index" json:"title"`
+	Description    string     `gorm:"type:text" json:"description,omitempty"`
+	Content        string     `gorm:"type:text" json:"content,omitempty"`                // 提示词正文（英文/主正文）、角色设定、脚本文本等
+	ContentZH      string     `gorm:"type:text" json:"content_zh,omitempty"`             // 中文提示词/双语对照正文
+	NegativePrompt string     `gorm:"type:text" json:"negative_prompt,omitempty"`        // 负向提示词
+	VariablesJSON  string     `gorm:"type:text" json:"variables_json,omitempty"`         // JSON 数组，兼容 PromptPlaza Variable 槽位
+	MetaJSON       string     `gorm:"type:text" json:"meta_json,omitempty"`              // JSON 对象（推荐模型/尺寸/模式/运镜/音色/角色属性等）
+	CollectionID   string     `gorm:"size:64;index" json:"collection_id,omitempty"`
+	ParentAssetID  string     `gorm:"size:64;index" json:"parent_asset_id,omitempty"`    // 所属父资产 ID（如效果图关联的 prompt/character）
+	GroupID        string     `gorm:"size:64;index" json:"group_id,omitempty"`           // 复合资产分组 ID
+	CoverURL       string     `gorm:"type:text" json:"cover_url,omitempty"`              // 主资产封面图 URL（用于 prompt/character 卡片预览）
+	Tags           []string   `gorm:"serializer:json;type:text" json:"tags,omitempty"`
+	IsPinned       bool       `gorm:"default:false;index" json:"is_pinned"`
+	IsFavorite     bool       `gorm:"default:false;index" json:"is_favorite"`
+	Source         string     `gorm:"size:64;default:'manual';index" json:"source"`      // manual | upload | clipboard | url_fetch | image_studio | video_studio | tts_studio | drama_studio | chat | prompt_plaza | gallery | copilot | import
+	SourceRefID    string     `gorm:"size:128;index" json:"source_ref_id,omitempty"`     // 源对象 ID（用于幂等同步转存）
+	SourceURL      string     `gorm:"type:text" json:"source_url,omitempty"`
+	StorageType    string     `gorm:"size:32" json:"storage_type,omitempty"`             // local | tiered_qiniu | memory | blob | remote | inline
+	FilePath       string     `gorm:"size:255" json:"file_path,omitempty"`
+	URL            string     `gorm:"type:text" json:"url,omitempty"`
+	ThumbURL       string     `gorm:"type:text" json:"thumb_url,omitempty"`
+	BlobData       []byte     `json:"-"`                                                 // 无磁盘或内存模式下二进制兜底
+	FileSize       int64      `gorm:"default:0" json:"file_size"`
+	MimeType       string     `gorm:"size:128" json:"mime_type,omitempty"`
+	ContentHash    string     `gorm:"size:64;index" json:"content_hash,omitempty"`       // SHA-256 十六进制摘要（用于内容去重）
+	UseCount       int64      `gorm:"default:0" json:"use_count"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
+}
+
+func (UserAsset) TableName() string {
+	return "user_assets"
+}
+
 

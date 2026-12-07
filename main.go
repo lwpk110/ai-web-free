@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -12,29 +11,12 @@ import (
 
 	"ai-web-free/internal/bootstrap"
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/mcp"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
 
 	"github.com/g-utils/endless"
-	"github.com/joho/godotenv"
 )
-
-func loadDotEnv() {
-	content, err := os.ReadFile(".env")
-	if err != nil {
-		return
-	}
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf"))
-	envMap, err := godotenv.Unmarshal(string(content))
-	if err != nil {
-		return
-	}
-	for k, v := range envMap {
-		if os.Getenv(k) == "" {
-			_ = os.Setenv(k, v)
-		}
-	}
-}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -49,6 +31,9 @@ func main() {
 		case "grok-login":
 			handleGrokLogin()
 			return
+		case "mcp-stdio":
+			handleMCPStdio()
+			return
 		case "help", "-h", "--help":
 			printUsage()
 			return
@@ -57,7 +42,8 @@ func main() {
 
 	app, err := bootstrap.Init()
 	if err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "❌ 服务启动失败: %v\n", err)
+		os.Exit(1)
 	}
 	defer app.Cleanup()
 
@@ -81,8 +67,12 @@ func main() {
 }
 
 func handleBackup() {
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	defer config.ResetRuntimePaths()
+	_, _ = config.LoadDotEnv(rp)
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	if cfg.QiniuAccessKey == "" || cfg.QiniuSecretKey == "" {
 		fmt.Fprintf(os.Stderr, "❌ 缺少七牛云配置 (QINIU_ACCESS_KEY / QINIU_SECRET_KEY)，请在 .env 或环境变量中配置\n")
 		os.Exit(1)
@@ -102,15 +92,19 @@ func handleBackup() {
 		UploadURL: cfg.QiniuUploadURL,
 	})
 	fmt.Printf("🚀 开始向七牛云存储桶 [%s] 备份数据...\n\n", cfg.QiniuBucket)
-	if err := storage.PushBackup(client, cfg.DatabaseURL, ".env", cfg.StorageDir, "data/videos"); err != nil {
+	if err := storage.PushBackup(client, cfg.DatabaseURL, rp.ResolvePath(".env"), cfg.StorageDir, rp.ResolvePath("data/videos")); err != nil {
 		fmt.Fprintf(os.Stderr, "备份失败: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func handleRestore() {
-	loadDotEnv()
+	rp := config.ResolveRuntimePaths()
+	config.SetRuntimePaths(rp)
+	defer config.ResetRuntimePaths()
+	_, _ = config.LoadDotEnv(rp)
 	cfg := config.Load()
+	cfg.ApplyRuntimePaths(rp)
 	if cfg.QiniuAccessKey == "" || cfg.QiniuSecretKey == "" {
 		fmt.Fprintf(os.Stderr, "❌ 缺少七牛云配置 (QINIU_ACCESS_KEY / QINIU_SECRET_KEY)，请在 .env 或环境变量中配置\n")
 		os.Exit(1)
@@ -130,7 +124,7 @@ func handleRestore() {
 		}
 	}
 	fmt.Printf("🚀 开始从七牛云存储桶 [%s] 恢复数据...\n\n", cfg.QiniuBucket)
-	if err := storage.PullRestore(client, cfg.DatabaseURL, ".env", pullAll); err != nil {
+	if err := storage.PullRestore(client, cfg.DatabaseURL, rp.ResolvePath(".env"), pullAll); err != nil {
 		fmt.Fprintf(os.Stderr, "恢复失败: %v\n", err)
 		os.Exit(1)
 	}
@@ -214,5 +208,28 @@ func printUsage() {
 	fmt.Println("  ai-web-free restore     从七牛云恢复环境凭据与 SQLite 数据库快照")
 	fmt.Println("  ai-web-free restore --all 从七牛云恢复全量数据 (包含所有历史多媒体文件)")
 	fmt.Println("  ai-web-free grok-login  使用卡密批量登录 xAI 并刷新 sso/sso-rw Cookie")
+	fmt.Println("  ai-web-free mcp-stdio   启动 stdio <-> HTTP MCP 桥接（供 Claude Code/Codex/外部客户端直连）")
 	fmt.Println()
+}
+
+func handleMCPStdio() {
+	flags := flag.NewFlagSet("mcp-stdio", flag.ContinueOnError)
+	defaultURL := strings.TrimSpace(os.Getenv("MCP_URL"))
+	if defaultURL == "" {
+		defaultURL = "http://127.0.0.1:18080/admin/api/v1/mcp?scope=studio&mode=full"
+	}
+	mcpURL := flags.String("url", defaultURL, "目标 HTTP MCP 端点 URL（可带 ?scope=studio&mode=full 或 ?scope=all）")
+	token := flags.String("token", os.Getenv("ADMIN_TOKEN"), "管理端令牌 ADMIN_TOKEN（默认读取环境变量 ADMIN_TOKEN）")
+	timeout := flags.Duration("timeout", 360*time.Second, "单次 MCP 请求转发超时时间")
+	if err := flags.Parse(os.Args[2:]); err != nil {
+		os.Exit(2)
+	}
+	if err := mcp.RunStdioBridge(context.Background(), os.Stdin, os.Stdout, mcp.StdioBridgeOptions{
+		URL:     *mcpURL,
+		Token:   *token,
+		Timeout: *timeout,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "mcp-stdio bridge error: %v\n", err)
+		os.Exit(1)
+	}
 }

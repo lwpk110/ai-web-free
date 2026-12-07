@@ -23,7 +23,7 @@ endif
 
 .DEFAULT_GOAL := help
 
-.PHONY: help web-install web-check web-build build build-go test test-go test-py adr-sync run dev dev-backend dev-frontend stop docker-build docker-up docker-down clean
+.PHONY: help web-install web-check web-build build build-go test test-go test-py adr-sync run dev dev-sandbox dev-backend dev-frontend worktree-init worktree-snapshot stop docker-build docker-up docker-down clean
 
 help: ## 显示可用命令列表
 	@$(BASH_EXE) -c 'awk "BEGIN {FS = \":.*##\"; printf \"\n用法: make <target> [PORT=18080] [WEB_PORT=5173]\n\n\"} /^[a-zA-Z0-9_-]+:.*?##/ {printf \"  \033[36m%-14s\033[0m %s\n\", \$$1, \$$2}" $(MAKEFILE_LIST)'
@@ -73,6 +73,27 @@ ifeq ($(OS),Windows_NT)
 	@powershell.exe -ExecutionPolicy Bypass -File scripts/dev/dev.ps1 -Port $(PORT) -WebPort $(WEB_PORT)
 else
 	@PORT=$(PORT) WEB_PORT=$(WEB_PORT) bash scripts/dev/dev.sh
+endif
+
+dev-sandbox: ## 纯净沙盒联调模式：强制 AI_WEB_FREE_ISOLATED=true，不读取主工作树 .env 与 data/
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -ExecutionPolicy Bypass -File scripts/dev/dev.ps1 -Port $(PORT) -WebPort $(WEB_PORT) -Isolated
+else
+	@AI_WEB_FREE_ISOLATED=true PORT=$(PORT) WEB_PORT=$(WEB_PORT) bash scripts/dev/dev.sh
+endif
+
+worktree-init: ## 检查 Worktree 运行态数据模式并秒级复用/同步 web/node_modules
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -ExecutionPolicy Bypass -File scripts/dev/worktree_init.ps1
+else
+	@bash scripts/dev/worktree_init.sh
+endif
+
+worktree-snapshot: ## 按需从主工作树拷贝离线 SQLite 快照与安全隔离 .env 到当前 worktree (FORCE=1 覆盖)
+ifeq ($(OS),Windows_NT)
+	@powershell.exe -ExecutionPolicy Bypass -File scripts/dev/worktree_snapshot.ps1 $(if $(filter 1 true yes,$(FORCE)),-Force,)
+else
+	@bash scripts/dev/worktree_snapshot.sh $(if $(filter 1 true yes,$(FORCE)),--force,)
 endif
 
 stop: ## 停止本项目的本地运行进程

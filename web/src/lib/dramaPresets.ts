@@ -16,11 +16,19 @@ export interface ScriptNodeData extends Record<string, unknown> {
   genre: string;
   aspectRatio: "9:16" | "16:9" | "1:1";
   stylePreset: string;
+  styleSnapshot?: string;
+  negativePrompt?: string;
   outline: string;
   routingPolicy: DramaRoutingPolicy;
   scriptModelOverride?: string;
   imageModelOverride?: string;
   videoModelOverride?: string;
+  lockedImageProvider?: string;
+  lockedImageModel?: string;
+  lockedVideoProvider?: string;
+  lockedVideoModel?: string;
+  audioRouteDefault?: "hybrid" | "same_pass" | "separate" | string;
+  keyframeCandidates?: number;
   allowedImageProviders?: string[];
   allowedVideoProviders?: string[];
   allowedTTSProviders?: string[];
@@ -40,9 +48,17 @@ export interface CharacterNodeData extends Record<string, unknown> {
   name: string;
   role: string;
   avatarColor: string;
+  vaultAssetId?: string;
   appearanceBible: string;
+  continuityLocks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
   portraitUrl?: string;
   portraitPrompt?: string;
+  refImages?: {
+    anchor_full?: string;
+    face_close?: string;
+    side_view?: string;
+    back_view?: string;
+  };
   voiceEngine: "edge-tts" | "local_tts" | "jianying" | "dashscope" | "siliconflow" | "chatgpt";
   voiceId: string;
   voiceName: string;
@@ -57,8 +73,11 @@ export interface SceneNodeData extends Record<string, unknown> {
   kind: "scene";
   sceneId: string;
   name: string;
+  vaultAssetId?: string;
   environmentPrompt: string;
   lightingStyle: string;
+  lightingVariant?: string;
+  visualAnchors?: string[];
   imageUrl?: string;
   status: NodeTaskStatus;
   locked?: boolean;
@@ -95,12 +114,17 @@ export interface ShotNodeData extends Record<string, unknown> {
   shotType: "全景" | "中景" | "特写" | "过肩" | string;
   cameraMove: string;
   dialogue: string;
+  audioRoute?: "same_pass" | "separate" | string;
+  blockingNote?: string;
   sceneAction: string;
   continuityNotes?: string;
   polishedVideoPrompt?: string;
   transition: "cut" | "crossfade" | "dip_black";
   estimatedDuration: number;
   actualAudioDuration?: number;
+  endFrame?: string;
+  referenceAssetIds?: string[];
+  candidateKeyframes?: string[];
   activeVersionId: string;
   versions: ShotVersionBranch[];
 }
@@ -704,7 +728,9 @@ export function flowGraphToSchemaProject(
         name: d.name,
         role: d.role,
         avatar_color: d.avatarColor,
+        vault_asset_id: d.vaultAssetId,
         appearance_bible: d.appearanceBible,
+        continuity_locks: d.continuityLocks,
         portrait_prompt: d.portraitPrompt,
         voice: {
           engine: d.voiceEngine,
@@ -714,6 +740,7 @@ export function flowGraphToSchemaProject(
           pitch: d.pitch,
         },
         portrait: portraitId || undefined,
+        ref_images: d.refImages,
       });
     } else if (n.type === "scene") {
       const d = n.data;
@@ -736,8 +763,11 @@ export function flowGraphToSchemaProject(
       scenes.push({
         id: d.sceneId,
         name: d.name,
+        vault_asset_id: d.vaultAssetId,
         environment: d.environmentPrompt,
         lighting: d.lightingStyle,
+        lighting_variant: d.lightingVariant,
+        visual_anchors: d.visualAnchors,
         anchor: anchorId || undefined,
       });
     } else if (n.type === "shot") {
@@ -757,6 +787,13 @@ export function flowGraphToSchemaProject(
         assets[audId] = { id: audId, kind: "audio", url: br.audioUrl };
       }
       if (!br.audioUrl) audId = "";
+
+      let vidId = prevShot?.video || nodeStates[`video.clip:${d.shotId}`]?.output || "";
+      if (br.videoUrl && (!vidId || assets[vidId]?.url !== br.videoUrl)) {
+        vidId = `asset_vid_${d.shotId}`;
+        assets[vidId] = { id: vidId, kind: "video", url: br.videoUrl, model: br.modelUsed };
+      }
+      if (!br.videoUrl && br.videoStatus !== "ready") vidId = "";
 
       const kfKey = `image.keyframe:${d.shotId}`;
       const prevKf = nodeStates[kfKey];
@@ -778,6 +815,18 @@ export function flowGraphToSchemaProject(
         attempts: prevTts?.attempts || 0,
       };
 
+      const vidKey = `video.clip:${d.shotId}`;
+      const prevVid = nodeStates[vidKey];
+      nodeStates[vidKey] = {
+        ...prevVid,
+        status: prevVid?.status || (br.videoUrl ? "ready" : "pending"),
+        input_hash: prevVid?.input_hash || "",
+        output: vidId || prevVid?.output,
+        task_id: br.videoTaskId || prevVid?.task_id,
+        locked: prevVid?.locked ?? false,
+        attempts: prevVid?.attempts || 0,
+      };
+
       shots.push({
         id: d.shotId,
         index: d.index,
@@ -788,13 +837,19 @@ export function flowGraphToSchemaProject(
         camera_move: d.cameraMove,
         action: d.sceneAction,
         dialogue: d.dialogue,
+        audio_route: d.audioRoute,
+        blocking_note: d.blockingNote,
         continuity_notes: d.continuityNotes,
         polished_video_prompt: d.polishedVideoPrompt,
         transition: d.transition,
         duration_sec: d.estimatedDuration,
         actual_audio_duration: d.actualAudioDuration,
         keyframe: kfId || undefined,
+        end_frame: d.endFrame || prevShot?.end_frame,
+        reference_asset_ids: d.referenceAssetIds || prevShot?.reference_asset_ids,
+        candidate_keyframes: d.candidateKeyframes || prevShot?.candidate_keyframes,
         audio: audId || undefined,
+        video: vidId || undefined,
       });
     }
   }
@@ -809,10 +864,18 @@ export function flowGraphToSchemaProject(
       genre: s?.genre || "都市悬疑",
       aspect_ratio: s?.aspectRatio || "9:16",
       style: s?.stylePreset || "电影感写实",
+      style_snapshot: s?.styleSnapshot || prevProject?.script?.style_snapshot,
+      negative_prompt: s?.negativePrompt || prevProject?.script?.negative_prompt,
       routing_policy: s?.routingPolicy || "free_first",
       script_model_override: s?.scriptModelOverride,
       image_model_override: s?.imageModelOverride,
       video_model_override: s?.videoModelOverride,
+      locked_image_provider: s?.lockedImageProvider || prevProject?.script?.locked_image_provider,
+      locked_image_model: s?.lockedImageModel || prevProject?.script?.locked_image_model,
+      locked_video_provider: s?.lockedVideoProvider || prevProject?.script?.locked_video_provider,
+      locked_video_model: s?.lockedVideoModel || prevProject?.script?.locked_video_model,
+      audio_route_default: s?.audioRouteDefault || prevProject?.script?.audio_route_default,
+      keyframe_candidates: s?.keyframeCandidates || prevProject?.script?.keyframe_candidates,
       allowed_image_providers: s?.allowedImageProviders,
       allowed_video_providers: s?.allowedVideoProviders,
       allowed_tts_providers: s?.allowedTTSProviders,
@@ -888,9 +951,17 @@ export function applyBackendProjectToFlow(
         position: pos,
         data: {
           ...node.data,
+          styleSnapshot: proj.script.style_snapshot,
+          negativePrompt: proj.script.negative_prompt,
           scriptModelOverride: proj.script.script_model_override,
           imageModelOverride: proj.script.image_model_override,
           videoModelOverride: proj.script.video_model_override,
+          lockedImageProvider: proj.script.locked_image_provider,
+          lockedImageModel: proj.script.locked_image_model,
+          lockedVideoProvider: proj.script.locked_video_provider,
+          lockedVideoModel: proj.script.locked_video_model,
+          audioRouteDefault: proj.script.audio_route_default,
+          keyframeCandidates: proj.script.keyframe_candidates,
           allowedImageProviders: proj.script.allowed_image_providers,
           allowedVideoProviders: proj.script.allowed_video_providers,
           allowedTTSProviders: proj.script.allowed_tts_providers,
@@ -912,6 +983,9 @@ export function applyBackendProjectToFlow(
         position: pos,
         data: {
           ...node.data,
+          vaultAssetId: char?.vault_asset_id,
+          continuityLocks: char?.continuity_locks,
+          refImages: char?.ref_images,
           portraitPrompt: char?.portrait_prompt,
           speed: char?.voice.speed ?? 1.0,
           pitch: char?.voice.pitch ?? 0,
@@ -931,6 +1005,9 @@ export function applyBackendProjectToFlow(
         position: pos,
         data: {
           ...node.data,
+          vaultAssetId: sc?.vault_asset_id,
+          lightingVariant: sc?.lighting_variant,
+          visualAnchors: sc?.visual_anchors,
           imageUrl: url,
           status: mapBackendNodeStatus(st),
           locked: Boolean(st?.locked),
@@ -993,6 +1070,11 @@ export function applyBackendProjectToFlow(
         data: {
           ...node.data,
           continuous: sh?.continuous,
+          audioRoute: sh?.audio_route,
+          blockingNote: sh?.blocking_note,
+          endFrame: sh?.end_frame,
+          referenceAssetIds: sh?.reference_asset_ids,
+          candidateKeyframes: sh?.candidate_keyframes,
           polishedVideoPrompt: sh?.polished_video_prompt,
           actualAudioDuration: sh?.actual_audio_duration,
           estimatedDuration: sh?.duration_sec || node.data.estimatedDuration,

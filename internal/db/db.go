@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"ai-web-free/internal/config"
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -47,6 +48,7 @@ func computeSchemaFingerprint(models []any) string {
 		}
 		_, _ = h.Write([]byte("}\n"))
 	}
+	_, _ = h.Write([]byte("idx_pool_accounts_provider_email_v1\n"))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -153,6 +155,8 @@ func CoreModels() []any {
 		&FreebieDeal{},
 		&BatchActionTaskRecord{},
 		&SystemSettingRecord{},
+		&AssetCollection{},
+		&UserAsset{},
 	}
 }
 
@@ -304,6 +308,12 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 		}
 		// 兼容旧版 proxy_node_records(url) 全局唯一索引，移除它以允许不同 Profile 复用相同代理 URL
 		_ = db.WithContext(ctx).Exec(`DROP INDEX IF EXISTS idx_proxy_node_records_url`).Error
+		// 幂等清理号池重复账号记录后再创建条件唯一索引 (provider, LOWER(TRIM(email)))
+		if _, dedupErr := DeduplicatePoolAccounts(db.WithContext(ctx)); dedupErr != nil {
+			log.Printf("[DB] 号池账号去重清理警告: %v", dedupErr)
+		} else if idxErr := EnsurePoolAccountUniqueIndexes(db.WithContext(ctx)); idxErr != nil {
+			log.Printf("[DB] 创建号池条件唯一索引警告: %v", idxErr)
+		}
 		if useFingerprint && schemaFingerprint != "" {
 			_ = db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&SchemaMetaRecord{
 				Key:   "schema_fingerprint",
@@ -320,7 +330,8 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 
 	// 若在直连云库模式下连接到云端 PostgreSQL，自动检查并从本地 SQLite 无缝自愈迁移历史数据
 	if runLegacySQLiteMigration && isPostgres {
-		if migErr := AutoMigrateSQLiteToPostgres("data/ai-web-free.db", db); migErr != nil {
+		localSQLite := config.ActiveRuntimePaths().ResolvePath("data/ai-web-free.db")
+		if migErr := AutoMigrateSQLiteToPostgres(localSQLite, db); migErr != nil {
 			log.Printf("[DB] 自动同步本地 SQLite 数据至 PostgreSQL 失败: %v", migErr)
 		}
 	}

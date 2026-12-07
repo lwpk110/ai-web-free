@@ -103,3 +103,204 @@ func TestDBStore_RoundTripAndMerge(t *testing.T) {
 		t.Errorf("expected nil on nil DB load, got %v, %v", loadedNil, err)
 	}
 }
+
+func TestCreateAccountAndAccountToRecord_DeterministicID(t *testing.T) {
+	jwt := makeTestJWT("Alice@Example.COM", "org-alice", 4102444800)
+	acctJWT := CreateAccount(jwt, TypeFree, DefaultProfiles)
+	wantID := db.DeterministicPoolAccountID("chatgpt", "alice@example.com", "org-alice")
+	if acctJWT.ID != wantID {
+		t.Fatalf("CreateAccount with JWT expected deterministic ID %s, got %s", wantID, acctJWT.ID)
+	}
+
+	// 空 token 创建后补填 Email，AccountToRecord 应自动收敛到确定性 ID
+	acctKami := CreateAccount("", TypeFree, DefaultProfiles)
+	if acctKami.ID == "" || acctKami.ID == wantID {
+		t.Fatalf("unexpected initial ephemeral ID: %s", acctKami.ID)
+	}
+	acctKami.Email = "  ALICE@example.com "
+	rec := AccountToRecord(acctKami)
+	if rec.ID != wantID || acctKami.ID != wantID {
+		t.Fatalf("AccountToRecord expected deterministic ID %s, got rec.ID=%s acct.ID=%s", wantID, rec.ID, acctKami.ID)
+	}
+
+	// 从 DB 加载的既有自定义 ID 不应被 AccountToRecord 篡改
+	loaded := RecordToAccount(&db.PoolAccountRecord{
+		ID:       "legacy-db-id",
+		Provider: "chatgpt",
+		Type:     "free",
+		Email:    "alice@example.com",
+		Status:   "active",
+	}, DefaultProfiles)
+	recLoaded := AccountToRecord(loaded)
+	if recLoaded.ID != "legacy-db-id" {
+		t.Fatalf("expected existing DB ID preserved, got %s", recLoaded.ID)
+	}
+}
+
+func TestBatchSaveAccountsToDB_MultiKeyAndInputDedup(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	// 预置一条仅有 ChatGPTAccountID 而无 Email 的记录
+	if err := testDB.Create(&db.PoolAccountRecord{
+		ID:               "existing-chat-row",
+		Provider:         "chatgpt",
+		Type:             "free",
+		ChatGPTAccountID: "org-999",
+		Password:         "keep-secret",
+		Status:           "pending",
+		CreatedAt:        time.Now().UTC(),
+		UpdatedAt:        time.Now().UTC(),
+	}).Error; err != nil {
+		t.Fatalf("seed existing failed: %v", err)
+	}
+
+	// 输入包含：
+	// 1) 同一邮箱的大小写重复条目（应合并）
+	// 2) 同时带 Email 与 ChatGPTAccountID="org-999" 的条目（应顺序匹配到 existing-chat-row，不因 Email 未命中而跳过 ChatGPTAccountID）
+	aDup1 := CreateAccount("", TypeFree, DefaultProfiles)
+	aDup1.Email = "Dup@Example.com"
+	aDup1.Password = "pw-dup"
+	aDup1.Status = StatusPending
+
+	aDup2 := CreateAccount("tok-dup-fresh", TypeFree, DefaultProfiles)
+	aDup2.Email = "dup@example.com"
+	aDup2.Status = StatusActive
+	aDup2.ExpiresAt = time.Now().UTC().Add(12 * time.Hour)
+
+	aMatchChat := CreateAccount("tok-chat-999", TypeFree, DefaultProfiles)
+	aMatchChat.Email = "resolved@example.com"
+	aMatchChat.ChatGPTAccountID = "org-999"
+	aMatchChat.Status = StatusActive
+
+	if err := BatchSaveAccountsToDB(testDB, []*Account{aDup1, aDup2, aMatchChat}); err != nil {
+		t.Fatalf("BatchSaveAccountsToDB failed: %v", err)
+	}
+
+	var count int64
+	testDB.Model(&db.PoolAccountRecord{}).Count(&count)
+	if count != 2 {
+		t.Fatalf("expected 2 deduplicated rows in DB, got %d", count)
+	}
+
+	var gotChat db.PoolAccountRecord
+	if err := testDB.First(&gotChat, "id = ?", "existing-chat-row").Error; err != nil {
+		t.Fatalf("expected existing-chat-row updated in-place: %v", err)
+	}
+	if gotChat.Email != "resolved@example.com" || gotChat.Password != "keep-secret" || gotChat.Token != "tok-chat-999" {
+		t.Fatalf("unexpected merged chat row: %+v", gotChat)
+	}
+
+	var gotDup db.PoolAccountRecord
+	if err := testDB.First(&gotDup, "LOWER(TRIM(email)) = ?", "dup@example.com").Error; err != nil {
+		t.Fatalf("expected dup@example.com row: %v", err)
+	}
+	if gotDup.Password != "pw-dup" || gotDup.Token != "tok-dup-fresh" || gotDup.Status != "active" {
+		t.Fatalf("unexpected merged dup row: %+v", gotDup)
+	}
+}
+
+func TestLoadAccountsFromDB_DefensiveDedup(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	if err := testDB.Exec("DROP INDEX IF EXISTS " + db.PoolAccountsProviderEmailIndex).Error; err != nil {
+		t.Fatalf("drop index failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	if err := testDB.Create(&[]db.PoolAccountRecord{
+		{
+			ID:        "old-1",
+			Provider:  "chatgpt",
+			Type:      "free",
+			Email:     "LoadDup@Example.com",
+			Password:  "pw-1",
+			Status:    "pending",
+			CreatedAt: now.Add(-2 * time.Hour),
+			UpdatedAt: now.Add(-2 * time.Hour),
+		},
+		{
+			ID:        "old-2",
+			Provider:  "chatgpt",
+			Type:      "free",
+			Email:     "loaddup@example.com",
+			Token:     "tok-2",
+			Status:    "active",
+			CreatedAt: now.Add(-1 * time.Hour),
+			UpdatedAt: now.Add(-1 * time.Hour),
+		},
+	}).Error; err != nil {
+		t.Fatalf("seed duplicates failed: %v", err)
+	}
+
+	loaded, err := LoadAccountsFromDB(testDB, DefaultProfiles)
+	if err != nil {
+		t.Fatalf("LoadAccountsFromDB failed: %v", err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("expected LoadAccountsFromDB defensive dedup to return 1 account, got %d", len(loaded))
+	}
+	if loaded[0].Password != "pw-1" || loaded[0].Token != "tok-2" || loaded[0].Status != StatusActive {
+		t.Fatalf("unexpected merged loaded account: %+v", loaded[0])
+	}
+}
+
+func TestDBStore_RemarkPreservationAndExplicitClear(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	profiles := DefaultProfiles
+	acct := CreateAccount("tok-remark-1", TypeFree, profiles)
+	acct.Email = "remark@example.com"
+	acct.Status = StatusActive
+	acct.Remark = "主力测试账号"
+
+	if err := SaveAccountToDB(testDB, acct); err != nil {
+		t.Fatalf("SaveAccountToDB failed: %v", err)
+	}
+
+	// 模拟无 Remark 的重导入/刷新合并，不得覆盖已有备注
+	reimport := CreateAccount("tok-remark-2", TypeFree, profiles)
+	reimport.Email = "remark@example.com"
+	reimport.Status = StatusActive
+	if err := SaveAccountToDB(testDB, reimport); err != nil {
+		t.Fatalf("SaveAccountToDB merge failed: %v", err)
+	}
+	if reimport.Remark != "主力测试账号" {
+		t.Fatalf("expected Remark to be preserved on merge, got %q", reimport.Remark)
+	}
+
+	// 通过 Pool.SetRemark + UpdateAccountRemarkInDB 显式更新与清空
+	pool := NewPool([]*Account{reimport})
+	if updated, ok := pool.SetRemark(reimport.ID, "更新后的备注"); !ok || updated.Remark != "更新后的备注" {
+		t.Fatalf("Pool.SetRemark failed")
+	}
+	if err := UpdateAccountRemarkInDB(testDB, reimport); err != nil {
+		t.Fatalf("UpdateAccountRemarkInDB update failed: %v", err)
+	}
+
+	// 验证 ListSnapshots 搜索可命中备注
+	snaps := pool.ListSnapshots("", "", "更新后")
+	if len(snaps) != 1 || snaps[0].Remark != "更新后的备注" {
+		t.Fatalf("expected ListSnapshots search to match remark, got %+v", snaps)
+	}
+
+	// 显式清空备注
+	pool.SetRemark(reimport.ID, "")
+	if err := UpdateAccountRemarkInDB(testDB, reimport); err != nil {
+		t.Fatalf("UpdateAccountRemarkInDB clear failed: %v", err)
+	}
+	loaded, err := LoadAccountsFromDB(testDB, profiles)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadAccountsFromDB failed: len=%d err=%v", len(loaded), err)
+	}
+	if loaded[0].Remark != "" {
+		t.Fatalf("expected cleared Remark in DB, got %q", loaded[0].Remark)
+	}
+}

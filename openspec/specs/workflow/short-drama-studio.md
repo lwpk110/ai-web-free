@@ -264,4 +264,22 @@
    - 每个工程同时只允许一个活跃 Run（重复触发幂等返回）；节点状态与 `task_id` 实时落库，服务重启后自动恢复中断的 Run；通过 `GET /admin/api/v1/drama/projects/:id/runs/:rid/events` 实时 SSE 推送进度。
 4. **MCP 自由编排与可选外部 MP4 渲染服务**：
    - 暴露 `POST /admin/api/v1/drama/mcp`（JSON-RPC 2.0，提供 `drama_list_projects`、`drama_get_project`、`drama_patch_project`、`drama_run`、`drama_lock_node` 工具）。
-   - 可选配置 `RENDER_SERVICE_URL`（或通过 `docker compose --profile render up -d` 启用外部 FFmpeg 渲染服务）执行 `render.mp4` 节点；未配置时诚实降级并由前端 Canvas+MediaRecorder 合成。
+   - 可选配置 `RENDER_SERVICE_URL`（或通过 `docker compose --profile render up -d --build` 启用 `services/render-sidecar` 独立 HTTP FFmpeg 渲染服务）执行 `render.mp4` 节点；未配置时诚实降级并由前端 Canvas+MediaRecorder 合成。
+
+---
+
+## 9. P0 + P1 一键成片闭环与跨镜头连贯性升级（ADR-0023）
+
+1. **真实物理音频时长解析（`internal/drama/audio_duration.go`）**：
+   - 纯 Go（零 CGO）解析 MP3（ID3v2/Xing/VBRI/CBR 逐帧累计）、WAV（RIFF/fmt/data）与 OGG（Opus/Vorbis granule）物理时长，仅在格式不可识别时回退按字数估算，消除音画与字幕漂移。
+2. **即梦异步轮询闭环与浏览器兜底合成修复**：
+   - `JimengProvider.QueryVideoTask` + `VideoHandler` 接入真实异步状态轮询与远程下载探测校验，绝不伪造 `SUCCEEDED`。
+   - `web/src/lib/dramaVideoComposer.ts` 支持 `AudioContext.createMediaElementSource` 保留 `same_pass` / 无独立 TTS 分镜的原生视频音轨，并缓存上一镜末帧离屏快照解决 `crossfade` 闪回首帧问题。
+   - `AssembleTimeline` 与前端 ZIP 导出补齐 `materials.texts` 字幕轨与 `draft_meta_info.json` 完整剪映草稿结构。
+3. **项目级单渠道锁定与 Schema/检查点扩展**：
+   - `ScriptSpec` 新增 `style_snapshot`、`negative_prompt`、`locked_image_provider`/`locked_image_model`、`locked_video_provider`/`locked_video_model`、`audio_route_default`（`hybrid`/`same_pass`/`separate`）、`keyframe_candidates`（1–4）。
+   - `CharacterSpec` 新增 `vault_asset_id`、`continuity_locks`（`LOCK-*`）与 `ref_images`（单视角 `anchor_full`/`face_close`/`side_view`/`back_view`）；`SceneSpec` 新增 `vault_asset_id`、`visual_anchors`、`lighting_variant`；`ShotSpec` 新增 `audio_route`、`end_frame`、`reference_asset_ids`、`candidate_keyframes`、`blocking_note`；均纳入 `ComputeNodeInputHash`。
+   - `GatewayDramaExecutor.EnsureLockedChannels` 在工程首次执行生图/生视频前按 `RoutingPolicy` 与参考图编辑能力确定性锁定单一渠道，全剧多镜头保持同一模型，仅在渠道不可用时记录告警并降级。
+   - I2V 图生视频遵循 `LOCK-*` 条件豁免：已挂载首帧图时仅注入运镜/动作/走位调度，避免重复堆砌静态服装词。
+   - 前端「定妆后暂停」/「首帧后暂停」透传 `until`（`image.scene:*` / `image.keyframe:*`）至后端 DAG，暂停后支持审核锁定并继续运行。
+   - 资产库 v2 复合资产（`character` / `scene` / `prop`）通过 `vault_asset_id` 与 `cover_url` + `attachments` 完整双向绑定短剧画布节点。

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 
 	_ "github.com/glebarez/go-sqlite"
@@ -34,6 +35,7 @@ func AutoRestoreDBIfMissing(dbPath string, client *QiniuClient) {
 	if client == nil {
 		return
 	}
+	rp := config.ActiveRuntimePaths()
 	if dbPath == "" || dbPath == "default" {
 		dbPath = "data/ai-web-free.db"
 	}
@@ -41,6 +43,7 @@ func AutoRestoreDBIfMissing(dbPath string, client *QiniuClient) {
 	if dbPath == ":memory:" || strings.Contains(dbPath, "://") || strings.Contains(dbPath, "@tcp(") {
 		return
 	}
+	dbPath = rp.ResolvePath(dbPath)
 
 	if _, err := os.Stat(dbPath); err == nil {
 		// 本地数据库已存在，直接使用
@@ -96,29 +99,35 @@ func PushBackup(client *QiniuClient, dbPath, envPath, storageDir, videosDir stri
 	if client == nil {
 		return fmt.Errorf("qiniu client is nil")
 	}
+	rp := config.ActiveRuntimePaths()
 	if dbPath == "" {
 		dbPath = "data/ai-web-free.db"
 	}
+	dbPath = rp.ResolvePath(dbPath)
 	if envPath == "" {
 		envPath = ".env"
 	}
+	envPath = rp.ResolvePath(envPath)
 	if storageDir == "" {
 		storageDir = "data/storage"
 	}
+	storageDir = rp.ResolvePath(storageDir)
 	if videosDir == "" {
 		videosDir = "data/videos"
 	}
+	videosDir = rp.ResolvePath(videosDir)
 
 	ctx := context.Background()
 
 	// 1. 同步 SQLite 数据库快照（若已配置云端 PostgreSQL 则物化同步后多端归档）
 	if strings.HasPrefix(dbPath, "postgres://") || strings.HasPrefix(dbPath, "postgresql://") {
 		fmt.Printf("📦 [1/3] 检测到已连接云端托管 PostgreSQL (Neon)，正在将云端数据物化写入本地 SQLite 快照并归档...\n")
+		localSnapshot := rp.ResolvePath("data/ai-web-free.db")
 		if pgDB, err := db.InitDB(dbPath); err == nil {
-			_ = db.MaterializePostgresToSQLite(pgDB, "data/ai-web-free.db")
+			_ = db.MaterializePostgresToSQLite(pgDB, localSnapshot)
 		}
-		_ = CheckpointSQLite("data/ai-web-free.db")
-		if data, err := os.ReadFile("data/ai-web-free.db"); err == nil {
+		_ = CheckpointSQLite(localSnapshot)
+		if data, err := os.ReadFile(localSnapshot); err == nil {
 			if _, err := client.Upload(ctx, "_backups/ai-web-free.db", data, "application/x-sqlite3"); err == nil {
 				fmt.Printf("✅ 已同步最新物化 SQLite 数据库快照至七牛云: _backups/ai-web-free.db (大小: %.2f MB)\n", float64(len(data))/(1024*1024))
 			}
@@ -149,7 +158,7 @@ func PushBackup(client *QiniuClient, dbPath, envPath, storageDir, videosDir stri
 		fmt.Printf("⚠️ 未找到本地 .env 文件，跳过环境配置备份\n")
 	}
 	for _, tf := range tokenCredentialFiles {
-		if data, err := os.ReadFile(tf); err == nil && len(data) > 0 {
+		if data, err := os.ReadFile(rp.ResolvePath(tf)); err == nil && len(data) > 0 {
 			cloudKey := "_backups/" + tf
 			if _, err := client.Upload(ctx, cloudKey, data, "text/plain"); err != nil {
 				fmt.Printf("❌ 上传号池凭据 [%s] 失败: %v\n", tf, err)
@@ -225,12 +234,15 @@ func PullRestore(client *QiniuClient, dbPath, envPath string, pullAllMedia bool)
 	if client == nil {
 		return fmt.Errorf("qiniu client is nil")
 	}
+	rp := config.ActiveRuntimePaths()
 	if dbPath == "" {
 		dbPath = "data/ai-web-free.db"
 	}
+	dbPath = rp.ResolvePath(dbPath)
 	if envPath == "" {
 		envPath = ".env"
 	}
+	envPath = rp.ResolvePath(envPath)
 
 	ctx := context.Background()
 
@@ -272,8 +284,9 @@ func PullRestore(client *QiniuClient, dbPath, envPath string, pullAllMedia bool)
 		fmt.Printf("\n📦 [2/3] 检测到已配置云端托管 PostgreSQL (Neon)，多端实时直连共享，正在对齐云端凭据...\n")
 		syncCloudCredentialsIntoDB(ctx, client, dbPath)
 		if pgDB, err := db.InitDB(dbPath); err == nil {
-			fmt.Printf("📦 [2/3] 正在将云端 PostgreSQL 数据全量物化同步至本地 SQLite (data/ai-web-free.db)...\n")
-			_ = db.MaterializePostgresToSQLite(pgDB, "data/ai-web-free.db")
+			localSnapshot := rp.ResolvePath("data/ai-web-free.db")
+			fmt.Printf("📦 [2/3] 正在将云端 PostgreSQL 数据全量物化同步至本地 SQLite (%s)...\n", localSnapshot)
+			_ = db.MaterializePostgresToSQLite(pgDB, localSnapshot)
 		}
 	} else {
 		fmt.Printf("\n📦 [2/3] 正在从云端拉取 SQLite 数据库快照...\n")
@@ -310,7 +323,7 @@ func PullRestore(client *QiniuClient, dbPath, envPath string, pullAllMedia bool)
 			continue
 		}
 		for _, k := range keys {
-			localPath := filepath.Join("data", k)
+			localPath := rp.ResolvePath(filepath.Join("data", k))
 			if _, err := os.Stat(localPath); err == nil {
 				skipped++
 				continue

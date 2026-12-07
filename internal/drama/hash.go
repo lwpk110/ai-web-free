@@ -54,6 +54,46 @@ func findPrevShot(proj *DramaProject, cur ShotSpec) *ShotSpec {
 	return best
 }
 
+func effectiveShotAudioRoute(proj *DramaProject, sh ShotSpec) string {
+	route := strings.ToLower(strings.TrimSpace(sh.AudioRoute))
+	if route == "same_pass" || route == "separate" {
+		return route
+	}
+	if proj != nil {
+		def := strings.ToLower(strings.TrimSpace(proj.Script.AudioRouteDefault))
+		if def == "same_pass" || def == "separate" {
+			return def
+		}
+	}
+	return "separate"
+}
+
+func effectiveImageModelForHash(proj *DramaProject) string {
+	if proj == nil {
+		return ""
+	}
+	if ov := strings.TrimSpace(proj.Script.ImageModelOverride); ov != "" && !strings.EqualFold(ov, "auto") {
+		return ov
+	}
+	if lk := strings.TrimSpace(proj.Script.LockedImageModel); lk != "" {
+		return lk
+	}
+	return ""
+}
+
+func effectiveVideoModelForHash(proj *DramaProject) string {
+	if proj == nil {
+		return ""
+	}
+	if ov := strings.TrimSpace(proj.Script.VideoModelOverride); ov != "" && !strings.EqualFold(ov, "auto") {
+		return ov
+	}
+	if lk := strings.TrimSpace(proj.Script.LockedVideoModel); lk != "" {
+		return lk
+	}
+	return ""
+}
+
 // ComputeNodeInputHash 计算指定节点当前输入状态的确定性指纹。
 // 注意：不包含画布 layout 坐标等纯 UI 字段。
 func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
@@ -68,21 +108,27 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			return ""
 		}
 		return hashPayload(struct {
-			Style      string `json:"style"`
-			Model      string `json:"model"`
-			Policy     string `json:"policy"`
-			Name       string `json:"name"`
-			Role       string `json:"role"`
-			Appearance string `json:"appearance"`
-			Prompt     string `json:"prompt"`
+			Style           string               `json:"style"`
+			StyleSnapshot   string               `json:"style_snapshot"`
+			NegativePrompt  string               `json:"negative_prompt"`
+			Model           string               `json:"model"`
+			Policy          string               `json:"policy"`
+			Name            string               `json:"name"`
+			Role            string               `json:"role"`
+			Appearance      string               `json:"appearance"`
+			ContinuityLocks []ContinuityLockSpec `json:"continuity_locks"`
+			Prompt          string               `json:"prompt"`
 		}{
-			Style:      proj.Script.Style,
-			Model:      proj.Script.ImageModelOverride,
-			Policy:     proj.Script.RoutingPolicy,
-			Name:       ch.Name,
-			Role:       ch.Role,
-			Appearance: ch.AppearanceBible,
-			Prompt:     ch.PortraitPrompt,
+			Style:           proj.Script.Style,
+			StyleSnapshot:   proj.Script.StyleSnapshot,
+			NegativePrompt:  proj.Script.NegativePrompt,
+			Model:           effectiveImageModelForHash(proj),
+			Policy:          proj.Script.RoutingPolicy,
+			Name:            ch.Name,
+			Role:            ch.Role,
+			Appearance:      ch.AppearanceBible,
+			ContinuityLocks: ch.ContinuityLocks,
+			Prompt:          ch.PortraitPrompt,
 		})
 
 	case strings.HasPrefix(nodeKey, "image.scene:"):
@@ -92,21 +138,29 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			return ""
 		}
 		return hashPayload(struct {
-			Style       string `json:"style"`
-			AspectRatio string `json:"aspect_ratio"`
-			Model       string `json:"model"`
-			Policy      string `json:"policy"`
-			Name        string `json:"name"`
-			Environment string `json:"environment"`
-			Lighting    string `json:"lighting"`
+			Style           string   `json:"style"`
+			StyleSnapshot   string   `json:"style_snapshot"`
+			NegativePrompt  string   `json:"negative_prompt"`
+			AspectRatio     string   `json:"aspect_ratio"`
+			Model           string   `json:"model"`
+			Policy          string   `json:"policy"`
+			Name            string   `json:"name"`
+			Environment     string   `json:"environment"`
+			Lighting        string   `json:"lighting"`
+			LightingVariant string   `json:"lighting_variant"`
+			VisualAnchors   []string `json:"visual_anchors"`
 		}{
-			Style:       proj.Script.Style,
-			AspectRatio: proj.Script.AspectRatio,
-			Model:       proj.Script.ImageModelOverride,
-			Policy:      proj.Script.RoutingPolicy,
-			Name:        sc.Name,
-			Environment: sc.Environment,
-			Lighting:    sc.Lighting,
+			Style:           proj.Script.Style,
+			StyleSnapshot:   proj.Script.StyleSnapshot,
+			NegativePrompt:  proj.Script.NegativePrompt,
+			AspectRatio:     proj.Script.AspectRatio,
+			Model:           effectiveImageModelForHash(proj),
+			Policy:          proj.Script.RoutingPolicy,
+			Name:            sc.Name,
+			Environment:     sc.Environment,
+			Lighting:        sc.Lighting,
+			LightingVariant: sc.LightingVariant,
+			VisualAnchors:   sc.VisualAnchors,
 		})
 
 	case strings.HasPrefix(nodeKey, "image.keyframe:"):
@@ -119,15 +173,21 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		sc := findScene(proj, sh.SceneID)
 		charAppearance := ""
 		charPortraitAsset := ""
+		var charLocks []ContinuityLockSpec
+		var charRefs CharacterRefImages
 		if ch != nil {
 			charAppearance = ch.Name + "|" + ch.Role + "|" + ch.AppearanceBible
 			charPortraitAsset = ch.Portrait
+			charLocks = ch.ContinuityLocks
+			charRefs = ch.RefImages
 		}
 		sceneDesc := ""
 		sceneAnchorAsset := ""
+		var sceneVisualAnchors []string
 		if sc != nil {
-			sceneDesc = sc.Name + "|" + sc.Environment + "|" + sc.Lighting
+			sceneDesc = sc.Name + "|" + sc.Environment + "|" + sc.Lighting + "|" + sc.LightingVariant
 			sceneAnchorAsset = sc.Anchor
+			sceneVisualAnchors = sc.VisualAnchors
 		}
 		prevKeyframeAsset := ""
 		if sh.Continuous {
@@ -136,37 +196,53 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			}
 		}
 		return hashPayload(struct {
-			Style             string `json:"style"`
-			AspectRatio       string `json:"aspect_ratio"`
-			Model             string `json:"model"`
-			Policy            string `json:"policy"`
-			Index             int    `json:"index"`
-			ShotType          string `json:"shot_type"`
-			CameraMove        string `json:"camera_move"`
-			Action            string `json:"action"`
-			ContinuityNotes   string `json:"continuity_notes"`
-			Continuous        bool   `json:"continuous"`
-			CharAppearance    string `json:"char_appearance"`
-			CharPortraitAsset string `json:"char_portrait_asset"`
-			SceneDesc         string `json:"scene_desc"`
-			SceneAnchorAsset  string `json:"scene_anchor_asset"`
-			PrevKeyframeAsset string `json:"prev_keyframe_asset"`
+			Style              string               `json:"style"`
+			StyleSnapshot      string               `json:"style_snapshot"`
+			NegativePrompt     string               `json:"negative_prompt"`
+			AspectRatio        string               `json:"aspect_ratio"`
+			Model              string               `json:"model"`
+			Policy             string               `json:"policy"`
+			KeyframeCandidates int                  `json:"keyframe_candidates"`
+			Index              int                  `json:"index"`
+			ShotType           string               `json:"shot_type"`
+			CameraMove         string               `json:"camera_move"`
+			Action             string               `json:"action"`
+			BlockingNote       string               `json:"blocking_note"`
+			ContinuityNotes    string               `json:"continuity_notes"`
+			Continuous         bool                 `json:"continuous"`
+			ReferenceAssetIDs  []string             `json:"reference_asset_ids"`
+			CharAppearance     string               `json:"char_appearance"`
+			CharLocks          []ContinuityLockSpec `json:"char_locks"`
+			CharPortraitAsset  string               `json:"char_portrait_asset"`
+			CharRefImages      CharacterRefImages   `json:"char_ref_images"`
+			SceneDesc          string               `json:"scene_desc"`
+			SceneVisualAnchors []string             `json:"scene_visual_anchors"`
+			SceneAnchorAsset   string               `json:"scene_anchor_asset"`
+			PrevKeyframeAsset  string               `json:"prev_keyframe_asset"`
 		}{
-			Style:             proj.Script.Style,
-			AspectRatio:       proj.Script.AspectRatio,
-			Model:             proj.Script.ImageModelOverride,
-			Policy:            proj.Script.RoutingPolicy,
-			Index:             sh.Index,
-			ShotType:          sh.ShotType,
-			CameraMove:        sh.CameraMove,
-			Action:            sh.Action,
-			ContinuityNotes:   sh.ContinuityNotes,
-			Continuous:        sh.Continuous,
-			CharAppearance:    charAppearance,
-			CharPortraitAsset: charPortraitAsset,
-			SceneDesc:         sceneDesc,
-			SceneAnchorAsset:  sceneAnchorAsset,
-			PrevKeyframeAsset: prevKeyframeAsset,
+			Style:              proj.Script.Style,
+			StyleSnapshot:      proj.Script.StyleSnapshot,
+			NegativePrompt:     proj.Script.NegativePrompt,
+			AspectRatio:        proj.Script.AspectRatio,
+			Model:              effectiveImageModelForHash(proj),
+			Policy:             proj.Script.RoutingPolicy,
+			KeyframeCandidates: proj.Script.KeyframeCandidates,
+			Index:              sh.Index,
+			ShotType:           sh.ShotType,
+			CameraMove:         sh.CameraMove,
+			Action:             sh.Action,
+			BlockingNote:       sh.BlockingNote,
+			ContinuityNotes:    sh.ContinuityNotes,
+			Continuous:         sh.Continuous,
+			ReferenceAssetIDs:  sh.ReferenceAssetIDs,
+			CharAppearance:     charAppearance,
+			CharLocks:          charLocks,
+			CharPortraitAsset:  charPortraitAsset,
+			CharRefImages:      charRefs,
+			SceneDesc:          sceneDesc,
+			SceneVisualAnchors: sceneVisualAnchors,
+			SceneAnchorAsset:   sceneAnchorAsset,
+			PrevKeyframeAsset:  prevKeyframeAsset,
 		})
 
 	case strings.HasPrefix(nodeKey, "tts.line:"):
@@ -184,11 +260,13 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			voice = ch.Voice
 		}
 		return hashPayload(struct {
-			Text  string    `json:"text"`
-			Voice VoiceSpec `json:"voice"`
+			Text       string    `json:"text"`
+			Voice      VoiceSpec `json:"voice"`
+			AudioRoute string    `json:"audio_route"`
 		}{
-			Text:  text,
-			Voice: voice,
+			Text:       text,
+			Voice:      voice,
+			AudioRoute: effectiveShotAudioRoute(proj, *sh),
 		})
 
 	case nodeKey == "script.analyze":
@@ -255,62 +333,76 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			return ""
 		}
 		return hashPayload(struct {
-			KeyframeAsset string  `json:"keyframe"`
-			AudioAsset    string  `json:"audio"`
-			Action        string  `json:"action"`
-			CameraMove    string  `json:"camera_move"`
-			DurationSec   float64 `json:"duration_sec"`
-			VideoModel    string  `json:"video_model"`
-			Policy        string  `json:"policy"`
-			AspectRatio   string  `json:"aspect_ratio"`
+			KeyframeAsset       string   `json:"keyframe"`
+			EndFrameAsset       string   `json:"end_frame"`
+			ReferenceAssetIDs   []string `json:"reference_asset_ids"`
+			AudioAsset          string   `json:"audio"`
+			AudioRoute          string   `json:"audio_route"`
+			Action              string   `json:"action"`
+			BlockingNote        string   `json:"blocking_note"`
+			PolishedVideoPrompt string   `json:"polished_video_prompt"`
+			CameraMove          string   `json:"camera_move"`
+			DurationSec         float64  `json:"duration_sec"`
+			VideoModel          string   `json:"video_model"`
+			Policy              string   `json:"policy"`
+			AspectRatio         string   `json:"aspect_ratio"`
 		}{
-			KeyframeAsset: sh.Keyframe,
-			AudioAsset:    sh.Audio,
-			Action:        sh.Action,
-			CameraMove:    sh.CameraMove,
-			DurationSec:   sh.DurationSec,
-			VideoModel:    proj.Script.VideoModelOverride,
-			Policy:        proj.Script.RoutingPolicy,
-			AspectRatio:   proj.Script.AspectRatio,
+			KeyframeAsset:       sh.Keyframe,
+			EndFrameAsset:       sh.EndFrame,
+			ReferenceAssetIDs:   sh.ReferenceAssetIDs,
+			AudioAsset:          sh.Audio,
+			AudioRoute:          effectiveShotAudioRoute(proj, *sh),
+			Action:              sh.Action,
+			BlockingNote:        sh.BlockingNote,
+			PolishedVideoPrompt: sh.PolishedVideoPrompt,
+			CameraMove:          sh.CameraMove,
+			DurationSec:         sh.DurationSec,
+			VideoModel:          effectiveVideoModelForHash(proj),
+			Policy:              proj.Script.RoutingPolicy,
+			AspectRatio:         proj.Script.AspectRatio,
 		})
 
 	case nodeKey == "timeline.assemble":
 		type shotSnap struct {
-			ID       string  `json:"id"`
-			Index    int     `json:"index"`
-			Keyframe string  `json:"keyframe"`
-			Audio    string  `json:"audio"`
-			Video    string  `json:"video"`
-			Dur      float64 `json:"dur"`
-			Dialogue string  `json:"dialogue"`
-			Trans    string  `json:"trans"`
+			ID         string  `json:"id"`
+			Index      int     `json:"index"`
+			Keyframe   string  `json:"keyframe"`
+			Audio      string  `json:"audio"`
+			AudioRoute string  `json:"audio_route"`
+			Video      string  `json:"video"`
+			Dur        float64 `json:"dur"`
+			Dialogue   string  `json:"dialogue"`
+			Trans      string  `json:"trans"`
 		}
 		snaps := make([]shotSnap, 0, len(proj.Shots))
 		for _, sh := range proj.Shots {
 			snaps = append(snaps, shotSnap{
-				ID:       sh.ID,
-				Index:    sh.Index,
-				Keyframe: sh.Keyframe,
-				Audio:    sh.Audio,
-				Video:    sh.Video,
-				Dur:      sh.DurationSec,
-				Dialogue: sh.Dialogue,
-				Trans:    sh.Transition,
+				ID:         sh.ID,
+				Index:      sh.Index,
+				Keyframe:   sh.Keyframe,
+				Audio:      sh.Audio,
+				AudioRoute: effectiveShotAudioRoute(proj, sh),
+				Video:      sh.Video,
+				Dur:        sh.DurationSec,
+				Dialogue:   sh.Dialogue,
+				Trans:      sh.Transition,
 			})
 		}
 		sort.Slice(snaps, func(i, j int) bool { return snaps[i].Index < snaps[j].Index })
 		return hashPayload(struct {
-			Title     string     `json:"title"`
-			Shots     []shotSnap `json:"shots"`
-			BGM       string     `json:"bgm"`
-			BGMVol    float64    `json:"bgm_vol"`
-			Subtitles *bool      `json:"subtitles"`
+			Title       string     `json:"title"`
+			AspectRatio string     `json:"aspect_ratio"`
+			Shots       []shotSnap `json:"shots"`
+			BGM         string     `json:"bgm"`
+			BGMVol      float64    `json:"bgm_vol"`
+			Subtitles   *bool      `json:"subtitles"`
 		}{
-			Title:     proj.Script.Title,
-			Shots:     snaps,
-			BGM:       proj.Script.BGMURL,
-			BGMVol:    proj.Script.BGMVolume,
-			Subtitles: proj.Script.ShowSubtitles,
+			Title:       proj.Script.Title,
+			AspectRatio: proj.Script.AspectRatio,
+			Shots:       snaps,
+			BGM:         proj.Script.BGMURL,
+			BGMVol:      proj.Script.BGMVolume,
+			Subtitles:   proj.Script.ShowSubtitles,
 		})
 
 	case nodeKey == "render.mp4":
@@ -319,11 +411,17 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			Tracks      []TimelineTrackItem `json:"tracks"`
 			SRT         string              `json:"srt"`
 			AspectRatio string              `json:"aspect_ratio"`
+			BGM         string              `json:"bgm"`
+			BGMVol      float64             `json:"bgm_vol"`
+			Subtitles   *bool               `json:"subtitles"`
 		}{
 			DurationSec: proj.Timeline.DurationSec,
 			Tracks:      proj.Timeline.Tracks,
 			SRT:         proj.Timeline.SRT,
 			AspectRatio: proj.Script.AspectRatio,
+			BGM:         proj.Script.BGMURL,
+			BGMVol:      proj.Script.BGMVolume,
+			Subtitles:   proj.Script.ShowSubtitles,
 		})
 
 	default:
@@ -351,7 +449,7 @@ func ExpectedNodeKeys(proj *DramaProject) []string {
 	sort.Slice(shots, func(i, j int) bool { return shots[i].Index < shots[j].Index })
 	for _, sh := range shots {
 		keys = append(keys, KeyframeNodeKey(sh.ID))
-		if strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "" {
+		if effectiveShotAudioRoute(proj, sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
 			keys = append(keys, TTSNodeKey(sh.ID))
 		}
 		keys = append(keys, VideoNodeKey(sh.ID))

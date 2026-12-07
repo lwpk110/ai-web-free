@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 	"unsafe"
 
@@ -283,6 +284,19 @@ func cleanDecryptedCookieValue(raw []byte) string {
 // startVisibleChromeProcess 在 Windows 上显式使用 SW_SHOWNORMAL 启动 Chrome，
 // 避免父进程（如 IDE 终端或后台任务）带有 SW_HIDE 导致子窗口被隐藏。
 func startVisibleChromeProcess(chromePath string, args []string) (func(), error) {
+	waitFn, killFn, err := startPersistentVisibleChromeProcess(chromePath, args)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		killFn()
+		waitFn()
+	}, nil
+}
+
+// startPersistentVisibleChromeProcess 启动可见 Chrome 进程并返回可独立等待退出与强制终止的回调，
+// 适用于需要让用户持续交互且在浏览器关闭后自动回收句柄的场景。
+func startPersistentVisibleChromeProcess(chromePath string, args []string) (waitFn func(), killFn func(), err error) {
 	var quoted []string
 	quoted = append(quoted, windows.EscapeArg(chromePath))
 	for _, a := range args {
@@ -290,7 +304,7 @@ func startVisibleChromeProcess(chromePath string, args []string) (func(), error)
 	}
 	cmdLine, err := windows.UTF16PtrFromString(strings.Join(quoted, " "))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
@@ -302,13 +316,22 @@ func startVisibleChromeProcess(chromePath string, args []string) (func(), error)
 
 	var pi windows.ProcessInformation
 	if err := windows.CreateProcess(nil, cmdLine, nil, nil, false, 0, nil, nil, &si, &pi); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_ = windows.CloseHandle(pi.Thread)
 
-	cleanup := func() {
-		_ = windows.TerminateProcess(pi.Process, 0)
-		_ = windows.CloseHandle(pi.Process)
+	var closeOnce sync.Once
+	var termOnce sync.Once
+	waitFn = func() {
+		closeOnce.Do(func() {
+			_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+			_ = windows.CloseHandle(pi.Process)
+		})
 	}
-	return cleanup, nil
+	killFn = func() {
+		termOnce.Do(func() {
+			_ = windows.TerminateProcess(pi.Process, 0)
+		})
+	}
+	return waitFn, killFn, nil
 }

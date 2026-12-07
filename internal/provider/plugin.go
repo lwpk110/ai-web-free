@@ -49,6 +49,11 @@ type ImportRequest struct {
 	GenerateCount  int      `json:"generate_count"`  // 仅当 credential_type == "free_uuid" 且自动生成时使用
 	AutoLogin      bool     `json:"auto_login"`      // 仅当 credential_type == "kami" 时，导入后自动调用 Playwright 登录提取 Token
 	Headless       bool     `json:"headless"`        // Playwright 是否以无头模式运行
+	TargetID       string   `json:"target_id,omitempty"`
+	AccountName    string   `json:"account_name,omitempty"`
+	ExternalUserID string   `json:"external_user_id,omitempty"`
+	ProfileMeta    string   `json:"profile_meta,omitempty"`
+	Remark         string   `json:"remark,omitempty"`
 }
 
 // ImportResult 批量导入结果统计
@@ -71,11 +76,37 @@ type ProviderPlugin interface {
 	ExecuteAccountAction(id, action string) (map[string]interface{}, error)
 }
 
+// RemarkUpdater 支持在线编辑账号备注的供应商插件统一接口。
+type RemarkUpdater interface {
+	UpdateAccountRemark(id, remark string) (map[string]interface{}, error)
+}
+
 // ModelCatalogProvider 支持实时发现并缓存上游模型目录的供应商。
 type ModelCatalogProvider interface {
 	CachedModels() []string
 	ModelsCachedAt() time.Time
 	RefreshModels(ctx context.Context) ([]string, error)
+}
+
+// BannedDataPurgeResult 记录一次一键清理封禁账号及关联数据的执行结果。
+type BannedDataPurgeResult struct {
+	Provider              string `json:"provider"`
+	RemovedMemory         int    `json:"removed_memory"`
+	PoolRecordsDeleted    int64  `json:"pool_records_deleted"`
+	RestrictionsDeleted   int64  `json:"restrictions_deleted"`
+	ProfileProxiesDeleted int64  `json:"profile_proxies_deleted"`
+	RuntimeStatesDeleted  int64  `json:"runtime_states_deleted"`
+	FileEntriesRemoved    int    `json:"file_entries_removed"`
+}
+
+// BannedDataCleaner 允许供应商插件支持一键彻底清理封禁账号及关联持久化数据。
+type BannedDataCleaner interface {
+	PurgeBannedAccounts(clearRestrictions bool) (BannedDataPurgeResult, error)
+}
+
+// PoolExporter 支持按指定格式导出脱敏或明文号池凭据的供应商插件接口。
+type PoolExporter interface {
+	ExportPool(format string, includeSecrets bool) (filename string, contentType string, body []byte, redacted bool, err error)
 }
 
 // Registry 供应商插件注册中心

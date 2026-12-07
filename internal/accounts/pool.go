@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"ai-web-free/internal/db"
+
 	"github.com/google/uuid"
 )
 
@@ -75,19 +77,171 @@ func NewPool(initial []*Account) *Pool {
 		providerModels:         make(map[string][]string),
 		providerModelsCachedAt: make(map[string]time.Time),
 	}
-	for _, acct := range initial {
+	for _, acct := range deduplicateAccountsSlice(initial, "NewPool") {
 		pool.AddAccount(acct)
 	}
 	return pool
 }
 
-// AddAccount 按类型添加到对应数组
+func accountStatusPriority(s AccountStatus) int {
+	switch s {
+	case StatusBanned:
+		return 7
+	case StatusDisabled:
+		return 6
+	case StatusActive:
+		return 5
+	case StatusRateLimited:
+		return 4
+	case StatusExpired:
+		return 3
+	case StatusStandby:
+		return 2
+	case StatusPending:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func mergeAccountIntoExisting(dst, src *Account) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	if dst.Email == "" && src.Email != "" {
+		dst.Email = strings.TrimSpace(src.Email)
+	}
+	if dst.Password == "" && src.Password != "" {
+		dst.Password = src.Password
+	}
+	if dst.TOTPSecret == "" && src.TOTPSecret != "" {
+		dst.TOTPSecret = src.TOTPSecret
+	}
+	if dst.RefreshToken == "" && src.RefreshToken != "" {
+		dst.RefreshToken = src.RefreshToken
+	}
+	if dst.SessionToken == "" && src.SessionToken != "" {
+		dst.SessionToken = src.SessionToken
+	}
+	if dst.ChatGPTAccountID == "" && src.ChatGPTAccountID != "" {
+		dst.ChatGPTAccountID = src.ChatGPTAccountID
+	}
+	if dst.TeamUserID == "" && src.TeamUserID != "" {
+		dst.TeamUserID = src.TeamUserID
+	}
+	if dst.Proxy == "" && src.Proxy != "" {
+		dst.Proxy = src.Proxy
+	}
+	if dst.Remark == "" && src.Remark != "" {
+		dst.Remark = src.Remark
+	}
+	if dst.PUID == "" && src.PUID != "" {
+		dst.PUID = src.PUID
+	}
+	if dst.PlanType == "" && src.PlanType != "" {
+		dst.PlanType = src.PlanType
+	}
+	if src.Type > dst.Type {
+		dst.Type = src.Type
+	}
+	if src.Token != "" && (dst.Token == "" || src.ExpiresAt.After(dst.ExpiresAt)) {
+		dst.Token = src.Token
+		if !src.ExpiresAt.IsZero() {
+			dst.ExpiresAt = src.ExpiresAt
+		}
+	}
+	if accountStatusPriority(src.Status) > accountStatusPriority(dst.Status) {
+		dst.Status = src.Status
+		if src.LastError != "" {
+			dst.LastError = src.LastError
+		}
+	}
+	if src.TotalCalls > dst.TotalCalls {
+		dst.TotalCalls = src.TotalCalls
+	}
+	if src.FailedCalls > dst.FailedCalls {
+		dst.FailedCalls = src.FailedCalls
+	}
+	if src.LastUsed.After(dst.LastUsed) {
+		dst.LastUsed = src.LastUsed
+	}
+}
+
+func deduplicateAccountsSlice(accs []*Account, caller string) []*Account {
+	if len(accs) == 0 {
+		return nil
+	}
+	out := make([]*Account, 0, len(accs))
+	byEmail := make(map[string]*Account, len(accs))
+	byID := make(map[string]*Account, len(accs))
+	dupCount := 0
+
+	for _, a := range accs {
+		if a == nil {
+			continue
+		}
+		if a.hasEphemeralID() && (strings.TrimSpace(a.Email) != "" || strings.TrimSpace(a.ChatGPTAccountID) != "") {
+			a.ID = db.DeterministicPoolAccountID("chatgpt", a.Email, a.ChatGPTAccountID)
+			a.ephemeralID = ""
+		}
+		if a.IsTemporary {
+			out = append(out, a)
+			continue
+		}
+
+		normEmail := db.NormalizePoolEmail(a.Email)
+		var existing *Account
+		if normEmail != "" {
+			existing = byEmail[normEmail]
+		}
+		if existing == nil && strings.TrimSpace(a.ID) != "" {
+			existing = byID[strings.TrimSpace(a.ID)]
+		}
+		if existing != nil {
+			dupCount++
+			mergeAccountIntoExisting(existing, a)
+			continue
+		}
+		out = append(out, a)
+		if normEmail != "" {
+			byEmail[normEmail] = a
+		}
+		if id := strings.TrimSpace(a.ID); id != "" {
+			byID[id] = a
+		}
+	}
+	if dupCount > 0 && caller != "" {
+		log.Printf("[Accounts] %s 检测到 %d 个重复账号（同邮箱/同 ID），已自动合并去重", caller, dupCount)
+	}
+	return out
+}
+
+// AddAccount 按类型添加到对应数组（对持久账号按 ID / 归一化邮箱防御性去重）
 func (p *Pool) AddAccount(acct *Account) {
 	if acct == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !acct.IsTemporary {
+		normEmail := db.NormalizePoolEmail(acct.Email)
+		for _, list := range [][]*Account{p.noauth, p.free, p.puid} {
+			for _, cur := range list {
+				if cur == nil || cur.IsTemporary {
+					continue
+				}
+				sameID := acct.ID != "" && cur.ID == acct.ID
+				sameEmail := normEmail != "" && db.NormalizePoolEmail(cur.Email) == normEmail
+				if sameID || sameEmail {
+					log.Printf("[Pool] AddAccount 检测到重复账号 (id=%s email=%s)，已合并至现有实例 (id=%s)", acct.ID, acct.Email, cur.ID)
+					if cur.ActiveAction == "" {
+						mergeAccountIntoExisting(cur, acct)
+					}
+					return
+				}
+			}
+		}
+	}
 	switch acct.Type {
 	case TypeNoAuth:
 		p.noauth = append(p.noauth, acct)
@@ -560,6 +714,10 @@ type AccountSnapshot struct {
 	Type               string   `json:"type"`
 	Status             string   `json:"status"`
 	Email              string   `json:"email"`
+	AccountName        string   `json:"account_name,omitempty"`
+	ExternalUserID     string   `json:"external_user_id,omitempty"`
+	ProfileMeta        string   `json:"profile_meta,omitempty"`
+	Remark             string   `json:"remark,omitempty"`
 	PlanType           string   `json:"plan_type"`
 	ChatGPTAccountID   string   `json:"chatgpt_account_id"`
 	TeamUserID         string   `json:"team_user_id,omitempty"`
@@ -629,6 +787,7 @@ func toSnapshot(a *Account) AccountSnapshot {
 		Type:               a.Type.String(),
 		Status:             a.Status.String(),
 		Email:              a.Email,
+		Remark:             a.Remark,
 		PlanType:           a.PlanType,
 		ChatGPTAccountID:   a.ChatGPTAccountID,
 		TeamUserID:         a.TeamUserID,
@@ -763,7 +922,7 @@ func (p *Pool) ListSnapshots(typeFilter, statusFilter, search string) []AccountS
 				continue
 			}
 			if search != "" {
-				haystack := strings.ToLower(snap.ID + " " + snap.Email + " " + snap.ChatGPTAccountID + " " + snap.Proxy + " " + snap.TokenPreview)
+				haystack := strings.ToLower(snap.ID + " " + snap.Email + " " + snap.AccountName + " " + snap.ExternalUserID + " " + snap.Remark + " " + snap.ChatGPTAccountID + " " + snap.Proxy + " " + snap.TokenPreview)
 				if !strings.Contains(haystack, search) {
 					continue
 				}
@@ -810,6 +969,20 @@ func (p *Pool) SetStatus(id string, status AccountStatus) bool {
 		return true
 	}
 	return false
+}
+
+// SetRemark 线程安全地更新指定账号的备注信息。
+func (p *Pool) SetRemark(id, remark string) (*Account, bool) {
+	if p == nil || id == "" {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a := p.findAccountLocked(id); a != nil {
+		a.Remark = strings.TrimSpace(remark)
+		return a, true
+	}
+	return nil, false
 }
 
 // SetAccountRenewState 线程安全地更新账号续期状态标记。
@@ -1356,20 +1529,30 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 		return 0, 0, 0
 	}
 
-	incomingByID := make(map[string]*Account, len(incoming))
-	for _, inc := range incoming {
+	dedupedIncoming := deduplicateAccountsSlice(incoming, "SyncPersistentAccounts")
+
+	incomingByID := make(map[string]*Account, len(dedupedIncoming))
+	incomingByEmail := make(map[string]*Account, len(dedupedIncoming))
+	for _, inc := range dedupedIncoming {
 		if inc == nil || strings.TrimSpace(inc.ID) == "" || inc.IsTemporary {
 			continue
 		}
 		incomingByID[inc.ID] = inc
+		if normEmail := db.NormalizePoolEmail(inc.Email); normEmail != "" {
+			incomingByEmail[normEmail] = inc
+		}
 	}
 
 	p.mu.Lock()
 	existingByID := make(map[string]*Account)
+	existingByEmail := make(map[string]*Account)
 	for _, list := range [][]*Account{p.noauth, p.free, p.puid} {
 		for _, a := range list {
 			if a != nil && !a.IsTemporary && a.ID != "" {
 				existingByID[a.ID] = a
+				if normEmail := db.NormalizePoolEmail(a.Email); normEmail != "" {
+					existingByEmail[normEmail] = a
+				}
 			}
 		}
 	}
@@ -1389,6 +1572,9 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 		}
 	}
 
+	matchedIncomingIDs := make(map[string]bool, len(dedupedIncoming))
+	seenCurEmail := make(map[string]bool)
+
 	// 1. 保留并原位更新已有持久账号，或剔除云端已删除账号
 	for _, list := range [][]*Account{p.noauth, p.free, p.puid} {
 		for _, cur := range list {
@@ -1399,14 +1585,27 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 				appendToType(cur)
 				continue
 			}
+			normCurEmail := db.NormalizePoolEmail(cur.Email)
+			if normCurEmail != "" {
+				if seenCurEmail[normCurEmail] {
+					removed++
+					continue
+				}
+				seenCurEmail[normCurEmail] = true
+			}
 			inc, keep := incomingByID[cur.ID]
+			if !keep && normCurEmail != "" {
+				inc, keep = incomingByEmail[normCurEmail]
+			}
 			if !keep {
 				removed++
 				continue
 			}
+			matchedIncomingIDs[inc.ID] = true
 			// 若账号正处于登录/续期/测活任务中，暂不覆写凭据与状态，避免打断进行中任务
 			if cur.ActiveAction == "" {
-				changed := cur.Type != inc.Type ||
+				changed := cur.ID != inc.ID ||
+					cur.Type != inc.Type ||
 					cur.Token != inc.Token ||
 					cur.RefreshToken != inc.RefreshToken ||
 					cur.SessionToken != inc.SessionToken ||
@@ -1418,6 +1617,7 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 					cur.Password != inc.Password ||
 					cur.TOTPSecret != inc.TOTPSecret ||
 					cur.Proxy != inc.Proxy ||
+					cur.Remark != inc.Remark ||
 					cur.Status != inc.Status ||
 					cur.LastError != inc.LastError ||
 					!cur.ExpiresAt.Equal(inc.ExpiresAt) ||
@@ -1425,6 +1625,8 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 					!cur.ImageCooldownUntil.Equal(inc.ImageCooldownUntil)
 
 				proxyChanged := cur.Proxy != inc.Proxy
+				cur.ID = inc.ID
+				cur.ephemeralID = inc.ephemeralID
 				cur.Type = inc.Type
 				cur.Token = inc.Token
 				cur.RefreshToken = inc.RefreshToken
@@ -1437,6 +1639,7 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 				cur.Password = inc.Password
 				cur.TOTPSecret = inc.TOTPSecret
 				cur.Proxy = inc.Proxy
+				cur.Remark = inc.Remark
 				cur.Status = inc.Status
 				cur.LastError = inc.LastError
 				cur.ExpiresAt = inc.ExpiresAt
@@ -1463,12 +1666,20 @@ func (p *Pool) SyncPersistentAccounts(incoming []*Account) (added, updated, remo
 	}
 
 	// 2. 插入新增持久账号（保持 incoming 顺序）
-	for _, inc := range incoming {
+	for _, inc := range dedupedIncoming {
 		if inc == nil || strings.TrimSpace(inc.ID) == "" || inc.IsTemporary {
+			continue
+		}
+		if matchedIncomingIDs[inc.ID] {
 			continue
 		}
 		if _, exists := existingByID[inc.ID]; exists {
 			continue
+		}
+		if normEmail := db.NormalizePoolEmail(inc.Email); normEmail != "" {
+			if _, exists := existingByEmail[normEmail]; exists {
+				continue
+			}
 		}
 		if inc.Status != StatusStandby && inc.Client == nil {
 			_ = inc.InitClient()

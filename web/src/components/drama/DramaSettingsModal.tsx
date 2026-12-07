@@ -19,6 +19,7 @@ const IMAGE_PROVIDER_META = [
   { id: "dashscope", label: "阿里云百炼 (Wanx-v1)", desc: "通义万相文生图（需 DASHSCOPE_API_KEY）" },
   { id: "jimeng", label: "即梦生图", desc: "字节系国风/写实生图（需即梦账号）" },
   { id: "grok", label: "Grok Aurora 生图", desc: "xAI Grok 免费号池生图（需 Grok 账号）" },
+  { id: "gemini", label: "Google Gemini / Imagen", desc: "Gemini Nano Banana & Imagen 3/4 生图与多参考图编辑（支持本地浏览器登录）" },
 ];
 
 const VIDEO_PROVIDER_META = [
@@ -26,6 +27,7 @@ const VIDEO_PROVIDER_META = [
   { id: "siliconflow", label: "硅基流动 (CogVideoX-5b)", desc: "开源商业级图生视频（需 SILICONFLOW_API_KEY）" },
   { id: "dashscope", label: "阿里云百炼 (Wan-Video-v1)", desc: "通义万相图生视频（需 DASHSCOPE_API_KEY）" },
   { id: "jimeng", label: "即梦视频 (Jimeng-Video-2.0)", desc: "电影级运镜视频（需即梦账号）" },
+  { id: "gemini", label: "Google Veo 2 / 3 (Flow & Gemini)", desc: "Google Labs Flow & AI Pro/Ultra Veo 2/3 文生/图生视频" },
 ];
 
 const TTS_PROVIDER_META: Array<{

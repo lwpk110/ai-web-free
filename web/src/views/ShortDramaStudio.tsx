@@ -16,6 +16,8 @@ import {
   Download,
   Film,
   FileAudio,
+  FolderKanban,
+  FolderHeart,
   FolderPlus,
   Globe,
   Image as ImageIcon,
@@ -42,8 +44,18 @@ import {
   Workflow,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchVoices, type DramaRoutingPolicy, type VoiceDescriptor } from "../api/client";
+import { fetchUserAssetById, fetchVoices, type DramaRoutingPolicy, type UserAsset, type VoiceDescriptor } from "../api/client";
 import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
+import {
+  AssetVaultPickerModal,
+  QuickSaveAssetButton,
+} from "../components/AssetVaultPickerModal";
+import {
+  ASSET_DISPATCH_EVENT,
+  consumePendingAssetDispatch,
+  parseAssetMeta,
+  type AssetDispatchPayload,
+} from "../lib/assetBridge";
 import { DramaNodeInspector } from "../components/drama/DramaNodeInspector";
 import { DramaSettingsModal } from "../components/drama/DramaSettingsModal";
 import { DRAMA_NODE_TYPES, DramaNodeActionsProvider } from "../components/drama/DramaNodes";
@@ -52,6 +64,7 @@ import { CinematicTimeline, type TimelineShotItem } from "../components/drama/Ci
 import { analyzeChronoBottlenecks, ChronoEventTracker } from "../components/drama/ChronoEventTracker";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
 import { DramaTimelinePlayerModal } from "../components/drama/DramaTimelinePlayerModal";
+import { DramaProjectHubView } from "../components/drama/DramaProjectHubView";
 import { DramaWizardView } from "../components/drama/DramaWizardView";
 import { consumePendingDramaImports, DRAMA_IMPORT_EVENT, type DramaCanvasImportPayload } from "../lib/dramaCanvasBridge";
 import {
@@ -162,11 +175,19 @@ export const ShortDramaStudio: React.FC = () => {
     addShotVersionBranch,
     switchShotVersionBranch,
     importCrossStudioAsset,
+    persistNow,
+    retrySingleNode,
+    toggleNodeLock,
+    selectAssetVersion,
+    pruneUnusedAssets,
+    replaceNodeMediaFromFile,
+    focusNodeInCanvas,
   } = useDramaCanvasStore();
 
   const [voices, setVoices] = useState<VoiceDescriptor[]>([]);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [assetDrawer, setAssetDrawer] = useState<"gallery" | "audio" | "prompts" | null>(null);
   const [playerOpen, setPlayerOpen] = useState(false);
   const [themeMode, setThemeMode] = useState<"light" | "dark">(() =>
@@ -187,11 +208,173 @@ export const ShortDramaStudio: React.FC = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isCanvasMaximized]);
 
+  useEffect(() => {
+    const syncFromHash = () => {
+      const h = window.location.hash.toLowerCase();
+      if (h.startsWith("#/drama") && h.includes("view=project")) {
+        setViewMode("project");
+      } else if (h === "#/drama" || h === "#/drama/") {
+        if (useDramaCanvasStore.getState().viewMode === "project") {
+          setViewMode("canvas");
+        }
+      }
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, [setViewMode]);
+
+  const applyUserAssetToDrama = useCallback(
+    async (asset: UserAsset) => {
+      let fullAsset = asset;
+      if (
+        (asset.type === "character" || asset.type === "scene" || asset.type === "prop") &&
+        (!asset.attachments || asset.attachments.length === 0) &&
+        asset.id
+      ) {
+        try {
+          fullAsset = await fetchUserAssetById(asset.id);
+        } catch {
+          // fallback to summary asset
+        }
+      }
+
+      const meta = parseAssetMeta(fullAsset);
+      const attachmentUrls = (fullAsset.attachments || [])
+        .map((att) => att.url)
+        .filter((u): u is string => Boolean(u));
+      const primaryImageUrl =
+        fullAsset.cover_url ||
+        attachmentUrls[0] ||
+        fullAsset.url ||
+        undefined;
+
+      if (fullAsset.type === "character") {
+        const refImages: NonNullable<DramaCanvasImportPayload["refImages"]> = {};
+        if (primaryImageUrl) {
+          refImages.anchor_full = primaryImageUrl;
+        }
+        for (const att of fullAsset.attachments || []) {
+          if (!att.url) continue;
+          const hint = `${att.sub_type || ""} ${att.title || ""}`.toLowerCase();
+          if (!refImages.face_close && (hint.includes("face") || hint.includes("大头") || hint.includes("特写") || att.url !== primaryImageUrl)) {
+            refImages.face_close = att.url;
+          } else if (!refImages.side_view && (hint.includes("side") || hint.includes("侧"))) {
+            refImages.side_view = att.url;
+          } else if (!refImages.back_view && (hint.includes("back") || hint.includes("背"))) {
+            refImages.back_view = att.url;
+          }
+        }
+        const appearanceParts = [
+          typeof meta.appearance === "string" ? meta.appearance : "",
+          typeof meta.fixed_prompt === "string" ? meta.fixed_prompt : "",
+          fullAsset.content || fullAsset.description || "",
+        ].filter(Boolean);
+
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "character",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: appearanceParts.join("；"),
+          text: fullAsset.content || fullAsset.description,
+          imageUrl: primaryImageUrl,
+          refImages,
+          voiceId: typeof meta.voice_id === "string" ? meta.voice_id : undefined,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      if (fullAsset.type === "scene" || (fullAsset.type === "image" && fullAsset.sub_type === "scene_ref")) {
+        const rawAnchors = meta.visual_anchors;
+        const visualAnchors = Array.isArray(rawAnchors)
+          ? rawAnchors.map((x) => String(x)).filter(Boolean)
+          : typeof rawAnchors === "string"
+            ? rawAnchors.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+        attachmentUrls.forEach((u) => {
+          if (u !== primaryImageUrl && !visualAnchors.includes(u)) {
+            visualAnchors.push(u);
+          }
+        });
+        const lightingVar = typeof meta.lighting_variant === "string" ? meta.lighting_variant : undefined;
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "scene",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: fullAsset.content || fullAsset.description,
+          text: fullAsset.content || fullAsset.description,
+          imageUrl: primaryImageUrl,
+          lightingStyle: lightingVar || (typeof meta.lighting === "string" ? meta.lighting : undefined),
+          lightingVariant: lightingVar,
+          visualAnchors,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      if (fullAsset.type === "prop") {
+        const propDesc = [
+          fullAsset.title,
+          fullAsset.content || fullAsset.description || "",
+          typeof meta.state_variants === "string" ? `状态:${meta.state_variants}` : "",
+          typeof meta.scale_ref === "string" ? `尺度:${meta.scale_ref}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        await importCrossStudioAsset({
+          id: fullAsset.id,
+          vaultAssetId: fullAsset.id,
+          type: "image",
+          title: fullAsset.title,
+          sourceView: "drama",
+          prompt: propDesc,
+          text: propDesc,
+          imageUrl: primaryImageUrl,
+          createdAt: Date.now(),
+        });
+        return;
+      }
+
+      const mappedType: DramaCanvasImportPayload["type"] =
+        fullAsset.type === "image"
+          ? "image"
+          : fullAsset.type === "audio"
+            ? "audio"
+            : fullAsset.type === "video"
+              ? "video"
+              : "script";
+      await importCrossStudioAsset({
+        id: fullAsset.id,
+        vaultAssetId: fullAsset.id,
+        type: mappedType,
+        title: fullAsset.title,
+        sourceView: "drama",
+        prompt: fullAsset.content,
+        text: fullAsset.content || fullAsset.description,
+        imageUrl: fullAsset.type === "image" ? primaryImageUrl : undefined,
+        audioUrl: fullAsset.type === "audio" ? fullAsset.url : undefined,
+        videoUrl: fullAsset.type === "video" ? fullAsset.url : undefined,
+        voiceId: typeof meta.voice_id === "string" ? meta.voice_id : undefined,
+        createdAt: Date.now(),
+      });
+    },
+    [importCrossStudioAsset]
+  );
+
   // 初始化双写持久化、探测能力 + 导入跨工坊素材（活跃后台 Run 由 store 自动重连 SSE）
   useEffect(() => {
     void initFromPersistence().then(() => {
       const pending = consumePendingDramaImports();
       pending.forEach((p) => void importCrossStudioAsset(p));
+      const pendingVault = consumePendingAssetDispatch("drama");
+      if (pendingVault?.asset) {
+        void applyUserAssetToDrama(pendingVault.asset);
+      }
     });
     fetchVoices()
       .then((res) => setVoices(res.voices || []))
@@ -206,6 +389,15 @@ export const ShortDramaStudio: React.FC = () => {
     };
     window.addEventListener(DRAMA_IMPORT_EVENT, onImportEvent);
 
+    const onVaultDispatch = (ev: Event) => {
+      const payload = (ev as CustomEvent<AssetDispatchPayload>).detail;
+      if (payload?.target === "drama" && payload.asset) {
+        consumePendingAssetDispatch("drama");
+        void applyUserAssetToDrama(payload.asset);
+      }
+    };
+    window.addEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
+
     const observer = new MutationObserver(() => {
       setThemeMode(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
     });
@@ -213,10 +405,11 @@ export const ShortDramaStudio: React.FC = () => {
 
     return () => {
       window.removeEventListener(DRAMA_IMPORT_EVENT, onImportEvent);
+      window.removeEventListener(ASSET_DISPATCH_EVENT, onVaultDispatch);
       observer.disconnect();
       abortRef.current?.abort();
     };
-  }, [initFromPersistence, importCrossStudioAsset]);
+  }, [initFromPersistence, importCrossStudioAsset, applyUserAssetToDrama]);
 
   const scriptNode = nodes.find((n) => n.type === "script") as (DramaFlowNode & { data: ScriptNodeData }) | undefined;
   const composerNode = nodes.find((n) => n.type === "composer") as
@@ -240,11 +433,12 @@ export const ShortDramaStudio: React.FC = () => {
           audioUrl: br.audioUrl,
           durationSec: Math.max(1.5, n.data.actualAudioDuration || n.data.estimatedDuration || 4.5),
           renderMode: br.renderMode,
+          audioRoute: n.data.audioRoute || backendProject?.script.audio_route_default,
           transition: n.data.transition || "crossfade",
           cameraMotion: n.data.cameraMove,
         };
       });
-  }, [nodes]);
+  }, [backendProject?.script.audio_route_default, nodes]);
 
   const handleRunBreakdown = useCallback(() => {
     void useDramaCanvasStore
@@ -264,13 +458,30 @@ export const ShortDramaStudio: React.FC = () => {
     resumeFrom: "start" | "after_cast" | "after_keyframes" = "start",
     breakScript = resumeFrom === "start",
   ) => {
-    void useDramaCanvasStore
-      .getState()
-      .runBackendPipeline(
-        breakScript
-          ? { targets: ["*"] }
-          : undefined,
-      )
+    const storeState = useDramaCanvasStore.getState();
+    let until: string | undefined;
+    if (resumeFrom === "start") {
+      if (storeState.checkpointAfterCast) {
+        until = "image.scene:*";
+      } else if (storeState.checkpointAfterKeyframes) {
+        until = "image.keyframe:*";
+      }
+    } else if (resumeFrom === "after_cast") {
+      if (storeState.checkpointAfterKeyframes) {
+        until = "image.keyframe:*";
+      }
+    }
+
+    const runOpts: { targets?: string[]; until?: string } = {};
+    if (breakScript) {
+      runOpts.targets = ["*"];
+    }
+    if (until) {
+      runOpts.until = until;
+    }
+
+    void storeState
+      .runBackendPipeline(Object.keys(runOpts).length > 0 ? runOpts : undefined)
       .catch((err) => {
         useDramaCanvasStore
           .getState()
@@ -333,10 +544,10 @@ export const ShortDramaStudio: React.FC = () => {
         error: undefined,
       });
       const chars = (nodes.filter((n) => n.type === "character") as Array<DramaFlowNode & { data: CharacterNodeData }>).map(
-        (c) => ({ name: c.data.name, portraitUrl: c.data.portraitUrl }),
+        (c) => ({ id: c.data.charId, name: c.data.name, role: c.data.role, appearanceBible: c.data.appearanceBible, voiceName: c.data.voiceName, portraitUrl: c.data.portraitUrl }),
       );
       const scns = (nodes.filter((n) => n.type === "scene") as Array<DramaFlowNode & { data: SceneNodeData }>).map(
-        (s) => ({ name: s.data.name, imageUrl: s.data.imageUrl }),
+        (s) => ({ id: s.data.sceneId, name: s.data.name, environmentPrompt: s.data.environmentPrompt, lightingStyle: s.data.lightingStyle, imageUrl: s.data.imageUrl }),
       );
       const out = await exportDramaBundleZip({
         title: scriptNode.data.title,
@@ -344,7 +555,9 @@ export const ShortDramaStudio: React.FC = () => {
         shots: composerShots,
         characters: chars,
         scenes: scns,
-        projectJson: JSON.stringify({ projectId, nodes, edges }, null, 2),
+        scriptMeta: { genre: scriptNode.data.genre, stylePreset: scriptNode.data.stylePreset, outline: scriptNode.data.outline },
+        projectSchema: backendProject,
+        projectJson: JSON.stringify({ projectId, backendProject, nodes, edges }, null, 2),
         renderedVideo: lastExportBlobRef.current || undefined,
         onProgress: (pct, stage) => {
           updateNodeData<ComposerNodeData>(composerNode.id, {
@@ -366,7 +579,7 @@ export const ShortDramaStudio: React.FC = () => {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }, [composerNode, composerShots, edges, nodes, projectId, scriptNode, updateNodeData]);
+  }, [backendProject, composerNode, composerShots, edges, nodes, projectId, scriptNode, updateNodeData]);
 
   const canvasStats = useMemo(() => {
     const map = backendProject?.nodes || {};
@@ -636,7 +849,7 @@ export const ShortDramaStudio: React.FC = () => {
             <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setViewMode("canvas")}
+                onClick={() => { setViewMode("canvas"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "canvas" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
@@ -646,13 +859,26 @@ export const ShortDramaStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setViewMode("wizard")}
+                onClick={() => { setViewMode("wizard"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "wizard" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
               >
                 <ListChecks className="h-3.5 w-3.5" />
                 5步分镜表
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("project");
+                  window.location.hash = "#/drama?view=project";
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  viewMode === "project" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
+                }`}
+              >
+                <FolderKanban className="h-3.5 w-3.5" />
+                工程资产
               </button>
             </div>
 
@@ -705,6 +931,83 @@ export const ShortDramaStudio: React.FC = () => {
               <Settings2 className="h-3.5 w-3.5" />
               能力设置
             </button>
+
+            <button
+              type="button"
+              onClick={() => setVaultPickerOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-xs hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+              title="从统一收藏与资产库导入角色设定、参考图、音色或剧本"
+            >
+              <FolderHeart className="h-3.5 w-3.5 text-indigo-500" />
+              资产库
+            </button>
+
+            <QuickSaveAssetButton
+              label="收藏节点"
+              savedLabel="已入库"
+              buildPayload={() => {
+                if (selectedNode?.type === "character") {
+                  const d = selectedNode.data as CharacterNodeData;
+                  return {
+                    type: "character",
+                    sub_type: "role_card",
+                    title: d.name || "短剧角色",
+                    content: d.appearanceBible || "",
+                    url: d.portraitUrl || "",
+                    cover_url: d.portraitUrl || "",
+                    meta_json: JSON.stringify({
+                      voice_id: d.voiceId,
+                      role_name: d.name,
+                      appearance: d.appearanceBible,
+                      ref_images: d.refImages,
+                    }),
+                    source: "drama_studio",
+                    source_ref_id: d.vaultAssetId || selectedNode.id,
+                  };
+                }
+                if (selectedNode?.type === "scene") {
+                  const d = selectedNode.data as SceneNodeData;
+                  return {
+                    type: "scene",
+                    sub_type: "location",
+                    title: d.name || "短剧场景",
+                    content: d.environmentPrompt || "",
+                    url: d.imageUrl || "",
+                    cover_url: d.imageUrl || "",
+                    meta_json: JSON.stringify({
+                      visual_anchors: d.visualAnchors,
+                      lighting_variant: d.lightingVariant || d.lightingStyle,
+                    }),
+                    source: "drama_studio",
+                    source_ref_id: d.vaultAssetId || selectedNode.id,
+                  };
+                }
+                if (selectedNode?.type === "shot") {
+                  const d = selectedNode.data as ShotNodeData;
+                  const br = getActiveShotBranch(d);
+                  return {
+                    type: br.videoUrl ? "video" : br.imageUrl ? "image" : "prompt",
+                    sub_type: "storyboard",
+                    title: `分镜 #${d.index}`,
+                    content: d.polishedVideoPrompt || d.sceneAction || d.dialogue || "",
+                    url: br.videoUrl || br.imageUrl || "",
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  };
+                }
+                const title = scriptNode?.data.title || "短剧剧本";
+                const outline = scriptNode?.data.outline || "";
+                if (!outline.trim()) return null;
+                return {
+                  type: "text",
+                  sub_type: "script",
+                  title,
+                  content: outline,
+                  source: "drama_studio",
+                  source_ref_id: projectId,
+                };
+              }}
+            />
 
             {bottleneckCount > 0 && (
               <button
@@ -961,8 +1264,72 @@ export const ShortDramaStudio: React.FC = () => {
           </div>
         </div>
 
+        {/* 检查点暂停引导条（定妆后 / 首帧后） */}
+        {isPaused && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-2">
+              <PauseCircle className="h-4 w-4 shrink-0 text-amber-500" />
+              <span className="font-semibold">
+                {pipelineState === "paused_cast"
+                  ? "检查点已暂停（定妆与场景锚点完成）"
+                  : "检查点已暂停（分镜首帧生成完成）"}
+              </span>
+              <span className="text-[11px] opacity-85">
+                请审核或微调右侧节点参数，满意后可锁定节点并继续运行后续阶段。
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  handleRunPipeline(pipelineState === "paused_cast" ? "after_cast" : "after_keyframes", false)
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-500 cursor-pointer"
+              >
+                <Play className="h-3.5 w-3.5" />
+                审核锁定后继续下一步
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 主体区：无限画布三栏 vs 5步分镜列表视图 */}
-        {viewMode === "wizard" ? (
+        {viewMode === "project" ? (
+          <DramaProjectHubView
+            projectId={projectId}
+            projects={projects}
+            backendProject={backendProject}
+            nodes={nodes}
+            voices={voices}
+            isRunning={pipelineState === "running" || Boolean(activeRunId)}
+            isSaving={isSaving}
+            onLoadProject={async (id) => {
+              await loadProject(id);
+            }}
+            onDeleteProject={async (id) => {
+              await removeProject(id);
+            }}
+            onUpdateScriptNode={updateScriptNode}
+            onUpdateNodeData={updateNodeData}
+            onPersistNow={() => persistNow()}
+            onRunBreakdown={async () => {
+              await Promise.resolve(handleRunBreakdown());
+            }}
+            onRetryNode={(nodeKey) => retrySingleNode(nodeKey)}
+            onToggleLock={(nodeKey, locked) => toggleNodeLock(nodeKey, locked)}
+            onSelectAssetVersion={(nodeKey, assetId) => selectAssetVersion(nodeKey, assetId)}
+            onPruneUnusedAssets={(deleteStorageFiles) => pruneUnusedAssets(deleteStorageFiles)}
+            onReplaceNodeMedia={(nodeKey, file) => replaceNodeMediaFromFile(nodeKey, file)}
+            onFocusNodeInCanvas={(nodeId) => {
+              focusNodeInCanvas(nodeId);
+              if (window.location.hash.includes("view=project")) {
+                window.location.hash = "#/drama";
+              }
+            }}
+            onOpenPlayer={() => setPlayerOpen(true)}
+            onExportZip={() => handleExportZip()}
+          />
+        ) : viewMode === "wizard" ? (
           <DramaWizardView
             nodes={nodes}
             updateNodeData={updateNodeData}
@@ -1146,7 +1513,7 @@ export const ShortDramaStudio: React.FC = () => {
         )}
 
         {/* 底部专业影视双模底栏：影视多轨时间轴 + 事件时光轴卡点分析 (最大化时收缩) */}
-        {!isCanvasMaximized && !bottomDrawerCollapsed && (
+        {!isCanvasMaximized && viewMode !== "project" && !bottomDrawerCollapsed && (
           <div className="flex shrink-0 flex-col border-t border-[var(--border-default)] bg-[var(--bg-surface)] text-xs shadow-2xl">
             {/* 底栏切换条 */}
             <div className="flex items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-1">
@@ -1299,7 +1666,7 @@ export const ShortDramaStudio: React.FC = () => {
         )}
 
         {/* 当底栏折叠时的微型展开条 */}
-        {!isCanvasMaximized && bottomDrawerCollapsed && (
+        {!isCanvasMaximized && viewMode !== "project" && bottomDrawerCollapsed && (
           <div className="h-6 shrink-0 bg-[var(--bg-elevated)] border-t border-[var(--border-default)] px-4 flex items-center justify-between text-[11px] text-[var(--text-muted)] select-none">
             <div className="flex items-center gap-3">
               <span className="flex items-center gap-1 text-amber-500 font-medium">
@@ -1366,6 +1733,14 @@ export const ShortDramaStudio: React.FC = () => {
             void useDramaCanvasStore.getState().persistNow();
           }}
           onOpenCloudKeyModal={() => setCloudKeyModalOpen(true)}
+        />
+
+        <AssetVaultPickerModal
+          open={vaultPickerOpen}
+          onClose={() => setVaultPickerOpen(false)}
+          onSelect={(asset) => void applyUserAssetToDrama(asset)}
+          allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
+          title="从资产库引用角色、场景、道具、剧本或素材到画布"
         />
       </div>
     </DramaNodeActionsProvider>

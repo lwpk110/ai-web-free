@@ -13,11 +13,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
 	"ai-web-free/internal/promptplaza"
@@ -73,7 +75,7 @@ func (e *GatewayDramaExecutor) AvailableImageConcurrency() int {
 		}
 	}
 	if e.registry != nil {
-		for _, id := range []string{"siliconflow", "dashscope", "jimeng"} {
+		for _, id := range []string{"siliconflow", "dashscope", "jimeng", "gemini"} {
 			if p, ok := e.registry.Get(id); ok && p != nil {
 				st := p.Stats()
 				if st.Active > 0 {
@@ -133,6 +135,8 @@ func (e *GatewayDramaExecutor) imageProviderForModel(model string) string {
 		return "jimeng"
 	case strings.Contains(m, "grok"):
 		return "grok"
+	case strings.Contains(m, "imagen") || strings.Contains(m, "nano-banana") || strings.Contains(m, "gemini"):
+		return "gemini"
 	default:
 		return "chatgpt"
 	}
@@ -151,16 +155,233 @@ func (e *GatewayDramaExecutor) hasImageProviderCreds(prov string) bool {
 	}
 }
 
+func (e *GatewayDramaExecutor) deterministicImageCandidate(policy, override string, allowed []string) (prov string, model string) {
+	if override != "" && !strings.EqualFold(override, "auto") {
+		p := e.imageProviderForModel(override)
+		if isProviderAllowed(allowed, p) && e.hasImageProviderCreds(p) {
+			return p, override
+		}
+	}
+
+	var order []string
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "quality_first":
+		order = []string{"chatgpt", "gemini", "jimeng", "siliconflow", "dashscope", "grok"}
+	case "fast", "fast_first":
+		order = []string{"siliconflow", "gemini", "dashscope", "jimeng", "chatgpt", "grok"}
+	default: // free_first: 优先支持参考图编辑(EditImageData)的免费通道 Gemini
+		order = []string{"gemini", "siliconflow", "jimeng", "dashscope", "chatgpt", "grok"}
+	}
+
+	preferredModel := func(p string) string {
+		switch p {
+		case "gemini":
+			if strings.EqualFold(policy, "quality_first") {
+				return "gemini-3-pro-image"
+			}
+			return "gemini-2.5-flash-image"
+		case "chatgpt":
+			return "gpt-image-1"
+		case "siliconflow":
+			return "flux-schnell"
+		case "dashscope":
+			return "wanx-v1"
+		case "jimeng":
+			return "jimeng-4.5"
+		case "grok":
+			return "grok-2-image"
+		default:
+			return ""
+		}
+	}
+
+	for _, candidateProv := range order {
+		if !isProviderAllowed(allowed, candidateProv) || !e.hasImageProviderCreds(candidateProv) {
+			continue
+		}
+		if m := preferredModel(candidateProv); m != "" {
+			return candidateProv, m
+		}
+	}
+
+	// 兜底：按目录顺序确定性选取首个可用渠道与模型
+	catalog := dramaModelCatalog(e.pool, e.registry, "image_generation", nil)
+	for _, item := range catalog {
+		if item.Available && len(item.Models) > 0 && isProviderAllowed(allowed, item.ID) && e.hasImageProviderCreds(item.ID) {
+			return item.ID, item.Models[0]
+		}
+	}
+	return "", ""
+}
+
+func (e *GatewayDramaExecutor) deterministicVideoCandidate(policy, override string, allowed []string, hasAudio bool) (prov string, model string) {
+	if override != "" && !strings.EqualFold(override, "auto") {
+		p := resolveVideoProviderName(override)
+		if isProviderAllowed(allowed, p) && e.videoHandler != nil && e.videoHandler.hasActiveCredentials(p) {
+			return p, override
+		}
+	}
+	if e.videoHandler == nil {
+		return "", ""
+	}
+
+	var order []string
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "quality_first":
+		order = []string{"meta_muse", "gemini", "jimeng", "siliconflow", "dashscope"}
+	case "fast", "fast_first":
+		order = []string{"siliconflow", "gemini", "dashscope", "meta_muse", "jimeng"}
+	default: // free_first
+		order = []string{"siliconflow", "meta_muse", "gemini", "dashscope", "jimeng"}
+	}
+
+	preferredModel := func(p string) string {
+		switch p {
+		case "siliconflow":
+			if strings.EqualFold(policy, "fast") || strings.EqualFold(policy, "fast_first") {
+				return "THUDM/CogVideoX-2b"
+			}
+			return "THUDM/CogVideoX-5b"
+		case "meta_muse":
+			if hasAudio {
+				return "muse-talk"
+			}
+			return "muse-video"
+		case "gemini":
+			if strings.EqualFold(policy, "quality_first") {
+				return "veo-3"
+			}
+			return "veo-3-fast"
+		case "dashscope":
+			return "wan-video-v1"
+		case "jimeng":
+			return "jimeng-video-2.0"
+		default:
+			return ""
+		}
+	}
+
+	for _, candidateProv := range order {
+		if !isProviderAllowed(allowed, candidateProv) || !e.videoHandler.hasActiveCredentials(candidateProv) {
+			continue
+		}
+		if m := preferredModel(candidateProv); m != "" {
+			return candidateProv, m
+		}
+	}
+
+	catalog := dramaModelCatalog(e.pool, e.registry, "video_generation", nil)
+	for _, item := range catalog {
+		if item.Available && len(item.Models) > 0 && isProviderAllowed(allowed, item.ID) && e.videoHandler.hasActiveCredentials(item.ID) {
+			return item.ID, item.Models[0]
+		}
+	}
+	return "", ""
+}
+
+// EnsureLockedChannels 实现 drama.ChannelLocker：在项目执行前确定性锁定单生图与单视频渠道，防止跨镜头随机漂移。
+func (e *GatewayDramaExecutor) EnsureLockedChannels(proj *drama.DramaProject) (bool, []string) {
+	if proj == nil {
+		return false, nil
+	}
+	changed := false
+	var logs []string
+
+	// 1. 锁定生图渠道
+	imgOverride := strings.TrimSpace(proj.Script.ImageModelOverride)
+	if imgOverride != "" && !strings.EqualFold(imgOverride, "auto") {
+		prov := e.imageProviderForModel(imgOverride)
+		if isProviderAllowed(proj.Script.AllowedImageProviders, prov) && e.hasImageProviderCreds(prov) {
+			if proj.Script.LockedImageProvider != prov || proj.Script.LockedImageModel != imgOverride {
+				proj.Script.LockedImageProvider = prov
+				proj.Script.LockedImageModel = imgOverride
+				changed = true
+				logs = append(logs, fmt.Sprintf("生图渠道已按工程覆盖锁定：%s / %s", prov, imgOverride))
+			}
+		}
+	} else {
+		curModel := strings.TrimSpace(proj.Script.LockedImageModel)
+		curProv := strings.TrimSpace(proj.Script.LockedImageProvider)
+		if curProv == "" && curModel != "" {
+			curProv = e.imageProviderForModel(curModel)
+		}
+		stillOK := curModel != "" && curProv != "" &&
+			isProviderAllowed(proj.Script.AllowedImageProviders, curProv) &&
+			e.hasImageProviderCreds(curProv)
+		if !stillOK {
+			newProv, newModel := e.deterministicImageCandidate(proj.Script.RoutingPolicy, "", proj.Script.AllowedImageProviders)
+			if newModel != "" {
+				if curModel != "" {
+					logs = append(logs, fmt.Sprintf("⚠ 原锁定生图渠道 %s/%s 当前不可用或被禁用，已告警降级并锁定为 %s/%s", curProv, curModel, newProv, newModel))
+				} else {
+					logs = append(logs, fmt.Sprintf("项目级生图渠道首次锁定：%s / %s（全剧角色、场景与首帧统一使用）", newProv, newModel))
+				}
+				proj.Script.LockedImageProvider = newProv
+				proj.Script.LockedImageModel = newModel
+				changed = true
+			}
+		}
+	}
+
+	// 2. 锁定视频渠道
+	hasDialogue := false
+	for _, sh := range proj.Shots {
+		if strings.TrimSpace(sh.Dialogue) != "" {
+			hasDialogue = true
+			break
+		}
+	}
+	vidOverride := strings.TrimSpace(proj.Script.VideoModelOverride)
+	if vidOverride != "" && !strings.EqualFold(vidOverride, "auto") {
+		prov := resolveVideoProviderName(vidOverride)
+		if isProviderAllowed(proj.Script.AllowedVideoProviders, prov) && e.videoHandler != nil && e.videoHandler.hasActiveCredentials(prov) {
+			if proj.Script.LockedVideoProvider != prov || proj.Script.LockedVideoModel != vidOverride {
+				proj.Script.LockedVideoProvider = prov
+				proj.Script.LockedVideoModel = vidOverride
+				changed = true
+				logs = append(logs, fmt.Sprintf("视频渠道已按工程覆盖锁定：%s / %s", prov, vidOverride))
+			}
+		}
+	} else if e.videoHandler != nil {
+		curModel := strings.TrimSpace(proj.Script.LockedVideoModel)
+		curProv := strings.TrimSpace(proj.Script.LockedVideoProvider)
+		if curProv == "" && curModel != "" {
+			curProv = resolveVideoProviderName(curModel)
+		}
+		stillOK := curModel != "" && curProv != "" &&
+			isProviderAllowed(proj.Script.AllowedVideoProviders, curProv) &&
+			e.videoHandler.hasActiveCredentials(curProv)
+		if !stillOK {
+			newProv, newModel := e.deterministicVideoCandidate(proj.Script.RoutingPolicy, "", proj.Script.AllowedVideoProviders, hasDialogue)
+			if newModel != "" {
+				if curModel != "" {
+					logs = append(logs, fmt.Sprintf("⚠ 原锁定视频渠道 %s/%s 当前不可用或被禁用，已告警降级并锁定为 %s/%s", curProv, curModel, newProv, newModel))
+				} else {
+					logs = append(logs, fmt.Sprintf("项目级视频渠道首次锁定：%s / %s（全剧分镜统一使用）", newProv, newModel))
+				}
+				proj.Script.LockedVideoProvider = newProv
+				proj.Script.LockedVideoModel = newModel
+				changed = true
+			}
+		}
+	}
+
+	return changed, logs
+}
+
 func (e *GatewayDramaExecutor) pickImageModel(proj *drama.DramaProject) string {
 	var allowed []string
 	policy := ""
 	override := ""
+	lockedModel := ""
+	lockedProv := ""
 	if proj != nil {
 		allowed = proj.Script.AllowedImageProviders
 		policy = proj.Script.RoutingPolicy
 		override = strings.TrimSpace(proj.Script.ImageModelOverride)
+		lockedModel = strings.TrimSpace(proj.Script.LockedImageModel)
+		lockedProv = strings.TrimSpace(proj.Script.LockedImageProvider)
 	}
-	_ = policy
 
 	if override != "" && !strings.EqualFold(override, "auto") {
 		prov := e.imageProviderForModel(override)
@@ -168,12 +389,26 @@ func (e *GatewayDramaExecutor) pickImageModel(proj *drama.DramaProject) string {
 			return override
 		}
 	}
+	if lockedModel != "" {
+		if lockedProv == "" {
+			lockedProv = e.imageProviderForModel(lockedModel)
+		}
+		if isProviderAllowed(allowed, lockedProv) && e.hasImageProviderCreds(lockedProv) {
+			return lockedModel
+		}
+	}
 
-	return randomDramaProviderModel(dramaModelCatalog(e.pool, e.registry, "image_generation", nil), func(id string) bool {
-		return isProviderAllowed(allowed, id) && e.hasImageProviderCreds(id)
-	})
+	prov, model := e.deterministicImageCandidate(policy, override, allowed)
+	if proj != nil && model != "" {
+		proj.Script.LockedImageProvider = prov
+		proj.Script.LockedImageModel = model
+	}
+	return model
 }
 func (e *GatewayDramaExecutor) canEditWithRefs() bool {
+	if e.hasRegistryCreds("gemini") {
+		return true
+	}
 	if e.pool == nil {
 		return false
 	}
@@ -304,6 +539,43 @@ func (e *GatewayDramaExecutor) persistImage(
 	}, nil
 }
 
+func effectiveStyleText(proj *drama.DramaProject) string {
+	if proj == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(proj.Script.StyleSnapshot); s != "" {
+		return s
+	}
+	return strings.TrimSpace(proj.Script.Style)
+}
+
+func formatCharacterLocksText(char *drama.CharacterSpec) string {
+	if char == nil || len(char.ContinuityLocks) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(char.ContinuityLocks))
+	for _, lk := range char.ContinuityLocks {
+		phrase := strings.TrimSpace(lk.Phrase)
+		if phrase == "" {
+			continue
+		}
+		if lk.LockID != "" {
+			parts = append(parts, fmt.Sprintf("[%s] %s", lk.LockID, phrase))
+		} else {
+			parts = append(parts, phrase)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func appendNegativePromptClause(prompt, neg string) string {
+	neg = strings.TrimSpace(neg)
+	if neg == "" {
+		return prompt
+	}
+	return prompt + ". Avoid: " + neg
+}
+
 func (e *GatewayDramaExecutor) GeneratePortrait(ctx context.Context, proj *drama.DramaProject, char drama.CharacterSpec) (drama.AssetSpec, string, error) {
 	if e.imageHandler == nil {
 		return drama.AssetSpec{}, "", fmt.Errorf("image handler not initialized")
@@ -314,11 +586,16 @@ func (e *GatewayDramaExecutor) GeneratePortrait(ctx context.Context, proj *drama
 	}
 	prompt := strings.TrimSpace(char.PortraitPrompt)
 	if prompt == "" {
+		lockText := formatCharacterLocksText(&char)
 		prompt = fmt.Sprintf(
-			"Character reference portrait sheet, upper body centered, neutral studio backdrop, clean consistent facial features & outfit. Role: %s (%s). Visual bible: %s. Style: %s",
-			char.Name, char.Role, char.AppearanceBible, proj.Script.Style,
+			"Character reference portrait, single front-facing upper body centered, neutral studio backdrop, clean consistent facial features & outfit. Role: %s (%s). Visual bible: %s. Style: %s",
+			char.Name, char.Role, char.AppearanceBible, effectiveStyleText(proj),
 		)
+		if lockText != "" {
+			prompt += ". Continuity locks: " + lockText
+		}
 	}
+	prompt = appendNegativePromptClause(prompt, proj.Script.NegativePrompt)
 	imgURL, b64, usedModel, err := e.imageHandler.GenerateImageData(ctx, prompt, model, "1024x1024")
 	if err != nil {
 		return drama.AssetSpec{}, "", err
@@ -340,10 +617,18 @@ func (e *GatewayDramaExecutor) GenerateSceneAnchor(ctx context.Context, proj *dr
 		return drama.AssetSpec{}, "", fmt.Errorf("当前无可用生图凭据，请在「能力设置」或「配置云端 API Key」中配置硅基流动/百炼/即梦/ChatGPT 生图账号")
 	}
 	size := aspectToImageSize(proj.Script.AspectRatio)
+	lighting := strings.TrimSpace(scene.LightingVariant)
+	if lighting == "" {
+		lighting = strings.TrimSpace(scene.Lighting)
+	}
 	prompt := fmt.Sprintf(
 		"Empty architectural / environment establishing shot, no random crowd, consistent spatial layout & color palette. Location: %s. Environment: %s. Lighting: %s. Style: %s",
-		scene.Name, scene.Environment, scene.Lighting, proj.Script.Style,
+		scene.Name, scene.Environment, lighting, effectiveStyleText(proj),
 	)
+	if len(scene.VisualAnchors) > 0 {
+		prompt += ". Key spatial anchors: " + strings.Join(scene.VisualAnchors, ", ")
+	}
+	prompt = appendNegativePromptClause(prompt, proj.Script.NegativePrompt)
 	imgURL, b64, usedModel, err := e.imageHandler.GenerateImageData(ctx, prompt, model, size)
 	if err != nil {
 		return drama.AssetSpec{}, "", err
@@ -354,6 +639,27 @@ func (e *GatewayDramaExecutor) GenerateSceneAnchor(ctx context.Context, proj *dr
 	idHint := fmt.Sprintf("scene_%s_%d", scene.ID, time.Now().UnixMilli())
 	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, size, "scene_anchor", scene.Name, 0, []string{"短剧画布", "场景设定"})
 	return asset, usedModel, err
+}
+
+func (e *GatewayDramaExecutor) GenerateKeyframeCandidates(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, refImageURLs []string, count int) (drama.AssetSpec, []drama.AssetSpec, string, bool, string, error) {
+	if count < 1 {
+		count = 1
+	}
+	if count > 4 {
+		count = 4
+	}
+	primary, usedModel, degraded, statusNote, err := e.GenerateKeyframe(ctx, proj, shot, refImageURLs)
+	if err != nil || count == 1 {
+		return primary, nil, usedModel, degraded, statusNote, err
+	}
+	extras := make([]drama.AssetSpec, 0, count-1)
+	for i := 1; i < count; i++ {
+		cand, _, _, _, cErr := e.GenerateKeyframe(ctx, proj, shot, refImageURLs)
+		if cErr == nil && cand.URL != "" {
+			extras = append(extras, cand)
+		}
+	}
+	return primary, extras, usedModel, degraded, statusNote, nil
 }
 
 func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, refImageURLs []string) (drama.AssetSpec, string, bool, string, error) {
@@ -379,21 +685,34 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 
 	parts := []string{
 		fmt.Sprintf("Shot #%d [%s] [%s]", shot.Index, shot.ShotType, shot.CameraMove),
-		fmt.Sprintf("Style lock: %s", proj.Script.Style),
+		fmt.Sprintf("Style lock: %s", effectiveStyleText(proj)),
 	}
 	if speaker != nil {
 		parts = append(parts, fmt.Sprintf("Character appearance lock: %s(%s): %s", speaker.Name, speaker.Role, speaker.AppearanceBible))
+		if lockText := formatCharacterLocksText(speaker); lockText != "" {
+			parts = append(parts, "Continuity locks: "+lockText)
+		}
 	}
 	if scene != nil {
-		parts = append(parts, fmt.Sprintf("Scene anchor: %s: %s, lighting %s", scene.Name, scene.Environment, scene.Lighting))
+		lighting := strings.TrimSpace(scene.LightingVariant)
+		if lighting == "" {
+			lighting = strings.TrimSpace(scene.Lighting)
+		}
+		parts = append(parts, fmt.Sprintf("Scene anchor: %s: %s, lighting %s", scene.Name, scene.Environment, lighting))
+		if len(scene.VisualAnchors) > 0 {
+			parts = append(parts, "Scene anchors: "+strings.Join(scene.VisualAnchors, ", "))
+		}
 	}
 	if shot.Action != "" {
 		parts = append(parts, "Action & Composition: "+shot.Action)
 	}
+	if shot.BlockingNote != "" {
+		parts = append(parts, "Blocking: "+shot.BlockingNote)
+	}
 	if shot.ContinuityNotes != "" {
 		parts = append(parts, "Note: "+shot.ContinuityNotes)
 	}
-	compositePrompt := strings.Join(parts, ". ")
+	compositePrompt := appendNegativePromptClause(strings.Join(parts, ". "), proj.Script.NegativePrompt)
 
 	roleName := ""
 	if speaker != nil {
@@ -405,7 +724,10 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 	degraded := false
 	statusNote := ""
 
-	if len(refImageURLs) > 0 && e.canEditWithRefs() {
+	lockedOrSelected := e.pickImageModel(proj)
+	lockedProv := e.imageProviderForModel(lockedOrSelected)
+
+	if len(refImageURLs) > 0 && e.canEditWithRefs() && (lockedProv == "gemini" || lockedProv == "chatgpt" || lockedProv == "") {
 		var sources []editImageInput
 		for idx, ref := range refImageURLs {
 			if idx >= 4 {
@@ -426,11 +748,17 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 		}
 		if len(sources) > 0 {
 			editPrompt := compositePrompt + ". Strictly preserve the face, hairstyle, outfit and architectural lighting from the attached reference anchor images."
-			imgURL, b64, _, editErr := e.imageHandler.EditImageData(ctx, editPrompt, "gpt-image-1", size, sources)
+			editModel := "gpt-image-1"
+			if isGeminiImageModel(strings.ToLower(lockedOrSelected)) && e.hasRegistryCreds("gemini") {
+				editModel = lockedOrSelected
+			} else if (e.pool == nil || (e.pool.Stats().Active-e.pool.Stats().FreeCount-e.pool.Stats().NoAuthCount) <= 0) && e.hasRegistryCreds("gemini") {
+				editModel = "gemini-2.5-flash-image"
+			}
+			imgURL, b64, _, editErr := e.imageHandler.EditImageData(ctx, editPrompt, editModel, size, sources)
 			if editErr == nil {
-				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, "gpt-image-1 (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags)
+				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, editModel+" (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags)
 				if pErr == nil {
-					return asset, "gpt-image-1 (refs-lock)", false, "多参考图视觉锁定生成", nil
+					return asset, editModel + " (refs-lock)", false, "多参考图视觉锁定生成", nil
 				}
 			} else {
 				degraded = true
@@ -439,7 +767,7 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 		}
 	}
 
-	model := e.pickImageModel(proj)
+	model := lockedOrSelected
 	if model == "" {
 		return drama.AssetSpec{}, "", false, "", fmt.Errorf("当前无可用生图凭据，请在「能力设置」或「配置云端 API Key」中配置硅基流动/百炼/即梦/ChatGPT 生图账号")
 	}
@@ -557,11 +885,14 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 	}
 
 	sum := sha256.Sum256(audioBytes)
-	// 按中文语速（约 4.2 字/秒 * speed）估算物理时长作为初始值，前端播放器加载后亦可微调
-	runeLen := utf8.RuneCountInString(text)
-	estDur := float64(runeLen) / (4.2 * speed)
-	if estDur < 1.8 {
-		estDur = 1.8
+	// 优先使用纯 Go 音频物理时长探测（MP3/WAV/OGG），仅在格式无法识别时回退字数估算
+	actualDur, _ := drama.ProbeAudioDuration(audioBytes)
+	if actualDur <= 0 {
+		runeLen := utf8.RuneCountInString(text)
+		actualDur = float64(runeLen) / (4.2 * speed)
+		if actualDur < 1.8 {
+			actualDur = 1.8
+		}
 	}
 
 	return drama.AssetSpec{
@@ -572,7 +903,7 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 		Model:     usedProv,
 		Prompt:    text,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-	}, estDur, nil
+	}, actualDur, nil
 }
 
 // ─── P2: 多阶段拆剧本（带 JSON 校验与修复重试） ─────────────────────────
@@ -829,24 +1160,81 @@ func (e *GatewayDramaExecutor) BuildShots(ctx context.Context, proj *drama.Drama
 
 func (e *GatewayDramaExecutor) pickVideoModel(proj *drama.DramaProject, hasAudio bool) string {
 	var allowed []string
+	policy := ""
 	override := ""
+	lockedModel := ""
+	lockedProv := ""
 	if proj != nil {
 		allowed = proj.Script.AllowedVideoProviders
+		policy = proj.Script.RoutingPolicy
 		override = strings.TrimSpace(proj.Script.VideoModelOverride)
+		lockedModel = strings.TrimSpace(proj.Script.LockedVideoModel)
+		lockedProv = strings.TrimSpace(proj.Script.LockedVideoProvider)
 	}
-	_ = hasAudio
 
 	if override != "" && !strings.EqualFold(override, "auto") {
 		prov := resolveVideoProviderName(override)
-		if isProviderAllowed(allowed, prov) && e.videoHandler.hasActiveCredentials(prov) {
+		if isProviderAllowed(allowed, prov) && e.videoHandler != nil && e.videoHandler.hasActiveCredentials(prov) {
 			return override
 		}
 	}
+	if lockedModel != "" && e.videoHandler != nil {
+		if lockedProv == "" {
+			lockedProv = resolveVideoProviderName(lockedModel)
+		}
+		if isProviderAllowed(allowed, lockedProv) && e.videoHandler.hasActiveCredentials(lockedProv) {
+			return lockedModel
+		}
+	}
 
-	return randomDramaProviderModel(dramaModelCatalog(e.pool, e.registry, "video_generation", nil), func(id string) bool {
-		return isProviderAllowed(allowed, id) && e.videoHandler.hasActiveCredentials(id)
-	})
+	prov, model := e.deterministicVideoCandidate(policy, override, allowed, hasAudio)
+	if proj != nil && model != "" {
+		proj.Script.LockedVideoProvider = prov
+		proj.Script.LockedVideoModel = model
+	}
+	return model
 }
+
+func buildVideoPromptWithLockExemption(proj *drama.DramaProject, shot drama.ShotSpec, hasFirstFrameImage bool) string {
+	if p := strings.TrimSpace(shot.PolishedVideoPrompt); p != "" {
+		return p
+	}
+	var parts []string
+	if shot.CameraMove != "" {
+		parts = append(parts, shot.CameraMove)
+	}
+	if shot.Action != "" {
+		parts = append(parts, shot.Action)
+	}
+	if shot.BlockingNote != "" {
+		parts = append(parts, "Blocking: "+shot.BlockingNote)
+	}
+	if hasFirstFrameImage {
+		// 图生视频已挂载首帧图，遵循 LOCK-* 条件豁免原则：不重复堆砌静态服装/外貌词，避免模型重绘冲突
+		if style := effectiveStyleText(proj); style != "" {
+			parts = append(parts, "Motion style: "+style)
+		}
+		return strings.Join(parts, ", ")
+	}
+	// 文生视频无参考图时，注入角色外貌圣经与 LOCK-* 约束
+	if proj != nil {
+		for i := range proj.Characters {
+			if proj.Characters[i].ID == shot.SpeakerID {
+				ch := &proj.Characters[i]
+				parts = append(parts, fmt.Sprintf("%s (%s): %s", ch.Name, ch.Role, ch.AppearanceBible))
+				if lk := formatCharacterLocksText(ch); lk != "" {
+					parts = append(parts, "Continuity locks: "+lk)
+				}
+				break
+			}
+		}
+		if style := effectiveStyleText(proj); style != "" {
+			parts = append(parts, style)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 	ctx context.Context,
 	proj *drama.DramaProject,
@@ -864,8 +1252,12 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 			imageURL = a.URL
 		}
 	}
+	audioRoute := strings.ToLower(strings.TrimSpace(shot.AudioRoute))
+	if audioRoute == "" && proj != nil {
+		audioRoute = strings.ToLower(strings.TrimSpace(proj.Script.AudioRouteDefault))
+	}
 	audioURL := ""
-	if shot.Audio != "" {
+	if audioRoute != "same_pass" && shot.Audio != "" {
 		if a, ok := proj.Assets[shot.Audio]; ok {
 			audioURL = a.URL
 		}
@@ -892,17 +1284,23 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 		if dur > 10 {
 			dur = 10
 		}
-		prompt := strings.TrimSpace(shot.PolishedVideoPrompt)
-		if prompt == "" {
-			prompt = fmt.Sprintf("%s, %s, %s", shot.CameraMove, shot.Action, proj.Script.Style)
+		aspectRatio := strings.TrimSpace(proj.Script.AspectRatio)
+		if info, ok := findVideoModelInfo(model); ok {
+			if info.MaxDuration > 0 && dur > info.MaxDuration {
+				dur = info.MaxDuration
+			}
+			if aspectRatio != "" && !modelSupportsAspectRatio(info, aspectRatio) {
+				aspectRatio = ""
+			}
 		}
+		prompt := buildVideoPromptWithLockExemption(proj, shot, imageURL != "")
 		sub, err := e.videoHandler.SubmitVideoTaskInternal(VideoGenerationRequest{
 			Model:          model,
 			Prompt:         prompt,
 			ImageURL:       imageURL,
 			AudioURL:       audioURL,
 			Duration:       dur,
-			AspectRatio:    proj.Script.AspectRatio,
+			AspectRatio:    aspectRatio,
 			NoMockFallback: true,
 		})
 		if err != nil {
@@ -959,13 +1357,28 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 	if renderURL == "" {
 		return drama.AssetSpec{}, true, "未配置 RENDER_SERVICE_URL，已回退前端 Canvas+MediaRecorder 合成", nil
 	}
+	showSubs := true
+	if proj.Script.ShowSubtitles != nil {
+		showSubs = *proj.Script.ShowSubtitles
+	}
+	gatewayBase := strings.TrimSpace(os.Getenv("INTERNAL_GATEWAY_URL"))
+	if gatewayBase == "" {
+		port := strings.TrimSpace(os.Getenv("SERVER_PORT"))
+		if port == "" {
+			port = "18080"
+		}
+		gatewayBase = "http://127.0.0.1:" + port
+	}
 	payload := map[string]interface{}{
-		"project_id":   proj.ID,
-		"title":        proj.Script.Title,
-		"aspect_ratio": proj.Script.AspectRatio,
-		"timeline":     proj.Timeline,
-		"bgm_url":      proj.Script.BGMURL,
-		"bgm_volume":   proj.Script.BGMVolume,
+		"project_id":       proj.ID,
+		"title":            proj.Script.Title,
+		"aspect_ratio":     proj.Script.AspectRatio,
+		"timeline":         proj.Timeline,
+		"shots":            proj.Shots,
+		"bgm_url":          proj.Script.BGMURL,
+		"bgm_volume":       proj.Script.BGMVolume,
+		"show_subtitles":   showSubs,
+		"gateway_base_url": gatewayBase,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -1001,6 +1414,15 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 				localURL = savedURL
 			}
 		}
+		if localURL == "" {
+			outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
+			if mkErr := os.MkdirAll(outDir, 0755); mkErr == nil {
+				outPath := filepath.Join(outDir, idHint+".mp4")
+				if wErr := os.WriteFile(outPath, mp4Bytes, 0644); wErr == nil {
+					localURL = "/v1/videos/files/" + idHint
+				}
+			}
+		}
 		sum := sha256.Sum256(mp4Bytes)
 		return drama.AssetSpec{
 			ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -1018,10 +1440,33 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 	if err := json.NewDecoder(resp.Body).Decode(&jsonResp); err != nil || jsonResp.URL == "" {
 		return drama.AssetSpec{}, false, "", fmt.Errorf("invalid render service response")
 	}
+	finalURL := strings.TrimSpace(jsonResp.URL)
+	var shaHex string
+	if strings.HasPrefix(finalURL, "http://") || strings.HasPrefix(finalURL, "https://") {
+		if dlReq, dlErr := http.NewRequestWithContext(ctx, http.MethodGet, finalURL, nil); dlErr == nil {
+			if dlResp, dlDoErr := client.Do(dlReq); dlDoErr == nil {
+				func() {
+					defer dlResp.Body.Close()
+					if dlResp.StatusCode >= 200 && dlResp.StatusCode < 300 {
+						if mp4Bytes, rErr := io.ReadAll(io.LimitReader(dlResp.Body, 200<<20)); rErr == nil && len(mp4Bytes) > 0 {
+							if me, ok := e.storageEngine.(storage.MediaStorageEngine); ok {
+								if savedURL, _, sErr := me.SaveInCategory(ctx, "videos", idHint, mp4Bytes, "video/mp4"); sErr == nil && savedURL != "" {
+									finalURL = savedURL
+								}
+							}
+							sum := sha256.Sum256(mp4Bytes)
+							shaHex = hex.EncodeToString(sum[:])
+						}
+					}
+				}()
+			}
+		}
+	}
 	return drama.AssetSpec{
 		ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		Kind:      "video",
-		URL:       jsonResp.URL,
+		URL:       finalURL,
+		SHA256:    shaHex,
 		Model:     "ffmpeg-render-service",
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}, false, "外部 FFmpeg 服务端渲染完成", nil

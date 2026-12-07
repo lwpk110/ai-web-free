@@ -391,7 +391,7 @@ func DefaultSyncTables() []SyncTableSpec {
 		NewTypedSyncTable[PromptFavorite](),
 		NewTypedSyncTable[VideoTaskRecord](),
 		NewTypedSyncTable[AccountRuntimeState](),
-		NewTypedSyncTable[PoolAccountRecord](),
+		newPoolAccountSyncTable(),
 		NewTypedSyncTable[ProxyNodeRecord](),
 		NewTypedSyncTable[AccountProfileProxyRecord](),
 		NewTypedSyncTable[AccountRestrictionRecord](),
@@ -404,6 +404,8 @@ func DefaultSyncTables() []SyncTableSpec {
 		NewTypedSyncTable[DramaRunRecord](),
 		NewTypedSyncTable[FreebieDeal](),
 		NewTypedSyncTable[SystemSettingRecord](),
+		NewTypedSyncTable[AssetCollection](),
+		NewTypedSyncTable[UserAsset](SyncTableOptions{HasBlobData: true}),
 	}
 }
 
@@ -449,4 +451,106 @@ func chunkStrings(items []string, size int) [][]string {
 		chunks = append(chunks, items[i:end])
 	}
 	return chunks
+}
+
+// newPoolAccountSyncTable 为 pool_account_records 构造具备 (provider, email) 冲突合并能力的同步适配器，
+// 确保远端或旧版本节点携带随机 UUID 到达时自动按规范主键合并去重，不因唯一索引而失败。
+func newPoolAccountSyncTable() SyncTableSpec {
+	spec := NewTypedSyncTable[PoolAccountRecord]()
+	baseUpsert := spec.UpsertBatch
+	spec.UpsertBatch = func(ctx context.Context, db *gorm.DB, rows []any, batchSize int) error {
+		if len(rows) == 0 {
+			return nil
+		}
+		records := make([]PoolAccountRecord, 0, len(rows))
+		for _, raw := range rows {
+			switch typed := raw.(type) {
+			case PoolAccountRecord:
+				typed.Provider = NormalizePoolProvider(typed.Provider)
+				typed.Email = strings.TrimSpace(typed.Email)
+				records = append(records, typed)
+			case *PoolAccountRecord:
+				if typed != nil {
+					cp := *typed
+					cp.Provider = NormalizePoolProvider(cp.Provider)
+					cp.Email = strings.TrimSpace(cp.Email)
+					records = append(records, cp)
+				}
+			default:
+				return fmt.Errorf("sync(pool_account_records): unexpected record type %T", raw)
+			}
+		}
+		if len(records) == 0 {
+			return nil
+		}
+
+		deduped, _ := DeduplicatePoolAccountSlice(records, nil, nil)
+
+		emailsByProv := make(map[string][]string)
+		for _, r := range deduped {
+			if normEmail := NormalizePoolEmail(r.Email); normEmail != "" {
+				prov := NormalizePoolProvider(r.Provider)
+				emailsByProv[prov] = append(emailsByProv[prov], normEmail)
+			}
+		}
+
+		existingByProvEmail := make(map[string]PoolAccountRecord)
+		for prov, emails := range emailsByProv {
+			for _, chunk := range chunkStrings(emails, 400) {
+				var matched []PoolAccountRecord
+				q := db.WithContext(ctx)
+				if prov == "chatgpt" {
+					q = q.Where("(provider = ? OR provider = '') AND LOWER(TRIM(email)) IN ?", prov, chunk)
+				} else {
+					q = q.Where("provider = ? AND LOWER(TRIM(email)) IN ?", prov, chunk)
+				}
+				if err := q.Find(&matched).Error; err != nil {
+					return err
+				}
+				for _, ex := range matched {
+					exProv := NormalizePoolProvider(ex.Provider)
+					key := exProv + ":" + NormalizePoolEmail(ex.Email)
+					detID := DeterministicPoolAccountID(exProv, ex.Email, ex.ChatGPTAccountID)
+					if _, exists := existingByProvEmail[key]; !exists || ex.ID == detID {
+						existingByProvEmail[key] = ex
+					}
+				}
+			}
+		}
+
+		var deleteIDs []string
+		finalRows := make([]any, 0, len(deduped))
+		seenFinalID := make(map[string]int, len(deduped))
+		for _, r := range deduped {
+			if normEmail := NormalizePoolEmail(r.Email); normEmail != "" {
+				key := NormalizePoolProvider(r.Provider) + ":" + normEmail
+				if ex, ok := existingByProvEmail[key]; ok && ex.ID != r.ID {
+					merged, delID := mergePoolAccountConflictOnSync(ex, r)
+					if delID != "" {
+						deleteIDs = append(deleteIDs, delID)
+					}
+					r = merged
+				}
+			}
+			if idx, dup := seenFinalID[r.ID]; dup {
+				prev := finalRows[idx].(PoolAccountRecord)
+				merged, _ := mergePoolAccountConflictOnSync(prev, r)
+				finalRows[idx] = merged
+				continue
+			}
+			seenFinalID[r.ID] = len(finalRows)
+			finalRows = append(finalRows, r)
+		}
+
+		if len(deleteIDs) > 0 {
+			for _, chunk := range chunkStrings(deleteIDs, 400) {
+				if err := db.WithContext(ctx).Where("id IN ?", chunk).Delete(&PoolAccountRecord{}).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		return baseUpsert(ctx, db, finalRows, batchSize)
+	}
+	return spec
 }

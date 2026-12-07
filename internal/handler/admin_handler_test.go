@@ -1318,3 +1318,238 @@ func TestAdminSystemSettingsLifecycleAndHotReload(t *testing.T) {
 		t.Fatalf("expected PROXY_URL reverted to empty after deleting override, got %q", os.Getenv("PROXY_URL"))
 	}
 }
+
+func TestCleanBannedAccountsEndpoint(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	prevDB := db.GetDB()
+	db.SetDB(testDB)
+	t.Cleanup(func() { db.SetDB(prevDB) })
+
+	router, pool, _, auditLog := setupTestAdminRouter(t, "", []string{"http://127.0.0.1:8080"})
+
+	banAcct := accounts.CreateAccount("ban-tok", accounts.TypeFree, accounts.DefaultProfiles)
+	banAcct.ID = "acc-clean-ban-1"
+	banAcct.Email = "clean-ban1@example.com"
+	banAcct.ChatGPTAccountID = "org-clean-ban-1"
+	banAcct.Status = accounts.StatusBanned
+	banAcct.LastError = "account_deactivated"
+	pool.AddAccount(banAcct)
+
+	_ = accounts.SaveAccountToDB(testDB, pool.GetByID("acc-admin-1"))
+	_ = accounts.SaveAccountToDB(testDB, banAcct)
+	_ = db.SaveRestrictionToDB(testDB, "clean-ban1@example.com", "banned", "account_deactivated")
+	_ = db.SaveRestrictionToDB(testDB, "org-clean-ban-1", "banned", "account_deactivated")
+	_ = db.SaveAccountProfileProxy(testDB, "home", "clean-ban1@example.com", "http://127.0.0.1:8080")
+	_ = testDB.Create(&db.AccountRuntimeState{AccountID: "clean-ban1@example.com", Status: "banned", UpdatedAt: time.Now().UTC()}).Error
+
+	// 1. 缺少 confirm=true 必须返回 400
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/clean-banned", strings.NewReader(`{"confirm":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 2. 未知供应商返回 404
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/not_exists/accounts/clean-banned", strings.NewReader(`{"confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown provider, got %d", w.Code)
+	}
+
+	// 3. confirm=true 清理封禁账号及关联 DB 数据
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/clean-banned", strings.NewReader(`{"confirm":true,"clear_restrictions":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on clean-banned, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		OK     bool                           `json:"ok"`
+		Result provider.BannedDataPurgeResult `json:"result"`
+		Stats  accounts.PoolStats             `json:"stats"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response failed: %v", err)
+	}
+	if !resp.OK || resp.Result.RemovedMemory != 1 || resp.Result.PoolRecordsDeleted != 1 || resp.Result.RestrictionsDeleted != 2 || resp.Result.ProfileProxiesDeleted != 1 || resp.Result.RuntimeStatesDeleted != 1 {
+		t.Fatalf("unexpected purge response: %+v", resp)
+	}
+	if resp.Stats.Banned != 0 || resp.Stats.Total != 1 {
+		t.Fatalf("expected only active account remaining, got stats=%+v", resp.Stats)
+	}
+	entries, _ := auditLog.Query("all", "/admin/api/v1/providers/chatgpt/accounts/clean-banned", 10)
+	if len(entries) == 0 {
+		t.Fatalf("expected clean_banned audit event recorded")
+	}
+}
+
+func TestAdminUpdateRemarkAcrossProviders(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	router, _, _, _ := setupTestAdminRouter(t, "", nil)
+
+	// 导入各供应商测试账号
+	imports := []struct {
+		provider       string
+		credentialType string
+		rawText        string
+		remark         string
+	}{
+		{"chatgpt", "", "", "ChatGPT 主号"},
+		{"grok", "cookie", "grok-admin@example.com----sso=s1; sso-rw=s1", "Grok 主号"},
+		{"meta_muse", "cookie", "muse-admin@example.com----hatch_sess=ms1; datr=d1", "Muse 主号"},
+		{"jimeng", "cookie", "sessionid=jm-admin-1", "即梦主号"},
+		{"siliconflow", "apikey", "sk-sf-admin-1", "硅基主号"},
+		{"dashscope", "apikey", "dsk-admin-1", "百炼主号"},
+	}
+
+	for _, item := range imports {
+		if item.provider != "chatgpt" {
+			bodyBytes, _ := json.Marshal(map[string]any{
+				"credential_type": item.credentialType,
+				"raw_text":        item.rawText,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/"+item.provider+"/accounts/import", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("import %s failed: status=%d body=%s", item.provider, w.Code, w.Body.String())
+			}
+		}
+
+		// 获取账号列表并更新备注
+		reqList := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/"+item.provider+"/accounts", nil)
+		wList := httptest.NewRecorder()
+		router.ServeHTTP(wList, reqList)
+		if wList.Code != http.StatusOK {
+			t.Fatalf("list %s failed: status=%d", item.provider, wList.Code)
+		}
+		var listResp struct {
+			Accounts []accounts.AccountSnapshot `json:"accounts"`
+		}
+		if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil || len(listResp.Accounts) == 0 {
+			t.Fatalf("expected non-empty accounts for %s, err=%v body=%s", item.provider, err, wList.Body.String())
+		}
+
+		acctID := listResp.Accounts[0].ID
+		actionBody, _ := json.Marshal(map[string]any{
+			"action": "update_remark",
+			"remark": item.remark,
+		})
+		reqAct := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/"+item.provider+"/accounts/"+url.PathEscape(acctID)+"/action", bytes.NewReader(actionBody))
+		reqAct.Header.Set("Content-Type", "application/json")
+		wAct := httptest.NewRecorder()
+		router.ServeHTTP(wAct, reqAct)
+		if wAct.Code != http.StatusOK {
+			t.Fatalf("update_remark %s failed: status=%d body=%s", item.provider, wAct.Code, wAct.Body.String())
+		}
+
+		// 验证列表回显更新后的备注
+		reqList2 := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/"+item.provider+"/accounts", nil)
+		wList2 := httptest.NewRecorder()
+		router.ServeHTTP(wList2, reqList2)
+		var listResp2 struct {
+			Accounts []accounts.AccountSnapshot `json:"accounts"`
+		}
+		_ = json.Unmarshal(wList2.Body.Bytes(), &listResp2)
+		if len(listResp2.Accounts) == 0 || listResp2.Accounts[0].Remark != item.remark {
+			t.Fatalf("expected remark %q for %s, got %+v", item.remark, item.provider, listResp2.Accounts)
+		}
+	}
+}
+
+func TestAdminMetaMuseOpenWebAction(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	db.SetDB(testDB)
+
+	router, _, _, _ := setupTestAdminRouter(t, "", nil)
+
+	// 1. 不存在的账号应返回 400
+	reqMissing := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/meta_muse/accounts/muse_not_exist/action",
+		strings.NewReader(`{"action":"open_web"}`),
+	)
+	reqMissing.Header.Set("Content-Type", "application/json")
+	wMissing := httptest.NewRecorder()
+	router.ServeHTTP(wMissing, reqMissing)
+	if wMissing.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-existent account open_web, got %d: %s", wMissing.Code, wMissing.Body.String())
+	}
+
+	// 2. 导入缺少 hatch_sess 的 Cookie 账号，路由层应正确派发并返回 result.ok=false 提示
+	importBody, _ := json.Marshal(map[string]any{
+		"credential_type": "cookie",
+		"raw_text":        "muse-partial@example.com----datr=only_partial_cookie",
+	})
+	reqImport := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/import", bytes.NewReader(importBody))
+	reqImport.Header.Set("Content-Type", "application/json")
+	wImport := httptest.NewRecorder()
+	router.ServeHTTP(wImport, reqImport)
+	if wImport.Code != http.StatusOK {
+		t.Fatalf("import failed: %d %s", wImport.Code, wImport.Body.String())
+	}
+
+	reqList := httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/meta_muse/accounts", nil)
+	wList := httptest.NewRecorder()
+	router.ServeHTTP(wList, reqList)
+	var listResp struct {
+		Accounts []accounts.AccountSnapshot `json:"accounts"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil || len(listResp.Accounts) == 0 {
+		t.Fatalf("list meta_muse failed: err=%v body=%s", err, wList.Body.String())
+	}
+
+	var partialID string
+	for _, a := range listResp.Accounts {
+		if a.Email == "muse-partial@example.com" {
+			partialID = a.ID
+			break
+		}
+	}
+	if partialID == "" {
+		t.Fatalf("imported partial muse account not found in %+v", listResp.Accounts)
+	}
+
+	reqOpen := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/meta_muse/accounts/"+url.PathEscape(partialID)+"/action",
+		strings.NewReader(`{"action":"open_web"}`),
+	)
+	reqOpen.Header.Set("Content-Type", "application/json")
+	wOpen := httptest.NewRecorder()
+	router.ServeHTTP(wOpen, reqOpen)
+	if wOpen.Code != http.StatusOK {
+		t.Fatalf("expected 200 on open_web action, got %d: %s", wOpen.Code, wOpen.Body.String())
+	}
+	var openResp struct {
+		Provider string                 `json:"provider"`
+		Result   map[string]interface{} `json:"result"`
+	}
+	if err := json.Unmarshal(wOpen.Body.Bytes(), &openResp); err != nil {
+		t.Fatalf("unmarshal open_web response: %v", err)
+	}
+	if openResp.Provider != "meta_muse" || openResp.Result["ok"] != false {
+		t.Fatalf("expected provider=meta_muse and ok=false, got %+v", openResp)
+	}
+	if errMsg, _ := openResp.Result["error"].(string); !strings.Contains(errMsg, "hatch_sess") {
+		t.Fatalf("expected hatch_sess hint in error, got %q", errMsg)
+	}
+}

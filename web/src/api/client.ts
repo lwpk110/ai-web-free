@@ -141,10 +141,13 @@ export interface VideoTask {
   image_url?: string;
   audio_url?: string;
   duration: number;
+  aspect_ratio?: string;
+  resolution?: string;
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
   progress: number;
   video_url?: string;
   local_url?: string;
+  storage_url?: string;
   error_msg?: string;
   upstream_session_id?: string;
   upstream_msg_id?: string;
@@ -153,6 +156,9 @@ export interface VideoTask {
   upstream_asset_url?: string;
   expected_bytes?: number;
   upstream_meta?: string;
+  parent_task_id?: string;
+  root_task_id?: string;
+  revision?: number;
   created_at: string;
   completed_at?: string;
 }
@@ -521,6 +527,10 @@ export interface OverviewResponse {
 export interface AccountView {
   id: string;
   email?: string;
+  account_name?: string;
+  external_user_id?: string;
+  profile_meta?: string;
+  remark?: string;
   chatgpt_account_id?: string;
   type: string;
   status: string;
@@ -733,6 +743,53 @@ export async function cancelBulkActionTask(
   return res.json();
 }
 
+export interface BannedDataPurgeResult {
+  provider: string;
+  removed_memory: number;
+  pool_records_deleted: number;
+  restrictions_deleted: number;
+  profile_proxies_deleted: number;
+  runtime_states_deleted: number;
+  file_entries_removed: number;
+}
+
+export async function cleanBannedAccounts(
+  provider: string,
+  options?: { confirm?: boolean; clearRestrictions?: boolean }
+): Promise<{
+  ok: boolean;
+  provider: string;
+  result: BannedDataPurgeResult;
+  summary: string;
+  stats: PoolStats;
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/clean-banned`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirm: options?.confirm ?? true,
+        clear_restrictions: options?.clearRestrictions ?? true,
+      }),
+    }
+  );
+  if (!res.ok) {
+    let errMessage = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      errMessage = data?.error?.message || errMessage;
+    } catch {
+      const text = await res.text().catch(() => "");
+      if (text) {
+        errMessage = text.length > 120 ? text.slice(0, 120) + "..." : text;
+      }
+    }
+    throw new Error(errMessage);
+  }
+  return res.json();
+}
+
 export type AccountActionType =
   | "probe"
   | "refresh"
@@ -745,28 +802,89 @@ export type AccountActionType =
   | "sync_chrome"
   | "extract_chrome"
   | "browser_login"
+  | "launch_debug_chrome"
   | "get_cookie"
+  | "get_auth_info"
   | "update_cookie"
+  | "update_remark"
+  | "sync_profile"
+  | "open_web"
+  | "open_flow"
   | "login";
+
+export interface LocalChromeProfile {
+  browser: string;
+  browser_label: string;
+  user_data_dir: string;
+  profile_dir: string;
+  display_name: string;
+  email?: string;
+  gaia_name?: string;
+  is_active?: boolean;
+}
+
+export interface GeminiProfileMeta {
+  source?: string;
+  tier?: string;
+  flow_access?: boolean;
+  flow_credits?: number;
+  profile_dir?: string;
+  profile_dir_exists?: boolean;
+  tls_profile?: string;
+  sticky_proxy?: string;
+  psidts_rotated_at?: string;
+  synced_at?: string;
+  has_1psid?: boolean;
+  has_1psidts?: boolean;
+  has_1psidcc?: boolean;
+  has_sid?: boolean;
+  has_sapisid?: boolean;
+  has_labs_session?: boolean;
+  snlm0e_ready?: boolean;
+  snlm0e_synced_at?: string;
+  bl_present?: boolean;
+  fsid_present?: boolean;
+}
+
+export function parseGeminiProfileMeta(raw?: string): GeminiProfileMeta | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return parsed as GeminiProfileMeta;
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
 
 export async function executeAccountAction(
   provider: string,
   accountId: string,
   action: AccountActionType,
-  options?: { headless?: boolean; cookie?: string }
+  options?: { headless?: boolean; cookie?: string; remark?: string }
 ): Promise<{
   provider: string;
   stats: PoolStats;
   result: {
     id?: string;
+    target_id?: string;
     ok?: boolean;
     status?: string;
+    tier?: string;
+    flow_access?: boolean;
     latency_ms?: number;
     models_count?: number;
     models?: string[];
     error?: string;
     message?: string;
     email?: string;
+    account_name?: string;
+    external_user_id?: string;
+    profile_meta?: string;
+    remark?: string;
+    last_checked?: string;
     totp_code?: string;
     remaining_seconds?: number;
     expires_at?: string;
@@ -775,7 +893,20 @@ export async function executeAccountAction(
     task_id?: string;
     task?: KamiLoginTask;
     cookie?: string;
+    cookie_editor_json?: string;
+    token_preview?: string;
+    profile_dir?: string;
+    tls_profile?: string;
+    proxy?: string;
+    plan_type?: string;
+    flow_credits?: number;
+    created?: boolean;
+    launch_command?: string;
+    launch_command_powershell?: string;
+    hint?: string;
     count?: number;
+    url?: string;
+    proxy_bound?: boolean;
   };
 }> {
   const payload: Record<string, unknown> = { action };
@@ -784,6 +915,9 @@ export async function executeAccountAction(
   }
   if (typeof options?.cookie === "string") {
     payload.cookie = options.cookie;
+  }
+  if (typeof options?.remark === "string") {
+    payload.remark = options.remark;
   }
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/action`,
@@ -798,6 +932,14 @@ export async function executeAccountAction(
     throw new Error(data?.error?.message || `Action failed: HTTP ${res.status}`);
   }
   return data;
+}
+
+export async function updateAccountRemark(
+  provider: string,
+  accountId: string,
+  remark: string
+) {
+  return executeAccountAction(provider, accountId, "update_remark", { remark });
 }
 
 export async function probeAllAccounts(
@@ -918,6 +1060,11 @@ export async function importAccounts(params: {
   autoLogin?: boolean;
   headless?: boolean;
   generateCount?: number;
+  targetId?: string;
+  accountName?: string;
+  externalUserId?: string;
+  profileMeta?: string;
+  remark?: string;
 }): Promise<{
   provider: string;
   stats: PoolStats;
@@ -943,6 +1090,11 @@ export async function importAccounts(params: {
         auto_login: params.autoLogin ?? false,
         headless: params.headless ?? false,
         generate_count: params.generateCount ?? 0,
+        ...(params.targetId ? { target_id: params.targetId } : {}),
+        ...(params.accountName ? { account_name: params.accountName } : {}),
+        ...(params.externalUserId ? { external_user_id: params.externalUserId } : {}),
+        ...(params.profileMeta ? { profile_meta: params.profileMeta } : {}),
+        ...(params.remark ? { remark: params.remark } : {}),
       }),
     }
   );
@@ -953,9 +1105,17 @@ export async function importAccounts(params: {
   return data;
 }
 
+export type ExportPoolFormat =
+  | "sub2api_json"
+  | "access_tokens"
+  | "kami"
+  | "gemini_json"
+  | "cookie_editor_json"
+  | "cookie_txt";
+
 export async function exportAccounts(params: {
   provider?: string;
-  format: "sub2api_json" | "access_tokens" | "kami";
+  format: ExportPoolFormat;
   includeSecrets?: boolean;
   download?: boolean;
 }): Promise<{
@@ -983,13 +1143,127 @@ export async function exportAccounts(params: {
   const content = contentType.includes("application/json")
     ? JSON.stringify(JSON.parse(raw), null, 2)
     : raw;
-  const filename =
-    params.format === "sub2api_json"
-      ? "ai_web_free_sub2api.json"
-      : params.format === "access_tokens"
-        ? "access_tokens.txt"
-        : "kami_accounts.txt";
+  const filenameMap: Record<ExportPoolFormat, string> = {
+    sub2api_json: "ai_web_free_sub2api.json",
+    access_tokens: "access_tokens.txt",
+    kami: "kami_accounts.txt",
+    gemini_json: "gemini_pool_accounts.json",
+    cookie_editor_json: "gemini_cookie_editor.json",
+    cookie_txt: "gemini_cookies.txt",
+  };
+  const filename = filenameMap[params.format] || "pool_export.txt";
   return { filename, content, contentType, redacted };
+}
+
+export interface LocalChromeProfilesResponse {
+  provider: string;
+  profiles: LocalChromeProfile[];
+  launch_command: string;
+  launch_command_powershell?: string;
+}
+
+export async function fetchChromeProfiles(
+  provider = "gemini"
+): Promise<LocalChromeProfilesResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/chrome-profiles`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Fetch Chrome profiles failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function launchDebugChrome(
+  provider = "gemini",
+  payload?: {
+    browser?: string;
+    port?: number;
+    target_url?: string;
+    user_data_dir?: string;
+    proxy?: string;
+    target_id?: string;
+  }
+): Promise<{
+  provider: string;
+  result: {
+    ok?: boolean;
+    debug_url?: string;
+    port?: number;
+    user_data_dir?: string;
+    already_running?: boolean;
+    message?: string;
+    error?: string;
+    launch_command?: string;
+    launch_command_powershell?: string;
+    hint?: string;
+  };
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/launch-debug-chrome`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Launch debug Chrome failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function extractFromChromeCDP(
+  provider = "gemini",
+  payload: {
+    debug_url?: string;
+    browser?: string;
+    user_data_dir?: string;
+    profile_dir?: string;
+    target_id?: string;
+    remark?: string;
+  }
+): Promise<{
+  provider: string;
+  stats: PoolStats;
+  result: {
+    ok?: boolean;
+    id?: string;
+    target_id?: string;
+    created?: boolean;
+    email?: string;
+    account_name?: string;
+    plan_type?: string;
+    tier?: string;
+    flow_access?: boolean;
+    proxy?: string;
+    tls_profile?: string;
+    profile_dir?: string;
+    profile_meta?: string;
+    token_preview?: string;
+    count?: number;
+    message?: string;
+    error?: string;
+    launch_command?: string;
+    launch_command_powershell?: string;
+    hint?: string;
+  };
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/extract-cdp`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Chrome CDP extract failed: HTTP ${res.status}`);
+  }
+  return data;
 }
 
 export async function fetchProxies(profile?: string): Promise<{
@@ -2622,11 +2896,19 @@ export interface DramaProjectSchema {
     genre: string;
     aspect_ratio: string;
     style: string;
+    style_snapshot?: string;
+    negative_prompt?: string;
     target_duration_sec?: number;
     routing_policy: string;
     script_model_override?: string;
     image_model_override?: string;
     video_model_override?: string;
+    locked_image_provider?: string;
+    locked_image_model?: string;
+    locked_video_provider?: string;
+    locked_video_model?: string;
+    audio_route_default?: "hybrid" | "same_pass" | "separate" | string;
+    keyframe_candidates?: number;
     allowed_image_providers?: string[];
     allowed_video_providers?: string[];
     allowed_tts_providers?: string[];
@@ -2648,16 +2930,27 @@ export interface DramaProjectSchema {
     name: string;
     role: string;
     avatar_color?: string;
+    vault_asset_id?: string;
     appearance_bible: string;
+    continuity_locks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
     portrait_prompt?: string;
     voice: { engine: string; id: string; name?: string; speed?: number; pitch?: number };
     portrait?: string;
+    ref_images?: {
+      anchor_full?: string;
+      face_close?: string;
+      side_view?: string;
+      back_view?: string;
+    };
   }>;
   scenes: Array<{
     id: string;
     name: string;
+    vault_asset_id?: string;
     environment: string;
     lighting: string;
+    lighting_variant?: string;
+    visual_anchors?: string[];
     anchor?: string;
   }>;
   shots: Array<{
@@ -2671,18 +2964,30 @@ export interface DramaProjectSchema {
     camera_move: string;
     action: string;
     dialogue: string;
+    audio_route?: "same_pass" | "separate" | string;
+    blocking_note?: string;
     continuity_notes?: string;
     polished_video_prompt?: string;
     transition?: string;
     duration_sec: number;
     actual_audio_duration?: number;
     keyframe?: string;
+    end_frame?: string;
+    reference_asset_ids?: string[];
+    candidate_keyframes?: string[];
     audio?: string;
     video?: string;
   }>;
   assets: Record<string, DramaAssetSchema>;
   nodes: Record<string, DramaNodeStateSchema>;
-  timeline?: { tracks?: unknown[]; srt?: string };
+  timeline?: {
+    duration_sec?: number;
+    tracks?: Array<Record<string, unknown>>;
+    srt?: string;
+    jianying_draft?: unknown;
+    jianying_draft_meta?: unknown;
+    rendered_mp4?: string;
+  };
 }
 
 export interface DramaLayoutData {
@@ -2713,6 +3018,7 @@ export interface DramaRunRecord {
   id: string;
   project_id: string;
   status: "running" | "completed" | "partial" | "failed" | "cancelled";
+  until?: string;
   error?: string;
   logs?: DramaRunLogEntry[];
   summary?: DramaRunSummary;
@@ -2746,6 +3052,11 @@ export interface DramaProjectRecord {
   graph_json: string;
   status: string;
   shot_count: number;
+  ready_nodes?: number;
+  total_nodes?: number;
+  asset_count?: number;
+  unused_asset_count?: number;
+  has_timeline?: boolean;
   schema_version?: number;
   revision?: number;
   project?: DramaProjectSchema;
@@ -2889,6 +3200,47 @@ export async function retryDramaNode(projectId: string, nodeKey: string): Promis
   );
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error || `Retry node failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function selectDramaProjectAsset(
+  projectId: string,
+  nodeKey: string,
+  assetId: string,
+): Promise<{ revision: number; project: DramaProjectSchema }> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/assets/select`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node_key: nodeKey, asset_id: assetId }),
+    },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Select asset failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function pruneDramaProjectAssets(
+  projectId: string,
+  deleteStorageFiles = false,
+): Promise<{
+  revision: number;
+  removed_assets: number;
+  deleted_files: string[];
+  skipped_referenced_files: string[];
+  project: DramaProjectSchema;
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/assets/prune`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_storage_files: deleteStorageFiles }),
+    },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Prune assets failed: HTTP ${res.status}`);
   return data;
 }
 
@@ -3465,4 +3817,987 @@ export async function exportSystemSettings(params: {
     throw new Error(data?.error?.message || `导出配置失败: HTTP ${res.status}`);
   }
   return data;
+}
+
+// ─── Meta Muse Chat 交互与历史消息调整 API ───────────────────────────────────
+
+export interface MuseChatSession {
+  session_id: string;
+  title: string;
+  snippet?: string;
+  is_primary: boolean;
+  is_thread: boolean;
+  archived?: boolean;
+  status?: string;
+  can_send_messages: boolean;
+  unread_count?: number;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}
+
+export interface MuseChatVideo {
+  label?: string;
+  path?: string;
+  original_url?: string;
+  byte_len?: number;
+  local_url?: string;
+  source?: "local" | "qiniu" | "muse" | string;
+  storage_url?: string;
+  task_id?: string;
+}
+
+export interface MuseChatMessage {
+  message_id: string;
+  seq: number;
+  session_id?: string;
+  event_name?: string;
+  role: "user" | "assistant" | "system" | string;
+  text: string;
+  status?: string;
+  reply_to_message_id?: string;
+  created_at_ms?: number;
+  videos?: MuseChatVideo[];
+}
+
+export interface MuseChatHistoryResponse {
+  provider: string;
+  account_id: string;
+  account_email?: string;
+  session_id?: string;
+  limit: number;
+  has_more: boolean;
+  next_cursor?: number;
+  sessions?: MuseChatSession[];
+  messages: MuseChatMessage[];
+}
+
+export interface MuseChatSendTask {
+  task_id: string;
+  account_id: string;
+  session_id?: string;
+  prompt: string;
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
+  progress: number;
+  stage_label?: string;
+  new_messages?: MuseChatMessage[];
+  videos?: MuseChatVideo[];
+  error?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface MuseChatConfirmResponse {
+  provider: string;
+  registered_task_id?: string;
+  registered_task?: VideoTask;
+  result: {
+    ok: boolean;
+    account_id: string;
+    account_email?: string;
+    session_id?: string;
+    message_id?: string;
+    video?: MuseChatVideo;
+    session_closed: boolean;
+    message: string;
+  };
+}
+
+export interface MuseAnchorContextResponse {
+  provider: string;
+  account_id: string;
+  account_email?: string;
+  session_id?: string;
+  anchor_found: boolean;
+  match_method?: string;
+  anchor_message_id?: string;
+  anchor_seq?: number;
+  anchor_video?: MuseChatVideo;
+  before_count: number;
+  after_limit: number;
+  filtered_noise_count: number;
+  has_more_before: boolean;
+  has_more_after: boolean;
+  sessions?: MuseChatSession[];
+  messages: MuseChatMessage[];
+}
+
+export async function listMuseChatSessions(
+  accountId: string,
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; sessions: MuseChatSession[] }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/sessions`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `获取 Muse 会话列表失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMuseChatMessages(
+  accountId: string,
+  params?: {
+    provider?: string;
+    sessionId?: string;
+    limit?: number;
+    beforeSeq?: number;
+    includeSessions?: boolean;
+  }
+): Promise<MuseChatHistoryResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.limit && params.limit > 0) qs.set("limit", String(params.limit));
+  if (params?.sessionId) qs.set("session_id", params.sessionId);
+  if (params?.beforeSeq && params.beforeSeq > 0) qs.set("before_seq", String(params.beforeSeq));
+  if (typeof params?.includeSessions === "boolean") {
+    qs.set("include_sessions", params.includeSessions ? "true" : "false");
+  }
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/messages${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `拉取 Muse 历史消息失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMuseChatAnchorContext(
+  accountId: string,
+  params?: {
+    provider?: string;
+    videoTaskId?: string;
+    sessionId?: string;
+    vidId?: string;
+    anchorMsgId?: string;
+    anchorSeq?: number;
+    anchorAssetPath?: string;
+    anchorAssetUrl?: string;
+    anchorPrompt?: string;
+    createdAtMs?: number;
+    beforeCount?: number;
+    afterLimit?: number;
+    includeSessions?: boolean;
+  }
+): Promise<MuseAnchorContextResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.videoTaskId) qs.set("video_task_id", params.videoTaskId);
+  if (params?.sessionId) qs.set("session_id", params.sessionId);
+  if (params?.vidId) qs.set("vid_id", params.vidId);
+  if (params?.anchorMsgId) qs.set("anchor_msg_id", params.anchorMsgId);
+  if (params?.anchorSeq && params.anchorSeq > 0) qs.set("anchor_seq", String(params.anchorSeq));
+  if (params?.anchorAssetPath) qs.set("anchor_asset_path", params.anchorAssetPath);
+  if (params?.anchorAssetUrl) qs.set("anchor_asset_url", params.anchorAssetUrl);
+  if (params?.anchorPrompt) qs.set("anchor_prompt", params.anchorPrompt);
+  if (params?.createdAtMs && params.createdAtMs > 0) qs.set("created_at_ms", String(params.createdAtMs));
+  if (params?.beforeCount && params.beforeCount > 0) qs.set("before_count", String(params.beforeCount));
+  if (params?.afterLimit && params.afterLimit > 0) qs.set("after_limit", String(params.afterLimit));
+  if (typeof params?.includeSessions === "boolean") {
+    qs.set("include_sessions", params.includeSessions ? "true" : "false");
+  }
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/anchor-context${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `拉取 Muse 锚点上下文失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function sendMuseChatMessage(
+  accountId: string,
+  payload: {
+    session_id?: string;
+    prompt: string;
+    duration?: number;
+    aspect_ratio?: string;
+    resolution?: string;
+    image_url?: string;
+    audio_url?: string;
+    video_url?: string;
+    anchor_video_path?: string;
+    anchor_video_label?: string;
+    anchor_message_id?: string;
+    anchor_seq?: number;
+    anchor_prompt?: string;
+    anchor_vid_id?: string;
+    parent_task_id?: string;
+    cross_account_ref?: boolean;
+  },
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; task: MuseChatSendTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/send`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `发送 Muse Chat 消息失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function getMuseChatTask(
+  accountId: string,
+  taskId: string,
+  provider = "meta_muse"
+): Promise<{ provider: string; account_id: string; task: MuseChatSendTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/tasks/${encodeURIComponent(taskId)}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `查询 Muse Chat 任务失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function materializeMuseChatVideo(
+  accountId: string,
+  video: MuseChatVideo,
+  provider = "meta_muse",
+  extra?: { messageId?: string; anchorTaskId?: string }
+): Promise<{ ok: boolean; provider: string; account_id: string; video: MuseChatVideo }> {
+  const payload = {
+    ...video,
+    ...(extra?.messageId ? { message_id: extra.messageId } : {}),
+    ...(extra?.anchorTaskId ? { anchor_task_id: extra.anchorTaskId } : {}),
+  };
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/video`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `加载 Muse 视频失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function confirmMuseChat(
+  accountId: string,
+  payload: {
+    session_id?: string;
+    message_id?: string;
+    upstream_seq?: number;
+    video_path?: string;
+    original_url?: string;
+    local_url?: string;
+    label?: string;
+    byte_len?: number;
+    prompt?: string;
+    parent_task_id?: string;
+    root_task_id?: string;
+    duration?: number;
+    aspect_ratio?: string;
+    resolution?: string;
+    image_url?: string;
+    audio_url?: string;
+    close_session?: boolean;
+  },
+  provider = "meta_muse"
+): Promise<MuseChatConfirmResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/confirm`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `确认 Muse Chat 结果失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function closeMuseChatSession(
+  accountId: string,
+  provider = "meta_muse"
+): Promise<{ ok: boolean; message?: string }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/close`,
+    { method: "POST" }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `关闭 Muse Chat 会话失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+// ─── 统一用户收藏与创意资产库 (#/assets) & MCP 工具桥 ─────────────────────────────
+
+export type UserAssetType =
+  | "prompt"
+  | "image"
+  | "video"
+  | "audio"
+  | "character"
+  | "scene"
+  | "prop"
+  | "text"
+  | "file";
+
+export interface AssetCollection {
+  id: string;
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  sort_order?: number;
+  asset_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssetAttachmentSummary {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  url?: string;
+  thumb_url?: string;
+  mime_type?: string;
+  file_size?: number;
+  is_cover?: boolean;
+}
+
+export interface AssetParentSummary {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  cover_url?: string;
+}
+
+export interface UserAsset {
+  id: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
+  tags?: string[];
+  is_pinned: boolean;
+  is_favorite: boolean;
+  source: string;
+  source_ref_id?: string;
+  source_url?: string;
+  storage_type?: string;
+  file_path?: string;
+  url?: string;
+  thumb_url?: string;
+  file_size: number;
+  mime_type?: string;
+  content_hash?: string;
+  use_count: number;
+  last_used_at?: string;
+  created_at: string;
+  updated_at: string;
+  attachment_count?: number;
+  attachments?: AssetAttachmentSummary[];
+  parent_asset?: AssetParentSummary;
+}
+
+export interface UserAssetListResponse {
+  items: UserAsset[];
+  total: number;
+  page: number;
+  page_size: number;
+  type_counts: Record<string, number>;
+  collections: AssetCollection[];
+}
+
+export interface CreateUserAssetInput {
+  id?: string;
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  is_favorite?: boolean;
+  source?: string;
+  source_ref_id?: string;
+  source_url?: string;
+  url?: string;
+  b64_json?: string;
+  mime_type?: string;
+}
+
+export interface UpdateUserAssetInput {
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  variables_json?: string;
+  meta_json?: string;
+  collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  cover_url?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  is_favorite?: boolean;
+}
+
+export interface AssetAIModelInfo {
+  id: string;
+  provider: string;
+  label: string;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  available: boolean;
+  recommended?: boolean;
+}
+
+export interface AssetAIModelsResponse {
+  models: AssetAIModelInfo[];
+  default_vision_model?: string;
+  default_text_model?: string;
+}
+
+export interface AssetAIDraft {
+  type: UserAssetType;
+  sub_type?: string;
+  title: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  negative_prompt?: string;
+  tags?: string[];
+  variables?: PromptVariable[];
+  meta?: Record<string, unknown>;
+}
+
+export interface ExtractURLCandidateImage {
+  url: string;
+  alt?: string;
+  source?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface AIParseAssetResponse {
+  draft: AssetAIDraft;
+  candidate_images?: ExtractURLCandidateImage[];
+  used_model?: string;
+  used_fallback?: boolean;
+  warning?: string;
+}
+
+export interface ExtractURLResponse {
+  url: string;
+  final_url: string;
+  layer: "direct_media" | "static_html" | "browser_spa";
+  browser_used: boolean;
+  mime_type?: string;
+  title?: string;
+  description?: string;
+  raw_text?: string;
+  candidate_images?: ExtractURLCandidateImage[];
+  draft: AssetAIDraft;
+  used_model?: string;
+  used_fallback?: boolean;
+  warnings?: string[];
+}
+
+export interface ReversePromptResponse {
+  reasoning?: string;
+  title: string;
+  prompt_en: string;
+  prompt_zh: string;
+  negative_prompt?: string;
+  tags?: string[];
+  variables?: PromptVariable[];
+  recommended_model?: string;
+  recommended_size?: string;
+  style_notes?: string;
+  used_model?: string;
+  used_provider?: string;
+}
+
+export interface BundleAttachmentInput {
+  asset_id?: string;
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  content?: string;
+  url?: string;
+  remote_url?: string;
+  b64_json?: string;
+  data_url?: string;
+  mime_type?: string;
+  tags?: string[];
+  is_cover?: boolean;
+}
+
+export interface CreateAssetBundleInput {
+  primary: CreateUserAssetInput;
+  attachments: BundleAttachmentInput[];
+  cover_url?: string;
+}
+
+export interface CreateAssetBundleResponse {
+  asset: UserAsset;
+  attachments?: UserAsset[];
+  primary_deduplicated?: boolean;
+  created_attachments: number;
+  deduplicated_attachments: number;
+  failed_attachments: number;
+  warnings?: string[];
+}
+
+export interface SyncExistingAssetsResponse {
+  created: number;
+  skipped: number;
+  scanned: number;
+  by_source?: Record<string, number>;
+}
+
+export interface ImportUserAssetsResponse {
+  imported: number;
+  deduplicated: number;
+  failed: number;
+  total: number;
+}
+
+export async function fetchAssetCollections(): Promise<AssetCollection[]> {
+  const res = await adminFetch("/admin/api/v1/asset-collections");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载合集列表失败: HTTP ${res.status}`);
+  }
+  return data.collections || [];
+}
+
+export async function createAssetCollection(payload: {
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  sort_order?: number;
+}): Promise<AssetCollection> {
+  const res = await adminFetch("/admin/api/v1/asset-collections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `创建合集失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function updateAssetCollection(
+  id: string,
+  payload: {
+    name?: string;
+    description?: string;
+    color?: string;
+    icon?: string;
+    sort_order?: number;
+  }
+): Promise<AssetCollection> {
+  const res = await adminFetch(`/admin/api/v1/asset-collections/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `更新合集失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteAssetCollection(id: string): Promise<void> {
+  const res = await adminFetch(`/admin/api/v1/asset-collections/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data?.error || `删除合集失败: HTTP ${res.status}`);
+  }
+}
+
+export async function fetchUserAssets(params?: {
+  type?: string;
+  sub_type?: string;
+  collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  source?: string;
+  tag?: string;
+  pinned?: boolean;
+  favorite?: boolean;
+  q?: string;
+  page?: number;
+  pageSize?: number;
+}): Promise<UserAssetListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.type && params.type !== "all") qs.set("type", params.type);
+  if (params?.sub_type && params.sub_type !== "all") qs.set("sub_type", params.sub_type);
+  if (params?.collection_id && params.collection_id !== "all") qs.set("collection_id", params.collection_id);
+  if (params?.parent_asset_id) qs.set("parent_asset_id", params.parent_asset_id);
+  if (params?.group_id) qs.set("group_id", params.group_id);
+  if (params?.source && params.source !== "all") qs.set("source", params.source);
+  if (params?.tag) qs.set("tag", params.tag);
+  if (params?.pinned) qs.set("pinned", "true");
+  if (params?.favorite) qs.set("favorite", "true");
+  if (params?.q) qs.set("q", params.q);
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.pageSize) qs.set("page_size", String(params.pageSize));
+  const res = await adminFetch(`/admin/api/v1/assets?${qs.toString()}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载资产库失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchUserAssetById(id: string): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `加载资产详情失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createUserAsset(
+  payload: CreateUserAssetInput
+): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const res = await adminFetch("/admin/api/v1/assets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `保存资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function updateUserAsset(
+  id: string,
+  payload: UpdateUserAssetInput
+): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `更新资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteUserAsset(
+  id: string,
+  options?: { deleteChildren?: boolean }
+): Promise<{ success: boolean; unlinked_count?: number; deleted_children?: number }> {
+  const qs = options?.deleteChildren ? "?delete_children=true" : "";
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}${qs}`, {
+    method: "DELETE",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `删除资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function recordUserAssetUse(id: string): Promise<UserAsset> {
+  const res = await adminFetch(`/admin/api/v1/assets/${encodeURIComponent(id)}/use`, {
+    method: "POST",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `记录使用失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function uploadUserAsset(payload: {
+  file: File;
+  type?: UserAssetType;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  content?: string;
+  content_zh?: string;
+  collection_id?: string;
+  parent_asset_id?: string;
+  group_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+  source?: string;
+}): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const fd = new FormData();
+  fd.append("file", payload.file);
+  if (payload.type) fd.append("type", payload.type);
+  if (payload.sub_type) fd.append("sub_type", payload.sub_type);
+  if (payload.title) fd.append("title", payload.title);
+  if (payload.description) fd.append("description", payload.description);
+  if (payload.content) fd.append("content", payload.content);
+  if (payload.content_zh) fd.append("content_zh", payload.content_zh);
+  if (payload.collection_id) fd.append("collection_id", payload.collection_id);
+  if (payload.parent_asset_id) fd.append("parent_asset_id", payload.parent_asset_id);
+  if (payload.group_id) fd.append("group_id", payload.group_id);
+  if (payload.tags && payload.tags.length > 0) fd.append("tags", JSON.stringify(payload.tags));
+  if (payload.is_pinned) fd.append("is_pinned", "true");
+  if (payload.source) fd.append("source", payload.source);
+
+  const res = await adminFetch("/admin/api/v1/assets/upload", {
+    method: "POST",
+    body: fd,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `上传资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createUserAssetBundle(
+  payload: CreateAssetBundleInput
+): Promise<CreateAssetBundleResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/bundle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `创建复合资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchAssetAIModels(): Promise<AssetAIModelsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/ai-models");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `获取 AI 模型列表失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function aiParseAsset(payload: {
+  raw_text?: string;
+  raw_html?: string;
+  source_url?: string;
+  images?: string[];
+  model?: string;
+  hint_type?: string;
+}): Promise<AIParseAssetResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/ai-parse", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `AI 解析失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function extractURLForAsset(payload: {
+  url: string;
+  use_browser_fallback?: boolean;
+  ai_parse?: boolean;
+  model?: string;
+}): Promise<ExtractURLResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/extract-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `URL 智能提取失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function reversePromptFromImage(payload: {
+  file?: File;
+  image_data_url?: string;
+  b64_json?: string;
+  image_url?: string;
+  asset_id?: string;
+  model?: string;
+  focus?: string;
+  extra_hint?: string;
+}): Promise<ReversePromptResponse> {
+  let res: Response;
+  if (payload.file) {
+    const fd = new FormData();
+    fd.append("file", payload.file);
+    if (payload.model) fd.append("model", payload.model);
+    if (payload.focus) fd.append("focus", payload.focus);
+    if (payload.extra_hint) fd.append("extra_hint", payload.extra_hint);
+    res = await adminFetch("/admin/api/v1/assets/reverse-prompt", {
+      method: "POST",
+      body: fd,
+    });
+  } else {
+    res = await adminFetch("/admin/api/v1/assets/reverse-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `AI 看图反推失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchURLToUserAsset(payload: {
+  url: string;
+  type?: string;
+  sub_type?: string;
+  title?: string;
+  description?: string;
+  collection_id?: string;
+  tags?: string[];
+  is_pinned?: boolean;
+}): Promise<{ asset: UserAsset; deduplicated: boolean }> {
+  const res = await adminFetch("/admin/api/v1/assets/fetch-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `URL 抓存失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function syncExistingToAssetVault(payload?: {
+  sources?: string[];
+  gallery_favorites_only?: boolean;
+  collection_id?: string;
+}): Promise<SyncExistingAssetsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/sync-existing", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `同步既有资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function exportUserAssets(params: {
+  format: "json" | "markdown";
+  collection_id?: string;
+  type?: string;
+}): Promise<string> {
+  const qs = new URLSearchParams({ format: params.format });
+  if (params.collection_id && params.collection_id !== "all") {
+    qs.set("collection_id", params.collection_id);
+  }
+  if (params.type && params.type !== "all") {
+    qs.set("type", params.type);
+  }
+  const res = await adminFetch(`/admin/api/v1/assets/export?${qs.toString()}`);
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`导出资产失败: HTTP ${res.status}`);
+  }
+  return text;
+}
+
+export async function importUserAssets(payload: {
+  format?: "json" | "markdown";
+  markdown?: string;
+  collections?: Partial<AssetCollection>[];
+  assets?: CreateUserAssetInput[];
+}): Promise<ImportUserAssetsResponse> {
+  const res = await adminFetch("/admin/api/v1/assets/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `导入资产失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function executeMCPTool<T = unknown>(
+  name: string,
+  args: Record<string, unknown>,
+  scope: "ops" | "studio" | "drama" | "all" = "studio",
+  mode: "readonly" | "full" = "full"
+): Promise<T> {
+  const res = await adminFetch("/admin/api/v1/mcp/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      arguments: args,
+      scope,
+      mode,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `MCP 工具 ${name} 执行失败: HTTP ${res.status}`);
+  }
+  return data.result as T;
 }

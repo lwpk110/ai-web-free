@@ -764,6 +764,17 @@ func (h *AdminHandler) repairDisableBanned(pool *accounts.Pool) int {
 }
 
 func (h *AdminHandler) repairDeleteBanned(p provider.ProviderPlugin, pool *accounts.Pool) int {
+	if cleaner, ok := p.(provider.BannedDataCleaner); ok {
+		if res, err := cleaner.PurgeBannedAccounts(true); err == nil {
+			if res.RemovedMemory > int(res.PoolRecordsDeleted) {
+				return res.RemovedMemory
+			}
+			if res.PoolRecordsDeleted > 0 {
+				return int(res.PoolRecordsDeleted)
+			}
+			return res.RemovedMemory
+		}
+	}
 	deleted := 0
 	for _, snap := range pool.ListSnapshots("", "", "") {
 		if snap.Status == "banned" || chatgpt.LooksLikeAccountBanned(0, snap.LastError) {

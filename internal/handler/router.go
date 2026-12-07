@@ -126,8 +126,10 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	chatHandler.SetRegistry(registry)
 	audioHandler.SetRegistry(registry)
 	imageHandler.SetRegistry(registry)
+	modelsHandler.SetRegistry(registry)
 	videoHandler := NewVideoHandler(registry, deps.AuditLog)
 	videoHandler.SetStorageEngine(rt.StorageEngine)
+	adminHandler.SetVideoHandler(videoHandler)
 	dramaHandler := NewDramaHandler(rt.DB, accountPool, registry, rt.StorageEngine)
 	dramaExecutor := NewGatewayDramaExecutor(
 		rt.DB, accountPool, registry, rt.StorageEngine,
@@ -138,6 +140,8 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	dramaHandler.SetEngine(dramaEngine)
 	dramaEngine.ResumeInterruptedRuns(context.Background())
 	mediaLibraryHandler := NewMediaLibraryHandler(audioHandler, galleryHandler, videoHandler, rt.StorageEngine)
+	assetVaultHandler := NewAssetVaultHandler(rt.DB, rt.StorageEngine, rt.PromptPlaza, videoHandler, audioHandler)
+	assetVaultHandler.SetGatewayDeps(rt, accountPool, cfg, registry)
 	mcpHandler := NewMCPHandler(MCPDeps{
 		Admin:        adminHandler,
 		Drama:        dramaHandler,
@@ -146,6 +150,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		Video:        videoHandler,
 		MediaLibrary: mediaLibraryHandler,
 		ChatWork:     chatWorkbenchHandler,
+		Assets:       assetVaultHandler,
 		OpsLog:       opsLogBuf,
 	})
 	rt.MCPRegistry = mcpHandler.Registry()
@@ -298,15 +303,27 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/providers/:provider/accounts", adminHandler.ListAccounts)
 		adminGroup.POST("/providers/:provider/accounts/bulk-proxy", adminHandler.BulkUpdateAccountProxy)
 		adminGroup.POST("/providers/:provider/accounts/bulk-action", adminHandler.BulkAccountAction)
+		adminGroup.POST("/providers/:provider/accounts/clean-banned", adminHandler.CleanBannedAccounts)
 		adminGroup.GET("/providers/:provider/accounts/bulk-action/task", adminHandler.GetBulkActionTaskHandler)
 		adminGroup.POST("/providers/:provider/accounts/bulk-action/cancel", adminHandler.CancelBulkActionTaskHandler)
 		adminGroup.GET("/providers/:provider/export", adminHandler.ExportAccounts)
+		adminGroup.GET("/providers/:provider/chrome-profiles", adminHandler.ListChromeProfiles)
+		adminGroup.POST("/providers/:provider/launch-debug-chrome", adminHandler.LaunchDebugChrome)
+		adminGroup.POST("/providers/:provider/extract-cdp", adminHandler.ExtractFromChromeCDP)
 		adminGroup.POST("/providers/:provider/accounts/import", adminHandler.ImportAccounts)
 		adminGroup.POST("/providers/:provider/accounts/kami-login", adminHandler.LoginKamiAccounts)
 		adminGroup.POST("/providers/:provider/accounts/kami-login/cancel", adminHandler.CancelKamiLogin)
 		adminGroup.GET("/providers/:provider/accounts/kami-login/tasks/:taskID", adminHandler.KamiLoginTask)
 		adminGroup.POST("/providers/:provider/tasks/dismiss", adminHandler.DismissTask)
 		adminGroup.POST("/providers/:provider/accounts/:id/action", adminHandler.AccountAction)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/sessions", adminHandler.MuseChatListSessions)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/messages", adminHandler.MuseChatFetchMessages)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/anchor-context", adminHandler.MuseChatAnchorContext)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/send", adminHandler.MuseChatSendMessage)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/tasks/:taskID", adminHandler.MuseChatGetTask)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/video", adminHandler.MuseChatMaterializeVideo)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/confirm", adminHandler.MuseChatConfirm)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/close", adminHandler.MuseChatCloseSession)
 		adminGroup.POST("/providers/:provider/pool/rebalance", adminHandler.RebalancePool)
 		adminGroup.POST("/providers/:provider/pool/probe-all", adminHandler.ProbeAllAccounts)
 		adminGroup.GET("/prompts", adminHandler.ListPrompts)
@@ -372,6 +389,9 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/drama/projects/:id/nodes/:nodeKey/lock", dramaHandler.LockNode)
 		adminGroup.POST("/drama/projects/:id/nodes/:nodeKey/unlock", dramaHandler.UnlockNode)
 		adminGroup.POST("/drama/projects/:id/nodes/:nodeKey/retry", dramaHandler.RetryNode)
+		adminGroup.POST("/drama/projects/:id/assets/select", dramaHandler.SelectProjectAsset)
+		adminGroup.POST("/drama/projects/:id/assets/prune", dramaHandler.PruneProjectAssets)
+		adminGroup.POST("/drama/projects/:id/export-mp4", dramaHandler.ExportProjectMP4HTTP)
 		adminGroup.POST("/drama/mcp", mcpHandler.HandleDramaMCP)
 		adminGroup.POST("/drama/media/cache", dramaHandler.CacheMedia)
 
@@ -410,13 +430,39 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/deals/refresh", dealsHandler.RefreshDeals)
 		adminGroup.GET("/deals/status", dealsHandler.GetDealsStatus)
 		adminGroup.POST("/deals/chat", dealsHandler.Chat)
+
+		// 统一用户收藏与创意资产库 (#/assets)
+		adminGroup.GET("/asset-collections", assetVaultHandler.ListCollections)
+		adminGroup.POST("/asset-collections", assetVaultHandler.CreateCollection)
+		adminGroup.PUT("/asset-collections/:id", assetVaultHandler.UpdateCollection)
+		adminGroup.DELETE("/asset-collections/:id", assetVaultHandler.DeleteCollection)
+		adminGroup.GET("/assets", assetVaultHandler.ListAssets)
+		adminGroup.POST("/assets", assetVaultHandler.CreateAsset)
+		adminGroup.POST("/assets/bundle", assetVaultHandler.CreateAssetBundle)
+		adminGroup.GET("/assets/ai-models", assetVaultHandler.ListAIModels)
+		adminGroup.POST("/assets/ai-parse", assetVaultHandler.AIParseAsset)
+		adminGroup.POST("/assets/extract-url", assetVaultHandler.ExtractURLAsset)
+		adminGroup.POST("/assets/reverse-prompt", assetVaultHandler.ReversePromptAsset)
+		adminGroup.POST("/assets/upload", assetVaultHandler.UploadAsset)
+		adminGroup.POST("/assets/fetch-url", assetVaultHandler.FetchURLAsset)
+		adminGroup.POST("/assets/sync-existing", assetVaultHandler.SyncExistingAssets)
+		adminGroup.GET("/assets/export", assetVaultHandler.ExportAssets)
+		adminGroup.POST("/assets/import", assetVaultHandler.ImportAssets)
+		adminGroup.GET("/assets/:id", assetVaultHandler.GetAsset)
+		adminGroup.PUT("/assets/:id", assetVaultHandler.UpdateAsset)
+		adminGroup.DELETE("/assets/:id", assetVaultHandler.DeleteAsset)
+		adminGroup.POST("/assets/:id/use", assetVaultHandler.UseAsset)
+		adminGroup.GET("/assets/:id/content", assetVaultHandler.ServeAssetContent)
+		adminGroup.HEAD("/assets/:id/content", assetVaultHandler.ServeAssetContent)
 	}
 
-	// 静态生图/音频资源强缓存分发（支持 GET 与 HEAD）
+	// 静态生图/音频/通用文件资源强缓存分发（支持 GET 与 HEAD）
 	router.GET("/storage/images/:filename", galleryHandler.ServeStaticImage)
 	router.HEAD("/storage/images/:filename", galleryHandler.ServeStaticImage)
 	router.GET("/storage/audio/:filename", dramaHandler.ServeCachedAudio)
 	router.HEAD("/storage/audio/:filename", dramaHandler.ServeCachedAudio)
+	router.GET("/storage/files/:filename", assetVaultHandler.ServeStaticFile)
+	router.HEAD("/storage/files/:filename", assetVaultHandler.ServeStaticFile)
 
 	router.POST("/auth/session", authHandler.Session)
 	router.POST("/auth/refresh", authHandler.Refresh)
@@ -452,6 +498,17 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	router.OPTIONS("/v1/videos/:id/content", optionsHandler)
 	router.OPTIONS("/v1/videos/models", optionsHandler)
 	router.OPTIONS("/v1/videos/files/:id", optionsHandler)
+	router.OPTIONS("/v1/assets", optionsHandler)
+	router.OPTIONS("/v1/assets/bundle", optionsHandler)
+	router.OPTIONS("/v1/assets/ai-models", optionsHandler)
+	router.OPTIONS("/v1/assets/ai-parse", optionsHandler)
+	router.OPTIONS("/v1/assets/extract-url", optionsHandler)
+	router.OPTIONS("/v1/assets/reverse-prompt", optionsHandler)
+	router.OPTIONS("/v1/assets/upload", optionsHandler)
+	router.OPTIONS("/v1/assets/fetch-url", optionsHandler)
+	router.OPTIONS("/v1/assets/:id", optionsHandler)
+	router.GET("/v1/assets/:id/content", assetVaultHandler.ServeAssetContent)
+	router.HEAD("/v1/assets/:id/content", assetVaultHandler.ServeAssetContent)
 	router.GET("/v1/audio/files/:id", audioHandler.GetAudioFile)
 	router.HEAD("/v1/audio/files/:id", audioHandler.GetAudioFile)
 	router.GET("/v1/videos/files/:id", videoHandler.StreamVideoFile)
@@ -491,6 +548,18 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	authGroup.GET("/v1/videos/tasks/:id", videoHandler.GetTask)
 	authGroup.GET("/v1/videos/:id", videoHandler.GetTask)
 	authGroup.GET("/v1/videos/models", videoHandler.ListModels)
+	authGroup.GET("/v1/assets", assetVaultHandler.ListAssets)
+	authGroup.POST("/v1/assets", assetVaultHandler.CreateAsset)
+	authGroup.POST("/v1/assets/bundle", assetVaultHandler.CreateAssetBundle)
+	authGroup.GET("/v1/assets/ai-models", assetVaultHandler.ListAIModels)
+	authGroup.POST("/v1/assets/ai-parse", assetVaultHandler.AIParseAsset)
+	authGroup.POST("/v1/assets/extract-url", assetVaultHandler.ExtractURLAsset)
+	authGroup.POST("/v1/assets/reverse-prompt", assetVaultHandler.ReversePromptAsset)
+	authGroup.POST("/v1/assets/upload", assetVaultHandler.UploadAsset)
+	authGroup.POST("/v1/assets/fetch-url", assetVaultHandler.FetchURLAsset)
+	authGroup.GET("/v1/assets/:id", assetVaultHandler.GetAsset)
+	authGroup.PUT("/v1/assets/:id", assetVaultHandler.UpdateAsset)
+	authGroup.DELETE("/v1/assets/:id", assetVaultHandler.DeleteAsset)
 
 	return router
 }

@@ -71,6 +71,51 @@ type Config struct {
 	MihomoAPIURL             string
 	MihomoAPISecret          string
 	ClashSyncIntervalHours   int
+	DataRoot                 string
+	DataSource               string
+	WorktreeDir              string
+	IsWorktree               bool
+	LockFile                 string
+}
+
+// ApplyRuntimePaths 将相对运行态路径统一锚定到解析后的 DataRoot，并记录来源元数据。
+func (c *Config) ApplyRuntimePaths(rp RuntimePaths) {
+	if c == nil {
+		return
+	}
+	c.DataRoot = rp.DataRoot
+	c.DataSource = rp.Source
+	c.WorktreeDir = rp.WorkDir
+	c.IsWorktree = rp.IsWorktree
+	c.LockFile = rp.LockFile
+
+	if strings.TrimSpace(c.DatabaseURL) == "" {
+		c.DatabaseURL = "data/ai-web-free.db"
+	}
+	c.DatabaseURL = rp.ResolvePath(c.DatabaseURL)
+
+	if strings.TrimSpace(c.DBLocalPath) == "" {
+		c.DBLocalPath = "data/ai-web-free.db"
+	}
+	c.DBLocalPath = rp.ResolvePath(c.DBLocalPath)
+
+	if strings.TrimSpace(c.StorageDir) == "" {
+		c.StorageDir = "data/storage"
+	}
+	c.StorageDir = rp.ResolvePath(c.StorageDir)
+
+	if strings.TrimSpace(c.AuditLogFile) != "" {
+		c.AuditLogFile = rp.ResolvePath(c.AuditLogFile)
+	}
+	if strings.TrimSpace(c.PromptPlazaFile) != "" {
+		c.PromptPlazaFile = rp.ResolvePath(c.PromptPlazaFile)
+	}
+	if strings.TrimSpace(c.DebugToolLog) != "" {
+		c.DebugToolLog = rp.ResolvePath(c.DebugToolLog)
+	}
+	if p := strings.TrimSpace(c.MihomoConfigPath); p != "" && !strings.HasPrefix(p, "/") {
+		c.MihomoConfigPath = rp.ResolvePath(p)
+	}
 }
 
 func Load() Config {

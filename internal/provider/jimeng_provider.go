@@ -25,6 +25,7 @@ type jimengAccount struct {
 	CooldownUntil time.Time
 	TotalCalls    int64
 	FailedCalls   int64
+	Remark        string
 }
 
 // JimengProvider 字节即梦 AI 文生图/视频号池插件
@@ -59,6 +60,7 @@ func (p *JimengProvider) AddAccounts(tokens []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("jimeng")
 	for _, raw := range tokens {
 		trimmed := strings.TrimSpace(raw)
 		if strings.Contains(trimmed, "sessionid=") {
@@ -72,10 +74,14 @@ func (p *JimengProvider) AddAccounts(tokens []string) int {
 			}
 		}
 		if trimmed != "" && !existing[trimmed] {
-			p.accounts = append(p.accounts, &jimengAccount{
+			acct := &jimengAccount{
 				SessionID: trimmed,
 				Credits:   66, // 默认每日初始积分预估
-			})
+			}
+			if remarksMap != nil {
+				acct.Remark = remarksMap[stableProviderCredID("jimeng", trimmed)]
+			}
+			p.accounts = append(p.accounts, acct)
 			existing[trimmed] = true
 			added++
 		}
@@ -182,6 +188,10 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.accounts))
 	now := time.Now()
 	for i, a := range p.accounts {
@@ -197,9 +207,22 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 			cooldown = a.CooldownUntil.Format(time.RFC3339)
 		}
 
+		id := fmt.Sprintf("jimeng-acct-%d", i+1)
+		email := fmt.Sprintf("jimeng-%d@bytedance.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "cookie" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, a.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:            fmt.Sprintf("jimeng-acct-%d", i+1),
-			Email:         fmt.Sprintf("jimeng-%d@bytedance.local", i+1),
+			ID:            id,
+			Email:         email,
+			Remark:        a.Remark,
 			Type:          "cookie",
 			Status:        st,
 			PlanType:      "daily_credits",
@@ -251,6 +274,43 @@ func (p *JimengProvider) ExecuteAccountAction(id, action string) (map[string]int
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新即梦账号备注并持久化至数据库。
+func (p *JimengProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *jimengAccount
+	var displayID, displayEmail string
+	for i, a := range p.accounts {
+		rowID := fmt.Sprintf("jimeng-acct-%d", i+1)
+		rowEmail := fmt.Sprintf("jimeng-%d@bytedance.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("jimeng", a.SessionID) == id {
+			a.Remark = trimmed
+			target = a
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("jimeng", target.SessionID, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // GenerateImage 使用即梦文生图
@@ -319,8 +379,22 @@ func (p *JimengProvider) GenerateImage(ctx context.Context, prompt, model, size 
 	return "", fmt.Errorf("jimeng generation failed: %s (code: %d)", parsed.Message, parsed.Code)
 }
 
+// SetBaseURL 覆盖即梦 API 基础地址（主要用于单元测试注入 mock 上游）。
+func (p *JimengProvider) SetBaseURL(baseURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if strings.TrimSpace(baseURL) != "" {
+		p.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+}
+
 // SubmitVideoTask 提交即梦 AI 视频生成任务
 func (p *JimengProvider) SubmitVideoTask(ctx context.Context, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 提交即梦 AI 视频生成任务，支持画幅与分辨率参数。
+func (p *JimengProvider) SubmitVideoTaskWithOptions(ctx context.Context, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	acct, acctIdx, err := p.nextAccount()
 	if err != nil {
 		return "", err
@@ -335,6 +409,12 @@ func (p *JimengProvider) SubmitVideoTask(ctx context.Context, prompt, imageURL s
 		"image_url": imageURL,
 		"duration":  duration,
 		"model":     "jimeng-video-2.0",
+	}
+	if ar := NormalizeVideoAspectRatio(opts.AspectRatio); ar != "" {
+		reqBody["aspect_ratio"] = ar
+	}
+	if res := NormalizeVideoResolution(opts.Resolution); res != "" {
+		reqBody["resolution"] = res
 	}
 	bodyBytes, _ := json.Marshal(reqBody)
 
@@ -381,4 +461,141 @@ func (p *JimengProvider) SubmitVideoTask(ctx context.Context, prompt, imageURL s
 
 	p.reportStatus(acctIdx, true, false)
 	return parsed.Data.TaskID, nil
+}
+
+// QueryVideoTask 查询即梦 AI 视频生成异步任务真实状态。
+// 若上游未返回成功或缺少公开状态接口，绝不伪造 SUCCEEDED 或静态 URL。
+func (p *JimengProvider) QueryVideoTask(ctx context.Context, taskID string) (status string, videoURL string, progress int, err error) {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return "FAILED", "", 0, fmt.Errorf("empty jimeng task_id")
+	}
+	acct, acctIdx, err := p.nextAccount()
+	if err != nil {
+		return "FAILED", "", 0, err
+	}
+
+	p.mu.RLock()
+	baseURL := p.baseURL
+	p.mu.RUnlock()
+
+	doQuery := func(method, endpoint string, body []byte) (int, []byte, error) {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, endpoint, reader)
+		if reqErr != nil {
+			return 0, nil, reqErr
+		}
+		req.Header.Set("Cookie", "sessionid="+acct.SessionID)
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, doErr := p.client.Do(req)
+		if doErr != nil {
+			return 0, nil, doErr
+		}
+		defer resp.Body.Close()
+		respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return resp.StatusCode, respBytes, readErr
+	}
+
+	reqPayload, _ := json.Marshal(map[string]string{"task_id": tid})
+	statusCode, respData, reqErr := doQuery(http.MethodPost, baseURL+"/api/v1/video/query", reqPayload)
+	if reqErr == nil && (statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed) {
+		statusCode, respData, reqErr = doQuery(http.MethodGet, baseURL+"/api/v1/video/status?task_id="+tid, nil)
+	}
+	if reqErr != nil {
+		p.reportStatus(acctIdx, false, false)
+		return "", "", 0, reqErr
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented {
+		return "FAILED", "", 0, fmt.Errorf("即梦上游任务查询接口不可用 (HTTP %d)，拒绝伪造成功状态", statusCode)
+	}
+	if statusCode >= 400 {
+		p.reportStatus(acctIdx, false, false)
+		return "FAILED", "", 0, fmt.Errorf("即梦任务查询 HTTP %d: %s", statusCode, strings.TrimSpace(string(respData)))
+	}
+
+	var parsed struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			Status     string `json:"status"`
+			TaskStatus string `json:"task_status"`
+			State      int    `json:"state"`
+			Progress   int    `json:"progress"`
+			VideoURL   string `json:"video_url"`
+			URL        string `json:"url"`
+			ErrorMsg   string `json:"error_msg"`
+			ItemList   []struct {
+				Video struct {
+					TranscodedVideo struct {
+						Origin struct {
+							VideoURL string `json:"video_url"`
+						} `json:"origin"`
+					} `json:"transcoded_video"`
+				} `json:"video"`
+			} `json:"item_list"`
+		} `json:"data"`
+	}
+	if uErr := json.Unmarshal(respData, &parsed); uErr != nil {
+		return "FAILED", "", 0, fmt.Errorf("即梦任务查询响应解析失败: %w", uErr)
+	}
+	if parsed.Code != 0 {
+		if strings.Contains(parsed.Message, "积分不足") || strings.Contains(parsed.Message, "credits") {
+			p.reportStatus(acctIdx, false, true)
+		}
+		return "FAILED", "", 0, fmt.Errorf("即梦任务查询失败: %s (code: %d)", parsed.Message, parsed.Code)
+	}
+
+	rawStatus := strings.ToUpper(strings.TrimSpace(parsed.Data.Status))
+	if rawStatus == "" {
+		rawStatus = strings.ToUpper(strings.TrimSpace(parsed.Data.TaskStatus))
+	}
+	if rawStatus == "" && parsed.Data.State != 0 {
+		switch parsed.Data.State {
+		case 50:
+			rawStatus = "SUCCEEDED"
+		case 30:
+			rawStatus = "FAILED"
+		default:
+			rawStatus = "RUNNING"
+		}
+	}
+
+	vURL := strings.TrimSpace(parsed.Data.VideoURL)
+	if vURL == "" {
+		vURL = strings.TrimSpace(parsed.Data.URL)
+	}
+	if vURL == "" && len(parsed.Data.ItemList) > 0 {
+		vURL = strings.TrimSpace(parsed.Data.ItemList[0].Video.TranscodedVideo.Origin.VideoURL)
+	}
+
+	switch rawStatus {
+	case "SUCCEEDED", "SUCCESS", "COMPLETED", "DONE":
+		if vURL == "" {
+			return "FAILED", "", 0, fmt.Errorf("即梦任务返回已完成但缺少有效 video_url")
+		}
+		return "SUCCEEDED", vURL, 100, nil
+	case "FAILED", "ERROR", "CANCELLED", "CANCELED":
+		errMsg := strings.TrimSpace(parsed.Data.ErrorMsg)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(parsed.Message)
+		}
+		if errMsg == "" {
+			errMsg = "upstream generation failed"
+		}
+		return "FAILED", "", 0, fmt.Errorf("即梦视频生成失败: %s", errMsg)
+	case "PENDING", "QUEUED", "RUNNING", "PROCESSING", "IN_PROGRESS", "SUBMITTED", "":
+		prog := parsed.Data.Progress
+		if prog <= 0 {
+			prog = 45
+		}
+		return "RUNNING", "", prog, nil
+	default:
+		return "RUNNING", "", parsed.Data.Progress, nil
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -87,6 +88,41 @@ func (q *QiniuClient) makePrivateDownloadURL(rawURL string) string {
 	mac.Write([]byte(target))
 	sign := base64.URLEncoding.EncodeToString(mac.Sum(nil))
 	return fmt.Sprintf("%s&token=%s:%s", target, q.cfg.AccessKey, sign)
+}
+
+// DownloadURL 返回指定七牛 Key 的可播放下载 URL（已配置 AK/SK 时自动附带私有空间签名）。
+func (q *QiniuClient) DownloadURL(key string) string {
+	if q == nil || q.cfg.Domain == "" {
+		return ""
+	}
+	cleanKey := strings.ReplaceAll(strings.TrimPrefix(strings.TrimSpace(key), "/"), "\\", "/")
+	if cleanKey == "" {
+		return ""
+	}
+	rawURL := fmt.Sprintf("http://%s/%s", q.cfg.Domain, cleanKey)
+	if q.cfg.AccessKey != "" && q.cfg.SecretKey != "" {
+		return q.makePrivateDownloadURL(rawURL)
+	}
+	return rawURL
+}
+
+// SignURLIfMatching 若 rawURL 指向当前七牛配置域名且尚未签名，则自动补全私有下载签名。
+func (q *QiniuClient) SignURLIfMatching(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if q == nil || trimmed == "" || q.cfg.Domain == "" {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Host, q.cfg.Domain) {
+		return trimmed
+	}
+	if strings.Contains(u.RawQuery, "token=") {
+		return trimmed
+	}
+	if q.cfg.AccessKey != "" && q.cfg.SecretKey != "" {
+		return q.makePrivateDownloadURL(trimmed)
+	}
+	return trimmed
 }
 
 // Upload 上传文件字节至指定 key

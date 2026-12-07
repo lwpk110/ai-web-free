@@ -184,6 +184,11 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 			return
 		}
 	}
+	if isGeminiChatModel(reqModel) {
+		if h.handleGeminiChat(c, original_request, reqModel, input_tokens) {
+			return
+		}
+	}
 
 	needPaid := original_requestHasFiles(original_request)
 	res, err := h.runChatAttemptWithFailover(c, original_request, nil, original_request.Stream, needPaid, accounts.CapChat.Name, reqModel)
@@ -446,6 +451,11 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 	streamRequested := responsesRequest.Stream && h.cfg.StreamMode
 	if strings.HasPrefix(strings.ToLower(reqModel), "grok") {
 		if h.handleGrokChat(c, original_request, reqModel, input_tokens) {
+			return
+		}
+	}
+	if isGeminiChatModel(reqModel) {
+		if h.handleGeminiChat(c, original_request, reqModel, input_tokens) {
 			return
 		}
 	}
@@ -1182,6 +1192,129 @@ func (h *ChatHandler) handleGrokChat(c *gin.Context, req officialtypes.APIReques
 
 	var sb strings.Builder
 	for token := range tokenChan {
+		sb.WriteString(token)
+	}
+	fullText := sb.String()
+	outputTokens := util.CountToken(fullText)
+
+	c.JSON(http.StatusOK, gin.H{
+		"id":      respID,
+		"object":  "chat.completion",
+		"created": created,
+		"model":   reqModel,
+		"choices": []gin.H{
+			{
+				"index": 0,
+				"message": gin.H{
+					"role":    "assistant",
+					"content": fullText,
+				},
+				"finish_reason": "stop",
+			},
+		},
+		"usage": gin.H{
+			"prompt_tokens":     inputTokens,
+			"completion_tokens": outputTokens,
+			"total_tokens":      inputTokens + outputTokens,
+		},
+	})
+	return true
+}
+
+func isGeminiChatModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if !strings.HasPrefix(m, "gemini") {
+		return false
+	}
+	return !strings.Contains(m, "image") && !strings.Contains(m, "veo")
+}
+
+func (h *ChatHandler) handleGeminiChat(c *gin.Context, req officialtypes.APIRequest, reqModel string, inputTokens int) bool {
+	if h.registry == nil {
+		return false
+	}
+	p, ok := h.registry.Get("gemini")
+	if !ok {
+		return false
+	}
+	gemini, ok := p.(*provider.GeminiProvider)
+	if !ok {
+		return false
+	}
+
+	rt := h.ensureRuntime()
+	res, err := gemini.ChatCompletion(c.Request.Context(), req)
+	failoverRes := FailoverResult{
+		Account:  &accounts.Account{ID: res.AccountID, Email: res.Email, Proxy: res.Proxy},
+		Attempts: res.Attempts,
+		Trace:    res.Trace,
+	}
+	if err != nil {
+		status := res.StatusCode
+		if status <= 0 {
+			status = http.StatusBadGateway
+		}
+		rt.RecordAudit(c, reqModel, failoverRes, status, err)
+		c.JSON(status, gin.H{"error": gin.H{
+			"message": "Gemini upstream error: " + err.Error(),
+			"type":    "upstream_error",
+			"code":    "gemini_error",
+		}})
+		return true
+	}
+	defer res.Cancel()
+	rt.RecordAudit(c, reqModel, failoverRes, http.StatusOK, nil)
+
+	created := time.Now().Unix()
+	respID := "chatcmpl-" + uuid.NewString()
+
+	if req.Stream {
+		c.Writer.Header().Set("Content-Type", "text/event-stream")
+		c.Writer.Header().Set("Cache-Control", "no-cache")
+		c.Writer.Header().Set("Connection", "keep-alive")
+		c.Writer.WriteHeader(http.StatusOK)
+
+		for token := range res.TokenChan {
+			chunk := gin.H{
+				"id":      respID,
+				"object":  "chat.completion.chunk",
+				"created": created,
+				"model":   reqModel,
+				"choices": []gin.H{
+					{
+						"index":         0,
+						"delta":         gin.H{"content": token},
+						"finish_reason": nil,
+					},
+				},
+			}
+			chunkBytes, _ := json.Marshal(chunk)
+			_, _ = c.Writer.WriteString("data: " + string(chunkBytes) + "\n\n")
+			c.Writer.Flush()
+		}
+
+		stopChunk := gin.H{
+			"id":      respID,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   reqModel,
+			"choices": []gin.H{
+				{
+					"index":         0,
+					"delta":         gin.H{},
+					"finish_reason": "stop",
+				},
+			},
+		}
+		stopBytes, _ := json.Marshal(stopChunk)
+		_, _ = c.Writer.WriteString("data: " + string(stopBytes) + "\n\n")
+		_, _ = c.Writer.WriteString("data: [DONE]\n\n")
+		c.Writer.Flush()
+		return true
+	}
+
+	var sb strings.Builder
+	for token := range res.TokenChan {
 		sb.WriteString(token)
 	}
 	fullText := sb.String()

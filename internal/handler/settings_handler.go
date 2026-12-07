@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/chatgpt"
 	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
@@ -90,6 +91,14 @@ func (h *AdminHandler) ReloadSystemSettings() {
 
 	effective, _ := config.BuildEffectiveMap(globalVals, profileVals)
 	config.ApplyEffectiveMap(h.cfg, effective)
+	if h.cfg != nil {
+		h.cfg.ApplyRuntimePaths(config.ActiveRuntimePaths())
+		if strings.TrimSpace(h.cfg.BaseURL) != "" {
+			chatgpt.BaseURL = strings.TrimSpace(h.cfg.BaseURL)
+		}
+		chatgpt.API_REVERSE_PROXY = h.cfg.APIReverseProxy
+		chatgpt.FILES_REVERSE_PROXY = h.cfg.FilesReverseProxy
+	}
 
 	if h.registry != nil && h.cfg != nil {
 		provider.ApplyConfig(h.registry, h.cfg)

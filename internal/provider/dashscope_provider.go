@@ -29,6 +29,7 @@ type dashScopeKey struct {
 	IsExhausted bool
 	TotalCalls  int64
 	FailedCalls int64
+	Remark      string
 }
 
 // DashScopeProvider 阿里云百炼多模态号池与 CosyVoice 语音/万相生图/Wan 视频插件
@@ -68,6 +69,7 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 	}
 
 	added := 0
+	remarksMap := loadProviderRemarksMap("dashscope")
 	for _, raw := range keys {
 		trimmed := strings.TrimSpace(raw)
 		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
@@ -84,10 +86,14 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 		}
 
 		if !existing[keyVal] && keyVal != "" {
-			p.keys = append(p.keys, &dashScopeKey{
+			item := &dashScopeKey{
 				Key:         keyVal,
 				WorkspaceID: wsID,
-			})
+			}
+			if remarksMap != nil {
+				item.Remark = remarksMap[stableProviderCredID("dashscope", keyVal)]
+			}
+			p.keys = append(p.keys, item)
 			existing[keyVal] = true
 			added++
 		}
@@ -190,6 +196,10 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
+	search = strings.ToLower(strings.TrimSpace(search))
+
 	out := make([]accounts.AccountSnapshot, 0, len(p.keys))
 	for i, k := range p.keys {
 		preview := k.Key
@@ -202,9 +212,22 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 			st = "exhausted"
 		}
 
+		id := fmt.Sprintf("dashscope-key-%d", i+1)
+		email := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
+		if typeFilter != "" && typeFilter != "all" && typeFilter != "apikey" {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && statusFilter != st {
+			continue
+		}
+		if !matchesProviderSearch(search, id, email, preview, k.WorkspaceID, k.Remark) {
+			continue
+		}
+
 		out = append(out, accounts.AccountSnapshot{
-			ID:           fmt.Sprintf("dashscope-key-%d", i+1),
-			Email:        fmt.Sprintf("dashscope-%d@aliyun.local", i+1),
+			ID:           id,
+			Email:        email,
+			Remark:       k.Remark,
 			Type:         "apikey",
 			Status:       st,
 			PlanType:     "trial_quota",
@@ -254,6 +277,43 @@ func (p *DashScopeProvider) ExecuteAccountAction(id, action string) (map[string]
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported action: %s", action)
+}
+
+// UpdateAccountRemark 更新阿里云百炼 API Key 备注并持久化至数据库。
+func (p *DashScopeProvider) UpdateAccountRemark(id, remark string) (map[string]interface{}, error) {
+	trimmed, err := normalizeAccountRemark(remark)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	var target *dashScopeKey
+	var displayID, displayEmail string
+	for i, k := range p.keys {
+		rowID := fmt.Sprintf("dashscope-key-%d", i+1)
+		rowEmail := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
+		if rowID == id || rowEmail == id || stableProviderCredID("dashscope", k.Key) == id {
+			k.Remark = trimmed
+			target = k
+			displayID = rowID
+			displayEmail = rowEmail
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if target == nil {
+		return nil, fmt.Errorf("未找到账号: %s", id)
+	}
+	if err := saveProviderAccountRemark("dashscope", target.Key, displayEmail, trimmed); err != nil {
+		return nil, fmt.Errorf("保存备注失败: %w", err)
+	}
+	return map[string]interface{}{
+		"id":      displayID,
+		"ok":      true,
+		"remark":  trimmed,
+		"message": "账号备注已更新",
+	}, nil
 }
 
 // ChatCompletionText 调用百炼 OpenAI 兼容文本对话接口，供内部后台 DAG 使用。
@@ -322,6 +382,84 @@ func (p *DashScopeProvider) ChatCompletionText(ctx context.Context, systemPrompt
 	}
 	p.reportStatus(keyIdx, true, false)
 	return parsed.Choices[0].Message.Content, nil
+}
+
+// ChatCompletionVision 调用百炼 OpenAI 兼容多模态视觉接口（如 qwen-vl-max / qwen-vl-plus）。
+func (p *DashScopeProvider) ChatCompletionVision(ctx context.Context, systemPrompt, userPrompt, model, imageDataURL string) (string, string, error) {
+	key, keyIdx, err := p.nextKey()
+	if err != nil {
+		return "", "", err
+	}
+	model = strings.TrimSpace(model)
+	if model == "" || strings.EqualFold(model, "auto") {
+		model = "qwen-vl-max"
+	}
+	messages := make([]map[string]interface{}, 0, 2)
+	if strings.TrimSpace(systemPrompt) != "" {
+		messages = append(messages, map[string]interface{}{"role": "system", "content": systemPrompt})
+	}
+	userParts := []map[string]interface{}{
+		{"type": "text", "text": userPrompt},
+	}
+	if strings.TrimSpace(imageDataURL) != "" {
+		userParts = append(userParts, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": imageDataURL},
+		})
+	}
+	messages = append(messages, map[string]interface{}{"role": "user", "content": userParts})
+	bodyBytes, err := json.Marshal(map[string]interface{}{"model": model, "messages": messages, "stream": false, "max_tokens": 4096})
+	if err != nil {
+		return "", "", err
+	}
+	baseURL := strings.TrimRight(p.baseURL, "/")
+	if strings.HasSuffix(baseURL, "/api/v1") {
+		baseURL = strings.TrimSuffix(baseURL, "/api/v1") + "/compatible-mode/v1"
+	} else if !strings.Contains(baseURL, "/compatible-mode") {
+		baseURL += "/compatible-mode/v1"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key.Key)
+	req.Header.Set("Content-Type", "application/json")
+	if key.WorkspaceID != "" {
+		req.Header.Set("DashScope-Workspace", key.WorkspaceID)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		p.reportStatus(keyIdx, false, resp.StatusCode == http.StatusTooManyRequests)
+		return "", "", fmt.Errorf("dashscope vision failed (status %d): %s", resp.StatusCode, string(data))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", err
+	}
+	if len(parsed.Choices) == 0 || strings.TrimSpace(parsed.Choices[0].Message.Content) == "" {
+		p.reportStatus(keyIdx, false, false)
+		return "", "", errors.New("empty dashscope vision response")
+	}
+	p.reportStatus(keyIdx, true, false)
+	return parsed.Choices[0].Message.Content, strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent), nil
 }
 
 // GenerateImage 使用通义万相异步提交并轮询出图
@@ -908,6 +1046,11 @@ func (p *DashScopeProvider) synthesizeSpeechHTTP(ctx context.Context, k *dashSco
 
 // SubmitVideoTask 提交阿里云百炼通义万相异步视频生成任务（支持文生视频与首帧图生视频）
 func (p *DashScopeProvider) SubmitVideoTask(ctx context.Context, model, prompt, imageURL string, duration int) (string, error) {
+	return p.SubmitVideoTaskWithOptions(ctx, model, prompt, imageURL, duration, VideoSubmitOptions{})
+}
+
+// SubmitVideoTaskWithOptions 提交阿里云百炼通义万相异步视频生成任务，支持画幅与分辨率参数。
+func (p *DashScopeProvider) SubmitVideoTaskWithOptions(ctx context.Context, model, prompt, imageURL string, duration int, opts VideoSubmitOptions) (string, error) {
 	k, keyIdx, err := p.nextKey()
 	if err != nil {
 		return "", err
@@ -936,6 +1079,9 @@ func (p *DashScopeProvider) SubmitVideoTask(ctx context.Context, model, prompt, 
 	}
 	if duration > 0 {
 		params["duration"] = duration
+	}
+	if size := resolveDashScopeVideoSize(opts); size != "" {
+		params["size"] = size
 	}
 
 	reqBody := map[string]interface{}{

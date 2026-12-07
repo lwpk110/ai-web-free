@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ai-web-free/internal/config"
 )
 
 const qiniuListCacheTTL = 5 * time.Minute
@@ -70,6 +72,43 @@ func (t *TieredStorageEngine) GetLocalStorage() *LocalStorageEngine {
 
 func (t *TieredStorageEngine) GetQiniuClient() *QiniuClient {
 	return t.qiniu
+}
+
+// QiniuObjectURL 检查对象是否存在于七牛云并返回对应的云端 URL（优先复用 listedSet 缓存以避开逐条 STAT 请求）。
+func (t *TieredStorageEngine) QiniuObjectURL(ctx context.Context, relPath string, listedSet map[string]bool) (string, bool) {
+	if t == nil || t.qiniu == nil {
+		return "", false
+	}
+	normalized := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"), "/")
+	if normalized == "" {
+		return "", false
+	}
+	keysToTry := []string{normalized}
+	if !strings.HasPrefix(normalized, "storage/") {
+		keysToTry = append(keysToTry, "storage/"+normalized)
+	} else {
+		keysToTry = append(keysToTry, strings.TrimPrefix(normalized, "storage/"))
+	}
+	if len(listedSet) > 0 {
+		for _, k := range keysToTry {
+			norm := strings.TrimPrefix(k, "storage/")
+			if listedSet[k] || listedSet[norm] {
+				if u := t.qiniu.DownloadURL(k); u != "" {
+					return u, true
+				}
+				return "/storage/" + norm, true
+			}
+		}
+	}
+	for _, k := range keysToTry {
+		if t.qiniu.Exists(ctx, k) {
+			if u := t.qiniu.DownloadURL(k); u != "" {
+				return u, true
+			}
+			return "/storage/" + strings.TrimPrefix(k, "storage/"), true
+		}
+	}
+	return "", false
 }
 
 func (t *TieredStorageEngine) LocalFilePath(path string) (string, bool) {
@@ -159,7 +198,11 @@ func (t *TieredStorageEngine) Read(ctx context.Context, path string) ([]byte, er
 			_, _, _ = t.local.SaveInCategory(ctx, cat, cleanID, data, "")
 			// 兼容 data/videos/ 传统直接文件访问路径
 			if strings.HasPrefix(normalized, "videos/") {
-				directPath := filepath.Join("data", normalized)
+				dataDir := config.ActiveRuntimePaths().ResolvePath("data")
+				if t.local != nil && strings.TrimSpace(t.local.BaseDir()) != "" {
+					dataDir = filepath.Dir(t.local.BaseDir())
+				}
+				directPath := filepath.Join(dataDir, normalized)
 				_ = os.MkdirAll(filepath.Dir(directPath), 0755)
 				_ = os.WriteFile(directPath, data, 0644)
 			}

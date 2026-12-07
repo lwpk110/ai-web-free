@@ -1,6 +1,8 @@
 // Pure-browser media composer & ZIP exporter for Short Drama Infinite Canvas
 // Zero native binary (ffmpeg) dependencies — works cleanly inside static CGO_ENABLED=0 builds.
 
+import type { DramaProjectSchema } from "../api/client";
+
 export interface ComposerShotItem {
   id: string;
   index: number;
@@ -10,6 +12,8 @@ export interface ComposerShotItem {
   imageUrl?: string;
   videoUrl?: string;
   audioUrl?: string;
+  audioRoute?: "same_pass" | "separate" | string;
+  preserveOriginalAudio?: boolean;
   durationSec: number;
   renderMode: "video" | "ken_burns";
   transition?: "cut" | "crossfade" | "dip_black";
@@ -220,14 +224,14 @@ function loadHTMLImage(url: string): Promise<HTMLImageElement | null> {
   });
 }
 
-function loadHTMLVideo(url: string): Promise<HTMLVideoElement | null> {
+function loadHTMLVideo(url: string, muted = false): Promise<HTMLVideoElement | null> {
   if (!url) return Promise.resolve(null);
   return new Promise((resolve) => {
     const vid = document.createElement("video");
     if (isCrossOriginMediaUrl(url)) {
       vid.crossOrigin = "anonymous";
     }
-    vid.muted = true;
+    vid.muted = muted;
     vid.playsInline = true;
     vid.preload = "auto";
     const timer = window.setTimeout(() => resolve(null), 15000);
@@ -270,11 +274,13 @@ export async function exportDramaToSingleVideo(opts: ComposerExportOptions): Pro
 
   const prepared = await Promise.all(
     opts.shots.map(async (shot) => {
+      const hasSeparateAudioUrl = Boolean(shot.audioUrl) && shot.audioRoute !== "same_pass";
+      const shouldMuteVideo = hasSeparateAudioUrl && !shot.preserveOriginalAudio;
       const [img, videoEl, audioBuf] = await Promise.all([
         shot.imageUrl ? loadHTMLImage(shot.imageUrl) : Promise.resolve(null),
-        shot.renderMode === "video" && shot.videoUrl ? loadHTMLVideo(shot.videoUrl) : Promise.resolve(null),
+        shot.renderMode === "video" && shot.videoUrl ? loadHTMLVideo(shot.videoUrl, shouldMuteVideo) : Promise.resolve(null),
         (async () => {
-          if (!shot.audioUrl) return null;
+          if (!shot.audioUrl || shot.audioRoute === "same_pass") return null;
           try {
             const bytes = await fetchMediaAsUint8Array(shot.audioUrl);
             if (!bytes) return null;
@@ -284,10 +290,30 @@ export async function exportDramaToSingleVideo(opts: ComposerExportOptions): Pro
           }
         })(),
       ]);
+      // 将视频原生音轨通过 AudioContext.createMediaElementSource 混入最终合成流：
+      // - same_pass 或无独立 TTS 时保留原声 (gain=1.0)
+      // - 存在独立 TTS 时默认静音，仅在显式 preserveOriginalAudio 时低音量混音 (0.15)
+      let videoAudioNode: MediaElementAudioSourceNode | null = null;
+      if (videoEl && (!audioBuf || shot.audioRoute === "same_pass" || shot.preserveOriginalAudio)) {
+        try {
+          videoEl.muted = false;
+          const mediaSrc = audioCtx.createMediaElementSource(videoEl);
+          const gainNode = audioCtx.createGain();
+          gainNode.gain.value = audioBuf && shot.audioRoute !== "same_pass" ? 0.15 : 1.0;
+          mediaSrc.connect(gainNode);
+          gainNode.connect(dest);
+          videoAudioNode = mediaSrc;
+        } catch {
+          videoEl.muted = true;
+        }
+      } else if (videoEl) {
+        videoEl.muted = true;
+      }
       return {
         shot,
         img,
         videoEl,
+        videoAudioNode,
         audioBuf,
         durationSec: Math.max(1.5, shot.durationSec || 4),
       };
@@ -349,6 +375,18 @@ export async function exportDramaToSingleVideo(opts: ComposerExportOptions): Pro
     scheduledSources.push(src);
   }
 
+  // 离屏帧缓存：用于记录上一镜播放结束时的最后一帧（避免 crossfade 闪回上一镜静态首帧）
+  const visualFrameCanvas = document.createElement("canvas");
+  visualFrameCanvas.width = width;
+  visualFrameCanvas.height = height;
+  const visualFrameCtx = visualFrameCanvas.getContext("2d");
+
+  const prevShotEndCanvas = document.createElement("canvas");
+  prevShotEndCanvas.width = width;
+  prevShotEndCanvas.height = height;
+  const prevShotEndCtx = prevShotEndCanvas.getContext("2d");
+  let hasPrevShotSnapshot = false;
+
   return await new Promise((resolve, reject) => {
     let rafId = 0;
     let activeShotIdx = -1;
@@ -363,6 +401,13 @@ export async function exportDramaToSingleVideo(opts: ComposerExportOptions): Pro
         }
       });
       prepared.forEach((p) => {
+        if (p.videoAudioNode) {
+          try {
+            p.videoAudioNode.disconnect();
+          } catch {
+            /* noop */
+          }
+        }
         if (p.videoEl) {
           p.videoEl.pause();
           p.videoEl.src = "";
@@ -428,65 +473,82 @@ export async function exportDramaToSingleVideo(opts: ComposerExportOptions): Pro
       }
 
       if (idx !== activeShotIdx) {
-        if (activeShotIdx >= 0 && prepared[activeShotIdx].videoEl) {
-          prepared[activeShotIdx].videoEl!.pause();
+        if (activeShotIdx >= 0) {
+          if (prevShotEndCtx) {
+            prevShotEndCtx.clearRect(0, 0, width, height);
+            prevShotEndCtx.drawImage(visualFrameCanvas, 0, 0);
+            hasPrevShotSnapshot = true;
+          }
+          if (prepared[activeShotIdx].videoEl) {
+            prepared[activeShotIdx].videoEl!.pause();
+          }
         }
         activeShotIdx = idx;
         const nextVid = prepared[idx].videoEl;
         if (nextVid) {
           nextVid.currentTime = 0;
-          nextVid.play().catch(() => {});
+          nextVid.play().catch(() => {
+            nextVid.muted = true;
+            nextVid.play().catch(() => {});
+          });
         }
       }
 
       const cur = prepared[idx];
       const shotProgress = Math.min(1, localTime / cur.durationSec);
-      ctx.fillStyle = "#09090b";
-      ctx.fillRect(0, 0, width, height);
 
-      // 渲染视频帧或 Ken Burns 动效关键帧
-      const zoom = cur.shot.index % 2 === 0 ? 1.02 + 0.1 * shotProgress : 1.12 - 0.1 * shotProgress;
-      const panX = cur.shot.index % 3 === 0 ? 0.25 + 0.5 * shotProgress : 0.75 - 0.5 * shotProgress;
-      const panY = 0.5;
+      // 先在离屏画布渲染当前镜头的纯净画面帧（不含字幕与转场），同步缓存供下一镜 crossfade 使用
+      if (visualFrameCtx) {
+        visualFrameCtx.fillStyle = "#09090b";
+        visualFrameCtx.fillRect(0, 0, width, height);
 
-      if (cur.videoEl && cur.videoEl.readyState >= 2) {
-        drawCoverSource(
-          ctx,
-          cur.videoEl,
-          cur.videoEl.videoWidth || width,
-          cur.videoEl.videoHeight || height,
-          width,
-          height,
-          1.0,
-          0.5,
-          0.5,
-        );
-      } else if (cur.img) {
-        drawCoverSource(
-          ctx,
-          cur.img,
-          cur.img.naturalWidth || width,
-          cur.img.naturalHeight || height,
-          width,
-          height,
-          zoom,
-          panX,
-          panY,
-        );
+        const zoom = cur.shot.index % 2 === 0 ? 1.02 + 0.1 * shotProgress : 1.12 - 0.1 * shotProgress;
+        const panX = cur.shot.index % 3 === 0 ? 0.25 + 0.5 * shotProgress : 0.75 - 0.5 * shotProgress;
+        const panY = 0.5;
+
+        if (cur.videoEl && cur.videoEl.readyState >= 2) {
+          drawCoverSource(
+            visualFrameCtx,
+            cur.videoEl,
+            cur.videoEl.videoWidth || width,
+            cur.videoEl.videoHeight || height,
+            width,
+            height,
+            1.0,
+            0.5,
+            0.5,
+          );
+        } else if (cur.img) {
+          drawCoverSource(
+            visualFrameCtx,
+            cur.img,
+            cur.img.naturalWidth || width,
+            cur.img.naturalHeight || height,
+            width,
+            height,
+            zoom,
+            panX,
+            panY,
+          );
+        }
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(visualFrameCanvas, 0, 0);
+      } else {
+        ctx.fillStyle = "#09090b";
+        ctx.fillRect(0, 0, width, height);
       }
 
-      // 镜头切入过渡（crossfade / dip_black）
+      // 镜头切入过渡（crossfade / dip_black）：使用上一镜结束时的最后一帧快照作为淡出源
       const transition = cur.shot.transition || "crossfade";
       if (idx > 0 && localTime < 0.35 && transition !== "cut") {
         const fadeRatio = 1 - localTime / 0.35;
         if (transition === "dip_black") {
           ctx.fillStyle = `rgba(0,0,0,${fadeRatio * 0.85})`;
           ctx.fillRect(0, 0, width, height);
-        } else if (transition === "crossfade" && prepared[idx - 1].img) {
+        } else if (transition === "crossfade" && hasPrevShotSnapshot) {
           ctx.save();
           ctx.globalAlpha = fadeRatio;
-          const prev = prepared[idx - 1].img!;
-          drawCoverSource(ctx, prev, prev.naturalWidth || width, prev.naturalHeight || height, width, height, 1.08, 0.5, 0.5);
+          ctx.drawImage(prevShotEndCanvas, 0, 0, width, height);
           ctx.restore();
         }
       }
@@ -611,8 +673,10 @@ export async function exportDramaBundleZip(params: {
   title: string;
   aspectRatio: string;
   shots: ComposerShotItem[];
-  characters?: Array<{ name: string; portraitUrl?: string }>;
-  scenes?: Array<{ name: string; imageUrl?: string }>;
+  characters?: Array<{ id?: string; name: string; role?: string; appearanceBible?: string; voiceName?: string; portraitUrl?: string }>;
+  scenes?: Array<{ id?: string; name: string; environmentPrompt?: string; lightingStyle?: string; imageUrl?: string }>;
+  scriptMeta?: { genre?: string; stylePreset?: string; outline?: string };
+  projectSchema?: DramaProjectSchema | null;
   projectJson: string;
   renderedVideo?: { blob: Blob; ext: string };
   onProgress?: (pct: number, stage: string) => void;
@@ -620,52 +684,111 @@ export async function exportDramaBundleZip(params: {
   const entries: ZipEntryInput[] = [];
   const { width, height } = getResolutionForAspectRatio(params.aspectRatio);
 
-  params.onProgress?.(10, "正在打包剧本工程、SRT字幕与剪映草稿...");
-  entries.push({ name: "project/project.drama.json", data: params.projectJson });
-  entries.push({ name: "subtitles/subtitles.srt", data: generateSrtContent(params.shots) });
+  params.onProgress?.(10, "正在打包剧本、设定、SRT字幕与剪映草稿...");
+  entries.push({ name: "project.json", data: params.projectJson });
+
+  const scriptLines: string[] = [
+    `# ${params.title || "未命名短剧工程"}`,
+    "",
+    `- 题材：${params.scriptMeta?.genre || params.projectSchema?.script.genre || "-"}`,
+    `- 画幅：${params.aspectRatio || params.projectSchema?.script.aspect_ratio || "9:16"}`,
+    `- 画风：${params.scriptMeta?.stylePreset || params.projectSchema?.script.style || "-"}`,
+    "",
+    "## 故事梗概",
+    params.scriptMeta?.outline || params.projectSchema?.script.outline || "（暂无）",
+    "",
+  ];
+  const beats = params.projectSchema?.analysis?.beats || [];
+  if (beats.length > 0) {
+    scriptLines.push("## 剧情节拍");
+    beats.forEach((b, i) => {
+      scriptLines.push(`${i + 1}. **${b.id}**：${b.summary}${b.conflict ? `（冲突：${b.conflict}）` : ""}`);
+    });
+    scriptLines.push("");
+  }
+  scriptLines.push("## 分镜台词表");
+  params.shots.forEach((sh, i) => {
+    scriptLines.push(`### 第 ${i + 1} 镜 (${sh.durationSec.toFixed(1)}s · ${sh.renderMode})`);
+    if (sh.dialogue) scriptLines.push(`- 台词：${sh.dialogue}`);
+    if (sh.cameraMotion) scriptLines.push(`- 运镜：${sh.cameraMotion}`);
+    scriptLines.push("");
+  });
+  entries.push({ name: "01_script/script.md", data: scriptLines.join("\n") });
+  entries.push({
+    name: "01_script/storyboard.json",
+    data: JSON.stringify(
+      params.projectSchema?.shots ||
+        params.shots.map((s, i) => ({
+          id: s.id,
+          index: i + 1,
+          dialogue: s.dialogue,
+          camera_motion: s.cameraMotion,
+          duration_sec: s.durationSec,
+          render_mode: s.renderMode,
+        })),
+      null,
+      2,
+    ),
+  });
 
   const jyVideoSegments: Record<string, unknown>[] = [];
   const jyAudioSegments: Record<string, unknown>[] = [];
+  const jyTextSegments: Record<string, unknown>[] = [];
   const jyMaterialsVideos: Record<string, unknown>[] = [];
   const jyMaterialsAudios: Record<string, unknown>[] = [];
+  const jyMaterialsTexts: Record<string, unknown>[] = [];
+  const jyMetaMaterials: Record<string, unknown>[] = [];
+  const nowUnix = Math.floor(Date.now() / 1000);
   let usCursor = 0;
 
   for (let i = 0; i < params.shots.length; i++) {
     const shot = params.shots[i];
     const padIdx = String(i + 1).padStart(2, "0");
     const durUs = Math.round(Math.max(1.5, shot.durationSec || 4) * 1_000_000);
-    params.onProgress?.(Math.round(15 + (i / Math.max(1, params.shots.length)) * 70), `正在打包第 ${i + 1} 镜媒体资产...`);
+    params.onProgress?.(Math.round(15 + (i / Math.max(1, params.shots.length)) * 65), `正在打包第 ${i + 1} 镜媒体资产...`);
 
     const imgBytes = await fetchMediaAsUint8Array(shot.imageUrl);
     if (imgBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_keyframe.png`, data: imgBytes });
+      entries.push({ name: `04_keyframes/shot-${padIdx}_keyframe.png`, data: imgBytes });
     }
 
     const vidBytes = shot.renderMode === "video" ? await fetchMediaAsUint8Array(shot.videoUrl) : null;
     if (vidBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_video.mp4`, data: vidBytes });
+      entries.push({ name: `06_videos/shot-${padIdx}_video.mp4`, data: vidBytes });
     }
 
     const audBytes = await fetchMediaAsUint8Array(shot.audioUrl);
     if (audBytes) {
-      entries.push({ name: `shots/shot_${padIdx}_audio.mp3`, data: audBytes });
+      entries.push({ name: `05_tts/shot-${padIdx}_tts.mp3`, data: audBytes });
       const audMatId = `aud-${shot.id}`;
-      jyMaterialsAudios.push({ id: audMatId, name: `shot_${padIdx}_audio.mp3`, path: `../shots/shot_${padIdx}_audio.mp3`, type: "extract_music", duration: durUs });
+      const audPath = `../05_tts/shot-${padIdx}_tts.mp3`;
+      jyMaterialsAudios.push({ id: audMatId, name: `shot-${padIdx}_tts.mp3`, path: audPath, type: "extract_music", duration: durUs });
       jyAudioSegments.push({
         id: `seg-aud-${shot.id}`,
         material_id: audMatId,
         target_timerange: { start: usCursor, duration: durUs },
         source_timerange: { start: 0, duration: durUs },
       });
+      jyMetaMaterials.push({
+        create_time: nowUnix,
+        duration: durUs,
+        extra_info: `shot-${padIdx}_tts.mp3`,
+        file_Path: audPath,
+        id: audMatId,
+        metetype: "music",
+        type: 1,
+      });
     }
 
     const visMatId = `vis-${shot.id}`;
-    const visFile = vidBytes ? `../shots/shot_${padIdx}_video.mp4` : `../shots/shot_${padIdx}_keyframe.png`;
+    const visFile = vidBytes ? `../06_videos/shot-${padIdx}_video.mp4` : `../04_keyframes/shot-${padIdx}_keyframe.png`;
+    const visName = vidBytes ? `shot-${padIdx}_video.mp4` : `shot-${padIdx}_keyframe.png`;
+    const visType = vidBytes ? "video" : "photo";
     jyMaterialsVideos.push({
       id: visMatId,
-      material_name: vidBytes ? `shot_${padIdx}_video.mp4` : `shot_${padIdx}_keyframe.png`,
+      material_name: visName,
       path: visFile,
-      type: vidBytes ? "video" : "photo",
+      type: visType,
       width,
       height,
       duration: durUs,
@@ -676,46 +799,117 @@ export async function exportDramaBundleZip(params: {
       target_timerange: { start: usCursor, duration: durUs },
       source_timerange: { start: 0, duration: durUs },
     });
+    jyMetaMaterials.push({
+      create_time: nowUnix,
+      duration: durUs,
+      extra_info: visName,
+      file_Path: visFile,
+      id: visMatId,
+      metetype: visType,
+      type: 0,
+      width,
+      height,
+    });
+
+    const dialogue = (shot.dialogue || "").trim();
+    if (dialogue) {
+      const txtMatId = `txt-${shot.id}`;
+      jyMaterialsTexts.push({
+        id: txtMatId,
+        type: "subtitle",
+        content: JSON.stringify({
+          text: dialogue,
+          styles: [
+            {
+              fill: { content: { solid: { color: [1, 1, 1] } } },
+              size: 8.0,
+              range: [0, Array.from(dialogue).length],
+            },
+          ],
+        }),
+        font_size: 8.0,
+        text_color: "#FFFFFF",
+        border_color: "#000000",
+        alignment: 1,
+      });
+      jyTextSegments.push({
+        id: `seg-txt-${shot.id}`,
+        material_id: txtMatId,
+        target_timerange: { start: usCursor, duration: durUs },
+        source_timerange: { start: 0, duration: durUs },
+      });
+    }
 
     usCursor += durUs;
   }
 
-  for (const ch of params.characters || []) {
+  const charMeta = params.projectSchema?.characters || params.characters || [];
+  entries.push({ name: "02_characters/characters.json", data: JSON.stringify(charMeta, null, 2) });
+  for (let i = 0; i < (params.characters || []).length; i++) {
+    const ch = params.characters![i];
     const bytes = await fetchMediaAsUint8Array(ch.portraitUrl);
     if (bytes) {
       const safe = ch.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-      entries.push({ name: `assets/characters/${safe}.png`, data: bytes });
+      const prefix = ch.id ? `${ch.id}_` : `char-${i + 1}_`;
+      entries.push({ name: `02_characters/${prefix}${safe}.png`, data: bytes });
     }
   }
-  for (const sc of params.scenes || []) {
+
+  const sceneMeta = params.projectSchema?.scenes || params.scenes || [];
+  entries.push({ name: "03_scenes/scenes.json", data: JSON.stringify(sceneMeta, null, 2) });
+  for (let i = 0; i < (params.scenes || []).length; i++) {
+    const sc = params.scenes![i];
     const bytes = await fetchMediaAsUint8Array(sc.imageUrl);
     if (bytes) {
       const safe = sc.name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-      entries.push({ name: `assets/scenes/${safe}.png`, data: bytes });
+      const prefix = sc.id ? `${sc.id}_` : `scene-${i + 1}_`;
+      entries.push({ name: `03_scenes/${prefix}${safe}.png`, data: bytes });
     }
   }
 
+  entries.push({ name: "07_timeline/subtitles.srt", data: generateSrtContent(params.shots) });
   if (params.renderedVideo) {
     const buf = new Uint8Array(await params.renderedVideo.blob.arrayBuffer());
-    entries.push({ name: `film/final_cut.${params.renderedVideo.ext}`, data: buf });
+    entries.push({ name: `07_timeline/final_cut.${params.renderedVideo.ext}`, data: buf });
   }
 
+  const draftId = params.projectSchema?.id || `draft_${nowUnix}`;
   const jianyingDraft = {
+    id: draftId,
+    name: params.title || "未命名短剧工程",
+    fps: 30,
     canvas_config: { width, height, ratio: params.aspectRatio },
     duration: usCursor,
     materials: {
       videos: jyMaterialsVideos,
       audios: jyMaterialsAudios,
+      texts: jyMaterialsTexts,
     },
     tracks: [
       { id: "track-video-main", type: "video", segments: jyVideoSegments },
       { id: "track-audio-dialogue", type: "audio", segments: jyAudioSegments },
+      { id: "track-text-subtitles", type: "text", segments: jyTextSegments },
     ],
   };
-  entries.push({ name: "jianying/draft_content.json", data: JSON.stringify(jianyingDraft, null, 2) });
+  const jianyingDraftMeta = {
+    draft_id: draftId,
+    draft_name: params.title || "未命名短剧工程",
+    draft_fold_path: "",
+    draft_root_path: "",
+    tm_duration: usCursor,
+    tm_draft_create: nowUnix * 1_000_000,
+    tm_draft_modified: nowUnix * 1_000_000,
+    draft_is_invisible: false,
+    draft_materials: [{ type: 0, value: jyMetaMaterials }],
+  };
+  const draftContentJSON = JSON.stringify(jianyingDraft, null, 2);
+  const draftMetaJSON = JSON.stringify(jianyingDraftMeta, null, 2);
+  entries.push({ name: "07_timeline/draft_content.json", data: draftContentJSON });
+  entries.push({ name: "07_timeline/draft_meta_info.json", data: draftMetaJSON });
+  entries.push({ name: "07_timeline/jianying_draft.json", data: draftContentJSON });
 
   params.onProgress?.(95, "正在写入 ZIP 归档包...");
   const blob = buildZipArchive(entries);
   const safeTitle = (params.title || "short-drama").replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, "_");
-  return { blob, filename: `${safeTitle}-drama-bundle.zip` };
+  return { blob, filename: `${safeTitle}_工程物料包.zip` };
 }
