@@ -219,7 +219,7 @@ type StorageEngine interface {
 
 ### 5.2 离线优先与跨端无缝体验
 - **作品画廊渲染（`results` 状态）**：优先从服务端 `GET /admin/api/v1/gallery` 拉取统一作品列表。
-- **生图完成即落盘**：每次前端调用 `generateImage` 或 `editImageWithReferences` 返回后，前端立即自动提交给服务端持久化，本地无需再受限于单浏览器 IndexedDB 容量配额。
+- **生图完成即落盘**：每次前端调用 `generateImage` 或 `editImageWithReferences`，以及统一 MCP 工具 `studio_image_generate` / `studio_image_edit` 与短剧执行器生成关键画面后，服务端自动通过 `SaveWorkInternal` 将作品写入 `gallery_works`（支持 `short-drama` / `character` / `scene` / `prop` / `storyboard` / `character_portrait` / `scene_anchor` / `storyboard_frame` / `reference` / `general` 分类与来源标识 `mcp` / `drama_canvas` / `image_studio`），实现全自动可见可筛选，本地无需再受限于单浏览器 IndexedDB 容量配额。
 - **换浏览器无缝承接**：无论是从 Chrome 切换至 Safari，还是从办公室电脑切换到手机/平板浏览器，只要访问同一管理服务，所有作品、提示词与对话一览无余。
 
 ---

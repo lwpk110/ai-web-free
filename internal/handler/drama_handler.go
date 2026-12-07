@@ -33,6 +33,8 @@ type DramaHandler struct {
 	registry      *provider.Registry
 	storageEngine storage.StorageEngine
 	engine        *drama.Engine
+	assetVault    *AssetVaultHandler
+	gallery       *GalleryHandler
 }
 
 func NewDramaHandler(database *gorm.DB, pool *accounts.Pool, reg *provider.Registry, engine storage.StorageEngine) *DramaHandler {
@@ -46,6 +48,14 @@ func NewDramaHandler(database *gorm.DB, pool *accounts.Pool, reg *provider.Regis
 
 func (h *DramaHandler) SetEngine(eng *drama.Engine) {
 	h.engine = eng
+}
+
+func (h *DramaHandler) SetAssetVault(av *AssetVaultHandler) {
+	h.assetVault = av
+}
+
+func (h *DramaHandler) SetGalleryHandler(gh *GalleryHandler) {
+	h.gallery = gh
 }
 
 func (h *DramaHandler) providerActive(id string) (bool, int) {
@@ -368,6 +378,11 @@ func collectActiveDramaAssetIDs(proj *drama.DramaProject) map[string]bool {
 			}
 		}
 	}
+	for _, pr := range proj.Props {
+		if pr.Anchor != "" {
+			active[pr.Anchor] = true
+		}
+	}
 	for _, sh := range proj.Shots {
 		if sh.Keyframe != "" {
 			active[sh.Keyframe] = true
@@ -615,6 +630,12 @@ func (h *DramaHandler) SaveProject(c *gin.Context) {
 		req.ShotCount = len(req.Project.Shots)
 		if b, mErr := json.Marshal(req.Project); mErr == nil {
 			projBytesStr = string(b)
+		}
+		if req.Layout == nil && (err != nil || strings.TrimSpace(existing.LayoutJSON) == "") {
+			req.Layout = drama.BuildAutoLayout(req.Project)
+		}
+		if strings.TrimSpace(req.GraphJSON) == "" && (err != nil || strings.TrimSpace(existing.GraphJSON) == "") {
+			req.GraphJSON = drama.BuildGraphJSON(req.Project, req.Layout)
 		}
 	} else if strings.TrimSpace(req.GraphJSON) != "" {
 		if migrated, migLayout, mErr := drama.MigrateGraphJSON(req.ID, req.Title, req.Genre, req.AspectRatio, req.StylePreset, req.RoutingPolicy, req.Outline, req.GraphJSON); mErr == nil {
@@ -1162,6 +1183,146 @@ func (h *DramaHandler) StreamRunEvents(c *gin.Context) {
 	}
 }
 
+func (h *DramaHandler) syncNodeAnchorToVault(ctx context.Context, proj *drama.DramaProject, nodeKey string) bool {
+	if h.assetVault == nil || proj == nil {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(nodeKey, "image.portrait:"):
+		cid := strings.TrimPrefix(nodeKey, "image.portrait:")
+		for i := range proj.Characters {
+			if proj.Characters[i].ID == cid {
+				ch := &proj.Characters[i]
+				imgURL := ""
+				if ch.Portrait != "" {
+					imgURL = proj.Assets[ch.Portrait].URL
+				}
+				if imgURL == "" {
+					if st := proj.Nodes[nodeKey]; st != nil && st.Output != "" {
+						imgURL = proj.Assets[st.Output].URL
+					}
+				}
+				if imgURL == "" && ch.AppearanceBible == "" {
+					return false
+				}
+				metaBytes, _ := json.Marshal(map[string]interface{}{
+					"appearance":       ch.AppearanceBible,
+					"role":             ch.Role,
+					"silent_only":      ch.SilentOnly,
+					"continuity_locks": ch.ContinuityLocks,
+					"voice_id":         ch.Voice.ID,
+					"project_id":       proj.ID,
+					"series_id":        proj.SeriesID,
+				})
+				va, err := h.assetVault.SyncDramaAnchorToVault(
+					ctx, ch.VaultAssetID, proj.CollectionID, "character", proj.ID+":"+ch.ID,
+					ch.Name, ch.AppearanceBible, imgURL, string(metaBytes),
+					[]string{"短剧角色", proj.Script.Title, "project:" + proj.ID},
+				)
+				if err == nil && va != nil && ch.VaultAssetID != va.ID {
+					ch.VaultAssetID = va.ID
+					return true
+				}
+				return err == nil
+			}
+		}
+	case strings.HasPrefix(nodeKey, "image.scene:"):
+		sid := strings.TrimPrefix(nodeKey, "image.scene:")
+		for i := range proj.Scenes {
+			if proj.Scenes[i].ID == sid {
+				sc := &proj.Scenes[i]
+				imgURL := ""
+				if sc.Anchor != "" {
+					imgURL = proj.Assets[sc.Anchor].URL
+				}
+				if imgURL == "" {
+					if st := proj.Nodes[nodeKey]; st != nil && st.Output != "" {
+						imgURL = proj.Assets[st.Output].URL
+					}
+				}
+				if imgURL == "" && sc.Environment == "" {
+					return false
+				}
+				metaBytes, _ := json.Marshal(map[string]interface{}{
+					"lighting":         sc.Lighting,
+					"lighting_variant": sc.LightingVariant,
+					"visual_anchors":   sc.VisualAnchors,
+					"project_id":       proj.ID,
+					"series_id":        proj.SeriesID,
+				})
+				va, err := h.assetVault.SyncDramaAnchorToVault(
+					ctx, sc.VaultAssetID, proj.CollectionID, "scene", proj.ID+":"+sc.ID,
+					sc.Name, sc.Environment, imgURL, string(metaBytes),
+					[]string{"短剧场景", proj.Script.Title, "project:" + proj.ID},
+				)
+				if err == nil && va != nil && sc.VaultAssetID != va.ID {
+					sc.VaultAssetID = va.ID
+					return true
+				}
+				return err == nil
+			}
+		}
+	case strings.HasPrefix(nodeKey, "image.prop:"):
+		pid := strings.TrimPrefix(nodeKey, "image.prop:")
+		for i := range proj.Props {
+			if proj.Props[i].ID == pid {
+				pr := &proj.Props[i]
+				imgURL := ""
+				if pr.Anchor != "" {
+					imgURL = proj.Assets[pr.Anchor].URL
+				}
+				if imgURL == "" {
+					if st := proj.Nodes[nodeKey]; st != nil && st.Output != "" {
+						imgURL = proj.Assets[st.Output].URL
+					}
+				}
+				if imgURL == "" && pr.VisualPrompt == "" {
+					return false
+				}
+				metaBytes, _ := json.Marshal(map[string]interface{}{
+					"scale_ref":       pr.ScaleNote,
+					"state_variants":  pr.StateVariants,
+					"continuity_lock": pr.ContinuityLock,
+					"project_id":      proj.ID,
+					"series_id":       proj.SeriesID,
+				})
+				va, err := h.assetVault.SyncDramaAnchorToVault(
+					ctx, pr.VaultAssetID, proj.CollectionID, "prop", proj.ID+":"+pr.ID,
+					pr.Name, pr.VisualPrompt, imgURL, string(metaBytes),
+					[]string{"短剧道具", proj.Script.Title, "project:" + proj.ID},
+				)
+				if err == nil && va != nil && pr.VaultAssetID != va.ID {
+					pr.VaultAssetID = va.ID
+					return true
+				}
+				return err == nil
+			}
+		}
+	}
+	return false
+}
+
+// SetNodeLockedInternal 锁定或解锁指定节点；锁定角色/场景/道具节点时自动回写资产库 v2。
+func (h *DramaHandler) SetNodeLockedInternal(ctx context.Context, projectID, nodeKey string, locked bool) (*drama.DramaProject, error) {
+	if h.engine == nil {
+		return nil, errors.New("drama engine not initialized")
+	}
+	proj, err := h.engine.SetNodeLocked(projectID, nodeKey, locked)
+	if err != nil {
+		return nil, err
+	}
+	if locked && h.assetVault != nil {
+		if loadedProj, layout, rec, lErr := h.loadProjectAndLayout(projectID); lErr == nil && loadedProj != nil {
+			if h.syncNodeAnchorToVault(ctx, loadedProj, nodeKey) {
+				loadedProj.Revision++
+				_ = h.saveProjectAndLayout(projectID, loadedProj, layout, rec)
+				proj = loadedProj
+			}
+		}
+	}
+	return proj, nil
+}
+
 func (h *DramaHandler) setNodeLock(c *gin.Context, locked bool) {
 	if h.engine == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "drama engine not initialized"})
@@ -1169,7 +1330,7 @@ func (h *DramaHandler) setNodeLock(c *gin.Context, locked bool) {
 	}
 	id := strings.TrimSpace(c.Param("id"))
 	nodeKey := strings.TrimSpace(c.Param("nodeKey"))
-	proj, err := h.engine.SetNodeLocked(id, nodeKey, locked)
+	proj, err := h.SetNodeLockedInternal(c.Request.Context(), id, nodeKey, locked)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
@@ -1277,113 +1438,222 @@ func (h *DramaHandler) saveProjectAndLayout(id string, proj *drama.DramaProject,
 	return h.db.Save(rec).Error
 }
 
-// SelectProjectAsset POST /admin/api/v1/drama/projects/:id/assets/select
-// 将历史候选物料切换绑定为指定节点的当前生效版本，并自动标记下游时间线为待更新。
-func (h *DramaHandler) SelectProjectAsset(c *gin.Context) {
-	id := strings.TrimSpace(c.Param("id"))
-	var req struct {
-		NodeKey string `json:"node_key"`
-		AssetID string `json:"asset_id"`
+// SelectProjectAssetInternal 切换或绑定指定节点的生效资产（支持 project.assets、gallery_work_id 或 vault_asset_id），并支持自动锁定与同步回资产库 v2。
+func (h *DramaHandler) SelectProjectAssetInternal(
+	ctx context.Context,
+	projectID string,
+	nodeKey string,
+	assetID string,
+	galleryWorkID string,
+	vaultAssetID string,
+	autoLock bool,
+) (*drama.DramaProject, *drama.LayoutData, error) {
+	id := strings.TrimSpace(projectID)
+	nodeKey = strings.TrimSpace(nodeKey)
+	assetID = strings.TrimSpace(assetID)
+	galleryWorkID = strings.TrimSpace(galleryWorkID)
+	vaultAssetID = strings.TrimSpace(vaultAssetID)
+
+	if id == "" || nodeKey == "" {
+		return nil, nil, fmt.Errorf("project_id and node_key are required")
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	req.NodeKey = strings.TrimSpace(req.NodeKey)
-	req.AssetID = strings.TrimSpace(req.AssetID)
-	if req.NodeKey == "" || req.AssetID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "node_key and asset_id are required"})
-		return
+	if assetID == "" && galleryWorkID == "" && vaultAssetID == "" {
+		return nil, nil, fmt.Errorf("asset_id, gallery_work_id, or vault_asset_id is required")
 	}
 
 	proj, layout, rec, err := h.loadProjectAndLayout(id)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+		return nil, nil, err
 	}
 
-	asset, exists := proj.Assets[req.AssetID]
+	now := time.Now().UTC().Format(time.RFC3339)
+	var asset drama.AssetSpec
+	var exists bool
+	if assetID != "" {
+		asset, exists = proj.Assets[assetID]
+	}
+	if (!exists || strings.TrimSpace(asset.URL) == "") && galleryWorkID != "" {
+		var work *db.GalleryWork
+		if h.gallery != nil {
+			if w, ok := h.gallery.GetWorkByID(galleryWorkID); ok {
+				work = w
+			}
+		}
+		if work == nil && h.db != nil {
+			var row db.GalleryWork
+			if qErr := h.db.Omit("blob_data").First(&row, "id = ?", galleryWorkID).Error; qErr == nil {
+				work = &row
+			}
+		}
+		if work == nil || strings.TrimSpace(work.URL) == "" {
+			return nil, nil, fmt.Errorf("gallery work %q not found", galleryWorkID)
+		}
+		if assetID == "" {
+			assetID = "asset_gal_" + work.ID
+		}
+		asset = drama.AssetSpec{
+			ID:        assetID,
+			Kind:      "image",
+			URL:       work.URL,
+			Model:     work.Model,
+			Prompt:    work.Prompt,
+			CreatedAt: now,
+		}
+		proj.Assets[assetID] = asset
+		exists = true
+	}
+	if (!exists || strings.TrimSpace(asset.URL) == "") && vaultAssetID != "" {
+		var va *db.UserAsset
+		if h.assetVault != nil {
+			if h.assetVault.db == nil {
+				h.assetVault.mu.RLock()
+				if item, ok := h.assetVault.memAssets[vaultAssetID]; ok {
+					cp := item
+					va = &cp
+				}
+				h.assetVault.mu.RUnlock()
+			} else {
+				var row db.UserAsset
+				if qErr := h.assetVault.db.Omit("blob_data").First(&row, "id = ?", vaultAssetID).Error; qErr == nil {
+					va = &row
+				}
+			}
+		} else if h.db != nil {
+			var row db.UserAsset
+			if qErr := h.db.Omit("blob_data").First(&row, "id = ?", vaultAssetID).Error; qErr == nil {
+				va = &row
+			}
+		}
+		if va == nil {
+			return nil, nil, fmt.Errorf("vault asset %q not found", vaultAssetID)
+		}
+		mediaURL := firstNonEmptyString(strings.TrimSpace(va.URL), strings.TrimSpace(va.CoverURL))
+		if mediaURL == "" && h.assetVault != nil {
+			enriched := h.assetVault.enrichSingleAsset(*va)
+			if len(enriched.Attachments) > 0 {
+				mediaURL = firstNonEmptyString(enriched.Attachments[0].URL, enriched.Attachments[0].ThumbURL)
+			}
+		}
+		if mediaURL == "" {
+			return nil, nil, fmt.Errorf("vault asset %q has no media URL", vaultAssetID)
+		}
+		kind := "image"
+		if va.Type == "audio" || va.Type == "video" {
+			kind = va.Type
+		}
+		if assetID == "" {
+			assetID = "asset_vault_" + va.ID
+		}
+		asset = drama.AssetSpec{
+			ID:           assetID,
+			Kind:         kind,
+			URL:          mediaURL,
+			Prompt:       va.Content,
+			VaultAssetID: va.ID,
+			CreatedAt:    now,
+		}
+		proj.Assets[assetID] = asset
+		exists = true
+	}
+
 	if !exists || strings.TrimSpace(asset.URL) == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found in project"})
-		return
+		return nil, nil, fmt.Errorf("asset not found in project")
 	}
 
 	bound := false
 	switch {
-	case strings.HasPrefix(req.NodeKey, "image.portrait:"):
-		cid := strings.TrimPrefix(req.NodeKey, "image.portrait:")
+	case strings.HasPrefix(nodeKey, "image.portrait:"):
+		cid := strings.TrimPrefix(nodeKey, "image.portrait:")
 		for i := range proj.Characters {
 			if proj.Characters[i].ID == cid {
-				proj.Characters[i].Portrait = req.AssetID
+				proj.Characters[i].Portrait = assetID
+				if proj.Characters[i].RefImages.AnchorFull == "" {
+					proj.Characters[i].RefImages.AnchorFull = assetID
+				}
+				if vaultAssetID != "" {
+					proj.Characters[i].VaultAssetID = vaultAssetID
+				}
 				bound = true
 				break
 			}
 		}
-	case strings.HasPrefix(req.NodeKey, "image.scene:"):
-		sid := strings.TrimPrefix(req.NodeKey, "image.scene:")
+	case strings.HasPrefix(nodeKey, "image.scene:"):
+		sid := strings.TrimPrefix(nodeKey, "image.scene:")
 		for i := range proj.Scenes {
 			if proj.Scenes[i].ID == sid {
-				proj.Scenes[i].Anchor = req.AssetID
+				proj.Scenes[i].Anchor = assetID
+				if vaultAssetID != "" {
+					proj.Scenes[i].VaultAssetID = vaultAssetID
+				}
 				bound = true
 				break
 			}
 		}
-	case strings.HasPrefix(req.NodeKey, "image.keyframe:"):
-		shid := strings.TrimPrefix(req.NodeKey, "image.keyframe:")
-		for i := range proj.Shots {
-			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Keyframe = req.AssetID
+	case strings.HasPrefix(nodeKey, "image.prop:"):
+		pid := strings.TrimPrefix(nodeKey, "image.prop:")
+		for i := range proj.Props {
+			if proj.Props[i].ID == pid {
+				proj.Props[i].Anchor = assetID
+				if vaultAssetID != "" {
+					proj.Props[i].VaultAssetID = vaultAssetID
+				}
 				bound = true
 				break
 			}
 		}
-	case strings.HasPrefix(req.NodeKey, "tts.line:"):
-		shid := strings.TrimPrefix(req.NodeKey, "tts.line:")
+	case strings.HasPrefix(nodeKey, "image.keyframe:"):
+		shid := strings.TrimPrefix(nodeKey, "image.keyframe:")
 		for i := range proj.Shots {
 			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Audio = req.AssetID
+				proj.Shots[i].Keyframe = assetID
 				bound = true
 				break
 			}
 		}
-	case strings.HasPrefix(req.NodeKey, "video.clip:"):
-		shid := strings.TrimPrefix(req.NodeKey, "video.clip:")
+	case strings.HasPrefix(nodeKey, "tts.line:"):
+		shid := strings.TrimPrefix(nodeKey, "tts.line:")
 		for i := range proj.Shots {
 			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Video = req.AssetID
+				proj.Shots[i].Audio = assetID
+				bound = true
+				break
+			}
+		}
+	case strings.HasPrefix(nodeKey, "video.clip:"):
+		shid := strings.TrimPrefix(nodeKey, "video.clip:")
+		for i := range proj.Shots {
+			if proj.Shots[i].ID == shid {
+				proj.Shots[i].Video = assetID
 				bound = true
 				break
 			}
 		}
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported node_key for asset selection"})
-		return
+		return nil, nil, fmt.Errorf("unsupported node_key for asset selection: %s", nodeKey)
 	}
 	if !bound {
-		c.JSON(http.StatusNotFound, gin.H{"error": "target entity for node_key not found"})
-		return
+		return nil, nil, fmt.Errorf("target entity for node_key %q not found", nodeKey)
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	st := proj.Nodes[req.NodeKey]
+	st := proj.Nodes[nodeKey]
 	if st == nil {
 		st = &drama.NodeState{}
-		proj.Nodes[req.NodeKey] = st
+		proj.Nodes[nodeKey] = st
 	}
 	st.Status = drama.StatusReady
-	st.Output = req.AssetID
+	st.Output = assetID
 	st.Error = ""
-	st.StatusNote = "已从历史版本切换绑定"
+	st.StatusNote = "已切换绑定生效素材"
+	if autoLock {
+		st.Locked = true
+	}
 	if asset.Model != "" {
 		st.ModelUsed = asset.Model
 	}
-	st.InputHash = drama.ComputeNodeInputHash(proj, req.NodeKey)
+	st.InputHash = drama.ComputeNodeInputHash(proj, nodeKey)
 	st.UpdatedAt = now
 
+	h.syncNodeAnchorToVault(ctx, proj, nodeKey)
 	drama.SyncNodeHashesAndStates(proj, false)
 	if tlSt := proj.Nodes[drama.TimelineNodeKey()]; tlSt != nil && !tlSt.Locked && tlSt.Status == drama.StatusReady {
 		tlSt.Status = drama.StatusStale
@@ -1392,6 +1662,40 @@ func (h *DramaHandler) SelectProjectAsset(c *gin.Context) {
 	proj.Revision++
 
 	if err := h.saveProjectAndLayout(id, proj, layout, rec); err != nil {
+		return nil, nil, err
+	}
+	return proj, layout, nil
+}
+
+// SelectProjectAsset POST /admin/api/v1/drama/projects/:id/assets/select
+// 将历史候选物料切换绑定为指定节点的当前生效版本，并自动标记下游时间线为待更新。
+func (h *DramaHandler) SelectProjectAsset(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	var req struct {
+		NodeKey       string `json:"node_key"`
+		AssetID       string `json:"asset_id"`
+		GalleryWorkID string `json:"gallery_work_id"`
+		VaultAssetID  string `json:"vault_asset_id"`
+		Lock          bool   `json:"lock"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	proj, layout, err := h.SelectProjectAssetInternal(c.Request.Context(), id, req.NodeKey, req.AssetID, req.GalleryWorkID, req.VaultAssetID, req.Lock)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		if strings.Contains(err.Error(), "not found") {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "unsupported") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1733,4 +2037,451 @@ func (h *DramaHandler) ExportProjectMP4HTTP(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, res)
+}
+
+// ValidateProjectInternal 对指定短剧工程运行纯 Go 硬质量门校验。
+func (h *DramaHandler) ValidateProjectInternal(projectID string) (*drama.ValidationReport, error) {
+	proj, _, _, err := h.loadProjectAndLayout(strings.TrimSpace(projectID))
+	if err != nil {
+		return nil, err
+	}
+	rep := drama.ValidateProject(proj)
+	return &rep, nil
+}
+
+// ValidateProjectHTTP POST|GET /admin/api/v1/drama/projects/:id/validate
+func (h *DramaHandler) ValidateProjectHTTP(c *gin.Context) {
+	pid := strings.TrimSpace(c.Param("id"))
+	rep, err := h.ValidateProjectInternal(pid)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, rep)
+}
+
+func sanitizeJianyingDirSlug(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "drama_draft"
+	}
+	var b strings.Builder
+	for _, r := range cleaned {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := strings.Trim(b.String(), "_")
+	if res == "" {
+		return "drama_draft"
+	}
+	return res
+}
+
+// ExportProjectJianyingDraft 导出指定短剧工程为完整剪映草稿目录（draft_content.json + draft_meta_info.json + subtitles.srt）。
+func (h *DramaHandler) ExportProjectJianyingDraft(ctx context.Context, projectID, outputDir string) (*drama.JianyingExportResult, error) {
+	_ = ctx
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return nil, fmt.Errorf("project_id is required")
+	}
+	proj, layout, rec, err := h.loadProjectAndLayout(pid)
+	if err != nil {
+		return nil, err
+	}
+	if len(proj.Timeline.Tracks) == 0 && len(proj.Shots) > 0 {
+		proj.Timeline = drama.AssembleTimeline(proj)
+		proj.Revision++
+		_ = h.saveProjectAndLayout(pid, proj, layout, rec)
+	}
+	targetDir := strings.TrimSpace(outputDir)
+	if targetDir == "" {
+		targetDir = config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "exports", "jianying", sanitizeJianyingDirSlug(proj.ID)))
+	}
+	return drama.ExportJianyingDraftDir(proj, targetDir)
+}
+
+// ExportProjectJianyingDraftHTTP POST /admin/api/v1/drama/projects/:id/export-jianying
+func (h *DramaHandler) ExportProjectJianyingDraftHTTP(c *gin.Context) {
+	pid := strings.TrimSpace(c.Param("id"))
+	var req struct {
+		OutputDir string `json:"output_dir"`
+	}
+	if c.Request.ContentLength > 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	res, err := h.ExportProjectJianyingDraft(c.Request.Context(), pid, req.OutputDir)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+// RetryNodeInternal 单节点强制重试（供 MCP drama_retry_node 与 Handler 复用）。
+func (h *DramaHandler) RetryNodeInternal(ctx context.Context, projectID, nodeKey string) (*db.DramaRunRecord, bool, error) {
+	if h.engine == nil {
+		return nil, false, fmt.Errorf("drama engine not initialized")
+	}
+	pid := strings.TrimSpace(projectID)
+	nk := strings.TrimSpace(nodeKey)
+	if pid == "" || nk == "" {
+		return nil, false, fmt.Errorf("project_id and node_key are required")
+	}
+	return h.engine.StartRun(ctx, pid, drama.RunOptions{
+		Targets: []string{nk},
+		Force:   []string{nk},
+	})
+}
+
+// CreateDramaProjectInput 描述一次性导入完整剧集或创建短剧工程草稿的结构化参数。
+type CreateDramaProjectInput struct {
+	ID                  string                `json:"id,omitempty"`
+	Title               string                `json:"title,omitempty"`
+	Genre               string                `json:"genre,omitempty"`
+	AspectRatio         string                `json:"aspect_ratio,omitempty"`
+	StylePreset         string                `json:"style_preset,omitempty"`
+	Style               string                `json:"style,omitempty"`
+	StyleSnapshot       string                `json:"style_snapshot,omitempty"`
+	NegativePrompt      string                `json:"negative_prompt,omitempty"`
+	RoutingPolicy       string                `json:"routing_policy,omitempty"`
+	SeriesID            string                `json:"series_id,omitempty"`
+	EpisodeNumber       int                   `json:"episode_number,omitempty"`
+	CollectionID        string                `json:"collection_id,omitempty"`
+	CollectionName      string                `json:"collection_name,omitempty"`
+	LockedImageProvider string                `json:"locked_image_provider,omitempty"`
+	LockedImageModel    string                `json:"locked_image_model,omitempty"`
+	LockedVideoProvider string                `json:"locked_video_provider,omitempty"`
+	LockedVideoModel    string                `json:"locked_video_model,omitempty"`
+	Outline             json.RawMessage       `json:"outline,omitempty"`
+	Script              json.RawMessage       `json:"script,omitempty"`
+	Characters          []drama.CharacterSpec `json:"characters,omitempty"`
+	Scenes              []drama.SceneSpec     `json:"scenes,omitempty"`
+	Props               []drama.PropSpec      `json:"props,omitempty"`
+	Shots               []drama.ShotSpec      `json:"shots,omitempty"`
+	SyncToVault         *bool                 `json:"sync_to_vault,omitempty"`
+}
+
+func inferImageProviderName(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case m == "":
+		return ""
+	case strings.Contains(m, "flux"):
+		return "siliconflow"
+	case strings.Contains(m, "wanx"):
+		return "dashscope"
+	case strings.Contains(m, "jimeng"):
+		return "jimeng"
+	case strings.Contains(m, "grok"):
+		return "grok"
+	case strings.Contains(m, "imagen") || strings.Contains(m, "nano-banana") || strings.Contains(m, "gemini"):
+		return "gemini"
+	default:
+		return "chatgpt"
+	}
+}
+
+// CreateProjectInternal 创建或导入完整短剧工程，自动排版 LayoutData/GraphJSON、可选同步资产库 v2 并执行初始质量校验。
+func (h *DramaHandler) CreateProjectInternal(ctx context.Context, in CreateDramaProjectInput) (map[string]interface{}, error) {
+	if h.db == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+
+	pid := strings.TrimSpace(in.ID)
+	if pid == "" {
+		pid = "drama_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+
+	proj := &drama.DramaProject{
+		ID:            pid,
+		SchemaVersion: drama.CurrentSchemaVersion,
+		Revision:      1,
+		SeriesID:      strings.TrimSpace(in.SeriesID),
+		EpisodeNumber: in.EpisodeNumber,
+		CollectionID:  strings.TrimSpace(in.CollectionID),
+		Script: drama.ScriptSpec{
+			Title:               strings.TrimSpace(in.Title),
+			Genre:               strings.TrimSpace(in.Genre),
+			AspectRatio:         strings.TrimSpace(in.AspectRatio),
+			Style:               firstNonEmptyString(strings.TrimSpace(in.StylePreset), strings.TrimSpace(in.Style)),
+			StyleSnapshot:       strings.TrimSpace(in.StyleSnapshot),
+			NegativePrompt:      strings.TrimSpace(in.NegativePrompt),
+			RoutingPolicy:       strings.TrimSpace(in.RoutingPolicy),
+			LockedImageProvider: strings.TrimSpace(in.LockedImageProvider),
+			LockedImageModel:    strings.TrimSpace(in.LockedImageModel),
+			LockedVideoProvider: strings.TrimSpace(in.LockedVideoProvider),
+			LockedVideoModel:    strings.TrimSpace(in.LockedVideoModel),
+		},
+		Characters: in.Characters,
+		Scenes:     in.Scenes,
+		Props:      in.Props,
+		Shots:      in.Shots,
+		Assets:     make(map[string]drama.AssetSpec),
+		Nodes:      make(map[string]*drama.NodeState),
+	}
+
+	// 兼容 script 既可传对象（drama.ScriptSpec）也可传纯字符串梗概/剧本文本
+	if len(in.Script) > 0 && string(in.Script) != "null" {
+		var scriptObj drama.ScriptSpec
+		if err := json.Unmarshal(in.Script, &scriptObj); err == nil {
+			if proj.Script.Title == "" {
+				proj.Script.Title = strings.TrimSpace(scriptObj.Title)
+			}
+			if proj.Script.Outline == "" {
+				proj.Script.Outline = strings.TrimSpace(scriptObj.Outline)
+			}
+			if proj.Script.Genre == "" {
+				proj.Script.Genre = strings.TrimSpace(scriptObj.Genre)
+			}
+			if proj.Script.AspectRatio == "" {
+				proj.Script.AspectRatio = strings.TrimSpace(scriptObj.AspectRatio)
+			}
+			if proj.Script.Style == "" {
+				proj.Script.Style = strings.TrimSpace(scriptObj.Style)
+			}
+			if proj.Script.StyleSnapshot == "" {
+				proj.Script.StyleSnapshot = strings.TrimSpace(scriptObj.StyleSnapshot)
+			}
+			if proj.Script.NegativePrompt == "" {
+				proj.Script.NegativePrompt = strings.TrimSpace(scriptObj.NegativePrompt)
+			}
+			if proj.Script.TargetDurationSec == 0 {
+				proj.Script.TargetDurationSec = scriptObj.TargetDurationSec
+			}
+			if proj.Script.RoutingPolicy == "" {
+				proj.Script.RoutingPolicy = strings.TrimSpace(scriptObj.RoutingPolicy)
+			}
+			if proj.Script.LockedImageModel == "" {
+				proj.Script.LockedImageModel = strings.TrimSpace(scriptObj.LockedImageModel)
+			}
+			if proj.Script.LockedImageProvider == "" {
+				proj.Script.LockedImageProvider = strings.TrimSpace(scriptObj.LockedImageProvider)
+			}
+			if proj.Script.LockedVideoModel == "" {
+				proj.Script.LockedVideoModel = strings.TrimSpace(scriptObj.LockedVideoModel)
+			}
+			if proj.Script.LockedVideoProvider == "" {
+				proj.Script.LockedVideoProvider = strings.TrimSpace(scriptObj.LockedVideoProvider)
+			}
+			if proj.Script.AudioRouteDefault == "" {
+				proj.Script.AudioRouteDefault = scriptObj.AudioRouteDefault
+			}
+			if proj.Script.KeyframeCandidates == 0 {
+				proj.Script.KeyframeCandidates = scriptObj.KeyframeCandidates
+			}
+			if len(proj.Script.AllowedImageProviders) == 0 {
+				proj.Script.AllowedImageProviders = scriptObj.AllowedImageProviders
+			}
+			if len(proj.Script.AllowedVideoProviders) == 0 {
+				proj.Script.AllowedVideoProviders = scriptObj.AllowedVideoProviders
+			}
+			if len(proj.Script.AllowedTTSProviders) == 0 {
+				proj.Script.AllowedTTSProviders = scriptObj.AllowedTTSProviders
+			}
+			if proj.Script.DefaultTTSEngine == "" {
+				proj.Script.DefaultTTSEngine = scriptObj.DefaultTTSEngine
+			}
+			if proj.Script.DefaultTTSVoiceID == "" {
+				proj.Script.DefaultTTSVoiceID = scriptObj.DefaultTTSVoiceID
+			}
+			if proj.Script.DefaultTTSVoiceName == "" {
+				proj.Script.DefaultTTSVoiceName = scriptObj.DefaultTTSVoiceName
+			}
+			if proj.Script.BGMURL == "" {
+				proj.Script.BGMURL = scriptObj.BGMURL
+			}
+		} else {
+			var scriptStr string
+			if sErr := json.Unmarshal(in.Script, &scriptStr); sErr == nil && strings.TrimSpace(scriptStr) != "" {
+				proj.Script.Outline = strings.TrimSpace(scriptStr)
+			}
+		}
+	}
+
+	// 兼容 outline 既可传对象（drama.OutlineSpec）也可传纯字符串
+	if len(in.Outline) > 0 && string(in.Outline) != "null" {
+		var outObj drama.OutlineSpec
+		if err := json.Unmarshal(in.Outline, &outObj); err == nil {
+			proj.Outline = &outObj
+			if proj.Script.TargetDurationSec == 0 && outObj.TargetDurationSec > 0 {
+				proj.Script.TargetDurationSec = outObj.TargetDurationSec
+			}
+			if proj.Script.Outline == "" {
+				parts := []string{}
+				if outObj.NovelSource != "" {
+					parts = append(parts, outObj.NovelSource)
+				}
+				if outObj.ChapterRange != "" {
+					parts = append(parts, outObj.ChapterRange)
+				}
+				if outObj.HookSummary != "" {
+					parts = append(parts, outObj.HookSummary)
+				}
+				if outObj.AdaptationNotes != "" {
+					parts = append(parts, outObj.AdaptationNotes)
+				}
+				proj.Script.Outline = strings.Join(parts, " | ")
+			}
+		} else {
+			var outStr string
+			if sErr := json.Unmarshal(in.Outline, &outStr); sErr == nil && strings.TrimSpace(outStr) != "" {
+				if proj.Script.Outline == "" {
+					proj.Script.Outline = strings.TrimSpace(outStr)
+				}
+				proj.Outline = &drama.OutlineSpec{HookSummary: strings.TrimSpace(outStr)}
+			}
+		}
+	}
+
+	if proj.Script.Title == "" {
+		proj.Script.Title = "未命名短剧工程"
+	}
+	if proj.Script.LockedImageModel != "" && proj.Script.LockedImageProvider == "" {
+		proj.Script.LockedImageProvider = inferImageProviderName(proj.Script.LockedImageModel)
+	}
+	if proj.Script.LockedVideoModel != "" && proj.Script.LockedVideoProvider == "" {
+		proj.Script.LockedVideoProvider = resolveVideoProviderName(proj.Script.LockedVideoModel)
+	}
+
+	for i := range proj.Characters {
+		if strings.TrimSpace(proj.Characters[i].ID) == "" {
+			proj.Characters[i].ID = fmt.Sprintf("char-%d", i+1)
+		}
+		if strings.TrimSpace(proj.Characters[i].Voice.Engine) == "" {
+			proj.Characters[i].Voice.Engine = "edge-tts"
+		}
+		if strings.TrimSpace(proj.Characters[i].Voice.ID) == "" {
+			proj.Characters[i].Voice.ID = "zh-CN-YunxiNeural"
+		}
+	}
+	for i := range proj.Scenes {
+		if strings.TrimSpace(proj.Scenes[i].ID) == "" {
+			proj.Scenes[i].ID = fmt.Sprintf("scene-%d", i+1)
+		}
+	}
+	for i := range proj.Props {
+		if strings.TrimSpace(proj.Props[i].ID) == "" {
+			proj.Props[i].ID = fmt.Sprintf("prop-%d", i+1)
+		}
+	}
+	for i := range proj.Shots {
+		if strings.TrimSpace(proj.Shots[i].ID) == "" {
+			proj.Shots[i].ID = fmt.Sprintf("shot-%d", i+1)
+		}
+		if proj.Shots[i].Index <= 0 {
+			proj.Shots[i].Index = i + 1
+		}
+		if strings.TrimSpace(proj.Shots[i].Transition) == "" {
+			if proj.Shots[i].Index == 1 {
+				proj.Shots[i].Transition = "cut"
+			} else {
+				proj.Shots[i].Transition = "crossfade"
+			}
+		}
+		if proj.Shots[i].DurationSec <= 0 {
+			proj.Shots[i].DurationSec = 4.5
+		}
+	}
+
+	if h.assetVault != nil && (proj.CollectionID != "" || strings.TrimSpace(in.CollectionName) != "") {
+		colName := strings.TrimSpace(in.CollectionName)
+		if colName == "" && proj.SeriesID != "" {
+			colName = proj.SeriesID
+		}
+		if col, cErr := h.assetVault.EnsureCollectionInternal(ctx, proj.CollectionID, colName, "短剧系列共享资产库"); cErr == nil && col != nil {
+			proj.CollectionID = col.ID
+		}
+	}
+
+	proj.EnsureMaps()
+	drama.SyncNodeHashesAndStates(proj, false)
+
+	syncVault := true
+	if in.SyncToVault != nil {
+		syncVault = *in.SyncToVault
+	}
+	if syncVault && h.assetVault != nil {
+		for _, ch := range proj.Characters {
+			_ = h.syncNodeAnchorToVault(ctx, proj, drama.PortraitNodeKey(ch.ID))
+		}
+		for _, sc := range proj.Scenes {
+			_ = h.syncNodeAnchorToVault(ctx, proj, drama.SceneNodeKey(sc.ID))
+		}
+		for _, pr := range proj.Props {
+			_ = h.syncNodeAnchorToVault(ctx, proj, drama.PropNodeKey(pr.ID))
+		}
+	}
+
+	layout := drama.BuildAutoLayout(proj)
+	graphJSON := drama.BuildGraphJSON(proj, layout)
+
+	projBytes, err := json.Marshal(proj)
+	if err != nil {
+		return nil, err
+	}
+	layoutBytes, _ := json.Marshal(layout)
+
+	var existing db.DramaProjectRecord
+	findErr := h.db.First(&existing, "id = ?", proj.ID).Error
+	if findErr == nil {
+		proj.Revision = existing.Revision + 1
+		projBytes, _ = json.Marshal(proj)
+		existing.Title = proj.Script.Title
+		existing.Genre = proj.Script.Genre
+		existing.AspectRatio = proj.Script.AspectRatio
+		existing.StylePreset = proj.Script.Style
+		existing.RoutingPolicy = proj.Script.RoutingPolicy
+		existing.Outline = proj.Script.Outline
+		existing.SchemaVersion = proj.SchemaVersion
+		existing.Revision = proj.Revision
+		existing.ProjectJSON = string(projBytes)
+		existing.LayoutJSON = string(layoutBytes)
+		existing.GraphJSON = graphJSON
+		existing.ShotCount = len(proj.Shots)
+		if err := h.db.Save(&existing).Error; err != nil {
+			return nil, err
+		}
+	} else {
+		rec := db.DramaProjectRecord{
+			ID:            proj.ID,
+			Title:         proj.Script.Title,
+			Genre:         proj.Script.Genre,
+			AspectRatio:   proj.Script.AspectRatio,
+			StylePreset:   proj.Script.Style,
+			RoutingPolicy: proj.Script.RoutingPolicy,
+			Outline:       proj.Script.Outline,
+			SchemaVersion: proj.SchemaVersion,
+			Revision:      proj.Revision,
+			ProjectJSON:   string(projBytes),
+			LayoutJSON:    string(layoutBytes),
+			GraphJSON:     graphJSON,
+			Status:        "draft",
+			ShotCount:     len(proj.Shots),
+		}
+		if err := h.db.Create(&rec).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	validation := drama.ValidateProject(proj)
+	return map[string]interface{}{
+		"project_id":    proj.ID,
+		"revision":      proj.Revision,
+		"collection_id": proj.CollectionID,
+		"canvas_url":    "#/drama?project=" + proj.ID,
+		"validation":    validation,
+		"project":       proj,
+		"layout":        layout,
+	}, nil
 }

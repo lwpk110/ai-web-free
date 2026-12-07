@@ -158,35 +158,200 @@ func fileDownloadBaseURL() string {
 	return strings.TrimRight(apiURL, "/") + "/"
 }
 
-func appendAssetPointerResult(client httpclient.HttpClient, account *accounts.Account, results *[]ImageGenerationResult, seen map[string]bool, assetPointer string) {
-	if assetPointer == "" {
+func normalizeImageAssetRefID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.Index(trimmed, "//"); idx >= 0 {
+		rest := trimmed[idx+2:]
+		if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+			rest = rest[:slash]
+		}
+		return strings.TrimSpace(rest)
+	}
+	return trimmed
+}
+
+func buildExcludedImageRefs(references []ImageEditReference) map[string]bool {
+	excluded := make(map[string]bool)
+	for _, ref := range references {
+		if fid := normalizeImageAssetRefID(ref.FileID); fid != "" {
+			excluded[fid] = true
+		}
+	}
+	return excluded
+}
+
+func cloneExcludedSet(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func isExcludedFileOrPointer(raw string, excluded map[string]bool) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if excluded[trimmed] {
+		return true
+	}
+	if id := normalizeImageAssetRefID(trimmed); id != "" && excluded[id] {
+		return true
+	}
+	return false
+}
+
+func isExcludedDownloadURL(rawURL string, excluded map[string]bool) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if excluded[trimmed] {
+		return true
+	}
+	for id := range excluded {
+		if id == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "/files/"+id) ||
+			strings.Contains(trimmed, "/"+id+"/download") ||
+			strings.Contains(trimmed, "id="+id) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordExcludedImageRefs(value interface{}, excluded map[string]bool) {
+	if excluded == nil {
+		return
+	}
+	switch item := value.(type) {
+	case map[string]interface{}:
+		for _, key := range []string{"asset_pointer", "assetPointer"} {
+			if ap, ok := item[key].(string); ok {
+				if id := normalizeImageAssetRefID(ap); id != "" {
+					excluded[id] = true
+				}
+			}
+		}
+		for _, key := range []string{"file_id", "fileId", "id"} {
+			if fid, ok := item[key].(string); ok && (strings.HasPrefix(fid, "file-") || strings.HasPrefix(fid, "file_")) {
+				excluded[fid] = true
+			}
+		}
+		for _, key := range []string{"download_url", "downloadUrl", "url"} {
+			if rawURL, ok := item[key].(string); ok && strings.HasPrefix(rawURL, "http") {
+				excluded[rawURL] = true
+			}
+		}
+		for _, nested := range item {
+			recordExcludedImageRefs(nested, excluded)
+		}
+	case []interface{}:
+		for _, nested := range item {
+			recordExcludedImageRefs(nested, excluded)
+		}
+	}
+}
+
+func extractMapAuthorRole(item map[string]interface{}) string {
+	author, ok := item["author"].(map[string]interface{})
+	if !ok || author == nil {
+		return ""
+	}
+	role, _ := author["role"].(string)
+	return strings.ToLower(strings.TrimSpace(role))
+}
+
+func preScanExcludedUserRefs(value interface{}, excluded map[string]bool) {
+	if excluded == nil {
+		return
+	}
+	switch item := value.(type) {
+	case map[string]interface{}:
+		role := extractMapAuthorRole(item)
+		if role == "user" || role == "system" {
+			recordExcludedImageRefs(item, excluded)
+			return
+		}
+		if p, ok := item["p"].(string); ok && strings.HasPrefix(p, "/input_message") {
+			recordExcludedImageRefs(item["v"], excluded)
+			return
+		}
+		if inp, ok := item["input_message"]; ok {
+			recordExcludedImageRefs(inp, excluded)
+		}
+		for k, nested := range item {
+			if k == "input_message" {
+				continue
+			}
+			preScanExcludedUserRefs(nested, excluded)
+		}
+	case []interface{}:
+		for _, nested := range item {
+			preScanExcludedUserRefs(nested, excluded)
+		}
+	}
+}
+
+func appendAssetPointerResult(client httpclient.HttpClient, account *accounts.Account, results *[]ImageGenerationResult, seen map[string]bool, excluded map[string]bool, assetPointer string) {
+	if assetPointer == "" || isExcludedFileOrPointer(assetPointer, excluded) {
 		return
 	}
 	assetParts := strings.Split(assetPointer, "//")
 	if len(assetParts) != 2 || assetParts[1] == "" {
 		return
 	}
+	if isExcludedFileOrPointer(assetParts[1], excluded) {
+		return
+	}
 	downloadURL, err := GetImageDownloadURL(client, fileDownloadBaseURL()+assetParts[1]+"/download", account)
-	if err != nil {
+	if err != nil || isExcludedDownloadURL(downloadURL, excluded) {
 		return
 	}
 	addImageResult(results, seen, ImageGenerationResult{URL: downloadURL})
 }
 
-func appendFileIDResult(client httpclient.HttpClient, account *accounts.Account, results *[]ImageGenerationResult, seen map[string]bool, fileID string) {
-	if fileID == "" {
+func appendFileIDResult(client httpclient.HttpClient, account *accounts.Account, results *[]ImageGenerationResult, seen map[string]bool, excluded map[string]bool, fileID string) {
+	if fileID == "" || isExcludedFileOrPointer(fileID, excluded) {
 		return
 	}
 	downloadURL, err := GetImageDownloadURL(client, fileDownloadBaseURL()+fileID+"/download", account)
-	if err != nil {
+	if err != nil || isExcludedDownloadURL(downloadURL, excluded) {
 		return
 	}
 	addImageResult(results, seen, ImageGenerationResult{URL: downloadURL})
 }
 
 func collectImageResultsFromValue(client httpclient.HttpClient, account *accounts.Account, value interface{}, results *[]ImageGenerationResult, seen map[string]bool) {
+	collectImageResultsFromValueFiltered(client, account, value, results, seen, make(map[string]bool))
+}
+
+func collectImageResultsFromValueFiltered(client httpclient.HttpClient, account *accounts.Account, value interface{}, results *[]ImageGenerationResult, seen map[string]bool, excluded map[string]bool) {
 	switch item := value.(type) {
 	case map[string]interface{}:
+		role := extractMapAuthorRole(item)
+		if role == "user" || role == "system" {
+			recordExcludedImageRefs(item, excluded)
+			return
+		}
+		if p, ok := item["p"].(string); ok && strings.HasPrefix(p, "/input_message") {
+			recordExcludedImageRefs(item["v"], excluded)
+			return
+		}
 		if result, ok := item["result"].(string); ok && result != "" {
 			if b64, isDataImage := stripDataImagePrefix(result); isDataImage {
 				addImageResult(results, seen, ImageGenerationResult{B64JSON: b64})
@@ -194,25 +359,29 @@ func collectImageResultsFromValue(client httpclient.HttpClient, account *account
 		}
 		for _, key := range []string{"asset_pointer", "assetPointer"} {
 			if assetPointer, ok := item[key].(string); ok {
-				appendAssetPointerResult(client, account, results, seen, assetPointer)
+				appendAssetPointerResult(client, account, results, seen, excluded, assetPointer)
 			}
 		}
 		for _, key := range []string{"file_id", "fileId", "id"} {
-			if fileID, ok := item[key].(string); ok && strings.HasPrefix(fileID, "file-") {
-				appendFileIDResult(client, account, results, seen, fileID)
+			if fileID, ok := item[key].(string); ok && (strings.HasPrefix(fileID, "file-") || strings.HasPrefix(fileID, "file_")) {
+				appendFileIDResult(client, account, results, seen, excluded, fileID)
 			}
 		}
 		for _, key := range []string{"download_url", "downloadUrl", "url"} {
-			if rawURL, ok := item[key].(string); ok && strings.HasPrefix(rawURL, "http") {
+			if rawURL, ok := item[key].(string); ok && strings.HasPrefix(rawURL, "http") && !isExcludedDownloadURL(rawURL, excluded) {
 				addImageResult(results, seen, ImageGenerationResult{URL: rawURL})
 			}
 		}
-		for _, nested := range item {
-			collectImageResultsFromValue(client, account, nested, results, seen)
+		for key, nested := range item {
+			if key == "input_message" {
+				recordExcludedImageRefs(nested, excluded)
+				continue
+			}
+			collectImageResultsFromValueFiltered(client, account, nested, results, seen, excluded)
 		}
 	case []interface{}:
 		for _, nested := range item {
-			collectImageResultsFromValue(client, account, nested, results, seen)
+			collectImageResultsFromValueFiltered(client, account, nested, results, seen, excluded)
 		}
 	case string:
 		if b64, isDataImage := stripDataImagePrefix(item); isDataImage {
@@ -221,14 +390,39 @@ func collectImageResultsFromValue(client httpclient.HttpClient, account *account
 	}
 }
 
+func detectSSEFrameAuthorRole(raw map[string]interface{}) string {
+	if raw == nil {
+		return ""
+	}
+	if msg, ok := raw["message"].(map[string]interface{}); ok {
+		if r := extractMapAuthorRole(msg); r != "" {
+			return r
+		}
+	}
+	if v, ok := raw["v"].(map[string]interface{}); ok {
+		if msg, ok := v["message"].(map[string]interface{}); ok {
+			if r := extractMapAuthorRole(msg); r != "" {
+				return r
+			}
+		}
+	}
+	return ""
+}
+
 // CollectImageResults 从 SSE 响应中收集图片生成结果。
 func CollectImageResults(response *http.Response, client httpclient.HttpClient, account *accounts.Account) ([]ImageGenerationResult, string, string, error) {
+	return CollectImageResultsWithExcluded(response, client, account, nil)
+}
+
+// CollectImageResultsWithExcluded 从 SSE 响应中收集图片生成结果，显式排除输入参考图与用户附件。
+func CollectImageResultsWithExcluded(response *http.Response, client httpclient.HttpClient, account *accounts.Account, excludedRefs map[string]bool) ([]ImageGenerationResult, string, string, error) {
 	reader := bufio.NewReader(response.Body)
-	var originalResponse chatgpt_types.ChatGPTResponse
 	var convID string
 	var results []ImageGenerationResult
 	seen := make(map[string]bool)
+	excluded := cloneExcludedSet(excludedRefs)
 	var textParts []string
+	currentAuthorRole := ""
 
 	for {
 		line, err := reader.ReadString('\n')
@@ -245,11 +439,23 @@ func CollectImageResults(response *http.Response, client httpclient.HttpClient, 
 		if strings.HasPrefix(line, "[DONE]") {
 			break
 		}
-		originalResponse.Message.ID = ""
 		var raw map[string]interface{}
 		if err := json.Unmarshal([]byte(line), &raw); err == nil {
-			collectImageResultsFromValue(client, account, raw, &results, seen)
+			preScanExcludedUserRefs(raw, excluded)
+			if frameRole := detectSSEFrameAuthorRole(raw); frameRole != "" {
+				currentAuthorRole = frameRole
+			}
+			isUserPatch := currentAuthorRole == "user" || currentAuthorRole == "system"
+			if isUserPatch {
+				// 仅当此帧本身不包含 assistant/tool 消息时跳过，防止把 user 增量补丁里的附件当成结果
+				if detectSSEFrameAuthorRole(raw) == "" {
+					recordExcludedImageRefs(raw, excluded)
+					continue
+				}
+			}
+			collectImageResultsFromValueFiltered(client, account, raw, &results, seen, excluded)
 		}
+		var originalResponse chatgpt_types.ChatGPTResponse
 		if err := json.Unmarshal([]byte(line), &originalResponse); err != nil {
 			continue
 		}
@@ -260,12 +466,16 @@ func CollectImageResults(response *http.Response, client httpclient.HttpClient, 
 			}
 			return results, convID, strings.Join(textParts, ""), fmt.Errorf("image generation error: %s", errMsg)
 		}
-		if originalResponse.ConversationID != convID {
+		if originalResponse.ConversationID != "" && originalResponse.ConversationID != convID {
 			if convID == "" {
 				convID = originalResponse.ConversationID
 			} else {
 				continue
 			}
+		}
+		msgRole := strings.ToLower(strings.TrimSpace(originalResponse.Message.Author.Role))
+		if msgRole == "user" || msgRole == "system" {
+			continue
 		}
 		if originalResponse.Message.Recipient != "all" {
 			continue
@@ -285,7 +495,7 @@ func CollectImageResults(response *http.Response, client httpclient.HttpClient, 
 			if err := json.Unmarshal(jsonItem, &dalleContent); err != nil || dalleContent.AssetPointer == "" {
 				continue
 			}
-			appendAssetPointerResult(client, account, &results, seen, dalleContent.AssetPointer)
+			appendAssetPointerResult(client, account, &results, seen, excluded, dalleContent.AssetPointer)
 		}
 	}
 	return results, convID, strings.Join(textParts, ""), nil
@@ -316,9 +526,15 @@ func getConversation(client httpclient.HttpClient, account *accounts.Account, co
 }
 
 func collectImageResultsFromConversation(client httpclient.HttpClient, account *accounts.Account, conversation map[string]interface{}) []ImageGenerationResult {
+	return collectImageResultsFromConversationWithExcluded(client, account, conversation, nil)
+}
+
+func collectImageResultsFromConversationWithExcluded(client httpclient.HttpClient, account *accounts.Account, conversation map[string]interface{}, excludedRefs map[string]bool) []ImageGenerationResult {
 	var results []ImageGenerationResult
 	seen := make(map[string]bool)
-	collectImageResultsFromValue(client, account, conversation, &results, seen)
+	excluded := cloneExcludedSet(excludedRefs)
+	preScanExcludedUserRefs(conversation, excluded)
+	collectImageResultsFromValueFiltered(client, account, conversation, &results, seen, excluded)
 	return results
 }
 
@@ -357,6 +573,11 @@ func findImageGenerationError(value interface{}) string {
 
 // PollImageResults 轮询对话直到图片生成完成。
 func PollImageResults(client httpclient.HttpClient, account *accounts.Account, conversationID string, initial []ImageGenerationResult) ([]ImageGenerationResult, error) {
+	return PollImageResultsWithExcluded(client, account, conversationID, initial, nil)
+}
+
+// PollImageResultsWithExcluded 轮询对话直到图片生成完成，并排除输入参考图引用。
+func PollImageResultsWithExcluded(client httpclient.HttpClient, account *accounts.Account, conversationID string, initial []ImageGenerationResult, excludedRefs map[string]bool) ([]ImageGenerationResult, error) {
 	if len(initial) > 0 || conversationID == "" {
 		return initial, nil
 	}
@@ -376,7 +597,7 @@ func PollImageResults(client httpclient.HttpClient, account *accounts.Account, c
 			}
 			return nil, errors.New(message)
 		}
-		results := collectImageResultsFromConversation(client, account, conversation)
+		results := collectImageResultsFromConversationWithExcluded(client, account, conversation, excludedRefs)
 		if len(results) > 0 {
 			return results, nil
 		}
@@ -672,11 +893,12 @@ func GeneratePictureConversationImagesWithReferences(client httpclient.HttpClien
 		body, _ := io.ReadAll(response.Body)
 		return nil, "", NewUpstreamError("image conversation failed", response.StatusCode, string(body))
 	}
-	results, conversationID, upstreamText, err := CollectImageResults(response, client, account)
+	excludedRefs := buildExcludedImageRefs(references)
+	results, conversationID, upstreamText, err := CollectImageResultsWithExcluded(response, client, account, excludedRefs)
 	if err != nil {
 		return results, upstreamText, err
 	}
-	results, err = PollImageResults(client, account, conversationID, results)
+	results, err = PollImageResultsWithExcluded(client, account, conversationID, results, excludedRefs)
 	if err != nil {
 		return results, upstreamText, err
 	}

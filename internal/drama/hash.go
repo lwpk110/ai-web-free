@@ -32,6 +32,15 @@ func findScene(proj *DramaProject, sceneID string) *SceneSpec {
 	return nil
 }
 
+func findProp(proj *DramaProject, propID string) *PropSpec {
+	for i := range proj.Props {
+		if proj.Props[i].ID == propID {
+			return &proj.Props[i]
+		}
+	}
+	return nil
+}
+
 func findShot(proj *DramaProject, shotID string) *ShotSpec {
 	for i := range proj.Shots {
 		if proj.Shots[i].ID == shotID {
@@ -163,6 +172,36 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			VisualAnchors:   sc.VisualAnchors,
 		})
 
+	case strings.HasPrefix(nodeKey, "image.prop:"):
+		pid := strings.TrimPrefix(nodeKey, "image.prop:")
+		pr := findProp(proj, pid)
+		if pr == nil {
+			return ""
+		}
+		return hashPayload(struct {
+			Style          string   `json:"style"`
+			StyleSnapshot  string   `json:"style_snapshot"`
+			NegativePrompt string   `json:"negative_prompt"`
+			Model          string   `json:"model"`
+			Policy         string   `json:"policy"`
+			Name           string   `json:"name"`
+			VisualPrompt   string   `json:"visual_prompt"`
+			ScaleNote      string   `json:"scale_note"`
+			StateVariants  []string `json:"state_variants"`
+			ContinuityLock string   `json:"continuity_lock"`
+		}{
+			Style:          proj.Script.Style,
+			StyleSnapshot:  proj.Script.StyleSnapshot,
+			NegativePrompt: proj.Script.NegativePrompt,
+			Model:          effectiveImageModelForHash(proj),
+			Policy:         proj.Script.RoutingPolicy,
+			Name:           pr.Name,
+			VisualPrompt:   pr.VisualPrompt,
+			ScaleNote:      pr.ScaleNote,
+			StateVariants:  pr.StateVariants,
+			ContinuityLock: pr.ContinuityLock,
+		})
+
 	case strings.HasPrefix(nodeKey, "image.keyframe:"):
 		shid := strings.TrimPrefix(nodeKey, "image.keyframe:")
 		sh := findShot(proj, shid)
@@ -195,6 +234,12 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 				prevKeyframeAsset = prev.Keyframe
 			}
 		}
+		var propAnchors []string
+		for _, pid := range sh.PropIDs {
+			if pr := findProp(proj, pid); pr != nil {
+				propAnchors = append(propAnchors, pr.ID+":"+pr.Anchor+":"+pr.ContinuityLock)
+			}
+		}
 		return hashPayload(struct {
 			Style              string               `json:"style"`
 			StyleSnapshot      string               `json:"style_snapshot"`
@@ -210,6 +255,9 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			BlockingNote       string               `json:"blocking_note"`
 			ContinuityNotes    string               `json:"continuity_notes"`
 			Continuous         bool                 `json:"continuous"`
+			CharacterIDs       []string             `json:"character_ids"`
+			PropIDs            []string             `json:"prop_ids"`
+			PropAnchors        []string             `json:"prop_anchors"`
 			ReferenceAssetIDs  []string             `json:"reference_asset_ids"`
 			CharAppearance     string               `json:"char_appearance"`
 			CharLocks          []ContinuityLockSpec `json:"char_locks"`
@@ -234,6 +282,9 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			BlockingNote:       sh.BlockingNote,
 			ContinuityNotes:    sh.ContinuityNotes,
 			Continuous:         sh.Continuous,
+			CharacterIDs:       sh.CharacterIDs,
+			PropIDs:            sh.PropIDs,
+			PropAnchors:        propAnchors,
 			ReferenceAssetIDs:  sh.ReferenceAssetIDs,
 			CharAppearance:     charAppearance,
 			CharLocks:          charLocks,
@@ -300,7 +351,7 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			Style:      proj.Script.Style,
 		})
 
-	case nodeKey == "bible.scenes":
+	case nodeKey == "bible.scenes", nodeKey == "bible.props":
 		return hashPayload(struct {
 			Beats      []BeatSpec `json:"beats"`
 			Highlights []string   `json:"highlights"`
@@ -317,12 +368,14 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			Highlights        []string        `json:"highlights"`
 			Characters        []CharacterSpec `json:"characters"`
 			Scenes            []SceneSpec     `json:"scenes"`
+			Props             []PropSpec      `json:"props,omitempty"`
 			TargetDurationSec int             `json:"target_duration_sec"`
 		}{
 			Beats:             proj.Analysis.Beats,
 			Highlights:        proj.Analysis.HighlightBeatIDs,
 			Characters:        proj.Characters,
 			Scenes:            proj.Scenes,
+			Props:             proj.Props,
 			TargetDurationSec: proj.Script.TargetDurationSec,
 		})
 
@@ -443,6 +496,9 @@ func ExpectedNodeKeys(proj *DramaProject) []string {
 	}
 	for _, s := range proj.Scenes {
 		keys = append(keys, SceneNodeKey(s.ID))
+	}
+	for _, pr := range proj.Props {
+		keys = append(keys, PropNodeKey(pr.ID))
 	}
 	shots := make([]ShotSpec, len(proj.Shots))
 	copy(shots, proj.Shots)

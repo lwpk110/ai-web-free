@@ -2,11 +2,12 @@ import type { Edge, Node } from "@xyflow/react";
 import type {
   DramaLayoutData,
   DramaNodeStateSchema,
+  DramaOutlineSpec,
   DramaProjectSchema,
   DramaRoutingPolicy,
 } from "../api/client";
 
-export type DramaNodeType = "script" | "character" | "scene" | "shot" | "audioImport" | "composer";
+export type DramaNodeType = "script" | "character" | "scene" | "prop" | "shot" | "audioImport" | "composer";
 
 export type NodeTaskStatus = "idle" | "running" | "ready" | "stale" | "error";
 
@@ -19,6 +20,11 @@ export interface ScriptNodeData extends Record<string, unknown> {
   styleSnapshot?: string;
   negativePrompt?: string;
   outline: string;
+  seriesId?: string;
+  episodeNumber?: number;
+  collectionId?: string;
+  outlineSpec?: DramaOutlineSpec;
+  targetDurationSec?: number;
   routingPolicy: DramaRoutingPolicy;
   scriptModelOverride?: string;
   imageModelOverride?: string;
@@ -53,6 +59,8 @@ export interface CharacterNodeData extends Record<string, unknown> {
   continuityLocks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
   portraitUrl?: string;
   portraitPrompt?: string;
+  silentOnly?: boolean;
+  refAssetPaths?: string[];
   refImages?: {
     anchor_full?: string;
     face_close?: string;
@@ -78,6 +86,21 @@ export interface SceneNodeData extends Record<string, unknown> {
   lightingStyle: string;
   lightingVariant?: string;
   visualAnchors?: string[];
+  imageUrl?: string;
+  status: NodeTaskStatus;
+  locked?: boolean;
+  error?: string;
+}
+
+export interface PropNodeData extends Record<string, unknown> {
+  kind: "prop";
+  propId: string;
+  name: string;
+  vaultAssetId?: string;
+  visualPrompt: string;
+  scaleNote?: string;
+  stateVariants?: string[];
+  continuityLock?: string;
   imageUrl?: string;
   status: NodeTaskStatus;
   locked?: boolean;
@@ -110,6 +133,9 @@ export interface ShotNodeData extends Record<string, unknown> {
   index: number;
   speakerId: string;
   sceneId?: string;
+  characterIds?: string[];
+  propIds?: string[];
+  hookNote?: string;
   continuous?: boolean;
   shotType: "全景" | "中景" | "特写" | "过肩" | string;
   cameraMove: string;
@@ -159,6 +185,7 @@ export type DramaFlowNode =
   | Node<ScriptNodeData, "script">
   | Node<CharacterNodeData, "character">
   | Node<SceneNodeData, "scene">
+  | Node<PropNodeData, "prop">
   | Node<ShotNodeData, "shot">
   | Node<AudioImportNodeData, "audioImport">
   | Node<ComposerNodeData, "composer">;
@@ -221,6 +248,7 @@ export interface DramaTemplatePreset {
     role: string;
     avatarColor: string;
     appearanceBible: string;
+    silentOnly?: boolean;
     voiceEngine: CharacterNodeData["voiceEngine"];
     voiceId: string;
     voiceName: string;
@@ -231,11 +259,22 @@ export interface DramaTemplatePreset {
     environmentPrompt: string;
     lightingStyle: string;
   }>;
+  props?: Array<{
+    id: string;
+    name: string;
+    visualPrompt: string;
+    scaleNote?: string;
+    stateVariants?: string[];
+    continuityLock?: string;
+  }>;
   shots: Array<{
     id: string;
     index: number;
     speakerId: string;
     sceneId: string;
+    characterIds?: string[];
+    propIds?: string[];
+    hookNote?: string;
     shotType: string;
     cameraMove: string;
     dialogue: string;
@@ -492,6 +531,7 @@ export function buildDramaGraphFromTemplate(
         role: ch.role,
         avatarColor: ch.avatarColor,
         appearanceBible: ch.appearanceBible,
+        silentOnly: ch.silentOnly,
         voiceEngine: ch.voiceEngine,
         voiceId: ch.voiceId,
         voiceName: ch.voiceName,
@@ -537,6 +577,35 @@ export function buildDramaGraphFromTemplate(
     anchorY += 220;
   });
 
+  const propNodeMap = new Map<string, string>();
+  (preset.props || []).forEach((pr) => {
+    const nodeId = `prop-node-${pr.id}`;
+    propNodeMap.set(pr.id, nodeId);
+    nodes.push({
+      id: nodeId,
+      type: "prop",
+      position: { x: 430, y: anchorY },
+      data: {
+        kind: "prop",
+        propId: pr.id,
+        name: pr.name,
+        visualPrompt: pr.visualPrompt,
+        scaleNote: pr.scaleNote,
+        stateVariants: pr.stateVariants,
+        continuityLock: pr.continuityLock,
+        status: "idle",
+      },
+    });
+    edges.push({
+      id: `edge-${scriptNodeId}-${nodeId}`,
+      source: scriptNodeId,
+      target: nodeId,
+      animated: false,
+      style: { stroke: "#f97316", strokeWidth: 1.5 },
+    });
+    anchorY += 210;
+  });
+
   const composerNodeId = "composer-main";
   let shotY = 40;
   let prevShotNodeId: string | null = null;
@@ -553,6 +622,9 @@ export function buildDramaGraphFromTemplate(
         index: shot.index,
         speakerId: shot.speakerId,
         sceneId: shot.sceneId,
+        characterIds: shot.characterIds,
+        propIds: shot.propIds,
+        hookNote: shot.hookNote,
         shotType: shot.shotType,
         cameraMove: shot.cameraMove,
         dialogue: shot.dialogue,
@@ -583,6 +655,17 @@ export function buildDramaGraphFromTemplate(
         style: { stroke: "#06b6d4", strokeWidth: 1.5, strokeDasharray: "4 4" },
       });
     }
+    (shot.propIds || []).forEach((pid) => {
+      const propNodeId = propNodeMap.get(pid);
+      if (propNodeId) {
+        edges.push({
+          id: `edge-${propNodeId}-${nodeId}`,
+          source: propNodeId,
+          target: nodeId,
+          style: { stroke: "#f97316", strokeWidth: 1.4, strokeDasharray: "3 3" },
+        });
+      }
+    });
     if (prevShotNodeId) {
       edges.push({
         id: `edge-seq-${prevShotNodeId}-${nodeId}`,
@@ -637,7 +720,7 @@ export function layoutDramaNodesCleanly(nodes: DramaFlowNode[]): DramaFlowNode[]
       maxY = Math.max(maxY, scriptY);
       return next;
     }
-    if (node.type === "character" || node.type === "scene") {
+    if (node.type === "character" || node.type === "scene" || node.type === "prop") {
       const next = { ...node, position: { x: 430, y: col1Y } };
       col1Y += 235;
       maxY = Math.max(maxY, col1Y);
@@ -702,6 +785,7 @@ export function flowGraphToSchemaProject(
 
   const characters: DramaProjectSchema["characters"] = [];
   const scenes: DramaProjectSchema["scenes"] = [];
+  const props: NonNullable<DramaProjectSchema["props"]> = [];
   const shots: DramaProjectSchema["shots"] = [];
 
   for (const n of nodes) {
@@ -740,7 +824,37 @@ export function flowGraphToSchemaProject(
           pitch: d.pitch,
         },
         portrait: portraitId || undefined,
+        silent_only: d.silentOnly,
+        ref_asset_paths: d.refAssetPaths,
         ref_images: d.refImages,
+      });
+    } else if (n.type === "prop") {
+      const d = n.data;
+      let anchorId = prevProject?.props?.find((pr) => pr.id === d.propId)?.anchor || "";
+      if (d.imageUrl && (!anchorId || assets[anchorId]?.url !== d.imageUrl)) {
+        anchorId = `asset_prop_${d.propId}`;
+        assets[anchorId] = { id: anchorId, kind: "image", url: d.imageUrl, prompt: d.visualPrompt };
+      }
+      if (!d.imageUrl) anchorId = "";
+      const key = `image.prop:${d.propId}`;
+      const existing = nodeStates[key];
+      nodeStates[key] = {
+        status: existing?.status || (d.imageUrl ? "ready" : "pending"),
+        input_hash: existing?.input_hash || "",
+        output: anchorId || existing?.output,
+        locked: Boolean(d.locked),
+        attempts: existing?.attempts || 0,
+        error: d.error,
+      };
+      props.push({
+        id: d.propId,
+        name: d.name,
+        visual_prompt: d.visualPrompt,
+        scale_note: d.scaleNote,
+        state_variants: d.stateVariants,
+        anchor: anchorId || undefined,
+        vault_asset_id: d.vaultAssetId,
+        continuity_lock: d.continuityLock,
       });
     } else if (n.type === "scene") {
       const d = n.data;
@@ -832,6 +946,9 @@ export function flowGraphToSchemaProject(
         index: d.index,
         scene_id: d.sceneId,
         speaker_id: d.speakerId,
+        character_ids: d.characterIds,
+        prop_ids: d.propIds,
+        hook_note: d.hookNote,
         continuous: d.continuous,
         shot_type: d.shotType,
         camera_move: d.cameraMove,
@@ -858,6 +975,10 @@ export function flowGraphToSchemaProject(
     id: projectId,
     schema_version: 1,
     revision: prevProject?.revision || 1,
+    series_id: s?.seriesId ?? prevProject?.series_id,
+    episode_number: s?.episodeNumber ?? prevProject?.episode_number,
+    collection_id: s?.collectionId ?? prevProject?.collection_id,
+    outline: s?.outlineSpec ?? prevProject?.outline,
     script: {
       title: s?.title || "未命名短剧",
       outline: s?.outline || "",
@@ -866,6 +987,7 @@ export function flowGraphToSchemaProject(
       style: s?.stylePreset || "电影感写实",
       style_snapshot: s?.styleSnapshot || prevProject?.script?.style_snapshot,
       negative_prompt: s?.negativePrompt || prevProject?.script?.negative_prompt,
+      target_duration_sec: s?.targetDurationSec ?? prevProject?.script?.target_duration_sec,
       routing_policy: s?.routingPolicy || "free_first",
       script_model_override: s?.scriptModelOverride,
       image_model_override: s?.imageModelOverride,
@@ -891,6 +1013,7 @@ export function flowGraphToSchemaProject(
     analysis: prevProject?.analysis,
     characters,
     scenes,
+    props: props.length > 0 ? props : prevProject?.props,
     shots: shots.sort((a, b) => a.index - b.index),
     assets,
     nodes: nodeStates,
@@ -916,6 +1039,7 @@ export function applyBackendProjectToFlow(
         role: c.role,
         avatarColor: c.avatar_color || "#2563eb",
         appearanceBible: c.appearance_bible,
+        silentOnly: c.silent_only,
         voiceEngine: (c.voice.engine as CharacterNodeData["voiceEngine"]) || "edge-tts",
         voiceId: c.voice.id,
         voiceName: c.voice.name || c.voice.id,
@@ -926,11 +1050,22 @@ export function applyBackendProjectToFlow(
         environmentPrompt: sc.environment,
         lightingStyle: sc.lighting,
       })),
+      props: (proj.props || []).map((pr) => ({
+        id: pr.id,
+        name: pr.name,
+        visualPrompt: pr.visual_prompt || "",
+        scaleNote: pr.scale_note,
+        stateVariants: pr.state_variants,
+        continuityLock: pr.continuity_lock,
+      })),
       shots: proj.shots.map((sh) => ({
         id: sh.id,
         index: sh.index,
         speakerId: sh.speaker_id || "",
         sceneId: sh.scene_id || "",
+        characterIds: sh.character_ids,
+        propIds: sh.prop_ids,
+        hookNote: sh.hook_note,
         shotType: sh.shot_type,
         cameraMove: sh.camera_move,
         dialogue: sh.dialogue,
@@ -951,6 +1086,11 @@ export function applyBackendProjectToFlow(
         position: pos,
         data: {
           ...node.data,
+          seriesId: proj.series_id,
+          episodeNumber: proj.episode_number,
+          collectionId: proj.collection_id,
+          outlineSpec: proj.outline,
+          targetDurationSec: proj.script.target_duration_sec,
           styleSnapshot: proj.script.style_snapshot,
           negativePrompt: proj.script.negative_prompt,
           scriptModelOverride: proj.script.script_model_override,
@@ -985,6 +1125,8 @@ export function applyBackendProjectToFlow(
           ...node.data,
           vaultAssetId: char?.vault_asset_id,
           continuityLocks: char?.continuity_locks,
+          silentOnly: char?.silent_only,
+          refAssetPaths: char?.ref_asset_paths,
           refImages: char?.ref_images,
           portraitPrompt: char?.portrait_prompt,
           speed: char?.voice.speed ?? 1.0,
@@ -1008,6 +1150,26 @@ export function applyBackendProjectToFlow(
           vaultAssetId: sc?.vault_asset_id,
           lightingVariant: sc?.lighting_variant,
           visualAnchors: sc?.visual_anchors,
+          imageUrl: url,
+          status: mapBackendNodeStatus(st),
+          locked: Boolean(st?.locked),
+          error: st?.error,
+        },
+      };
+    }
+    if (node.type === "prop") {
+      const pr = (proj.props || []).find((p) => p.id === node.data.propId);
+      const st = proj.nodes[`image.prop:${node.data.propId}`];
+      const url = (pr?.anchor && proj.assets[pr.anchor]?.url) || (st?.output && proj.assets[st.output]?.url);
+      return {
+        ...node,
+        position: pos,
+        data: {
+          ...node.data,
+          vaultAssetId: pr?.vault_asset_id,
+          scaleNote: pr?.scale_note,
+          stateVariants: pr?.state_variants,
+          continuityLock: pr?.continuity_lock,
           imageUrl: url,
           status: mapBackendNodeStatus(st),
           locked: Boolean(st?.locked),
@@ -1069,6 +1231,9 @@ export function applyBackendProjectToFlow(
         position: pos,
         data: {
           ...node.data,
+          characterIds: sh?.character_ids ?? node.data.characterIds,
+          propIds: sh?.prop_ids ?? node.data.propIds,
+          hookNote: sh?.hook_note ?? node.data.hookNote,
           continuous: sh?.continuous,
           audioRoute: sh?.audio_route,
           blockingNote: sh?.blocking_note,

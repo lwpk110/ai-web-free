@@ -59,6 +59,11 @@ type CandidateKeyframeExecutor interface {
 	GenerateKeyframeCandidates(ctx context.Context, proj *DramaProject, shot ShotSpec, refImageURLs []string, count int) (primary AssetSpec, extras []AssetSpec, modelUsed string, degraded bool, statusNote string, err error)
 }
 
+// PropExecutor 可选的道具设定锚点图生成接口。
+type PropExecutor interface {
+	GeneratePropAnchor(ctx context.Context, proj *DramaProject, prop PropSpec) (asset AssetSpec, modelUsed string, err error)
+}
+
 type RunOptions struct {
 	Targets          []string `json:"targets,omitempty"`
 	Force            []string `json:"force,omitempty"`
@@ -539,11 +544,11 @@ func stageOrder(key string) int {
 		return 1
 	case key == "script.highlights":
 		return 2
-	case key == "bible.characters", key == "bible.scenes":
+	case key == "bible.characters", key == "bible.scenes", key == "bible.props":
 		return 3
 	case key == "storyboard.shots":
 		return 4
-	case key == "cast", key == "after_cast", strings.HasPrefix(key, "image.portrait:"), strings.HasPrefix(key, "image.scene:"):
+	case key == "cast", key == "after_cast", strings.HasPrefix(key, "image.portrait:"), strings.HasPrefix(key, "image.scene:"), strings.HasPrefix(key, "image.prop:"):
 		return 5
 	case key == "keyframes", key == "after_keyframes", strings.HasPrefix(key, "image.keyframe:"), strings.HasPrefix(key, "tts.line:"):
 		return 6
@@ -564,7 +569,7 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		return nil
 	case key == "script.highlights":
 		return []string{"script.analyze"}
-	case key == "bible.characters", key == "bible.scenes":
+	case key == "bible.characters", key == "bible.scenes", key == "bible.props":
 		return []string{"script.highlights"}
 	case key == "storyboard.shots":
 		return []string{"bible.characters", "bible.scenes"}
@@ -577,6 +582,8 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		if includeBreakdown {
 			return []string{"bible.scenes"}
 		}
+		return nil
+	case strings.HasPrefix(key, "image.prop:"):
 		return nil
 	case strings.HasPrefix(key, "tts.line:"):
 		if includeBreakdown {
@@ -601,6 +608,11 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		if sh.SceneID != "" {
 			if sc := findScene(proj, sh.SceneID); sc != nil {
 				deps = append(deps, SceneNodeKey(sc.ID))
+			}
+		}
+		for _, pid := range sh.PropIDs {
+			if pr := findProp(proj, pid); pr != nil {
+				deps = append(deps, PropNodeKey(pr.ID))
 			}
 		}
 		if sh.Continuous {
@@ -953,6 +965,10 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 		schedMu.Lock()
 		if len(readyToLaunch) == 0 && len(inFlight) == 0 {
 			schedMu.Unlock()
+			if sum.Running > 0 {
+				// 上一轮在途节点在解锁间隙已完成，重新扫描以调度下游或收敛完成态
+				continue
+			}
 			// 防御性退出，避免死循环
 			e.finishRun(state, "partial", "无可调度节点，结束运行", curProj.Revision)
 			return
@@ -1030,6 +1046,25 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 			}
 			asset, modelUsed, lastErr = e.executor.GenerateSceneAnchor(ctx, projSnap, *sc)
 
+		case strings.HasPrefix(nodeKey, "image.prop:"):
+			pid := strings.TrimPrefix(nodeKey, "image.prop:")
+			pr := findProp(projSnap, pid)
+			if pr == nil {
+				lastErr = fmt.Errorf("prop %s not found", pid)
+				break
+			}
+			if pe, ok := e.executor.(PropExecutor); ok && pe != nil {
+				asset, modelUsed, lastErr = pe.GeneratePropAnchor(ctx, projSnap, *pr)
+			} else {
+				// 兜底复用 SceneAnchor 接口保持兼容
+				asset, modelUsed, lastErr = e.executor.GenerateSceneAnchor(ctx, projSnap, SceneSpec{
+					ID:          pr.ID,
+					Name:        pr.Name,
+					Environment: pr.VisualPrompt,
+					Lighting:    pr.ScaleNote,
+				})
+			}
+
 		case strings.HasPrefix(nodeKey, "image.keyframe:"):
 			shid := strings.TrimPrefix(nodeKey, "image.keyframe:")
 			sh := findShot(projSnap, shid)
@@ -1067,10 +1102,25 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 					appendRef(resolveRef(ch.Portrait))
 				}
 			}
+			for _, cid := range sh.CharacterIDs {
+				if ch := findChar(projSnap, cid); ch != nil {
+					if ch.RefImages.AnchorFull != "" || ch.RefImages.FaceClose != "" {
+						appendRef(resolveRef(ch.RefImages.AnchorFull))
+						appendRef(resolveRef(ch.RefImages.FaceClose))
+					} else {
+						appendRef(resolveRef(ch.Portrait))
+					}
+				}
+			}
 			if sc := findScene(projSnap, sh.SceneID); sc != nil {
 				appendRef(resolveRef(sc.Anchor))
 				for _, va := range sc.VisualAnchors {
 					appendRef(resolveRef(va))
+				}
+			}
+			for _, pid := range sh.PropIDs {
+				if pr := findProp(projSnap, pid); pr != nil {
+					appendRef(resolveRef(pr.Anchor))
 				}
 			}
 			for _, refID := range sh.ReferenceAssetIDs {
@@ -1277,6 +1327,9 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 				if latestProj.Characters[i].RefImages.AnchorFull == "" {
 					latestProj.Characters[i].RefImages.AnchorFull = outputID
 				}
+				if asset.VaultAssetID != "" {
+					latestProj.Characters[i].VaultAssetID = asset.VaultAssetID
+				}
 			}
 		}
 	case strings.HasPrefix(nodeKey, "image.scene:") && outputID != "":
@@ -1284,6 +1337,19 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 		for i := range latestProj.Scenes {
 			if latestProj.Scenes[i].ID == sid {
 				latestProj.Scenes[i].Anchor = outputID
+				if asset.VaultAssetID != "" {
+					latestProj.Scenes[i].VaultAssetID = asset.VaultAssetID
+				}
+			}
+		}
+	case strings.HasPrefix(nodeKey, "image.prop:") && outputID != "":
+		pid := strings.TrimPrefix(nodeKey, "image.prop:")
+		for i := range latestProj.Props {
+			if latestProj.Props[i].ID == pid {
+				latestProj.Props[i].Anchor = outputID
+				if asset.VaultAssetID != "" {
+					latestProj.Props[i].VaultAssetID = asset.VaultAssetID
+				}
 			}
 		}
 	case strings.HasPrefix(nodeKey, "image.keyframe:") && outputID != "":

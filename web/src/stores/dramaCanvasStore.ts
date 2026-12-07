@@ -763,8 +763,16 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
 
         let targetId = DEFAULT_PROJECT_ID;
         try {
+          const hash = window.location.hash || "";
+          const qIdx = hash.indexOf("?");
+          const hashProjectId = qIdx >= 0 ? (new URLSearchParams(hash.slice(qIdx + 1)).get("project") || "").trim() : "";
           const savedId = window.localStorage.getItem(ACTIVE_PROJECT_KEY);
-          if (savedId) targetId = savedId;
+          if (hashProjectId) {
+            targetId = hashProjectId;
+            window.localStorage.setItem(ACTIVE_PROJECT_KEY, hashProjectId);
+          } else if (savedId) {
+            targetId = savedId;
+          }
         } catch {
           /* noop */
         }

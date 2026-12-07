@@ -239,7 +239,8 @@ func (h *GalleryHandler) UpdateMetadata(c *gin.Context) {
 
 func normalizeGalleryCategory(category string) string {
 	switch strings.TrimSpace(category) {
-	case "character_portrait", "scene_anchor", "storyboard_frame", "reference", "general":
+	case "character_portrait", "scene_anchor", "storyboard_frame", "reference", "general",
+		"short-drama", "character", "scene", "prop", "storyboard":
 		return strings.TrimSpace(category)
 	default:
 		return "general"
@@ -671,6 +672,58 @@ func (h *GalleryHandler) SyncPromptFavorites(c *gin.Context) {
 
 // ─── 内部助手函数 ────────────────────────────────────────────────────
 
+// SaveWorkInternal 供后端内部服务（MCP / 短剧执行器 / 生图管线）自动落盘并入库图片工坊画廊。
+func (h *GalleryHandler) SaveWorkInternal(ctx context.Context, req SaveWorkRequest, clientIP string) (*db.GalleryWork, error) {
+	return h.processAndSaveSingleWork(ctx, req, clientIP)
+}
+
+// GetWorkByID 根据 ID 查询画廊作品元数据。
+func (h *GalleryHandler) GetWorkByID(id string) (*db.GalleryWork, bool) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return nil, false
+	}
+	if h.db == nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, w := range h.memWorks {
+			if w.ID == cleanID {
+				cp := w
+				return &cp, true
+			}
+		}
+		return nil, false
+	}
+	var work db.GalleryWork
+	if err := h.db.Omit("blob_data").First(&work, "id = ?", cleanID).Error; err != nil {
+		return nil, false
+	}
+	return &work, true
+}
+
+// ResolveWorkLocalPath 解析画廊作品对应的本地磁盘绝对路径（若底层为本地或分层存储）。
+func (h *GalleryHandler) ResolveWorkLocalPath(work *db.GalleryWork) string {
+	if work == nil || h.storageEngine == nil {
+		return ""
+	}
+	rel := strings.TrimSpace(work.FilePath)
+	if rel == "" && strings.HasPrefix(work.URL, "/storage/") {
+		rel = strings.TrimPrefix(work.URL, "/storage/")
+	}
+	if rel == "" {
+		return ""
+	}
+	if lpr, ok := h.storageEngine.(storage.LocalPathResolver); ok && lpr != nil {
+		if fp, exists := lpr.LocalFilePath(rel); exists {
+			if abs, err := filepath.Abs(fp); err == nil {
+				return filepath.Clean(abs)
+			}
+			return filepath.Clean(fp)
+		}
+	}
+	return ""
+}
+
 func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveWorkRequest, clientIP string) (*db.GalleryWork, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
@@ -706,9 +759,16 @@ func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveW
 				binaryData = decoded
 			}
 		}
+	} else if strings.HasPrefix(req.URL, "/storage/") {
+		if data, mt, _, ok := LoadLocalImageAsset(req.URL, h.storageEngine, h.db); ok && len(data) > 0 {
+			binaryData = data
+			if mt != "" {
+				mimeType = mt
+			}
+		}
 	} else if strings.HasPrefix(req.URL, "http://") || strings.HasPrefix(req.URL, "https://") {
 		// 3. 远端 URL：如果可用则尝试下载转存为本地文件
-		client := &http.Client{Timeout: 5 * time.Second}
+		client := &http.Client{Timeout: 15 * time.Second}
 		resp, err := client.Get(req.URL)
 		if err == nil && resp.StatusCode == 200 {
 			data, readErr := io.ReadAll(resp.Body)
@@ -727,7 +787,12 @@ func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveW
 	filePath := ""
 	fileSize := int64(len(binaryData))
 
-	if len(binaryData) > 0 && h.storageEngine != nil {
+	if strings.HasPrefix(req.URL, "/storage/") && len(binaryData) > 0 {
+		filePath = strings.TrimPrefix(req.URL, "/storage/")
+		if h.storageEngine != nil {
+			storageType = h.storageEngine.Type()
+		}
+	} else if len(binaryData) > 0 && h.storageEngine != nil {
 		savedURL, savedPath, saveErr := h.storageEngine.Save(ctx, id, binaryData, mimeType)
 		if saveErr == nil {
 			url = savedURL
@@ -777,6 +842,13 @@ func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveW
 	// 仅在无物理文件落盘时保存 BlobData 作为兜底
 	if storageType == "blob" || storageType == "memory" {
 		work.BlobData = binaryData
+	}
+
+	if h.db == nil {
+		h.mu.Lock()
+		h.memWorks = append([]db.GalleryWork{work}, h.memWorks...)
+		h.mu.Unlock()
+		return &work, nil
 	}
 
 	if err := h.db.Save(&work).Error; err != nil {

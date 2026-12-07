@@ -37,6 +37,7 @@ import {
   ScrollText,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -44,7 +45,16 @@ import {
   Workflow,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchUserAssetById, fetchVoices, type DramaRoutingPolicy, type UserAsset, type VoiceDescriptor } from "../api/client";
+import {
+  exportDramaJianyingDraft,
+  fetchUserAssetById,
+  fetchVoices,
+  validateDramaProject,
+  type DramaRoutingPolicy,
+  type DramaValidationReport,
+  type UserAsset,
+  type VoiceDescriptor,
+} from "../api/client";
 import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
 import {
   AssetVaultPickerModal,
@@ -188,6 +198,11 @@ export const ShortDramaStudio: React.FC = () => {
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
+  const [validationOpen, setValidationOpen] = useState(false);
+  const [validationBusy, setValidationBusy] = useState(false);
+  const [validationReport, setValidationReport] = useState<DramaValidationReport | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [jianyingMsg, setJianyingMsg] = useState<string | null>(null);
   const [assetDrawer, setAssetDrawer] = useState<"gallery" | "audio" | "prompts" | null>(null);
   const [playerOpen, setPlayerOpen] = useState(false);
   const [themeMode, setThemeMode] = useState<"light" | "dark">(() =>
@@ -210,10 +225,20 @@ export const ShortDramaStudio: React.FC = () => {
 
   useEffect(() => {
     const syncFromHash = () => {
-      const h = window.location.hash.toLowerCase();
-      if (h.startsWith("#/drama") && h.includes("view=project")) {
+      const hash = window.location.hash || "";
+      const lower = hash.toLowerCase();
+      const qIdx = hash.indexOf("?");
+      const params = qIdx >= 0 ? new URLSearchParams(hash.slice(qIdx + 1)) : null;
+      const requestedProjectId = (params?.get("project") || "").trim();
+      if (requestedProjectId) {
+        const st = useDramaCanvasStore.getState();
+        if (st.initialized && st.projectId !== requestedProjectId) {
+          void st.loadProject(requestedProjectId);
+        }
+      }
+      if (lower.startsWith("#/drama") && params?.get("view") === "project") {
         setViewMode("project");
-      } else if (h === "#/drama" || h === "#/drama/") {
+      } else if (lower === "#/drama" || lower === "#/drama/" || (lower.startsWith("#/drama") && params?.has("project") && params?.get("view") !== "project")) {
         if (useDramaCanvasStore.getState().viewMode === "project") {
           setViewMode("canvas");
         }
@@ -751,6 +776,12 @@ export const ShortDramaStudio: React.FC = () => {
           void useDramaCanvasStore.getState().retrySingleNode(`image.scene:${node.data.sceneId}`).catch(() => {});
         }
       },
+      onGenerateProp: (id: string) => {
+        const node = useDramaCanvasStore.getState().nodes.find((n) => n.id === id && n.type === "prop");
+        if (node?.type === "prop") {
+          void useDramaCanvasStore.getState().retrySingleNode(`image.prop:${node.data.propId}`).catch(() => {});
+        }
+      },
       onGenerateShotAudio: (id: string) => {
         const node = useDramaCanvasStore.getState().nodes.find((n) => n.id === id && n.type === "shot");
         if (node?.type === "shot") {
@@ -1023,6 +1054,29 @@ export const ShortDramaStudio: React.FC = () => {
                 <span>{bottleneckCount} 处卡点阻断</span>
               </button>
             )}
+
+            <button
+              type="button"
+              disabled={validationBusy}
+              onClick={async () => {
+                setValidationOpen(true);
+                setValidationBusy(true);
+                setValidationError(null);
+                try {
+                  const rep = await validateDramaProject(projectId);
+                  setValidationReport(rep);
+                } catch (err) {
+                  setValidationError(err instanceof Error ? err.message : "质检请求失败");
+                } finally {
+                  setValidationBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2.5 py-1 text-xs transition-colors hover:bg-[var(--bg-surface-hover)]"
+              title="运行纯 Go 内生短剧质检硬门禁（时长、哑角、参考图、连续性）"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+              质检门
+            </button>
 
             <button
               type="button"
@@ -1742,6 +1796,106 @@ export const ShortDramaStudio: React.FC = () => {
           allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
           title="从资产库引用角色、场景、道具、剧本或素材到画布"
         />
+
+        {validationOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <div className="w-full max-w-2xl rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 shadow-xl space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className={`h-4 w-4 ${validationReport?.passed ? "text-emerald-500" : "text-amber-500"}`} />
+                  <span className="text-sm font-semibold">短剧质量硬门禁报告</span>
+                  {validationReport && (
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        validationReport.passed
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {validationReport.passed ? "通过" : `阻断 (${validationReport.errors.length} 错误)`}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setValidationOpen(false)}
+                  className="rounded px-2 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-surface-hover)]"
+                >
+                  关闭
+                </button>
+              </div>
+
+              {validationBusy ? (
+                <div className="py-6 text-center text-xs text-[var(--text-muted)]">正在执行规则校验...</div>
+              ) : validationError ? (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-500">{validationError}</div>
+              ) : validationReport && (
+                <div className="space-y-3 max-h-[65vh] overflow-y-auto text-xs">
+                  <div className="grid grid-cols-3 gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-2.5 text-[11px]">
+                    <div>分镜数: {validationReport.metrics.shot_count}</div>
+                    <div>总时长: {validationReport.metrics.total_duration_sec.toFixed(1)}s</div>
+                    <div>角色/场景/道具: {validationReport.metrics.character_count}/{validationReport.metrics.scene_count}/{validationReport.metrics.prop_count}</div>
+                  </div>
+                  {validationReport.errors.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-rose-500">硬红线错误 ({validationReport.errors.length})</div>
+                      {validationReport.errors.map((issue, idx) => (
+                        <div key={idx} className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-2">
+                          <div className="font-medium text-rose-600 dark:text-rose-400">[{issue.code}] {issue.message}</div>
+                          {issue.hint && <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{issue.hint}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {validationReport.warnings.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-amber-500">优化建议 ({validationReport.warnings.length})</div>
+                      {validationReport.warnings.map((issue, idx) => (
+                        <div key={idx} className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2">
+                          <div className="font-medium text-amber-600 dark:text-amber-400">[{issue.code}] {issue.message}</div>
+                          {issue.hint && <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{issue.hint}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {validationReport.errors.length === 0 && validationReport.warnings.length === 0 && (
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-emerald-600 dark:text-emerald-400">
+                      所有质检条目全部通过，无阻断错误或告警。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between border-t border-[var(--border-default)] pt-2.5 text-xs">
+                <span className="truncate text-[11px] text-[var(--text-muted)]">{jianyingMsg || ""}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setJianyingMsg("正在生成剪映草稿目录...");
+                      try {
+                        const res = await exportDramaJianyingDraft(projectId);
+                        setJianyingMsg(`已导出: ${res.output_dir}`);
+                      } catch (err) {
+                        setJianyingMsg(err instanceof Error ? err.message : "导出失败");
+                      }
+                    }}
+                    className="rounded-lg border border-[var(--border-default)] px-3 py-1.5 hover:bg-[var(--bg-surface-hover)]"
+                  >
+                    导出服务端剪映草稿
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setValidationOpen(false)}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
+                  >
+                    完成
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </DramaNodeActionsProvider>
   );

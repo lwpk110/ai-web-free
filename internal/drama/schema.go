@@ -20,14 +20,38 @@ const (
 	StatusDegraded NodeStatus = "degraded"
 )
 
+type OutlineSpec struct {
+	NovelSource       string `json:"novel_source,omitempty"`
+	ChapterRange      string `json:"chapter_range,omitempty"`
+	AdaptationNotes   string `json:"adaptation_notes,omitempty"`
+	HookSummary       string `json:"hook_summary,omitempty"`
+	TargetDurationSec int    `json:"target_duration_sec,omitempty"`
+}
+
+type PropSpec struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	VisualPrompt   string   `json:"visual_prompt,omitempty"`
+	ScaleNote      string   `json:"scale_note,omitempty"`
+	StateVariants  []string `json:"state_variants,omitempty"`
+	Anchor         string   `json:"anchor,omitempty"` // asset_id
+	VaultAssetID   string   `json:"vault_asset_id,omitempty"`
+	ContinuityLock string   `json:"continuity_lock,omitempty"`
+}
+
 type DramaProject struct {
 	ID            string                `json:"id"`
 	SchemaVersion int                   `json:"schema_version"`
 	Revision      int64                 `json:"revision"`
+	SeriesID      string                `json:"series_id,omitempty"`
+	EpisodeNumber int                   `json:"episode_number,omitempty"`
+	CollectionID  string                `json:"collection_id,omitempty"`
+	Outline       *OutlineSpec          `json:"outline,omitempty"`
 	Script        ScriptSpec            `json:"script"`
 	Analysis      AnalysisSpec          `json:"analysis"`
 	Characters    []CharacterSpec       `json:"characters"`
 	Scenes        []SceneSpec           `json:"scenes"`
+	Props         []PropSpec            `json:"props,omitempty"`
 	Shots         []ShotSpec            `json:"shots"`
 	Assets        map[string]AssetSpec  `json:"assets"`
 	Nodes         map[string]*NodeState `json:"nodes"`
@@ -97,12 +121,14 @@ type CharacterSpec struct {
 	Role            string               `json:"role"`
 	AvatarColor     string               `json:"avatar_color,omitempty"`
 	VaultAssetID    string               `json:"vault_asset_id,omitempty"`
+	SilentOnly      bool                 `json:"silent_only,omitempty"`
 	AppearanceBible string               `json:"appearance_bible"`
 	ContinuityLocks []ContinuityLockSpec `json:"continuity_locks,omitempty"`
 	PortraitPrompt  string               `json:"portrait_prompt,omitempty"`
 	Voice           VoiceSpec            `json:"voice"`
 	Portrait        string               `json:"portrait,omitempty"` // asset_id
 	RefImages       CharacterRefImages   `json:"ref_images,omitempty"`
+	RefAssetPaths   []string             `json:"ref_asset_paths,omitempty"`
 }
 
 type VoiceSpec struct {
@@ -130,11 +156,14 @@ type ShotSpec struct {
 	BeatID              string   `json:"beat_id,omitempty"`
 	SceneID             string   `json:"scene_id,omitempty"`
 	SpeakerID           string   `json:"speaker_id,omitempty"`
+	CharacterIDs        []string `json:"character_ids,omitempty"`
+	PropIDs             []string `json:"prop_ids,omitempty"`
 	Continuous          bool     `json:"continuous,omitempty"`
 	ShotType            string   `json:"shot_type"`
 	CameraMove          string   `json:"camera_move"`
 	Action              string   `json:"action"`
 	Dialogue            string   `json:"dialogue"`
+	HookNote            string   `json:"hook_note,omitempty"`
 	AudioRoute          string   `json:"audio_route,omitempty"` // same_pass | separate
 	BlockingNote        string   `json:"blocking_note,omitempty"`
 	ContinuityNotes     string   `json:"continuity_notes,omitempty"`
@@ -151,13 +180,14 @@ type ShotSpec struct {
 }
 
 type AssetSpec struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"` // image | audio | video
-	URL       string `json:"url"`
-	SHA256    string `json:"sha256,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Prompt    string `json:"prompt,omitempty"`
-	CreatedAt string `json:"created_at,omitempty"`
+	ID           string `json:"id"`
+	Kind         string `json:"kind"` // image | audio | video
+	URL          string `json:"url"`
+	SHA256       string `json:"sha256,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
+	VaultAssetID string `json:"vault_asset_id,omitempty"`
+	CreatedAt    string `json:"created_at,omitempty"`
 }
 
 type NodeState struct {
@@ -213,9 +243,11 @@ func ScriptAnalyzeNodeKey() string         { return "script.analyze" }
 func ScriptHighlightsNodeKey() string      { return "script.highlights" }
 func BibleCharactersNodeKey() string       { return "bible.characters" }
 func BibleScenesNodeKey() string           { return "bible.scenes" }
+func BiblePropsNodeKey() string            { return "bible.props" }
 func StoryboardShotsNodeKey() string       { return "storyboard.shots" }
 func PortraitNodeKey(charID string) string { return "image.portrait:" + charID }
 func SceneNodeKey(sceneID string) string   { return "image.scene:" + sceneID }
+func PropNodeKey(propID string) string     { return "image.prop:" + propID }
 func KeyframeNodeKey(shotID string) string { return "image.keyframe:" + shotID }
 func TTSNodeKey(shotID string) string      { return "tts.line:" + shotID }
 func VideoNodeKey(shotID string) string    { return "video.clip:" + shotID }

@@ -25,6 +25,7 @@ import {
   type AudioImportNodeData,
   type CharacterNodeData,
   type ComposerNodeData,
+  type PropNodeData,
   type SceneNodeData,
   type ScriptNodeData,
   type ShotNodeData,
@@ -36,6 +37,7 @@ export interface DramaNodeActionCallbacks {
   onRunPipeline: () => void;
   onGenerateCharacter: (nodeId: string) => void;
   onGenerateScene: (nodeId: string) => void;
+  onGenerateProp?: (nodeId: string) => void;
   onGenerateShotAudio: (nodeId: string) => void;
   onGenerateShotKeyframe: (nodeId: string) => void;
   onGenerateShotVideo: (nodeId: string) => void;
@@ -141,7 +143,14 @@ export const ScriptCanvasNode: React.FC<NodeProps> = ({ data, selected }) => {
             <div className="truncate text-xs font-semibold">{d.title || "剧本主控节点"}</div>
             <div className="text-[10px] text-[var(--text-muted)]">
               {d.genre} · {d.aspectRatio}
+              {d.seriesId ? ` · ${d.seriesId}` : ""}
+              {d.episodeNumber ? ` #${d.episodeNumber}` : ""}
             </div>
+            {(d.lockedImageModel || d.lockedVideoModel) && (
+              <div className="mt-0.5 truncate text-[10px] text-emerald-600 dark:text-emerald-400">
+                锁渠道: {d.lockedImageModel || d.lockedVideoModel}
+              </div>
+            )}
           </div>
         </div>
         <StatusBadge status={d.status} />
@@ -208,7 +217,14 @@ export const CharacterCanvasNode: React.FC<NodeProps> = ({ id, data, selected })
             {d.name?.slice(0, 1) || <User className="h-3.5 w-3.5" />}
           </div>
           <div className="min-w-0">
-            <div className="truncate text-xs font-semibold">{d.name}</div>
+            <div className="flex items-center gap-1 min-w-0">
+              <span className="truncate text-xs font-semibold">{d.name}</span>
+              {d.silentOnly && (
+                <span className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium text-amber-700 dark:text-amber-300">
+                  哑角
+                </span>
+              )}
+            </div>
             <div className="text-[10px] text-[var(--text-muted)]">{d.role} · 角色视觉/音色锚点</div>
           </div>
         </div>
@@ -295,6 +311,56 @@ export const SceneCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => 
           <ImageIcon className="h-3 w-3 text-sky-500" />
           {d.imageUrl ? "重绘空镜" : "生成空镜"}
         </button>
+      </div>
+    </BaseCard>
+  );
+};
+
+export const PropCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
+  const d = data as PropNodeData;
+  const actions = useNodeActions();
+  return (
+    <BaseCard selected={selected} accentColor="#f97316" widthClass="w-[285px]">
+      <Handle type="target" position={Position.Left} className="!h-2.5 !w-2.5 !bg-orange-500" />
+      <Handle type="source" position={Position.Right} className="!h-2.5 !w-2.5 !bg-orange-500" />
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Sparkles className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+          <span className="truncate text-xs font-semibold">{d.name || "未命名道具"}</span>
+        </div>
+        <StatusBadge status={d.status} />
+      </div>
+
+      <div className="mt-2 h-20 w-full overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] flex items-center justify-center">
+        {d.imageUrl ? (
+          <img src={toThumbImageUrl(d.imageUrl, 480)} alt={d.name} loading="lazy" decoding="async" className="h-full w-full object-cover" />
+        ) : (
+          <div className="text-[10px] text-[var(--text-muted)] px-2 text-center line-clamp-2">
+            {d.visualPrompt || "关键叙事道具锚点"}
+          </div>
+        )}
+      </div>
+
+      {d.error && <div className="mt-1 truncate text-[10px] text-rose-500">{d.error}</div>}
+
+      <div className="nodrag mt-2 flex items-center justify-between gap-2">
+        <span className="truncate text-[10px] text-[var(--text-muted)]">
+          {d.scaleNote || d.continuityLock || (d.vaultAssetId ? `Vault #${d.vaultAssetId.slice(0, 8)}` : "道具锚点")}
+        </span>
+        {actions.onGenerateProp && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.onGenerateProp?.(id);
+            }}
+            disabled={d.status === "running"}
+            className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-medium hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
+          >
+            <ImageIcon className="h-3 w-3 text-orange-500" />
+            {d.imageUrl ? "重绘道具" : "生成道具"}
+          </button>
+        )}
       </div>
     </BaseCard>
   );
@@ -552,6 +618,7 @@ export const DRAMA_NODE_TYPES: NodeTypes = {
   script: ScriptCanvasNode,
   character: CharacterCanvasNode,
   scene: SceneCanvasNode,
+  prop: PropCanvasNode,
   shot: ShotCanvasNode,
   audioImport: AudioImportCanvasNode,
   composer: ComposerCanvasNode,

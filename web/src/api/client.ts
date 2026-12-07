@@ -2903,13 +2903,78 @@ export interface DramaAssetSchema {
   sha256?: string;
   model?: string;
   prompt?: string;
+  vault_asset_id?: string;
   created_at?: string;
+}
+
+export interface DramaOutlineSpec {
+  novel_source?: string;
+  chapter_range?: string;
+  adaptation_notes?: string;
+  hook_summary?: string;
+  target_duration_sec?: number;
+}
+
+export interface DramaPropSpec {
+  id: string;
+  name: string;
+  visual_prompt?: string;
+  scale_note?: string;
+  state_variants?: string[];
+  anchor?: string;
+  vault_asset_id?: string;
+  continuity_lock?: string;
+}
+
+export interface DramaValidationIssue {
+  code: string;
+  severity: "error" | "warning";
+  node_key?: string;
+  shot_id?: string;
+  message: string;
+  hint?: string;
+}
+
+export interface DramaValidationReport {
+  passed: boolean;
+  errors: DramaValidationIssue[];
+  warnings: DramaValidationIssue[];
+  metrics: {
+    total_duration_sec: number;
+    target_duration_sec: number;
+    character_count: number;
+    scene_count: number;
+    prop_count: number;
+    shot_count: number;
+    silent_character_count: number;
+    max_dialogue_chars: number;
+    opening_hook_present: boolean;
+  };
+}
+
+export interface DramaJianyingExportResult {
+  project_id: string;
+  title: string;
+  output_dir: string;
+  draft_content_path: string;
+  draft_meta_path: string;
+  srt_path?: string;
+  duration_sec: number;
+  shot_count: number;
+  track_count: number;
+  subtitle_count: number;
+  video_materials: number;
+  audio_materials: number;
 }
 
 export interface DramaProjectSchema {
   id: string;
   schema_version: number;
   revision: number;
+  series_id?: string;
+  episode_number?: number;
+  collection_id?: string;
+  outline?: DramaOutlineSpec;
   script: {
     title: string;
     outline: string;
@@ -2956,6 +3021,8 @@ export interface DramaProjectSchema {
     portrait_prompt?: string;
     voice: { engine: string; id: string; name?: string; speed?: number; pitch?: number };
     portrait?: string;
+    silent_only?: boolean;
+    ref_asset_paths?: string[];
     ref_images?: {
       anchor_full?: string;
       face_close?: string;
@@ -2973,12 +3040,16 @@ export interface DramaProjectSchema {
     visual_anchors?: string[];
     anchor?: string;
   }>;
+  props?: DramaPropSpec[];
   shots: Array<{
     id: string;
     index: number;
     beat_id?: string;
     scene_id?: string;
     speaker_id?: string;
+    character_ids?: string[];
+    prop_ids?: string[];
+    hook_note?: string;
     continuous?: boolean;
     shot_type: string;
     camera_move: string;
@@ -3261,6 +3332,33 @@ export async function pruneDramaProjectAssets(
   );
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error || `Prune assets failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function validateDramaProject(projectId: string): Promise<DramaValidationReport> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/validate`,
+    { method: "GET" },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Validate project failed: HTTP ${res.status}`);
+  return data;
+}
+
+export async function exportDramaJianyingDraft(
+  projectId: string,
+  outputDir?: string,
+): Promise<DramaJianyingExportResult> {
+  const res = await adminFetch(
+    `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/export-jianying`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(outputDir ? { output_dir: outputDir } : {}),
+    },
+  );
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `Export Jianying draft failed: HTTP ${res.status}`);
   return data;
 }
 

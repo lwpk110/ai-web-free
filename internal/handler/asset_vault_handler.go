@@ -718,17 +718,17 @@ func (h *AssetVaultHandler) saveAssetRecord(ctx context.Context, asset db.UserAs
 					}
 					h.mu.Unlock()
 				} else {
-					_ = h.db.Model(&db.UserAsset{}).Where("id = ?", existing.ID).Updates(map[string]interface{}{
-						"is_favorite":     existing.IsFavorite,
-						"is_pinned":       existing.IsPinned,
-						"collection_id":   existing.CollectionID,
-						"parent_asset_id": existing.ParentAssetID,
-						"group_id":        existing.GroupID,
-						"cover_url":       existing.CoverURL,
-						"content_zh":      existing.ContentZH,
-						"tags":            existing.Tags,
-						"updated_at":      existing.UpdatedAt,
-					}).Error
+					_ = h.db.Model(&db.UserAsset{}).Where("id = ?", existing.ID).Select(
+						"is_favorite",
+						"is_pinned",
+						"collection_id",
+						"parent_asset_id",
+						"group_id",
+						"cover_url",
+						"content_zh",
+						"tags",
+						"updated_at",
+					).Updates(existing).Error
 				}
 			}
 		}

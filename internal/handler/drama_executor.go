@@ -32,14 +32,24 @@ import (
 
 // GatewayDramaExecutor 将短剧 DAG 节点执行接入网关的生图账号池、TTS 多引擎、视频通道与 StorageEngine。
 type GatewayDramaExecutor struct {
-	db            *gorm.DB
-	pool          *accounts.Pool
-	registry      *provider.Registry
-	storageEngine storage.StorageEngine
-	imageHandler  *ImageHandler
-	audioHandler  *AudioHandler
-	videoHandler  *VideoHandler
-	chatExec      promptplaza.PoolChatExecutor
+	db             *gorm.DB
+	pool           *accounts.Pool
+	registry       *provider.Registry
+	storageEngine  storage.StorageEngine
+	imageHandler   *ImageHandler
+	audioHandler   *AudioHandler
+	videoHandler   *VideoHandler
+	galleryHandler *GalleryHandler
+	assetVault     *AssetVaultHandler
+	chatExec       promptplaza.PoolChatExecutor
+}
+
+func (e *GatewayDramaExecutor) SetGalleryHandler(gh *GalleryHandler) {
+	e.galleryHandler = gh
+}
+
+func (e *GatewayDramaExecutor) SetAssetVault(av *AssetVaultHandler) {
+	e.assetVault = av
 }
 
 func NewGatewayDramaExecutor(
@@ -509,7 +519,41 @@ func (e *GatewayDramaExecutor) persistImage(
 		return drama.AssetSpec{}, fmt.Errorf("failed to resolve generated image output")
 	}
 
-	if e.db != nil {
+	enrichedTags := append([]string(nil), tags...)
+	if proj != nil {
+		if proj.ID != "" {
+			enrichedTags = append(enrichedTags, "project:"+proj.ID)
+		}
+		if proj.SeriesID != "" {
+			enrichedTags = append(enrichedTags, "series:"+proj.SeriesID)
+		}
+		if proj.EpisodeNumber > 0 {
+			enrichedTags = append(enrichedTags, fmt.Sprintf("ep:%d", proj.EpisodeNumber))
+		}
+	}
+	if strings.TrimSpace(model) != "" {
+		enrichedTags = append(enrichedTags, "model:"+strings.TrimSpace(model))
+	}
+	enrichedTags = normalizeGalleryTags(enrichedTags)
+
+	if e.galleryHandler != nil {
+		_, _ = e.galleryHandler.SaveWorkInternal(ctx, SaveWorkRequest{
+			ID:           idHint,
+			Prompt:       prompt,
+			Model:        model,
+			Size:         size,
+			Quality:      "standard",
+			Mode:         "generations",
+			URL:          localURL,
+			Category:     category,
+			Source:       "drama_canvas",
+			ProjectID:    proj.ID,
+			ProjectTitle: proj.Script.Title,
+			RoleName:     roleName,
+			ShotIndex:    shotIndex,
+			Tags:         enrichedTags,
+		}, "drama-executor")
+	} else if e.db != nil {
 		_ = e.db.Create(&db.GalleryWork{
 			ID:           idHint,
 			Prompt:       prompt,
@@ -524,7 +568,7 @@ func (e *GatewayDramaExecutor) persistImage(
 			ProjectTitle: proj.Script.Title,
 			RoleName:     roleName,
 			ShotIndex:    shotIndex,
-			Tags:         tags,
+			Tags:         enrichedTags,
 		}).Error
 	}
 
@@ -605,6 +649,24 @@ func (e *GatewayDramaExecutor) GeneratePortrait(ctx context.Context, proj *drama
 	}
 	idHint := fmt.Sprintf("char_%s_%d", char.ID, time.Now().UnixMilli())
 	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "character_portrait", char.Name, 0, []string{"短剧画布", "角色设定", char.Role})
+	if err == nil && e.assetVault != nil && asset.URL != "" {
+		metaBytes, _ := json.Marshal(map[string]interface{}{
+			"appearance":       char.AppearanceBible,
+			"role":             char.Role,
+			"silent_only":      char.SilentOnly,
+			"continuity_locks": char.ContinuityLocks,
+			"voice_id":         char.Voice.ID,
+			"project_id":       proj.ID,
+			"series_id":        proj.SeriesID,
+		})
+		if va, vErr := e.assetVault.SyncDramaAnchorToVault(
+			ctx, char.VaultAssetID, proj.CollectionID, "character", proj.ID+":"+char.ID,
+			char.Name, char.AppearanceBible, asset.URL, string(metaBytes),
+			[]string{"短剧角色", proj.Script.Title, "project:" + proj.ID},
+		); vErr == nil && va != nil {
+			asset.VaultAssetID = va.ID
+		}
+	}
 	return asset, usedModel, err
 }
 
@@ -638,6 +700,69 @@ func (e *GatewayDramaExecutor) GenerateSceneAnchor(ctx context.Context, proj *dr
 	}
 	idHint := fmt.Sprintf("scene_%s_%d", scene.ID, time.Now().UnixMilli())
 	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, size, "scene_anchor", scene.Name, 0, []string{"短剧画布", "场景设定"})
+	if err == nil && e.assetVault != nil && asset.URL != "" {
+		metaBytes, _ := json.Marshal(map[string]interface{}{
+			"lighting":         scene.Lighting,
+			"lighting_variant": scene.LightingVariant,
+			"visual_anchors":   scene.VisualAnchors,
+			"project_id":       proj.ID,
+			"series_id":        proj.SeriesID,
+		})
+		if va, vErr := e.assetVault.SyncDramaAnchorToVault(
+			ctx, scene.VaultAssetID, proj.CollectionID, "scene", proj.ID+":"+scene.ID,
+			scene.Name, scene.Environment, asset.URL, string(metaBytes),
+			[]string{"短剧场景", proj.Script.Title, "project:" + proj.ID},
+		); vErr == nil && va != nil {
+			asset.VaultAssetID = va.ID
+		}
+	}
+	return asset, usedModel, err
+}
+
+func (e *GatewayDramaExecutor) GeneratePropAnchor(ctx context.Context, proj *drama.DramaProject, prop drama.PropSpec) (drama.AssetSpec, string, error) {
+	if e.imageHandler == nil {
+		return drama.AssetSpec{}, "", fmt.Errorf("image handler not initialized")
+	}
+	model := e.pickImageModel(proj)
+	if model == "" {
+		return drama.AssetSpec{}, "", fmt.Errorf("当前无可用生图凭据，请在「能力设置」或「配置云端 API Key」中配置硅基流动/百炼/即梦/ChatGPT 生图账号")
+	}
+	prompt := fmt.Sprintf(
+		"Isolated narrative prop reference sheet, clean neutral studio backdrop, crisp material texture and geometry. Prop: %s. Details: %s. Style: %s",
+		prop.Name, prop.VisualPrompt, effectiveStyleText(proj),
+	)
+	if strings.TrimSpace(prop.ScaleNote) != "" {
+		prompt += ". Scale: " + prop.ScaleNote
+	}
+	if strings.TrimSpace(prop.ContinuityLock) != "" {
+		prompt += ". Lock: " + prop.ContinuityLock
+	}
+	prompt = appendNegativePromptClause(prompt, proj.Script.NegativePrompt)
+	imgURL, b64, usedModel, err := e.imageHandler.GenerateImageData(ctx, prompt, model, "1024x1024")
+	if err != nil {
+		return drama.AssetSpec{}, "", err
+	}
+	if usedModel == "" {
+		usedModel = model
+	}
+	idHint := fmt.Sprintf("prop_%s_%d", prop.ID, time.Now().UnixMilli())
+	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "prop", prop.Name, 0, []string{"短剧画布", "道具设定"})
+	if err == nil && e.assetVault != nil && asset.URL != "" {
+		metaBytes, _ := json.Marshal(map[string]interface{}{
+			"scale_ref":       prop.ScaleNote,
+			"state_variants":  prop.StateVariants,
+			"continuity_lock": prop.ContinuityLock,
+			"project_id":      proj.ID,
+			"series_id":       proj.SeriesID,
+		})
+		if va, vErr := e.assetVault.SyncDramaAnchorToVault(
+			ctx, prop.VaultAssetID, proj.CollectionID, "prop", proj.ID+":"+prop.ID,
+			prop.Name, prop.VisualPrompt, asset.URL, string(metaBytes),
+			[]string{"短剧道具", proj.Script.Title, "project:" + proj.ID},
+		); vErr == nil && va != nil {
+			asset.VaultAssetID = va.ID
+		}
+	}
 	return asset, usedModel, err
 }
 
