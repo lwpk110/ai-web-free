@@ -194,8 +194,10 @@ const ASPECT_OPTIONS = [
 
 const GALLERY_CATEGORIES = [
   { value: "all", label: "全部作品" },
+  { value: "short-drama", label: "短剧创作" },
   { value: "character_portrait", label: "角色设定" },
   { value: "scene_anchor", label: "场景设定" },
+  { value: "prop", label: "核心道具" },
   { value: "storyboard_frame", label: "分镜首帧" },
   { value: "reference", label: "参考素材" },
   { value: "general", label: "通用生图" },
@@ -204,12 +206,28 @@ const GALLERY_CATEGORIES = [
 const GALLERY_SOURCE_LABELS: Record<string, string> = {
   image_studio: "图像工坊",
   drama_canvas: "短剧画布",
+  mcp: "MCP 统一创作",
+  mcp_drama: "MCP 短剧",
   crawler: "网络采集",
   imported: "导入素材",
 };
 
+function normalizeGalleryFilterCategory(category?: string): string {
+  switch (category || "general") {
+    case "character":
+      return "character_portrait";
+    case "scene":
+      return "scene_anchor";
+    case "storyboard":
+      return "storyboard_frame";
+    default:
+      return category || "general";
+  }
+}
+
 function galleryCategoryLabel(category?: string): string {
-  return GALLERY_CATEGORIES.find((item) => item.value === category)?.label || "通用生图";
+  const normalized = normalizeGalleryFilterCategory(category);
+  return GALLERY_CATEGORIES.find((item) => item.value === normalized)?.label || "通用生图";
 }
 
 const PROMPT_TOOLBAR_BTN_CLS =
@@ -1624,7 +1642,7 @@ export const ImageStudio: React.FC = () => {
     const q = galleryQuery.trim().toLocaleLowerCase();
     return results.filter((item) => {
       const tags = item.tags || [];
-      if (galleryCategory !== "all" && (item.category || "general") !== galleryCategory) return false;
+      if (galleryCategory !== "all" && normalizeGalleryFilterCategory(item.category) !== galleryCategory) return false;
       if (gallerySource !== "all" && (item.source || "image_studio") !== gallerySource) return false;
       if (galleryProject !== "all" && item.projectId !== galleryProject) return false;
       if (q && ![

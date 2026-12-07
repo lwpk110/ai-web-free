@@ -131,8 +131,10 @@
 
 ## 4. MCP 与 AI Copilot 联动
 
-- 在 `internal/handler/mcp_handler.go` 的 `studio` 作用域注册统一工具 **`studio_asset_vault`**：
+- 在 `internal/handler/mcp_handler.go` 与 `internal/handler/mcp_extended_tools.go` 的 `studio` 作用域注册统一工具 **`studio_asset_vault`**：
   - `action` 支持：`list`、`search`、`get`、`create`、`fetch_url`、`update`、`delete`（需 `confirm=true`）、`list_collections`、`create_collection`。
+  - 支持资产类型扩展为 `prompt`、`image`、`video`、`audio`、`character`、`scene`、`prop`、`text`、`file`，支持 `local_path`、`image_base64`、`gallery_work_id`、`sub_images` 多图附件挂载及 `bind_to_drama` 双向绑定。
+  - 短剧执行器（`drama_executor.go`）与 `drama_select_asset` 自动调用 `SyncDramaAnchorToVault` 在 `user_assets` 创建或更新角色/场景/道具复合物料并回写 `vault_asset_id`。
   - 注册只读 Resource：`ai-web-free://studio/asset-vault` 与 `ai-web-free://studio/asset-collections`。
 - 在 `#/chat` 工作台（`ChatWorkspace.tsx` + `chatModelAdapter.ts`）：
   - 新增 `/assets` 技能胶囊，支持自然语言检索收藏资产、按资产提示词/设定继续创作、以及将对话产物/提示词一键存入资产库。

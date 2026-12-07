@@ -34,6 +34,10 @@
    - 修改架构、UI 骨架、账号状态机、Failover 策略或 `/admin/api/v1/*` 契约前，先阅读 `openspec/specs/` 下对应规范并在实施后保持同步。
    - 仓库内已配置项目级 Antigravity 钩子（`.agents/hooks.json` + `.agents/hooks/grill_me_adr.py`）与技能（`.agents/skills/grill-me-adr/SKILL.md`）：使用 `/grill-me` 开展架构/需求访谈时，会自动将决策树问答与收敛方案归档至 `docs/adr/ADR-XXXX-*.md`（可通过 `make adr-sync` 手动回填/校验）。
 
+6. **统一创作入口收敛约束（ADR-0024）**
+   - 所有生图、改图（图生图）、视频、配音、资产管理与短剧生产均须通过 `ai-web-free` 统一 MCP（`/admin/api/v1/mcp?scope=all&mode=full` / `mcp-stdio`）或内置工作台执行；**严禁绕开统一入口直接调用 `/v1/*` 接口或维护外部 `drama-pipeline` 脚本**。
+   - 生图/图生图及短剧关键视觉产物自动入库 `gallery_works`（`#/images`），短剧角色/场景/道具锚点自动双向绑定 Asset Vault v2（`#/assets`），质量硬门禁、无限画布自动编排与剪映草稿导出 100% 纯 Go 零 CGO 内生实现于 `internal/drama/` 与 `internal/handler/`。
+
 ---
 
 ## 3. 目录结构与模块职责

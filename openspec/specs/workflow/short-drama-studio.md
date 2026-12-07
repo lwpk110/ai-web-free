@@ -283,3 +283,19 @@
    - I2V 图生视频遵循 `LOCK-*` 条件豁免：已挂载首帧图时仅注入运镜/动作/走位调度，避免重复堆砌静态服装词。
    - 前端「定妆后暂停」/「首帧后暂停」透传 `until`（`image.scene:*` / `image.keyframe:*`）至后端 DAG，暂停后支持审核锁定并继续运行。
    - 资产库 v2 复合资产（`character` / `scene` / `prop`）通过 `vault_asset_id` 与 `cover_url` + `attachments` 完整双向绑定短剧画布节点。
+
+---
+
+## 10. 统一 MCP 收敛与 100% 内生短剧闭环（ADR-0024）
+
+1. **Schema v1 向后兼容扩展（`internal/drama/schema.go`、`hash.go`、`engine.go`）**：
+   - `DramaProject` 新增 `series_id`、`episode_number`、`collection_id`、`outline`（`OutlineSpec`）与 `props`（`[]PropSpec`）；新增节点键 `bible.props` 与 `image.prop:<id>`；`CharacterSpec` 新增 `silent_only`、`ref_asset_paths`；`ShotSpec` 新增 `character_ids`、`prop_ids`、`hook_note`；`AssetSpec` 新增 `vault_asset_id`。
+2. **纯 Go 内生硬质量门与确定性画布编排（`internal/drama/validator.go`、`layout.go`、`timeline.go`）**：
+   - `ValidateProject` 提供 5 维确定性检查：单渠道锁定告警、角色/场景/道具唯一性与提示词完整度、总时长预算与前 3 镜冷开场钩子、单镜对白密度与 **`silent_only: true` 哑角禁止开口台词/说话口型硬红线**（ERROR 阻断）、引用一致性/拼合三视图警告/连贯性锁定缺失检查；暴露 `GET /admin/api/v1/drama/projects/:id/validate` 与前端「质检门」弹窗。
+   - `BuildAutoLayout` 与 `BuildGraphJSON` 为含角色/场景/道具/分镜/时间轴的项目自动生成无重叠多列画布坐标与拓扑。
+   - `ExportJianyingDraftDir` 与 `POST /admin/api/v1/drama/projects/:id/export-jianying` 在后端输出完整 `draft_content.json`、`draft_meta_info.json` 与 `subtitles.srt` 目录结构。
+3. **短剧产物流向统一可见层**：
+   - `drama_executor.go` 生成的角色定妆、场景锚点、道具锚点、分镜首帧自动写入 `gallery_works`（附带 `project:`/`series:`/`ep:`/`model:` 标签），且角色/场景/道具锚点自动建档或更新至 Asset Vault v2 并回写 `vault_asset_id`。
+   - 前端 `#/drama?project=<id>` 支持通过直达链接自动打开指定短剧画布并展示 `PropCanvasNode`。
+4. **全链路统一 MCP 工具（`internal/handler/mcp_extended_tools.go`）**：
+   - 默认入口收敛为 `?scope=all&mode=full`；新增并注册 `drama_create_project`、`drama_validate_project`、`drama_select_asset`、`drama_retry_node`、`drama_export_jianying`，升级 `drama_lock_node` 支持 `locked: true|false`；彻底替代外部脚本调用。

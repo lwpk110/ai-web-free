@@ -262,6 +262,16 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </div>
         </div>
 
+        {(d.seriesId || d.episodeNumber || d.collectionId || d.outlineSpec?.novel_source) && (
+          <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-1.5 text-[10px] text-indigo-700 dark:text-indigo-300 space-y-0.5">
+            <div className="font-semibold">
+              剧集与合集归属 {d.seriesId ? `· ${d.seriesId}` : ""} {d.episodeNumber ? `· 第${d.episodeNumber}集` : ""}
+            </div>
+            {d.collectionId && <div>资产合集：{d.collectionId}</div>}
+            {d.outlineSpec?.novel_source && <div>改编来源：{d.outlineSpec.novel_source} {d.outlineSpec.chapter_range ? `(${d.outlineSpec.chapter_range})` : ""}</div>}
+          </div>
+        )}
+
         {(d.lockedImageModel || d.lockedVideoModel) && (
           <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5 text-[10px] text-emerald-700 dark:text-emerald-300 space-y-0.5">
             <div className="font-semibold">项目单渠道已锁定（防止跨镜头画风漂移）</div>
@@ -347,6 +357,19 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
             />
           </label>
         </div>
+
+        <label className="flex items-center justify-between rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] px-2.5 py-1.5 cursor-pointer">
+          <div>
+            <div className="text-[11px] font-medium">哑角红线（Silent Only）</div>
+            <div className="text-[10px] text-[var(--text-muted)]">开启后质检门严禁该角色出现开口台词或说话口型</div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(d.silentOnly)}
+            onChange={(e) => updateNodeData<CharacterNodeData>(selectedNode.id, { silentOnly: e.target.checked })}
+            className="h-4 w-4 accent-amber-600"
+          />
+        </label>
 
         <label className="block space-y-1">
           <span className="text-[11px] text-[var(--text-muted)]">外貌/穿搭视觉圣经（跨镜一致性基准）</span>
@@ -637,6 +660,132 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           className="w-full inline-flex items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
         >
           {d.vaultAssetId ? "同步场景更新回资产库 v2" : "存为资产库 v2 复合场景资产"}
+        </button>
+        {vaultSyncMsg && <div className="text-[10px] text-emerald-600 dark:text-emerald-400">{vaultSyncMsg}</div>}
+      </div>
+    );
+  }
+
+  if (selectedNode.type === "prop") {
+    const d = selectedNode.data;
+    return (
+      <div className="space-y-3 p-4 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-sm">关键道具锚点</span>
+          <button
+            type="button"
+            onClick={() => removeNode(selectedNode.id)}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-rose-500 hover:bg-rose-500/10"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除
+          </button>
+        </div>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--text-muted)]">道具名称</span>
+          <input
+            type="text"
+            value={d.name}
+            onChange={(e) => updateNodeData<typeof d>(selectedNode.id, { name: e.target.value })}
+            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--text-muted)]">视觉外观提示词</span>
+          <textarea
+            rows={3}
+            value={d.visualPrompt}
+            onChange={(e) => updateNodeData<typeof d>(selectedNode.id, { visualPrompt: e.target.value })}
+            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2 leading-relaxed"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--text-muted)]">尺度与材质约束 (Scale Note)</span>
+          <input
+            type="text"
+            value={d.scaleNote || ""}
+            onChange={(e) => updateNodeData<typeof d>(selectedNode.id, { scaleNote: e.target.value })}
+            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5"
+          />
+        </label>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--text-muted)]">跨镜连续性锁 (Continuity Lock)</span>
+          <input
+            type="text"
+            value={d.continuityLock || ""}
+            onChange={(e) => updateNodeData<typeof d>(selectedNode.id, { continuityLock: e.target.value })}
+            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5"
+          />
+        </label>
+
+        {d.imageUrl && (
+          <img src={toThumbImageUrl(d.imageUrl, 720)} alt={d.name} decoding="async" className="max-h-48 w-full rounded-lg border border-[var(--border-default)] object-cover" />
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            void useDramaCanvasStore.getState().retrySingleNode(`image.prop:${d.propId}`).catch(() => {});
+          }}
+          disabled={d.status === "running"}
+          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-orange-600 py-2 font-medium text-white hover:bg-orange-500 disabled:opacity-50"
+        >
+          <ImageIcon className="h-3.5 w-3.5" />
+          {d.imageUrl ? "重绘道具锚点图" : "生成道具锚点图"}
+        </button>
+
+        <button
+          type="button"
+          disabled={vaultSyncBusy}
+          onClick={async () => {
+            setVaultSyncBusy(true);
+            setVaultSyncMsg(null);
+            try {
+              const metaJson = JSON.stringify({
+                scale_note: d.scaleNote,
+                state_variants: d.stateVariants,
+                continuity_lock: d.continuityLock,
+              });
+              if (d.vaultAssetId) {
+                await updateUserAsset(d.vaultAssetId, {
+                  title: d.name,
+                  content: d.visualPrompt,
+                  cover_url: d.imageUrl || "",
+                  meta_json: metaJson,
+                });
+                setVaultSyncMsg("已同步道具更新至资产库");
+              } else {
+                const res = await createUserAssetBundle({
+                  primary: {
+                    type: "prop",
+                    sub_type: "narrative_prop",
+                    title: d.name,
+                    content: d.visualPrompt,
+                    cover_url: d.imageUrl || "",
+                    meta_json: metaJson,
+                    source: "drama_studio",
+                    source_ref_id: selectedNode.id,
+                  },
+                  attachments: d.imageUrl
+                    ? [{ type: "image", sub_type: "prop_ref", title: `${d.name} 道具锚点图`, url: d.imageUrl, is_cover: true }]
+                    : [],
+                });
+                updateNodeData<typeof d>(selectedNode.id, { vaultAssetId: res.asset.id });
+                setVaultSyncMsg(`道具已入库 (${res.asset.id.slice(0, 10)})`);
+              }
+            } catch (err) {
+              setVaultSyncMsg(err instanceof Error ? err.message : "同步失败");
+            } finally {
+              setVaultSyncBusy(false);
+            }
+          }}
+          className="w-full inline-flex items-center justify-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+        >
+          {d.vaultAssetId ? "同步道具更新回资产库 v2" : "存为资产库 v2 道具资产"}
         </button>
         {vaultSyncMsg && <div className="text-[10px] text-emerald-600 dark:text-emerald-400">{vaultSyncMsg}</div>}
       </div>
