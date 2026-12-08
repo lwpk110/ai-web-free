@@ -32,3 +32,4 @@
 | ADR-0024 | 统一 MCP 创作入口收敛、图生图防回显修复与短剧工坊 100% 内生闭环 | Accepted | 2026-12-07 | [ADR-0024-20261207-unified-mcp-and-native-short-drama-studio.md](./ADR-0024-20261207-unified-mcp-and-native-short-drama-studio.md) |
 | ADR-0025 | 短剧工坊升级为无限画布架构（支持逐集连续创作） | Proposed | 2026-12-08 | [ADR-0025-20261208-short-drama-infinite-canvas-episode-continuity.md](./ADR-0025-20261208-short-drama-infinite-canvas-episode-continuity.md) |
 | ADR-0026 | 引入 `cut` 抽象组件层以接入外部剪辑 MCP（如 `agent-cut`） | Proposed | 2026-12-08 | [ADR-0026-20261208-cut-abstraction-component-for-editing-mcp.md](./ADR-0026-20261208-cut-abstraction-component-for-editing-mcp.md) |
+| ADR-0027 | 图片/视频工坊舞台布局与作品血缘归类架构 | Proposed | 2026-12-08 | [ADR-0027-20261208-studio-stage-layout-and-work-lineage.md](./ADR-0027-20261208-studio-stage-layout-and-work-lineage.md) |
