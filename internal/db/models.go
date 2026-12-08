@@ -19,6 +19,8 @@ type GalleryWork struct {
 	ProjectTitle  string    `gorm:"size:255;index" json:"project_title,omitempty"`
 	RoleName      string    `gorm:"size:128;index" json:"role_name,omitempty"`
 	ShotIndex     int       `gorm:"default:0;index" json:"shot_index,omitempty"`
+	BatchID       string    `gorm:"size:64;index" json:"batch_id,omitempty"`
+	DerivedFrom   []string  `gorm:"serializer:json;type:text" json:"derived_from,omitempty"`
 	Tags          []string  `gorm:"serializer:json;type:text" json:"tags,omitempty"`
 	StorageType   string    `gorm:"size:32;default:'local'" json:"storage_type"` // local, s3, blob, remote
 	FilePath      string    `gorm:"size:255" json:"file_path,omitempty"`
@@ -128,6 +130,13 @@ type VideoTaskRecord struct {
 	ParentTaskID      string     `gorm:"size:64;index" json:"parent_task_id,omitempty"`
 	RootTaskID        string     `gorm:"size:64;index" json:"root_task_id,omitempty"`
 	Revision          int        `gorm:"default:1" json:"revision,omitempty"`
+	ProjectID         string     `gorm:"size:64;index" json:"project_id,omitempty"`
+	ProjectTitle      string     `gorm:"size:255" json:"project_title,omitempty"`
+	RoleName          string     `gorm:"size:128;index" json:"role_name,omitempty"`
+	ShotIndex         int        `gorm:"default:0;index" json:"shot_index,omitempty"`
+	Source            string     `gorm:"size:48;default:'video_studio';index" json:"source,omitempty"`
+	BatchID           string     `gorm:"size:64;index" json:"batch_id,omitempty"`
+	DerivedFrom       []string   `gorm:"serializer:json;type:text" json:"derived_from,omitempty"`
 	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
 	UpdatedAt         time.Time  `gorm:"index" json:"updated_at,omitempty"`
 	CompletedAt       *time.Time `json:"completed_at,omitempty"`
@@ -281,10 +290,17 @@ type AudioGenerationRecord struct {
 	InputText string    `gorm:"type:text;not null" json:"input_text"`
 	Speed     float64   `gorm:"default:1.0" json:"speed"`
 	Format    string    `gorm:"size:16;default:'mp3'" json:"format"`
-	AudioURL  string    `gorm:"type:text" json:"audio_url"`
-	BlobData  []byte    `json:"-"`
-	Duration  float64   `json:"duration"`
-	CreatedAt time.Time `gorm:"index" json:"created_at"`
+	AudioURL     string    `gorm:"type:text" json:"audio_url"`
+	BlobData     []byte    `json:"-"`
+	Duration     float64   `json:"duration"`
+	ProjectID    string    `gorm:"size:64;index" json:"project_id,omitempty"`
+	ProjectTitle string    `gorm:"size:255" json:"project_title,omitempty"`
+	RoleName     string    `gorm:"size:128;index" json:"role_name,omitempty"`
+	ShotIndex    int       `gorm:"default:0;index" json:"shot_index,omitempty"`
+	Source       string    `gorm:"size:48;default:'tts_studio';index" json:"source,omitempty"`
+	BatchID      string    `gorm:"size:64;index" json:"batch_id,omitempty"`
+	DerivedFrom  []string  `gorm:"serializer:json;type:text" json:"derived_from,omitempty"`
+	CreatedAt    time.Time `gorm:"index" json:"created_at"`
 }
 
 // ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理、身份资料、备注与会话 Cookie 持久化

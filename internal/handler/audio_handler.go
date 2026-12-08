@@ -485,7 +485,30 @@ func writeTTSErrorJSON(c *gin.Context, status int, errType, codeVal, prov, messa
 	})
 }
 
-func (h *AudioHandler) writeTTSAudioResponse(c *gin.Context, contentType, usedProvider, usedVoice, requestedVoice, input string, speed float64, fallback bool, fallbackReason string, audioBytes []byte) {
+// AudioLineageMeta 描述语音合成产物的工程与血缘元数据（ADR-0027）。
+type AudioLineageMeta struct {
+	ProjectID    string
+	ProjectTitle string
+	RoleName     string
+	ShotIndex    int
+	Source       string
+	BatchID      string
+	DerivedFrom  []string
+}
+
+func audioLineageMetaFromRequest(req officialtypes.TTSAPIRequest) AudioLineageMeta {
+	return AudioLineageMeta{
+		ProjectID:    req.ProjectID,
+		ProjectTitle: req.ProjectTitle,
+		RoleName:     req.RoleName,
+		ShotIndex:    req.ShotIndex,
+		Source:       req.Source,
+		BatchID:      req.BatchID,
+		DerivedFrom:  req.DerivedFrom,
+	}
+}
+
+func (h *AudioHandler) writeTTSAudioResponse(c *gin.Context, contentType, usedProvider, usedVoice, requestedVoice, input string, speed float64, fallback bool, fallbackReason string, audioBytes []byte, meta AudioLineageMeta) {
 	c.Header("Content-Type", contentType)
 	c.Header("X-TTS-Provider", usedProvider)
 	c.Header("X-TTS-Voice", usedVoice)
@@ -501,7 +524,9 @@ func (h *AudioHandler) writeTTSAudioResponse(c *gin.Context, contentType, usedPr
 	if fallback {
 		label = usedProvider + "(降级:" + requestedVoice + "->" + usedVoice + ")"
 	}
-	h.recordAudioHistory(usedVoice, label, usedProvider, input, speed, audioBytes)
+	if recID := h.recordAudioHistory(usedVoice, label, usedProvider, input, speed, audioBytes, meta); recID != "" {
+		c.Header("X-Audio-Record-Id", recID)
+	}
 	c.Data(http.StatusOK, contentType, audioBytes)
 }
 
@@ -534,6 +559,7 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 	preferProvider := c.GetHeader("X-Prefer-Provider")
 	allowFallback := parseBoolHeader(c.GetHeader("X-Allow-Fallback"))
 	engine := h.resolveTTSEngine(requestedVoice, ttsModel, preferProvider)
+	lineageMeta := audioLineageMetaFromRequest(original_request)
 
 	// 1. 非 ChatGPT 语音引擎（Local / Edge / SiliconFlow / DashScope / 报错拦截）
 	if engine != "chatgpt" && engine != "openai_auto" {
@@ -546,12 +572,12 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 			original_request.Speed,
 		)
 		if err == nil && len(audioBytes) > 0 {
-			h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, requestedVoice, original_request.Input, original_request.Speed, false, "", audioBytes)
+			h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, requestedVoice, original_request.Input, original_request.Speed, false, "", audioBytes, lineageMeta)
 			return
 		}
 		if allowFallback {
 			if fbAudio, fbProv, fbVoice, ok := h.tryFallbackSynthesis(c.Request.Context(), engine, original_request.Input, requestedVoice, ttsModel, original_request.Speed); ok {
-				h.writeTTSAudioResponse(c, "audio/mpeg", fbProv, fbVoice, requestedVoice, original_request.Input, original_request.Speed, true, engine+"_unavailable", fbAudio)
+				h.writeTTSAudioResponse(c, "audio/mpeg", fbProv, fbVoice, requestedVoice, original_request.Input, original_request.Speed, true, engine+"_unavailable", fbAudio, lineageMeta)
 				return
 			}
 		}
@@ -567,12 +593,12 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 		}
 		if localP := h.getLocalTTSProvider(); localP != nil && localP.IsAvailable() {
 			if audioBytes, usedProv, usedVoice, _, err := h.synthesizeDirectEngine(c.Request.Context(), "local_tts", original_request.Input, provider.MapOpenAIVoiceToLocal(openAIVoice), ttsModel, original_request.Speed); err == nil && len(audioBytes) > 0 {
-				h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, openAIVoice, original_request.Input, original_request.Speed, false, "", audioBytes)
+				h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, openAIVoice, original_request.Input, original_request.Speed, false, "", audioBytes, lineageMeta)
 				return
 			}
 		}
 		if audioBytes, usedProv, usedVoice, status, err := h.synthesizeDirectEngine(c.Request.Context(), "edge_tts", original_request.Input, provider.MapOpenAIVoiceToEdge(openAIVoice), ttsModel, original_request.Speed); err == nil && len(audioBytes) > 0 {
-			h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, openAIVoice, original_request.Input, original_request.Speed, false, "", audioBytes)
+			h.writeTTSAudioResponse(c, "audio/mpeg", usedProv, usedVoice, openAIVoice, original_request.Input, original_request.Speed, false, "", audioBytes, lineageMeta)
 			return
 		} else {
 			writeTTSErrorJSON(c, status, "tts_synthesis_error", "edge_tts_failed", "edge_tts", err.Error())
@@ -621,7 +647,7 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 	if err != nil {
 		if allowFallback {
 			if fbAudio, fbProv, fbVoice, ok := h.tryFallbackSynthesis(c.Request.Context(), "chatgpt", original_request.Input, requestedVoice, ttsModel, original_request.Speed); ok {
-				h.writeTTSAudioResponse(c, "audio/mpeg", fbProv, fbVoice, requestedVoice, original_request.Input, original_request.Speed, true, "chatgpt_unavailable", fbAudio)
+				h.writeTTSAudioResponse(c, "audio/mpeg", fbProv, fbVoice, requestedVoice, original_request.Input, original_request.Speed, true, "chatgpt_unavailable", fbAudio, lineageMeta)
 				return
 			}
 		}
@@ -700,7 +726,7 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 	}
 	isMappedFallback := requestedVoice != "" && ttsVoiceMap[strings.ToLower(requestedVoice)] == ""
 	rt.RecordAudit(c, ttsModel, res, 200, nil)
-	h.writeTTSAudioResponse(c, ttsTypeMap[format], "chatgpt", chatgptVoice, requestedVoice, original_request.Input, original_request.Speed, isMappedFallback, "", data)
+	h.writeTTSAudioResponse(c, ttsTypeMap[format], "chatgpt", chatgptVoice, requestedVoice, original_request.Input, original_request.Speed, isMappedFallback, "", data, lineageMeta)
 }
 
 // ── Audio Transcriptions ──
@@ -1425,27 +1451,67 @@ func (h *AudioHandler) VoiceClone(c *gin.Context) {
 	})
 }
 
-func (h *AudioHandler) recordAudioHistory(voiceID, voiceName, prov, input string, speed float64, audioBytes []byte) {
+func (h *AudioHandler) recordAudioHistory(voiceID, voiceName, prov, input string, speed float64, audioBytes []byte, meta AudioLineageMeta) string {
+	return h.RecordAudioHistoryWithMeta("", voiceID, voiceName, prov, input, "", speed, float64(len(audioBytes))/16000.0, audioBytes, meta)
+}
+
+// RecordAudioHistoryWithMeta 供 TTS 接口与短剧配音管线持久化带血缘元数据的音频历史记录。
+func (h *AudioHandler) RecordAudioHistoryWithMeta(recordID, voiceID, voiceName, prov, input, audioURL string, speed, duration float64, audioBytes []byte, meta AudioLineageMeta) string {
 	gormDB := db.GetDB()
 	if gormDB == nil {
-		return
+		return ""
 	}
-	recordID := "aud_" + uuid.New().String()[:12]
-	audioURL := fmt.Sprintf("/v1/audio/files/%s", recordID)
+	cleanID := strings.TrimSpace(recordID)
+	if cleanID == "" {
+		cleanID = "aud_" + uuid.New().String()[:12]
+	}
+	cleanURL := strings.TrimSpace(audioURL)
+	if cleanURL == "" {
+		cleanURL = fmt.Sprintf("/v1/audio/files/%s", cleanID)
+	}
+	if speed <= 0 {
+		speed = 1.0
+	}
+	if duration <= 0 && len(audioBytes) > 0 {
+		duration = float64(len(audioBytes)) / 16000.0
+	}
+	projectID := strings.TrimSpace(meta.ProjectID)
+	projectTitle := strings.TrimSpace(meta.ProjectTitle)
+	if projectID != "" && projectTitle == "" {
+		projectTitle = db.LookupProjectTitle(gormDB, projectID)
+	}
+	shotIndex := meta.ShotIndex
+	if shotIndex < 0 {
+		shotIndex = 0
+	}
+	source := strings.TrimSpace(meta.Source)
+	if source == "" {
+		source = "tts_studio"
+	}
 	rec := db.AudioGenerationRecord{
-		ID:        recordID,
-		VoiceID:   voiceID,
-		VoiceName: voiceName,
-		Provider:  prov,
-		InputText: input,
-		Speed:     speed,
-		Format:    "mp3",
-		AudioURL:  audioURL,
-		BlobData:  audioBytes,
-		Duration:  float64(len(audioBytes)) / 16000.0,
-		CreatedAt: time.Now().UTC(),
+		ID:           cleanID,
+		VoiceID:      voiceID,
+		VoiceName:    voiceName,
+		Provider:     prov,
+		InputText:    input,
+		Speed:        speed,
+		Format:       "mp3",
+		AudioURL:     cleanURL,
+		BlobData:     audioBytes,
+		Duration:     duration,
+		ProjectID:    projectID,
+		ProjectTitle: projectTitle,
+		RoleName:     strings.TrimSpace(meta.RoleName),
+		ShotIndex:    shotIndex,
+		Source:       source,
+		BatchID:      strings.TrimSpace(meta.BatchID),
+		DerivedFrom:  db.NormalizeDerivedFrom(meta.DerivedFrom),
+		CreatedAt:    time.Now().UTC(),
 	}
-	_ = gormDB.Create(&rec).Error
+	if err := gormDB.Save(&rec).Error; err != nil {
+		return ""
+	}
+	return cleanID
 }
 
 // ListAudioHistory 返回配音历史列表: GET /v1/audio/history 与 GET /admin/api/v1/multimodal/audio-history
@@ -1455,8 +1521,23 @@ func (h *AudioHandler) ListAudioHistory(c *gin.Context) {
 		c.JSON(200, gin.H{"records": []interface{}{}, "total": 0})
 		return
 	}
+	projectID := strings.TrimSpace(c.Query("project_id"))
+	source := strings.TrimSpace(c.Query("source"))
+	batchID := strings.TrimSpace(c.Query("batch_id"))
+
+	q := gormDB.Model(&db.AudioGenerationRecord{}).Omit("blob_data")
+	if projectID != "" {
+		q = q.Where("project_id = ?", projectID)
+	}
+	if source != "" && source != "all" {
+		q = q.Where("source = ?", source)
+	}
+	if batchID != "" {
+		q = q.Where("batch_id = ?", batchID)
+	}
+
 	var list []db.AudioGenerationRecord
-	_ = gormDB.Omit("blob_data").Order("created_at desc").Limit(100).Find(&list).Error
+	_ = q.Order("created_at desc").Limit(100).Find(&list).Error
 	c.JSON(200, gin.H{"records": list, "total": len(list)})
 }
 
