@@ -1,4 +1,4 @@
-import React, { createContext, useContext } from "react";
+import React, { createContext, useContext, useMemo } from "react";
 import { useAuiState } from "@assistant-ui/react";
 
 export interface BranchCardState {
@@ -46,26 +46,28 @@ export function useDeriveBranchCardState(): BranchCardState {
     return s.thread.messages[idx + 1];
   });
 
-  if (!nextMessage) {
+  return useMemo<BranchCardState>(() => {
+    if (!nextMessage) {
+      return {
+        messageId,
+        isRunning,
+        isCommitted: false,
+        isActionLocked: isRunning,
+        committedSummary: null,
+      };
+    }
+
+    const nextText = nextMessage.parts
+      .flatMap((p) => (p.type === "text" ? [p.text] : []))
+      .join(" ")
+      .trim();
+
     return {
       messageId,
       isRunning,
-      isCommitted: false,
-      isActionLocked: isRunning,
-      committedSummary: null,
+      isCommitted: true,
+      isActionLocked: true,
+      committedSummary: nextText || "已进入后续分支对话",
     };
-  }
-
-  const nextText = nextMessage.parts
-    .flatMap((p) => (p.type === "text" ? [p.text] : []))
-    .join(" ")
-    .trim();
-
-  return {
-    messageId,
-    isRunning,
-    isCommitted: true,
-    isActionLocked: true,
-    committedSummary: nextText || "已进入后续分支对话",
-  };
+  }, [messageId, isRunning, nextMessage]);
 }
