@@ -180,7 +180,11 @@ function resolveTimeGroup(
   return "更早";
 }
 
-const GroupedThreadList: React.FC = () => {
+const THREAD_LIST_ITEM_COMPONENTS = {
+  ThreadListItem: ThreadListItemRow,
+} as const;
+
+const GroupedThreadList: React.FC = React.memo(() => {
   const threadIds = useAuiState((s) => s.threads.threadIds);
   const threadItems = useAuiState((s) => s.threads.threadItems);
 
@@ -235,16 +239,16 @@ const GroupedThreadList: React.FC = () => {
             <ThreadListPrimitive.ItemByIndex
               key={entry.id}
               index={entry.index}
-              components={{ ThreadListItem: ThreadListItemRow }}
+              components={THREAD_LIST_ITEM_COMPONENTS}
             />
           ))}
         </div>
       ))}
     </div>
   );
-};
+});
 
-export const ThreadSidebar: React.FC<ThreadSidebarProps> = ({
+export const ThreadSidebar: React.FC<ThreadSidebarProps> = React.memo(({
   open,
   onCloseMobile,
   onOpenSearch,
@@ -310,4 +314,4 @@ export const ThreadSidebar: React.FC<ThreadSidebarProps> = ({
       </div>
     </aside>
   );
-};
+});
