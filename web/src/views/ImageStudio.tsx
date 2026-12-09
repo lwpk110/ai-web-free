@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   Check,
   Clapperboard,
   Copy,
@@ -9,14 +10,17 @@ import {
   ExternalLink,
   Flame,
   FolderHeart,
+  FolderKanban,
   Globe,
   Heart,
   Image as ImageIcon,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
   Maximize2,
   MessageSquarePlus,
+  Plus,
   RefreshCw,
   Repeat2,
   Search,
@@ -32,18 +36,22 @@ import {
   ZoomOut,
 } from "lucide-react";
 import {
+  createUserAsset,
   editImageWithReferences,
   expandImagePrompt,
+  fetchDramaProjects,
   fetchOverview,
-  fetchProviderDescriptors,
   fetchPromptPlaza,
+  fetchProviderDescriptors,
   generateImage,
   triggerPromptPlazaSync,
+  type DramaProjectRecord,
   type PromptPlazaItem,
   type PromptSyncStatus,
   type PromptVariable,
   type ProviderDescriptor,
   type UserAsset,
+  type WorkNode,
 } from "../api/client";
 import { NoticeBanner } from "../components/ui";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
@@ -52,6 +60,27 @@ import {
   AssetVaultPickerModal,
   QuickSaveAssetButton,
 } from "../components/AssetVaultPickerModal";
+import {
+  buildFilmstripEntries,
+  formatRelativeTime,
+  generateBatchId,
+  groupImageBatches,
+  groupProjectCollectionRows,
+  parseStudioHashParams,
+  resolveAspectRatioCss,
+  StudioAllWorksDrawer,
+  StudioDetailsLineage,
+  StudioFilmstrip,
+  StudioImageStageGrid,
+  StudioStage,
+  type AllWorksDrawerView,
+  type FilmstripBatchLike,
+  type StudioFilmstripTile,
+  type StudioImageBatch,
+  type StudioMenuItem,
+  type StudioMetadataEntry,
+  type StudioStageAction,
+} from "../components/studio";
 import {
   ASSET_DISPATCH_EVENT,
   consumePendingAssetDispatch,
@@ -82,7 +111,6 @@ import {
   clearUnifiedImages,
   dataUrlToBlob,
   deleteUnifiedImage,
-  hydrateStoredImage,
   loadUnifiedFavoritePromptIds,
   loadUnifiedImages,
   saveUnifiedImage,
@@ -92,6 +120,8 @@ import {
   type HydratedImageItem,
   type StoredImageRecord,
 } from "../lib/storage";
+
+const GENERATING_STAGE_ID = "__generating__";
 
 const MODEL_CARDS = [
   {
@@ -346,6 +376,10 @@ interface ActiveTemplateState {
   template: string;
   variables: PromptVariable[];
   values: Record<string, string>;
+}
+
+interface ImageFilmstripBatch extends FilmstripBatchLike {
+  rawBatch: StudioImageBatch<HydratedImageItem>;
 }
 
 function renderTemplatePrompt(
@@ -698,6 +732,13 @@ export const ImageStudio: React.FC = () => {
   const [files, setFiles] = useState<File[]>([]);
   const [filePreviews, setFilePreviews] = useState<string[]>([]);
   const [apiKey, setApiKey] = useState("");
+
+  // 归属工程与短剧镜头/角色上下文（ADR-0027 决策 8）
+  const [dramaProjects, setDramaProjects] = useState<DramaProjectRecord[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [selectedRoleName, setSelectedRoleName] = useState<string>("");
+  const [selectedShotIndex, setSelectedShotIndex] = useState<number>(0);
+
   useEffect(() => {
     if (imageChannels.length === 0) return;
     const activeChannel = imageChannels.find((channel) => channel.id === imageProviderId);
@@ -720,25 +761,46 @@ export const ImageStudio: React.FC = () => {
   const activeModelCards =
     activeImageChannel?.models ||
     (imageProviderId === "chatgpt" ? chatgptModelCards : []);
+
+  // Generation & elapsed timer state
   const [loading, setLoading] = useState(false);
+  const [generatingMeta, setGeneratingMeta] = useState<{
+    prompt: string;
+    size: string;
+    model: string;
+  } | null>(null);
+  const [generatingElapsedSec, setGeneratingElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
     type: "info" | "success";
     text: string;
   } | null>(null);
+
+  // Gallery data & AllWorksDrawer filter state
   const [results, setResults] = useState<HydratedImageItem[]>([]);
   const [galleryQuery, setGalleryQuery] = useState("");
   const [galleryCategory, setGalleryCategory] = useState<string>("all");
   const [gallerySource, setGallerySource] = useState<string>("all");
   const [galleryProject, setGalleryProject] = useState<string>("all");
+  const [galleryFavoriteOnly, setGalleryFavoriteOnly] = useState(false);
   const [galleryVisibleLimit, setGalleryVisibleLimit] = useState(24);
   const [hydratedIdb, setHydratedIdb] = useState(false);
-  const [imageCapableCount, setImageCapableCount] = useState<number | null>(
-    null
-  );
-  const [lightboxItem, setLightboxItem] = useState<HydratedImageItem | null>(
-    null
-  );
+  const [imageCapableCount, setImageCapableCount] = useState<number | null>(null);
+
+  // Stage & Filmstrip selection state (ADR-0027 决策 1、3、4、9)
+  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
+  const [pinnedStageBatchId, setPinnedStageBatchId] = useState<string | null>(null);
+  const [uncollapsedBatchId, setUncollapsedBatchId] = useState<string | null>(null);
+  const [selectedImageIdx, setSelectedImageIdx] = useState(0);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
+  // Drawers & Modals state
+  const [plazaDrawerOpen, setPlazaDrawerOpen] = useState(false);
+  const [allWorksDrawerOpen, setAllWorksDrawerOpen] = useState(false);
+  const [allWorksView, setAllWorksView] = useState<AllWorksDrawerView>("time");
+  const [allWorksProjectId, setAllWorksProjectId] = useState<string | null>(null);
+
+  const [lightboxItem, setLightboxItem] = useState<HydratedImageItem | null>(null);
   const [metadataCategoryDraft, setMetadataCategoryDraft] = useState("general");
   const [metadataTagsDraft, setMetadataTagsDraft] = useState("");
   const [lightboxZoom, setLightboxZoom] = useState<"fit" | "actual">("fit");
@@ -753,15 +815,12 @@ export const ImageStudio: React.FC = () => {
     setMetadataCategoryDraft(lightboxItem?.category || "general");
     setMetadataTagsDraft((lightboxItem?.tags || []).join(", "));
   }, [lightboxItem?.id]);
-  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
+
   const [dragOver, setDragOver] = useState(false);
 
   // Prompt Plaza & AI Expansion State
-  const [activeTab, setActiveTab] = useState<"plaza" | "gallery">("plaza");
   const [plazaItems, setPlazaItems] = useState<PromptPlazaItem[]>([]);
-  const [plazaCategories, setPlazaCategories] = useState<
-    Record<string, number>
-  >({});
+  const [plazaCategories, setPlazaCategories] = useState<Record<string, number>>({});
   const [plazaSources, setPlazaSources] = useState<Record<string, number>>({});
   const [syncStatus, setSyncStatus] = useState<PromptSyncStatus | null>(null);
   const [plazaLoading, setPlazaLoading] = useState(false);
@@ -774,16 +833,19 @@ export const ImageStudio: React.FC = () => {
   const [expandingPrompt, setExpandingPrompt] = useState(false);
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState(false);
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
-  const [activeTemplate, setActiveTemplate] =
-    useState<ActiveTemplateState | null>(null);
+  const [activeTemplate, setActiveTemplate] = useState<ActiveTemplateState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const filesRef = useRef<File[]>(files);
   filesRef.current = files;
+  /** 追踪每个图生图参考 File 对应的源作品引用（如 img:<id>），用于自动写入 derived_from 血缘 */
+  const refSourceMapRef = useRef<WeakMap<File, string>>(new WeakMap());
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const syncPollTimerRef = useRef<number | null>(null);
   const warmupTimerRef = useRef<number | null>(null);
   const didInitFilterRef = useRef(false);
+  const pendingHashFocusRef = useRef<{ workId?: string; batchId?: string } | null>(null);
   const plazaFilterRef = useRef({
     source: plazaSource,
     sort: plazaSort,
@@ -795,14 +857,36 @@ export const ImageStudio: React.FC = () => {
     q: plazaQuery,
   };
 
-  const applyPlazaResponse = (
-    res: {
-      items?: PromptPlazaItem[];
-      categories?: Record<string, number>;
-      sources?: Record<string, number>;
-      sync_status?: PromptSyncStatus | null;
-    },
-  ) => {
+  // 生成计时器（每 100ms 刷新已用秒数）
+  useEffect(() => {
+    if (!loading) {
+      setGeneratingElapsedSec(0);
+      return;
+    }
+    const startedAt = performance.now();
+    setGeneratingElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setGeneratingElapsedSec((performance.now() - startedAt) / 1000);
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [loading]);
+
+  // Escape 关闭左侧提示词广场抽屉
+  useEffect(() => {
+    if (!plazaDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPlazaDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [plazaDrawerOpen]);
+
+  const applyPlazaResponse = (res: {
+    items?: PromptPlazaItem[];
+    categories?: Record<string, number>;
+    sources?: Record<string, number>;
+    sync_status?: PromptSyncStatus | null;
+  }) => {
     setPlazaItems(res.items || []);
     setPlazaCategories(res.categories || {});
     setPlazaSources(res.sources || res.sync_status?.source_counts || {});
@@ -870,12 +954,43 @@ export const ImageStudio: React.FC = () => {
         }, 2500);
       }
     } catch (err: any) {
-      // Keep UI usable even if admin token is locked
       setError(err?.message || "加载提示词广场失败");
     } finally {
       setPlazaLoading(false);
     }
   };
+
+  // 解析短剧画布/跨工坊跳转带来的 Hash 参数（#/image?project=...&shot=...&role=...&work=...）
+  const applyHashContext = useCallback(() => {
+    const hash = window.location.hash || "";
+    const normalized = hash.replace(/^#\/?/, "").toLowerCase();
+    if (!normalized.startsWith("image")) return;
+    const params = parseStudioHashParams(hash);
+    if (params.projectId) {
+      setSelectedProjectId(params.projectId);
+    }
+    if (params.roleName !== undefined) {
+      setSelectedRoleName(params.roleName);
+    }
+    if (params.shotIndex !== undefined) {
+      setSelectedShotIndex(params.shotIndex);
+    }
+    if (params.prompt) {
+      setPrompt(params.prompt);
+    }
+    if (params.workId || params.batchId) {
+      pendingHashFocusRef.current = {
+        workId: params.workId,
+        batchId: params.batchId,
+      };
+    }
+  }, []);
+
+  useEffect(() => {
+    applyHashContext();
+    window.addEventListener("hashchange", applyHashContext);
+    return () => window.removeEventListener("hashchange", applyHashContext);
+  }, [applyHashContext]);
 
   useEffect(() => {
     let alive = true;
@@ -899,6 +1014,13 @@ export const ImageStudio: React.FC = () => {
       if (!alive) return;
       setFavoriteIds(ids);
     });
+
+    fetchDramaProjects()
+      .then((projects) => {
+        if (!alive) return;
+        setDramaProjects(projects);
+      })
+      .catch(() => {});
 
     fetchOverview()
       .then((ov) => {
@@ -932,7 +1054,7 @@ export const ImageStudio: React.FC = () => {
 
   useEffect(() => {
     setGalleryVisibleLimit(24);
-  }, [galleryCategory, gallerySource, galleryProject, galleryQuery]);
+  }, [galleryCategory, gallerySource, galleryProject, galleryQuery, galleryFavoriteOnly]);
 
   useEffect(() => {
     if (!didInitFilterRef.current) {
@@ -954,14 +1076,206 @@ export const ImageStudio: React.FC = () => {
     };
   }, [files]);
 
+  // 合并短剧工程下拉选项（短剧工程列表 + 已有画廊工程 + URL 传入工程）
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of dramaProjects) {
+      if (p.id) map.set(p.id, p.title || p.id);
+    }
+    for (const item of results) {
+      if (item.projectId && !map.has(item.projectId)) {
+        map.set(item.projectId, item.projectTitle || item.projectId);
+      }
+    }
+    if (selectedProjectId && !map.has(selectedProjectId)) {
+      map.set(selectedProjectId, selectedProjectId);
+    }
+    return Array.from(map.entries()).map(([id, title]) => ({ id, title }));
+  }, [dramaProjects, results, selectedProjectId]);
+
+  const selectedProjectTitle = useMemo(() => {
+    if (!selectedProjectId) return "";
+    return (
+      projectOptions.find((p) => p.id === selectedProjectId)?.title ||
+      selectedProjectId
+    );
+  }, [projectOptions, selectedProjectId]);
+
+  // 全量图片批次（含短剧/MCP等所有来源，用于全部作品抽屉或血缘链定位上舞台）
+  const allImageBatches = useMemo(() => groupImageBatches(results), [results]);
+
+  // 本工坊图片批次（胶片条严格仅展示本工坊生成，兼容无 source 字段的早期本地记录）
+  const studioOnlyItems = useMemo(
+    () => results.filter((item) => !item.source || item.source === "image_studio"),
+    [results]
+  );
+
+  const studioImageBatches = useMemo(
+    () => groupImageBatches(studioOnlyItems),
+    [studioOnlyItems]
+  );
+
+  const filmstripEntries = useMemo(() => {
+    const batchLikes: ImageFilmstripBatch[] = studioImageBatches.map((b) => ({
+      batchId: b.batchId,
+      prompt: b.prompt,
+      projectId: b.projectId,
+      projectTitle: b.projectTitle,
+      latestTimestamp: b.latestTimestamp,
+      coverUrl: toThumbImageUrl(b.coverItem.url, 320),
+      itemCoverUrls: b.items.map((it) => toThumbImageUrl(it.url, 320)),
+      itemCount: b.items.length,
+      badgeText: b.items.length > 1 ? `×${b.items.length}` : undefined,
+      rawBatch: b,
+    }));
+    return buildFilmstripEntries(batchLikes, {
+      maxEntries: 30,
+      uncollapsedBatchId,
+    });
+  }, [studioImageBatches, uncollapsedBatchId]);
+
+  const filmstripTiles: StudioFilmstripTile[] = useMemo(
+    () =>
+      filmstripEntries.map((entry) => {
+        if (entry.kind === "collection") {
+          return {
+            id: entry.id,
+            kind: "collection",
+            title: entry.projectTitle,
+            mosaicUrls: entry.mosaicUrls,
+            topLeftBadge: "合集",
+            badgeText: `${entry.batchCount} 批`,
+          };
+        }
+        return {
+          id: entry.id,
+          kind: "batch",
+          title: entry.batch.prompt || "未命名图片",
+          coverUrl: entry.batch.coverUrl,
+          badgeText: entry.batch.badgeText,
+          aspect: "square",
+          isUncollapsedFresh: entry.isUncollapsedFresh,
+        };
+      }),
+    [filmstripEntries]
+  );
+
+  // 将指定作品调上舞台（用于全部作品抽屉、工程合集卡内部点选、血缘链节点点击与 URL hash 定位）
+  const focusWorkOnStage = useCallback(
+    (target: { workId?: string; batchId?: string }) => {
+      let targetBatch: StudioImageBatch<HydratedImageItem> | undefined;
+      let targetIdx = 0;
+
+      if (target.workId) {
+        targetBatch = allImageBatches.find((b) =>
+          b.items.some((it) => it.id === target.workId)
+        );
+        if (targetBatch) {
+          const foundIdx = targetBatch.items.findIndex((it) => it.id === target.workId);
+          targetIdx = foundIdx >= 0 ? foundIdx : 0;
+        }
+      } else if (target.batchId) {
+        targetBatch = allImageBatches.find((b) => b.batchId === target.batchId);
+      }
+
+      if (!targetBatch) return false;
+
+      const directEntry = filmstripEntries.find(
+        (e) => e.kind === "batch" && e.id === targetBatch!.batchId
+      );
+      if (directEntry) {
+        setPinnedStageBatchId(null);
+        setSelectedEntryId(directEntry.id);
+      } else {
+        setPinnedStageBatchId(targetBatch.batchId);
+      }
+      setSelectedImageIdx(targetIdx);
+      return true;
+    },
+    [allImageBatches, filmstripEntries]
+  );
+
+  // 响应 URL hash 中的 work/batch 聚焦请求（等待 results 加载完成）
+  useEffect(() => {
+    const pending = pendingHashFocusRef.current;
+    if (!pending || allImageBatches.length === 0) return;
+    if (focusWorkOnStage(pending)) {
+      pendingHashFocusRef.current = null;
+    }
+  }, [allImageBatches, focusWorkOnStage]);
+
+  // 胶片条选中项兜底
+  const resolvedSelectedEntry = useMemo(() => {
+    if (selectedEntryId === GENERATING_STAGE_ID && loading) return null;
+    if (selectedEntryId) {
+      const exact = filmstripEntries.find((e) => e.id === selectedEntryId);
+      if (exact) return exact;
+    }
+    return filmstripEntries[0] || null;
+  }, [filmstripEntries, selectedEntryId, loading]);
+
+  const pinnedBatch = useMemo(() => {
+    if (!pinnedStageBatchId) return null;
+    return allImageBatches.find((b) => b.batchId === pinnedStageBatchId) || null;
+  }, [allImageBatches, pinnedStageBatchId]);
+
+  const isViewingGenerating = loading && selectedEntryId === GENERATING_STAGE_ID;
+
+  const activeCollectionEntry =
+    !isViewingGenerating && !pinnedBatch && resolvedSelectedEntry?.kind === "collection"
+      ? resolvedSelectedEntry
+      : null;
+
+  const activeStageBatch: StudioImageBatch<HydratedImageItem> | null = isViewingGenerating
+    ? null
+    : pinnedBatch
+      ? pinnedBatch
+      : resolvedSelectedEntry?.kind === "batch"
+        ? resolvedSelectedEntry.batch.rawBatch
+        : null;
+
+  const safeSelectedImageIdx = activeStageBatch
+    ? Math.min(Math.max(0, selectedImageIdx), activeStageBatch.items.length - 1)
+    : 0;
+  const activeStageItem: HydratedImageItem | null = activeStageBatch
+    ? activeStageBatch.items[safeSelectedImageIdx] || activeStageBatch.coverItem
+    : null;
+
+  const collectionRows = useMemo(() => {
+    if (!activeCollectionEntry) return [];
+    return groupProjectCollectionRows(
+      activeCollectionEntry.batches.map((b) => b.rawBatch)
+    );
+  }, [activeCollectionEntry]);
+
+  const handleSelectFilmstripId = useCallback(
+    (id: string) => {
+      setPinnedStageBatchId(null);
+      if (id !== uncollapsedBatchId && id !== GENERATING_STAGE_ID) {
+        // ADR-0027 决策 9：切换其他批次后，刚生成的新批次收拢进所属工程合集卡
+        setUncollapsedBatchId(null);
+      }
+      setSelectedEntryId(id);
+      setSelectedImageIdx(0);
+    },
+    [uncollapsedBatchId]
+  );
+
   const appendFiles = useCallback(
     (
       incoming: FileList | File[],
-      options?: { silentSuccess?: boolean }
+      options?: { silentSuccess?: boolean; sourceWorkRefs?: Array<string | undefined> }
     ): number => {
+      const incomingList = Array.from(incoming);
+      if (options?.sourceWorkRefs) {
+        incomingList.forEach((f, idx) => {
+          const ref = options.sourceWorkRefs?.[idx];
+          if (ref) refSourceMapRef.current.set(f, ref);
+        });
+      }
       const mergeResult = mergeReferenceFiles(
         filesRef.current,
-        incoming,
+        incomingList,
         MAX_IMAGE_REFERENCE_FILES
       );
       if (mergeResult.validCount === 0) return 0;
@@ -1038,7 +1352,15 @@ export const ImageStudio: React.FC = () => {
     usedPrompt: string,
     usedModel: string,
     usedSize: string,
-    usedMode: "generations" | "edits"
+    usedMode: "generations" | "edits",
+    lineageMeta: {
+      batchId: string;
+      projectId?: string;
+      projectTitle?: string;
+      roleName?: string;
+      shotIndex?: number;
+      derivedFrom?: string[];
+    }
   ): Promise<HydratedImageItem | null> => {
     let blob: Blob | undefined;
     let remoteUrl: string | undefined;
@@ -1074,8 +1396,17 @@ export const ImageStudio: React.FC = () => {
       size: usedSize,
       quality,
       mode: usedMode,
-      category: "general",
+      category: lineageMeta.projectId ? "short-drama" : "general",
       source: "image_studio",
+      projectId: lineageMeta.projectId || undefined,
+      projectTitle: lineageMeta.projectTitle || undefined,
+      roleName: lineageMeta.roleName || undefined,
+      shotIndex: lineageMeta.shotIndex && lineageMeta.shotIndex > 0 ? lineageMeta.shotIndex : undefined,
+      batchId: lineageMeta.batchId,
+      derivedFrom:
+        lineageMeta.derivedFrom && lineageMeta.derivedFrom.length > 0
+          ? lineageMeta.derivedFrom
+          : undefined,
       tags: ["图像工坊", usedMode === "edits" ? "参考图编辑" : "文生图"],
       latencyMs,
       createdAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
@@ -1106,8 +1437,27 @@ export const ImageStudio: React.FC = () => {
       return;
     }
 
-    setActiveTab("gallery");
+    const batchId = generateBatchId();
+    const derivedFrom =
+      targetMode === "edits"
+        ? Array.from(
+            new Set(
+              files
+                .map((f) => refSourceMapRef.current.get(f))
+                .filter((ref): ref is string => Boolean(ref))
+            )
+          )
+        : [];
+
     setLoading(true);
+    setGeneratingMeta({
+      prompt: targetPrompt,
+      size: targetSize,
+      model: targetModel,
+    });
+    setPinnedStageBatchId(null);
+    setSelectedEntryId(GENERATING_STAGE_ID);
+    setSelectedImageIdx(0);
     setError(null);
     const started = performance.now();
 
@@ -1130,6 +1480,15 @@ export const ImageStudio: React.FC = () => {
             });
 
       const latencyMs = Math.round(performance.now() - started);
+      const lineageMeta = {
+        batchId,
+        projectId: selectedProjectId || undefined,
+        projectTitle: selectedProjectTitle || undefined,
+        roleName: selectedRoleName.trim() || undefined,
+        shotIndex: selectedShotIndex > 0 ? selectedShotIndex : undefined,
+        derivedFrom,
+      };
+
       const saved = (
         await Promise.all(
           (res.data || []).map((item, idx) =>
@@ -1140,7 +1499,8 @@ export const ImageStudio: React.FC = () => {
               targetPrompt,
               targetModel,
               targetSize,
-              targetMode
+              targetMode,
+              lineageMeta
             )
           )
         )
@@ -1148,13 +1508,22 @@ export const ImageStudio: React.FC = () => {
 
       if (saved.length === 0) {
         setError("未从响应中解析到图像数据");
+        setSelectedEntryId(filmstripEntries[0]?.id ?? null);
       } else {
+        const finalBatchId = saved[0].batchId || batchId;
         setResults((prev) => [...saved, ...prev]);
+        // ADR-0027 决策 9：刚生成的一批先单独显示在首位并直接上舞台，切换批次或刷新后再收进合集
+        setUncollapsedBatchId(finalBatchId);
+        setPinnedStageBatchId(null);
+        setSelectedEntryId(finalBatchId);
+        setSelectedImageIdx(0);
       }
     } catch (err: any) {
       setError(err?.message || "图像生成失败");
+      setSelectedEntryId(filmstripEntries[0]?.id ?? null);
     } finally {
       setLoading(false);
+      setGeneratingMeta(null);
     }
   };
 
@@ -1225,6 +1594,7 @@ export const ImageStudio: React.FC = () => {
 
   const handleApplyCard = (item: PromptPlazaItem, lang: "en" | "zh") => {
     const applied = applyPlazaItem(item, lang);
+    setPlazaDrawerOpen(false);
     setNotice({
       type: "success",
       text: `已联动套用「${item.title_zh}」(${
@@ -1238,6 +1608,7 @@ export const ImageStudio: React.FC = () => {
     lang: "en" | "zh"
   ) => {
     const applied = applyPlazaItem(item, lang);
+    setPlazaDrawerOpen(false);
     if (applied.mode === "edits" && files.length === 0) {
       setNotice({
         type: "info",
@@ -1356,7 +1727,7 @@ export const ImageStudio: React.FC = () => {
 
   const handleUpdateGalleryMetadata = async (
     item: HydratedImageItem,
-    metadata: { category?: string; tags?: string[] },
+    metadata: { category?: string; tags?: string[] }
   ) => {
     try {
       const saved = await updateUnifiedImageMetadata(item.id, metadata);
@@ -1382,9 +1753,38 @@ export const ImageStudio: React.FC = () => {
     if (lightboxItem?.id === item.id) {
       setLightboxItem(null);
     }
+    setNotice({ type: "info", text: "已删除该作品" });
+  };
+
+  const handleDeleteBatch = async (batch: StudioImageBatch<HydratedImageItem>) => {
+    if (
+      batch.items.length > 1 &&
+      !window.confirm(`确认删除该批次下的全部 ${batch.items.length} 张图片？此操作不可撤销。`)
+    ) {
+      return;
+    }
+    const ids = new Set(batch.items.map((it) => it.id));
+    await Promise.all(batch.items.map((it) => deleteUnifiedImage(it.id)));
+    batch.items.forEach((it) => {
+      if (it.isObjectUrl) {
+        URL.revokeObjectURL(it.url);
+        objectUrlsRef.current.delete(it.url);
+      }
+    });
+    setResults((prev) => prev.filter((x) => !ids.has(x.id)));
+    if (lightboxItem && ids.has(lightboxItem.id)) {
+      setLightboxItem(null);
+    }
+    if (pinnedStageBatchId === batch.batchId) {
+      setPinnedStageBatchId(null);
+    }
+    setNotice({ type: "info", text: `已删除整批共 ${batch.items.length} 张作品` });
   };
 
   const handleClearGallery = async () => {
+    if (!window.confirm(`确认清空画廊中的全部 ${results.length} 项作品？此操作不可撤销。`)) {
+      return;
+    }
     await clearUnifiedImages();
     results.forEach((r) => {
       if (r.isObjectUrl) {
@@ -1394,17 +1794,49 @@ export const ImageStudio: React.FC = () => {
     });
     setResults([]);
     setLightboxItem(null);
+    setSelectedEntryId(null);
+    setPinnedStageBatchId(null);
+    setUncollapsedBatchId(null);
+    setNotice({ type: "info", text: "已清空全部画廊作品" });
   };
 
-  const handleCopyPromptOrUrl = async (item: HydratedImageItem) => {
+  const handleCopyText = async (text: string, label: string) => {
     try {
-      const target =
-        item.remoteUrl || item.revisedPrompt || item.prompt || item.url;
-      await navigator.clipboard.writeText(target);
-      setCopiedCardId(item.id);
-      window.setTimeout(() => setCopiedCardId(null), 1500);
+      await navigator.clipboard.writeText(text);
+      setNotice({ type: "success", text: `已复制${label}` });
     } catch {
-      // ignore
+      setNotice({ type: "info", text: `复制${label}失败，请检查剪贴板权限` });
+    }
+  };
+
+  const handleSaveToAssetVault = async (item: HydratedImageItem) => {
+    try {
+      const res = await createUserAsset({
+        type: "image",
+        sub_type: item.category || "reference",
+        title: (item.revisedPrompt || item.prompt || item.id).slice(0, 40),
+        description: item.revisedPrompt || "",
+        content: item.prompt,
+        url: item.remoteUrl || item.url,
+        meta_json: JSON.stringify({
+          model: item.model,
+          size: item.size,
+          mode: item.mode,
+          project_id: item.projectId,
+          batch_id: item.batchId,
+        }),
+        tags: item.tags,
+        source: "image_studio",
+        source_ref_id: item.id,
+      });
+      setNotice({
+        type: "success",
+        text: res.deduplicated
+          ? "资产库中已存在该作品"
+          : "已存入统一资产库 (#/assets)",
+      });
+    } catch (err: any) {
+      setError(err?.message || "存入资产库失败");
     }
   };
 
@@ -1423,8 +1855,13 @@ export const ImageStudio: React.FC = () => {
     if (ASPECT_OPTIONS.some((a) => a.value === item.size)) {
       setSize(item.size);
     }
+    if (item.projectId) {
+      setSelectedProjectId(item.projectId);
+    }
     setActiveTemplate(null);
     setLightboxItem(null);
+    promptTextareaRef.current?.focus();
+    setNotice({ type: "success", text: "已将作品参数与提示词回填至左栏，可微调后重新生成" });
   };
 
   const resolveItemImageUrl = async (item: HydratedImageItem): Promise<string> => {
@@ -1432,7 +1869,8 @@ export const ImageStudio: React.FC = () => {
     if (raw.startsWith("blob:") && item.blob) {
       return await new Promise<string>((resolve) => {
         const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : item.url);
+        reader.onload = () =>
+          resolve(typeof reader.result === "string" ? reader.result : item.url);
         reader.onerror = () => resolve(item.url);
         reader.readAsDataURL(item.blob!);
       });
@@ -1455,7 +1893,7 @@ export const ImageStudio: React.FC = () => {
 
   const handleSendToDramaCanvas = async (
     item: HydratedImageItem,
-    role: "character" | "scene" | "image" = "image",
+    role: "character" | "scene" | "image" = "image"
   ) => {
     const imageUrl = await resolveItemImageUrl(item);
     setLightboxItem(null);
@@ -1506,7 +1944,10 @@ export const ImageStudio: React.FC = () => {
             const file = new File([blob], `${asset.id}.${ext}`, {
               type: blob.type || "image/png",
             });
-            addedCount = appendFiles([file], { silentSuccess: true });
+            addedCount = appendFiles([file], {
+              silentSuccess: true,
+              sourceWorkRefs: [asset.source_ref_id ? `img:${asset.source_ref_id}` : undefined],
+            });
             if (supportsImageReferenceEdits(effectiveProviderId)) {
               setMode("edits");
             }
@@ -1554,11 +1995,17 @@ export const ImageStudio: React.FC = () => {
           const res = await fetch(attachRefUrl);
           if (res.ok) {
             const blob = await res.blob();
-            const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
+            const ext = blob.type.includes("jpeg")
+              ? "jpg"
+              : blob.type.includes("webp")
+                ? "webp"
+                : "png";
             const file = new File([blob], `${asset.id}-ref.${ext}`, {
               type: blob.type || "image/png",
             });
-            appendFiles([file]);
+            appendFiles([file], {
+              sourceWorkRefs: [asset.source_ref_id ? `img:${asset.source_ref_id}` : undefined],
+            });
             setMode("edits");
           }
         } catch {
@@ -1604,22 +2051,77 @@ export const ImageStudio: React.FC = () => {
         setNotice({ type: "info", text: "未能读取该图片字节，请下载后拖拽上传为参考图" });
         return;
       }
-      const ext = blob.type.includes("jpeg") ? "jpg" : blob.type.includes("webp") ? "webp" : "png";
-      const file = new File([blob], `${item.id}.${ext}`, { type: blob.type || "image/png" });
-      const addedCount = appendFiles([file], { silentSuccess: true });
+      const ext = blob.type.includes("jpeg")
+        ? "jpg"
+        : blob.type.includes("webp")
+          ? "webp"
+          : "png";
+      const file = new File([blob], `${item.id}.${ext}`, {
+        type: blob.type || "image/png",
+      });
+      const addedCount = appendFiles([file], {
+        silentSuccess: true,
+        sourceWorkRefs: [`img:${item.id}`],
+      });
       if (supportsImageReferenceEdits(imageProviderId)) {
         setMode("edits");
       }
       if (!prompt.trim() && (item.revisedPrompt || item.prompt)) {
         setPrompt(item.revisedPrompt || item.prompt);
       }
+      if (item.projectId && !selectedProjectId) {
+        setSelectedProjectId(item.projectId);
+      }
       if (addedCount > 0) {
-        setNotice({ type: "success", text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为图生图参考图` });
+        setNotice({
+          type: "success",
+          text: `已将「${(item.prompt || item.id).slice(0, 18)}」加载为参考图（自动建立血缘引用）`,
+        });
       }
     } catch {
       setNotice({ type: "info", text: "加载参考图失败，请稍后重试" });
     }
   };
+
+  const handleOpenProjectInDrawer = useCallback((projectId: string) => {
+    setAllWorksView("project");
+    setAllWorksProjectId(projectId);
+    setAllWorksDrawerOpen(true);
+  }, []);
+
+  const handleOpenLineageOrDrawerNode = useCallback(
+    (node: WorkNode) => {
+      if (node.kind === "image") {
+        const focused = focusWorkOnStage({ workId: node.id });
+        if (focused) {
+          setAllWorksDrawerOpen(false);
+          return;
+        }
+        setNotice({
+          type: "info",
+          text: "该图片未在当前已加载画廊列表中，已尝试刷新...",
+        });
+        void loadUnifiedImages().then((items) => {
+          setResults(items);
+          pendingHashFocusRef.current = { workId: node.id };
+          setAllWorksDrawerOpen(false);
+        });
+        return;
+      }
+
+      const params = new URLSearchParams();
+      params.set("work", node.id);
+      if (node.project_id) params.set("project", node.project_id);
+      if (node.shot_index && node.shot_index > 0) {
+        params.set("shot", String(node.shot_index));
+      }
+      if (node.role_name) params.set("role", node.role_name);
+      const route = node.kind === "video" ? "video" : "tts";
+      setAllWorksDrawerOpen(false);
+      window.location.hash = `#/${route}?${params.toString()}`;
+    },
+    [focusWorkOnStage]
+  );
 
   const filteredPlazaItems = useMemo(() => {
     if (plazaCategory === "全部") return plazaItems;
@@ -1642,28 +2144,465 @@ export const ImageStudio: React.FC = () => {
     const q = galleryQuery.trim().toLocaleLowerCase();
     return results.filter((item) => {
       const tags = item.tags || [];
-      if (galleryCategory !== "all" && normalizeGalleryFilterCategory(item.category) !== galleryCategory) return false;
-      if (gallerySource !== "all" && (item.source || "image_studio") !== gallerySource) return false;
+      if (galleryFavoriteOnly && !item.isFavorite) return false;
+      if (
+        galleryCategory !== "all" &&
+        normalizeGalleryFilterCategory(item.category) !== galleryCategory
+      ) {
+        return false;
+      }
+      if (gallerySource !== "all" && (item.source || "image_studio") !== gallerySource) {
+        return false;
+      }
       if (galleryProject !== "all" && item.projectId !== galleryProject) return false;
-      if (q && ![
-        item.prompt,
-        item.revisedPrompt,
-        item.projectTitle,
-        item.roleName,
-        item.model,
-        item.category,
-        item.source,
-        item.shotIndex ? String(item.shotIndex) : undefined,
-        ...tags,
-      ].filter(Boolean).join(" ").toLocaleLowerCase().includes(q)) return false;
+      if (
+        q &&
+        ![
+          item.prompt,
+          item.revisedPrompt,
+          item.projectTitle,
+          item.roleName,
+          item.model,
+          item.category,
+          item.source,
+          item.shotIndex ? String(item.shotIndex) : undefined,
+          ...tags,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLocaleLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [results, galleryQuery, galleryCategory, gallerySource, galleryProject]);
+  }, [
+    results,
+    galleryQuery,
+    galleryCategory,
+    gallerySource,
+    galleryProject,
+    galleryFavoriteOnly,
+  ]);
 
   const topQuickCapsules = useMemo(() => plazaItems.slice(0, 3), [plazaItems]);
 
+  // 构造舞台底部主操作（严格 3 个常驻；合集卡模式为 2 个）
+  const stagePrimaryActions: StudioStageAction[] = useMemo(() => {
+    if (isViewingGenerating) return [];
+    if (activeCollectionEntry) {
+      return [
+        {
+          id: "open-collection",
+          label: "打开完整合集",
+          icon: <FolderKanban size={13} />,
+          variant: "primary",
+          onClick: () => handleOpenProjectInDrawer(activeCollectionEntry.projectId),
+        },
+        {
+          id: "continue-project",
+          label: "继续为该工程创作",
+          icon: <Plus size={13} />,
+          onClick: () => {
+            setSelectedProjectId(activeCollectionEntry.projectId);
+            promptTextareaRef.current?.focus();
+            setNotice({
+              type: "success",
+              text: `已锁定归属工程「${activeCollectionEntry.projectTitle}」，后续生图将自动归入该工程`,
+            });
+          },
+        },
+      ];
+    }
+    if (!activeStageItem) return [];
+    return [
+      {
+        id: "remix",
+        label: "Remix",
+        icon: <Repeat2 size={13} />,
+        variant: "primary",
+        title: "复用该条 Prompt 与模型参数重新创作",
+        onClick: () => handleRemix(activeStageItem),
+      },
+      {
+        id: "reference",
+        label: "作为参考",
+        icon: <Layers size={13} />,
+        title: "加载为左侧图生图参考底图（自动建立 derived_from 血缘）",
+        onClick: () => void handleUseAsReference(activeStageItem),
+      },
+      {
+        id: "download",
+        label: "下载",
+        icon: <Download size={13} />,
+        title: "下载高清原图",
+        href: activeStageItem.url,
+        download: `${activeStageItem.id}.png`,
+      },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isViewingGenerating, activeCollectionEntry, activeStageItem, handleOpenProjectInDrawer]);
+
+  // 构造舞台「更多 ⋯」菜单项
+  const stageMoreItems: StudioMenuItem[] = useMemo(() => {
+    if (isViewingGenerating || activeCollectionEntry || !activeStageItem || !activeStageBatch) {
+      return [];
+    }
+    const items: StudioMenuItem[] = [
+      {
+        id: "send-chat",
+        label: "发送到 Chat",
+        icon: <MessageSquarePlus size={13} />,
+        onClick: () => void handleSendToChatRemix(activeStageItem),
+      },
+      {
+        id: "send-drama",
+        label: "发送到短剧画布",
+        icon: <Clapperboard size={13} />,
+        onClick: () => void handleSendToDramaCanvas(activeStageItem, "character"),
+      },
+      {
+        id: "save-vault",
+        label: "存入资产库",
+        icon: <BookmarkPlus size={13} />,
+        onClick: () => void handleSaveToAssetVault(activeStageItem),
+      },
+      {
+        id: "copy-prompt",
+        label: "复制 Prompt",
+        icon: <Copy size={13} />,
+        onClick: () =>
+          void handleCopyText(
+            activeStageItem.revisedPrompt || activeStageItem.prompt,
+            " Prompt"
+          ),
+      },
+      {
+        id: "copy-link",
+        label: "复制链接",
+        icon: <Link2 size={13} />,
+        onClick: () =>
+          void handleCopyText(
+            activeStageItem.remoteUrl || activeStageItem.url,
+            "图片链接"
+          ),
+      },
+      {
+        id: "open-tab",
+        label: "新标签页打开",
+        icon: <ExternalLink size={13} />,
+        href: activeStageItem.url,
+        target: "_blank",
+      },
+      {
+        id: "delete-one",
+        label: activeStageBatch.items.length > 1 ? "删除当前图片" : "删除作品",
+        icon: <Trash2 size={13} />,
+        danger: true,
+        dividerBefore: true,
+        onClick: () => void handleDeleteOne(activeStageItem),
+      },
+    ];
+
+    if (activeStageBatch.items.length > 1) {
+      items.push({
+        id: "delete-batch",
+        label: `删除整批 (${activeStageBatch.items.length} 张)`,
+        icon: <Trash2 size={13} />,
+        danger: true,
+        onClick: () => void handleDeleteBatch(activeStageBatch),
+      });
+    }
+    return items;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isViewingGenerating, activeCollectionEntry, activeStageItem, activeStageBatch]);
+
+  // 构造「详情」面板元数据项
+  const stageDetailsMetadata: StudioMetadataEntry[] = useMemo(() => {
+    if (!activeStageItem || !activeStageBatch) return [];
+    const list: StudioMetadataEntry[] = [
+      { label: "模型", value: activeStageItem.model || "—", mono: true },
+      { label: "尺寸", value: (activeStageItem.size || "1024x1024").replace("x", "×"), mono: true },
+      {
+        label: "耗时",
+        value: activeStageItem.latencyMs
+          ? `${(activeStageItem.latencyMs / 1000).toFixed(1)}s`
+          : "—",
+        mono: true,
+      },
+      { label: "分类", value: galleryCategoryLabel(activeStageItem.category) },
+      {
+        label: "来源",
+        value:
+          GALLERY_SOURCE_LABELS[activeStageItem.source || "image_studio"] ||
+          activeStageItem.source ||
+          "图像工坊",
+      },
+      {
+        label: "模式",
+        value: activeStageItem.mode === "edits" ? "参考图编辑" : "文生图",
+      },
+      {
+        label: "批次",
+        value: activeStageBatch.batchId,
+        mono: true,
+      },
+      {
+        label: "存储",
+        value:
+          activeStageItem.storageType === "local"
+            ? "本地磁盘"
+            : activeStageItem.storageType === "s3"
+              ? "对象存储"
+              : activeStageItem.storageType === "blob"
+                ? "数据库"
+                : activeStageItem.isObjectUrl
+                  ? "IndexedDB"
+                  : activeStageItem.storageType || "持久化画廊",
+      },
+    ];
+    if (activeStageItem.tags && activeStageItem.tags.length > 0) {
+      list.push({ label: "标签", value: activeStageItem.tags.join(" · ") });
+    }
+    return list;
+  }, [activeStageItem, activeStageBatch]);
+
+  const filmstripSelectedId = isViewingGenerating
+    ? GENERATING_STAGE_ID
+    : pinnedBatch
+      ? filmstripEntries.some((e) => e.id === pinnedBatch.batchId)
+        ? pinnedBatch.batchId
+        : null
+      : resolvedSelectedEntry?.id ?? null;
+
+  const filmstripKeyboardEnabled =
+    !plazaDrawerOpen &&
+    !allWorksDrawerOpen &&
+    !lightboxItem &&
+    !cloudKeyModalOpen &&
+    !vaultPickerOpen;
+
+  const stageHeaderMeta = isViewingGenerating
+    ? "生成中"
+    : activeCollectionEntry
+      ? `本工坊 ${activeCollectionEntry.batchCount} 批 · 图片 ${activeCollectionEntry.totalItemCount} 张`
+      : activeStageBatch
+        ? `${formatRelativeTime(activeStageBatch.latestTimestamp) || activeStageBatch.createdAt} · ${activeStageBatch.items.length} 张`
+        : "";
+
+  const stageHeaderPrompt = isViewingGenerating
+    ? generatingMeta?.prompt || prompt || "新的生成"
+    : activeCollectionEntry
+      ? activeCollectionEntry.projectTitle
+      : activeStageItem
+        ? activeStageItem.revisedPrompt || activeStageItem.prompt
+        : "";
+
+  const renderAllWorksTimeView = () => (
+    <div className="space-y-3">
+      <div className="p-card rounded-xl p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {GALLERY_CATEGORIES.map((category) => {
+            const count =
+              category.value === "all"
+                ? results.length
+                : results.filter(
+                    (item) => normalizeGalleryFilterCategory(item.category) === category.value
+                  ).length;
+            return (
+              <button
+                key={category.value}
+                type="button"
+                onClick={() => setGalleryCategory(category.value)}
+                className={`px-2.5 py-1 rounded-full border text-[11px] transition-all cursor-pointer ${
+                  galleryCategory === category.value
+                    ? "p-chip-active font-medium"
+                    : "z-border z-canvas z-text-sec z-ghost-btn"
+                }`}
+              >
+                {category.label}{" "}
+                <span className="font-mono-num opacity-75">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 border-t z-border pt-2.5">
+          <div className="relative flex-1 min-w-[160px]">
+            <Search
+              size={13}
+              className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none"
+            />
+            <input
+              type="search"
+              value={galleryQuery}
+              onChange={(e) => setGalleryQuery(e.target.value)}
+              placeholder="搜索提示词、工程、角色、标签或模型"
+              aria-label="搜索作品集"
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg p-input text-xs"
+            />
+          </div>
+
+          <select
+            value={gallerySource}
+            onChange={(e) => setGallerySource(e.target.value)}
+            aria-label="按来源筛选作品"
+            className="p-input rounded-lg px-2 py-1.5 text-xs"
+          >
+            <option value="all">全部来源</option>
+            <option value="image_studio">图像工坊</option>
+            <option value="drama_canvas">短剧画布</option>
+            <option value="mcp">MCP 统一创作</option>
+            <option value="crawler">网络采集</option>
+            <option value="imported">导入素材</option>
+          </select>
+
+          {galleryProjects.length > 0 && (
+            <select
+              value={galleryProject}
+              onChange={(e) => setGalleryProject(e.target.value)}
+              aria-label="按短剧工程筛选作品"
+              className="p-input rounded-lg px-2 py-1.5 text-xs max-w-44"
+            >
+              <option value="all">全部工程</option>
+              {galleryProjects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.title}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setGalleryFavoriteOnly((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] cursor-pointer transition-all ${
+              galleryFavoriteOnly
+                ? "p-chip-active font-medium"
+                : "z-border z-canvas z-text-sec z-ghost-btn"
+            }`}
+          >
+            <Star size={11} className={galleryFavoriteOnly ? "fill-current" : ""} />
+            <span>仅收藏</span>
+          </button>
+
+          <span className="z-text-muted text-[11px] font-mono-num ml-auto">
+            {filteredGalleryResults.length} / {results.length}
+          </span>
+        </div>
+      </div>
+
+      {filteredGalleryResults.length === 0 ? (
+        <div className="p-card rounded-xl p-8 text-center z-text-muted">
+          {results.length === 0
+            ? "画廊中还没有作品，先生成一张图片吧。"
+            : "没有符合当前筛选条件的作品。"}
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            {filteredGalleryResults.slice(0, galleryVisibleLimit).map((item) => (
+              <div
+                key={item.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  focusWorkOnStage({ workId: item.id });
+                  setAllWorksDrawerOpen(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    focusWorkOnStage({ workId: item.id });
+                    setAllWorksDrawerOpen(false);
+                  }
+                }}
+                className="p-card p-card-interactive rounded-xl overflow-hidden flex flex-col cursor-pointer group"
+              >
+                <div className="relative aspect-square z-muted overflow-hidden">
+                  <img
+                    src={toThumbImageUrl(item.url, 480)}
+                    alt={item.prompt}
+                    loading="lazy"
+                    decoding="async"
+                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                  />
+                  <div className="absolute inset-x-0 top-0 p-1.5 flex items-center justify-between gap-1 bg-gradient-to-b from-black/55 to-transparent">
+                    <span className="px-1.5 py-0.5 rounded bg-black/55 text-white text-[10px] font-mono-num truncate max-w-[110px]">
+                      {GALLERY_SOURCE_LABELS[item.source || "image_studio"] ||
+                        item.source ||
+                        "图像工坊"}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleWorkFavorite(item);
+                        }}
+                        className={`p-1 rounded bg-black/55 hover:bg-black/75 cursor-pointer ${
+                          item.isFavorite ? "text-amber-400" : "text-white/85"
+                        }`}
+                        title={item.isFavorite ? "取消收藏" : "收藏"}
+                      >
+                        <Star
+                          size={11}
+                          className={item.isFavorite ? "fill-amber-400" : ""}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setLightboxItem(item);
+                        }}
+                        className="p-1 rounded bg-black/55 hover:bg-black/75 text-white cursor-pointer"
+                        title="放大检视"
+                      >
+                        <Maximize2 size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  {item.projectTitle && (
+                    <span className="absolute left-1.5 bottom-1.5 px-1.5 py-0.5 rounded bg-indigo-600/85 text-white text-[9px] font-medium truncate max-w-[85%]">
+                      {item.projectTitle}
+                    </span>
+                  )}
+                </div>
+                <div className="p-2 space-y-1">
+                  <p className="text-[11px] z-text-sec line-clamp-1">
+                    {item.revisedPrompt || item.prompt}
+                  </p>
+                  <div className="flex items-center justify-between gap-1 text-[10px] z-text-muted font-mono-num">
+                    <span className="truncate">{item.model}</span>
+                    <span className="shrink-0">
+                      {formatRelativeTime(item.timestamp) || item.createdAt}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {filteredGalleryResults.length > galleryVisibleLimit && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => setGalleryVisibleLimit((n) => n + 24)}
+                className="px-4 py-1.5 rounded-xl border z-border z-surface z-ghost-btn text-xs font-medium cursor-pointer"
+              >
+                加载更多作品（剩余 {filteredGalleryResults.length - galleryVisibleLimit} 张）
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   return (
-    <div className="flex-1 grid grid-cols-1 md:grid-cols-[336px_1fr] min-h-0 h-full overflow-hidden">
+    <div className="flex-1 grid grid-cols-1 md:grid-cols-[336px_1fr] min-h-0 h-full overflow-hidden relative">
       {/* Left Independent Parameter Studio Panel */}
       <form
         onSubmit={handleSubmit}
@@ -1684,7 +2623,7 @@ export const ImageStudio: React.FC = () => {
               </button>
             </div>
             <p className="z-text-muted mt-1 leading-relaxed">
-              纯云端推理调度（无需本地显卡），遇到生图 429 自动隔离并无感切号重绘，产物与爬虫采集参考图统一持久存储。
+              纯云端推理调度，遇到 429 自动隔离切号重绘，按批次与工程血缘持久管理。
             </p>
           </div>
 
@@ -1821,7 +2760,9 @@ export const ImageStudio: React.FC = () => {
                     </div>
                     <span
                       className={`px-1.5 py-0.5 rounded-md border text-[10px] shrink-0 ${
-                        active ? "p-badge-indigo font-medium" : "z-border z-muted z-text-muted"
+                        active
+                          ? "p-badge-indigo font-medium"
+                          : "z-border z-muted z-text-muted"
                       }`}
                     >
                       {m.tag}
@@ -1832,157 +2773,19 @@ export const ImageStudio: React.FC = () => {
             </div>
           </div>
 
-          {/* SVG Aspect Ratio Wireframes */}
-          <div className="space-y-1.5">
-            <label className="font-medium z-text-sec block">画幅比例</label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {ASPECT_OPTIONS.map((opt) => {
-                const active = size === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setSize(opt.value)}
-                    className={`p-1.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-all ${
-                      active
-                        ? "p-card-selected font-semibold text-indigo-600 dark:text-indigo-300"
-                        : "z-border z-canvas z-text-sec z-ghost-btn"
-                    }`}
-                  >
-                    <svg
-                      width="20"
-                      height="20"
-                      viewBox="0 0 20 20"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <rect
-                        x={opt.rect.x}
-                        y={opt.rect.y}
-                        width={opt.rect.w}
-                        height={opt.rect.h}
-                        rx="2"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                      />
-                    </svg>
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Quality Pills */}
-          <div className="space-y-1.5">
-            <label className="font-medium z-text-sec block">画质精度</label>
-            <div className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
-              <button
-                type="button"
-                onClick={() => setQuality("hd")}
-                className={`py-1.5 rounded-lg cursor-pointer transition-all ${
-                  quality === "hd"
-                    ? "p-seg-active font-semibold"
-                    : "z-text-muted z-ghost-btn"
-                }`}
-              >
-                HD 高精细度
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuality("standard")}
-                className={`py-1.5 rounded-lg cursor-pointer transition-all ${
-                  quality === "standard"
-                    ? "p-seg-active font-semibold"
-                    : "z-text-muted z-ghost-btn"
-                }`}
-              >
-                Standard 标准
-              </button>
-            </div>
-          </div>
-
-          {/* Reference Image Uploader for /edits */}
-          {mode === "edits" && (
-            <div className="space-y-2">
-              <label className="font-medium z-text-sec block">
-                参考图上传（最多 {MAX_IMAGE_REFERENCE_FILES} 张）
-              </label>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                hidden
-                onChange={(e) => {
-                  if (e.target.files) appendFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragOver(true);
-                }}
-                onDragLeave={() => setDragOver(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragOver(false);
-                  if (e.dataTransfer.files) appendFiles(e.dataTransfer.files);
-                }}
-                className={`border border-dashed rounded-xl p-3.5 text-center z-canvas cursor-pointer space-y-1 ${
-                  dragOver ? "z-border-strong z-muted" : "z-border"
-                }`}
-              >
-                <div className="flex justify-center z-text-muted">
-                  <UploadCloud size={18} />
-                </div>
-                <div className="font-medium">点击、拖拽或 Ctrl+V 粘贴参考图至此处</div>
-                <div className="z-text-muted">
-                  支持 PNG / JPG / WebP · 最多 {MAX_IMAGE_REFERENCE_FILES} 张
-                </div>
-              </div>
-              <a
-                href="#/chat"
-                className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl border border-dashed z-border hover:bg-muted/50 text-primary text-[11px]"
-              >
-                <Globe size={12} />
-                <span>前往 Chat 爬虫搜索/抓取人物立绘与场景参考图</span>
-              </a>
-
-              {filePreviews.length > 0 && (
-                <div className="grid grid-cols-4 gap-1.5">
-                  {filePreviews.map((src, i) => (
-                    <div
-                      key={src}
-                      className="relative aspect-square rounded-lg border z-border overflow-hidden"
-                    >
-                      <img
-                        src={src}
-                        alt={`ref-${i}`}
-                        className="w-full h-full object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeFileAt(i)}
-                        className="absolute top-1 right-1 p-0.5 rounded-full bg-black/75 text-white cursor-pointer"
-                        aria-label="移除参考图"
-                      >
-                        <X size={10} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Prompt + AI Expand + Random + Interactive Variables */}
+          {/* Prompt + 找灵感 ✦ 抽屉入口 + AI Expand + Random + Interactive Variables */}
           <div className="space-y-2">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="font-medium z-text-sec">Prompt 提示词</label>
+                <button
+                  type="button"
+                  onClick={() => setPlazaDrawerOpen(true)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border p-badge-indigo text-[11px] font-semibold cursor-pointer hover:opacity-90 transition-opacity"
+                  title="打开提示词广场抽屉浏览热榜与模板"
+                >
+                  <span>找灵感 ✦</span>
+                </button>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -2104,16 +2907,12 @@ export const ImageStudio: React.FC = () => {
                       <div key={v.key} className="space-y-1">
                         <div className="flex items-center justify-between gap-1 text-[11px]">
                           <span className="z-text-muted">{v.label}</span>
-                          <code className="font-mono-num z-text-sec">
-                            [{v.key}]
-                          </code>
+                          <code className="font-mono-num z-text-sec">[{v.key}]</code>
                         </div>
                         <input
                           type="text"
                           value={currentVal}
-                          onChange={(e) =>
-                            handleUpdateVariable(v.key, e.target.value)
-                          }
+                          onChange={(e) => handleUpdateVariable(v.key, e.target.value)}
                           className="w-full px-2.5 py-1 rounded-lg p-input text-[11px]"
                         />
                         {v.options && v.options.length > 0 && (
@@ -2124,9 +2923,7 @@ export const ImageStudio: React.FC = () => {
                                 <button
                                   key={opt}
                                   type="button"
-                                  onClick={() =>
-                                    handleUpdateVariable(v.key, opt)
-                                  }
+                                  onClick={() => handleUpdateVariable(v.key, opt)}
                                   className={`px-2 py-0.5 rounded-md border text-[10px] cursor-pointer truncate max-w-full transition-all ${
                                     selected
                                       ? "p-chip-active font-medium"
@@ -2148,13 +2945,219 @@ export const ImageStudio: React.FC = () => {
             )}
 
             <textarea
+              ref={promptTextareaRef}
               rows={4}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="输入简短创意点击「AI 扩写」，或从右侧广场做同款..."
+              placeholder="输入简短创意点击「AI 扩写」，或点右上角「找灵感 ✦」挑模板..."
               className="w-full p-2.5 rounded-xl p-input resize-y"
             />
           </div>
+
+          {/* SVG Aspect Ratio Wireframes */}
+          <div className="space-y-1.5">
+            <label className="font-medium z-text-sec block">画幅比例</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {ASPECT_OPTIONS.map((opt) => {
+                const active = size === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setSize(opt.value)}
+                    className={`p-1.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-all ${
+                      active
+                        ? "p-card-selected font-semibold text-indigo-600 dark:text-indigo-300"
+                        : "z-border z-canvas z-text-sec z-ghost-btn"
+                    }`}
+                  >
+                    <svg
+                      width="20"
+                      height="20"
+                      viewBox="0 0 20 20"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <rect
+                        x={opt.rect.x}
+                        y={opt.rect.y}
+                        width={opt.rect.w}
+                        height={opt.rect.h}
+                        rx="2"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                      />
+                    </svg>
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Quality Pills */}
+          <div className="space-y-1.5">
+            <label className="font-medium z-text-sec block">画质精度</label>
+            <div className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => setQuality("hd")}
+                className={`py-1.5 rounded-lg cursor-pointer transition-all ${
+                  quality === "hd"
+                    ? "p-seg-active font-semibold"
+                    : "z-text-muted z-ghost-btn"
+                }`}
+              >
+                HD 高精细度
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuality("standard")}
+                className={`py-1.5 rounded-lg cursor-pointer transition-all ${
+                  quality === "standard"
+                    ? "p-seg-active font-semibold"
+                    : "z-text-muted z-ghost-btn"
+                }`}
+              >
+                Standard 标准
+              </button>
+            </div>
+          </div>
+
+          {/* 归属工程（可选，复用现有短剧工程，ADR-0027 决策 8） */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="image-studio-project-select" className="font-medium z-text-sec">
+                归属工程（可选）
+              </label>
+              {selectedProjectId && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenProjectInDrawer(selectedProjectId)}
+                  className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  查看合集
+                </button>
+              )}
+            </div>
+            <select
+              id="image-studio-project-select"
+              value={selectedProjectId}
+              onChange={(e) => {
+                setSelectedProjectId(e.target.value);
+                if (!e.target.value) {
+                  setSelectedRoleName("");
+                  setSelectedShotIndex(0);
+                }
+              }}
+              className="w-full px-2.5 py-2 rounded-xl p-input text-xs"
+            >
+              <option value="">不归属工程</option>
+              {projectOptions.map((proj) => (
+                <option key={proj.id} value={proj.id}>
+                  {proj.title}
+                </option>
+              ))}
+            </select>
+            {(selectedRoleName || selectedShotIndex > 0) && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border p-badge-indigo text-[10px] font-medium">
+                  <span>
+                    {selectedRoleName ? `角色：${selectedRoleName}` : ""}
+                    {selectedRoleName && selectedShotIndex > 0 ? " · " : ""}
+                    {selectedShotIndex > 0 ? `镜头 #${selectedShotIndex}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedRoleName("");
+                      setSelectedShotIndex(0);
+                    }}
+                    className="hover:opacity-75 cursor-pointer"
+                    aria-label="清除镜头与角色上下文"
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Reference Image Uploader for /edits */}
+          {mode === "edits" && (
+            <div className="space-y-2">
+              <label className="font-medium z-text-sec block">
+                参考图上传（最多 {MAX_IMAGE_REFERENCE_FILES} 张）
+              </label>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) appendFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (e.dataTransfer.files) appendFiles(e.dataTransfer.files);
+                }}
+                className={`border border-dashed rounded-xl p-3.5 text-center z-canvas cursor-pointer space-y-1 ${
+                  dragOver ? "z-border-strong z-muted" : "z-border"
+                }`}
+              >
+                <div className="flex justify-center z-text-muted">
+                  <UploadCloud size={18} />
+                </div>
+                <div className="font-medium">点击、拖拽或 Ctrl+V 粘贴参考图至此处</div>
+                <div className="z-text-muted">
+                  支持 PNG / JPG / WebP · 最多 {MAX_IMAGE_REFERENCE_FILES} 张
+                </div>
+              </div>
+              <a
+                href="#/chat"
+                className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl border border-dashed z-border hover:bg-muted/50 text-primary text-[11px]"
+              >
+                <Globe size={12} />
+                <span>前往 Chat 爬虫搜索/抓取人物立绘与场景参考图</span>
+              </a>
+
+              {filePreviews.length > 0 && (
+                <div className="grid grid-cols-4 gap-1.5">
+                  {filePreviews.map((src, i) => (
+                    <div
+                      key={src}
+                      className="relative aspect-square rounded-lg border z-border overflow-hidden"
+                    >
+                      <img
+                        src={src}
+                        alt={`ref-${i}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeFileAt(i)}
+                        className="absolute top-1 right-1 p-0.5 rounded-full bg-black/75 text-white cursor-pointer"
+                        aria-label="移除参考图"
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <details className="z-text-muted">
             <summary className="cursor-pointer select-none py-1">
@@ -2182,9 +3185,9 @@ export const ImageStudio: React.FC = () => {
             ) : (
               <Wand2 size={14} />
             )}
-            <span>
+            <span className="font-mono-num">
               {loading
-                ? "生图队列处理中..."
+                ? `生成中… ${generatingElapsedSec.toFixed(1)}s`
                 : mode === "edits"
                   ? "生成编辑图像"
                   : "开始生成图像"}
@@ -2193,44 +3196,11 @@ export const ImageStudio: React.FC = () => {
         </div>
       </form>
 
-      {/* Right Dot-Grid Studio Workspace (Dual Tab: Prompt Plaza <-> Local Gallery) */}
-      <div className="studio-grid-bg overflow-y-auto p-5 flex flex-col gap-4 min-h-0 text-xs">
-        {/* Top Dual Tab & Pool Status Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
+      {/* Right Pure Creation Workspace: Status Bar + Stage + Filmstrip */}
+      <div className="studio-grid-bg flex flex-col min-h-0 min-w-0 h-full overflow-hidden p-4 gap-3 text-xs">
+        {/* Top Status Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="p-surface p-1 rounded-xl inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab("plaza")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer transition-all ${
-                  activeTab === "plaza"
-                    ? "p-seg-active font-semibold"
-                    : "z-text-muted z-ghost-btn"
-                }`}
-              >
-                <Flame size={13} />
-                <span>提示词广场</span>
-                <span className="font-mono-num opacity-80">
-                  ({plazaItems.length})
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("gallery")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer transition-all ${
-                  activeTab === "gallery"
-                    ? "p-seg-active font-semibold"
-                    : "z-text-muted z-ghost-btn"
-                }`}
-              >
-                <ImageIcon size={13} />
-                <span>我的作品库</span>
-                <span className="font-mono-num opacity-80">
-                  ({results.length})
-                </span>
-              </button>
-            </div>
-
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-medium ${
                 (imageCapableCount ?? 0) > 0 ? "z-pill-success" : "z-pill-warn"
@@ -2249,505 +3219,447 @@ export const ImageStudio: React.FC = () => {
                   : "正在检测生图池容量..."}
               </span>
             </span>
-          </div>
 
-          {activeTab === "plaza" ? (
-            <div className="flex items-center gap-2">
-              {syncStatus && (syncStatus.active_sources?.length ?? 0) > 0 && (
-                <span
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border z-pill-info font-mono-num"
-                  title={`已激活拉取源：${syncStatus.active_sources?.join("、")}`}
-                >
-                  <span>已接入 {syncStatus.active_sources?.length} 个外部源</span>
-                </span>
-              )}
-              <span className="z-text-muted font-mono-num hidden sm:inline">
-                最近同步：{formatSyncTimestamp(syncStatus?.last_synced_at)}
-              </span>
+            {selectedProjectId && (
               <button
                 type="button"
-                onClick={handleSyncPlaza}
-                disabled={plazaSyncing}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-60"
+                onClick={() => handleOpenProjectInDrawer(selectedProjectId)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border p-badge-indigo font-medium cursor-pointer hover:opacity-90"
+                title="点击查看该工程完整跨媒体合集"
               >
-                <RefreshCw
-                  size={12}
-                  className={plazaSyncing ? "animate-spin" : ""}
-                />
-                <span>{plazaSyncing ? "多源采集中..." : "立即同步热榜"}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border z-pill-info font-mono-num">
-                <Database size={11} />
-                <span>
-                  {hydratedIdb
-                    ? `持久化画廊 ${results.length} 项`
-                    : "读取画廊中..."}
+                <FolderKanban size={11} />
+                <span className="truncate max-w-[180px]">
+                  工程：{selectedProjectTitle}
                 </span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setAllWorksView("time");
+                setAllWorksProjectId(null);
+                setAllWorksDrawerOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border z-pill-info font-mono-num cursor-pointer hover:opacity-90"
+              title="打开全部作品与按工程合集抽屉"
+            >
+              <Database size={11} />
+              <span>
+                {hydratedIdb
+                  ? `持久化画廊 ${results.length} 项`
+                  : "读取画廊中..."}
               </span>
-              {results.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleClearGallery}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn cursor-pointer"
-                >
-                  <Trash2 size={12} />
-                  <span>清空画廊</span>
-                </button>
-              )}
-            </div>
-          )}
+            </button>
+          </div>
         </div>
 
         {error && (
-          <NoticeBanner
-            type="error"
-            text={error}
-            onClose={() => setError(null)}
-          />
+          <div className="shrink-0">
+            <NoticeBanner type="error" text={error} onClose={() => setError(null)} />
+          </div>
         )}
         {notice && (
-          <NoticeBanner
-            type={notice.type}
-            text={notice.text}
-            onClose={() => setNotice(null)}
-          />
-        )}
-
-        {/* TAB 1: PROMPT PLAZA */}
-        {activeTab === "plaza" && (
-          <div className="space-y-4">
-            {/* Category Chips & Search / Source / Sort Toolbar */}
-            <div className="p-card rounded-2xl p-3 space-y-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PLAZA_CATEGORIES.map((cat) => {
-                  const active = plazaCategory === cat;
-                  const count =
-                    cat === "全部"
-                      ? plazaCategories["all"] ?? plazaItems.length
-                      : cat === "⭐ 我的收藏"
-                        ? favoriteIds.length
-                        : plazaCategories[cat] ?? 0;
-                  return (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setPlazaCategory(cat)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border cursor-pointer transition-all ${
-                        active
-                          ? "p-chip-active font-medium"
-                          : "z-border z-canvas z-text-sec z-ghost-btn"
-                      }`}
-                    >
-                      <span>{cat}</span>
-                      <span className="font-mono-num opacity-75">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t z-border">
-                <span className="z-text-muted text-[11px] mr-0.5">拉取源:</span>
-                {SOURCE_OPTIONS.map((opt) => {
-                  const active = plazaSource === opt.value;
-                  const count =
-                    opt.value === "all"
-                      ? plazaSources["all"] ??
-                        syncStatus?.total_count ??
-                        plazaItems.length
-                      : plazaSources[opt.value] ?? 0;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setPlazaSource(opt.value)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] cursor-pointer transition-all ${
-                        active
-                          ? "p-chip-active font-medium"
-                          : "z-border z-canvas z-text-sec z-ghost-btn"
-                      } ${!active && opt.value !== "all" && count === 0 ? "opacity-60" : ""}`}
-                    >
-                      <span>{opt.label}</span>
-                      <span className="font-mono-num opacity-75">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t z-border">
-                <div className="relative flex-1 min-w-[180px]">
-                  <Search
-                    size={13}
-                    className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none"
-                  />
-                  <input
-                    type="text"
-                    value={plazaQuery}
-                    onChange={(e) => setPlazaQuery(e.target.value)}
-                    placeholder="搜索主题、材质、风格关键词..."
-                    className="w-full pl-8 pr-3 py-1.5 rounded-xl p-input"
-                  />
-                </div>
-
-                <div className="p-surface p-0.5 rounded-xl inline-flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setPlazaSort("popular")}
-                    className={`px-2.5 py-1 rounded-lg cursor-pointer transition-all ${
-                      plazaSort === "popular"
-                        ? "p-seg-active font-medium"
-                        : "z-text-muted z-ghost-btn"
-                    }`}
-                  >
-                    热门度
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPlazaSort("latest")}
-                    className={`px-2.5 py-1 rounded-lg cursor-pointer transition-all ${
-                      plazaSort === "latest"
-                        ? "p-seg-active font-medium"
-                        : "z-text-muted z-ghost-btn"
-                    }`}
-                  >
-                    最新
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {plazaLoading && plazaItems.length === 0 ? (
-              <div className="p-card rounded-2xl p-10 flex flex-col items-center justify-center gap-2 z-text-muted">
-                <Loader2 size={20} className="animate-spin" />
-                <span>正在加载热门提示词广场...</span>
-              </div>
-            ) : filteredPlazaItems.length === 0 ? (
-              <div className="p-card rounded-2xl p-10 flex flex-col items-center justify-center text-center gap-2">
-                <Star size={20} className="z-text-muted" />
-                <div className="text-sm font-semibold">暂无匹配的提示词</div>
-                <div className="z-text-muted max-w-md">
-                  {plazaCategory === "⭐ 我的收藏"
-                    ? "还没有收藏过提示词卡片，点击卡片右上角星标即可收藏到这里。"
-                    : "尝试更换搜索关键词或切换分类筛选，也可以点击右上角「立即同步热榜」采集更多社区灵感。"}
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3">
-                {filteredPlazaItems.map((item) => (
-                  <PlazaPromptCard
-                    key={item.id}
-                    item={item}
-                    isFavorite={favoriteIds.includes(item.id)}
-                    onToggleFavorite={handleToggleFavorite}
-                    onApply={handleApplyCard}
-                    onQuickGenerate={handleQuickGenerate}
-                  />
-                ))}
-              </div>
-            )}
+          <div className="shrink-0">
+            <NoticeBanner
+              type={notice.type}
+              text={notice.text}
+              onClose={() => setNotice(null)}
+            />
           </div>
         )}
 
-        {/* TAB 2: LOCAL INDEXEDDB GALLERY */}
-        {activeTab === "gallery" && (
-          <>
-            <div className="p-card rounded-xl border z-border p-3 space-y-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {GALLERY_CATEGORIES.map((category) => {
-                  const count = category.value === "all"
-                    ? results.length
-                    : results.filter((item) => (item.category || "general") === category.value).length;
-                  return (
-                    <button
-                      key={category.value}
-                      type="button"
-                      onClick={() => setGalleryCategory(category.value)}
-                      className={`px-2.5 py-1 rounded-full border text-xs transition-all cursor-pointer ${galleryCategory === category.value ? "p-chip-active font-medium" : "z-border z-ghost-btn"}`}
-                    >
-                      {category.label} <span className="font-mono-num opacity-70">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 border-t z-border pt-3">
-                <div className="relative flex-1 min-w-[180px]">
-                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none" />
-                  <input
-                    type="search"
-                    value={galleryQuery}
-                    onChange={(e) => setGalleryQuery(e.target.value)}
-                    placeholder="搜索提示词、工程、角色、标签或模型"
-                    aria-label="搜索作品集"
-                    className="w-full pl-8 pr-3 py-1.5 rounded-md p-input text-xs"
-                  />
-                </div>
-                <select
-                  value={gallerySource}
-                  onChange={(e) => setGallerySource(e.target.value)}
-                  aria-label="按来源筛选作品"
-                  className="p-input rounded-md px-2 py-1.5 text-xs"
-                >
-                  <option value="all">全部来源</option>
-                  <option value="image_studio">图像工坊</option>
-                  <option value="drama_canvas">短剧画布</option>
-                  <option value="crawler">网络采集</option>
-                  <option value="imported">导入素材</option>
-                </select>
-                {galleryProjects.length > 0 && (
-                  <select
-                    value={galleryProject}
-                    onChange={(e) => setGalleryProject(e.target.value)}
-                    aria-label="按短剧工程筛选作品"
-                    className="p-input rounded-md px-2 py-1.5 text-xs max-w-56"
-                  >
-                    <option value="all">全部工程</option>
-                    {galleryProjects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
-                  </select>
-                )}
-                <span className="z-text-muted text-xs font-mono-num">{filteredGalleryResults.length} / {results.length}</span>
-              </div>
-            </div>
-
-            {results.length === 0 && !loading ? (
-              <div className="flex-1 p-card rounded-2xl flex flex-col items-center justify-center p-8 text-center gap-3">
+        {/* Main Stage */}
+        <StudioStage
+          prompt={stageHeaderPrompt}
+          metaSummary={stageHeaderMeta}
+          headerPrefix={
+            activeCollectionEntry ? (
+              <span className="px-2 py-0.5 rounded-full border p-badge-indigo text-[10px] font-semibold">
+                合集
+              </span>
+            ) : pinnedBatch && pinnedBatch.source !== "image_studio" ? (
+              <span className="px-2 py-0.5 rounded-full border z-border z-canvas text-[10px] z-text-muted">
+                {GALLERY_SOURCE_LABELS[pinnedBatch.source] || pinnedBatch.source}
+              </span>
+            ) : undefined
+          }
+          headerRightExtra={
+            activeStageItem && !isViewingGenerating && !activeCollectionEntry ? (
+              <button
+                type="button"
+                onClick={() => void handleToggleWorkFavorite(activeStageItem)}
+                className={`p-1 rounded-lg border z-border cursor-pointer transition-colors ${
+                  activeStageItem.isFavorite
+                    ? "text-amber-500 border-amber-400/40 bg-amber-400/10"
+                    : "z-surface z-ghost-btn z-text-muted"
+                }`}
+                title={activeStageItem.isFavorite ? "取消收藏当前作品" : "标星收藏当前作品"}
+              >
+                <Star
+                  size={13}
+                  className={activeStageItem.isFavorite ? "fill-amber-400" : ""}
+                />
+              </button>
+            ) : undefined
+          }
+          isGenerating={isViewingGenerating}
+          generatingAspectRatio={resolveAspectRatioCss(generatingMeta?.size || size)}
+          generatingElapsedSec={generatingElapsedSec}
+          stretchBody={Boolean(activeCollectionEntry)}
+          emptyState={
+            !isViewingGenerating && !activeCollectionEntry && !activeStageBatch ? (
+              <div className="flex flex-col items-center justify-center p-6 text-center gap-3 max-w-md">
                 <div className="w-12 h-12 rounded-2xl z-muted border z-border flex items-center justify-center z-text-muted">
                   <ImageIcon size={22} />
                 </div>
-                <div className="text-sm font-semibold">创作画廊准备就绪</div>
-                <div className="z-text-muted max-w-md leading-relaxed">
-                  可先切到「提示词广场」一键做同款或立即生成；生成的产物将以二进制 Blob 持久存入浏览器{" "}
-                  <code className="font-mono-num">IndexedDB</code>，刷新或关闭标签页也不会丢失。
+                <div className="text-sm font-semibold">图像工坊舞台准备就绪</div>
+                <div className="z-text-muted leading-relaxed">
+                  在左侧输入 Prompt 开始创作，或打开「找灵感 ✦」从提示词广场一键做同款；每次生成的批次将聚焦在当前舞台，历史自动沉淀到下方胶片条。
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveTab("plaza")}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl z-primary-btn font-medium cursor-pointer mt-1"
+                  onClick={() => setPlazaDrawerOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl p-seg-active font-medium cursor-pointer mt-1"
                 >
                   <Flame size={13} />
-                  <span>逛逛提示词广场</span>
+                  <span>打开提示词广场找灵感</span>
                 </button>
               </div>
-            ) : (
-              filteredGalleryResults.length === 0 && !loading ? (
-                <div className="p-card rounded-xl border z-border p-8 text-center z-text-muted text-sm">
-                  没有符合当前筛选条件的作品。
-                </div>
-              ) : (
-              <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-                {loading && (
-                  <div className="p-card rounded-xl overflow-hidden flex flex-col">
-                    <div className="aspect-[4/3] z-muted flex flex-col items-center justify-center gap-2 z-text-muted">
-                      <Loader2 size={22} className="animate-spin" />
-                      <span className="font-medium">正在绘制中...</span>
-                    </div>
-                    <div className="p-2.5 space-y-1">
-                      <div className="font-mono-num text-[11px] z-text-muted truncate">
-                        {model} · {size.replace("x", "×")}
-                      </div>
-                      <p className="line-clamp-2 text-[11px] z-text-sec">{prompt}</p>
-                    </div>
+            ) : undefined
+          }
+          primaryActions={stagePrimaryActions}
+          moreMenuItems={stageMoreItems}
+          detailsOpen={detailsOpen && Boolean(activeStageItem) && !activeCollectionEntry && !isViewingGenerating}
+          onToggleDetails={
+            activeStageItem && !activeCollectionEntry && !isViewingGenerating
+              ? () => setDetailsOpen((prev) => !prev)
+              : undefined
+          }
+          detailsContent={
+            activeStageItem ? (
+              <StudioDetailsLineage
+                open={detailsOpen}
+                metadata={stageDetailsMetadata}
+                workKind="image"
+                workId={activeStageItem.id}
+                currentLabel="本作品"
+                currentThumbUrl={activeStageItem.url}
+                fallbackProjectId={activeStageItem.projectId}
+                fallbackProjectTitle={activeStageItem.projectTitle}
+                fallbackRoleName={activeStageItem.roleName}
+                fallbackShotIndex={activeStageItem.shotIndex}
+                onOpenProject={(pid) => handleOpenProjectInDrawer(pid)}
+                onSelectNode={handleOpenLineageOrDrawerNode}
+              />
+            ) : undefined
+          }
+        >
+          {activeCollectionEntry ? (
+            <div className="w-full space-y-2.5">
+              {collectionRows.map((row) => (
+                <div
+                  key={row.rowKey}
+                  className="rounded-xl border z-border z-canvas/60 p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] z-text-muted">
+                    <span className="font-medium z-text-sec">{row.label}</span>
+                    <span className="font-mono-num">本工坊 {row.items.length} 张</span>
                   </div>
-                )}
-                {filteredGalleryResults.slice(0, galleryVisibleLimit).map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-card p-card-interactive rounded-xl overflow-hidden flex flex-col justify-between group"
-                  >
-                    <div>
-                      <div
-                        className="relative aspect-[4/3] z-muted cursor-pointer overflow-hidden"
-                        onClick={() => setLightboxItem(item)}
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {row.items.map(({ item, batchId, tagLabel }) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          focusWorkOnStage({ workId: item.id, batchId });
+                        }}
+                        title={item.revisedPrompt || item.prompt}
+                        className="relative shrink-0 w-16 h-16 rounded-lg overflow-hidden border z-border hover:border-indigo-500 cursor-pointer group z-muted"
                       >
                         <img
-                          src={toThumbImageUrl(item.url, 480)}
+                          src={toThumbImageUrl(item.url, 320)}
                           alt={item.prompt}
                           loading="lazy"
                           decoding="async"
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                          className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
                         />
-                        <div className="absolute inset-x-0 top-0 p-2 flex items-center justify-between gap-1.5 bg-gradient-to-b from-black/55 to-transparent text-white">
-                          <span className="px-1.5 py-0.5 rounded-md bg-black/55 backdrop-blur-xs font-mono-num text-[10px] truncate max-w-[140px]">
-                            {item.model}
-                          </span>
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleToggleWorkFavorite(item);
-                              }}
-                              className={`p-1 rounded-md bg-black/55 hover:bg-black/75 cursor-pointer transition ${
-                                item.isFavorite
-                                  ? "text-amber-400"
-                                  : "text-white/80 hover:text-white"
-                              }`}
-                              title={item.isFavorite ? "取消收藏作品" : "收藏该作品"}
-                            >
-                              <Star
-                                size={12}
-                                className={item.isFavorite ? "fill-amber-400" : ""}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setLightboxItem(item);
-                              }}
-                              className="p-1 rounded-md bg-black/55 hover:bg-black/75 text-white cursor-pointer"
-                              title="放大检视与 Remix"
-                            >
-                              <Maximize2 size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="p-2.5 space-y-1.5">
-                        <div className="flex items-center justify-between font-mono-num text-[10px] z-text-muted">
-                          <span>{item.size.replace("x", "×")}</span>
-                          <span>
-                            {item.latencyMs
-                              ? `${(item.latencyMs / 1000).toFixed(1)}s · `
-                              : ""}
-                            {item.createdAt}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                          <span className="px-1.5 py-0.25 rounded border z-border z-canvas z-text-muted">{galleryCategoryLabel(item.category)}</span>
-                          <span className="px-1.5 py-0.25 rounded border z-border z-canvas z-text-muted">{GALLERY_SOURCE_LABELS[item.source || "image_studio"] || item.source || "图像工坊"}</span>
-                          {item.projectTitle && <span className="truncate max-w-28 z-text-muted" title={item.projectTitle}>{item.projectTitle}</span>}
-                          {item.roleName && <span className="truncate max-w-24 z-text-muted" title={item.roleName}>{item.roleName}{item.shotIndex ? ` · #${item.shotIndex}` : ""}</span>}
-                        </div>
-                        {!!item.tags?.length && (
-                          <div className="flex flex-wrap gap-1">
-                            {item.tags.slice(0, 3).map((tag) => <span key={tag} className="px-1.5 py-0.25 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px]">#{tag}</span>)}
-                          </div>
-                        )}
-
-                        <p className="line-clamp-2 text-[11px] z-text-sec leading-relaxed">
-                          {item.revisedPrompt || item.prompt}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="px-2.5 pb-2.5 pt-1.5 border-t z-border flex flex-wrap items-center gap-1 text-[11px]">
-                      <a
-                        href={item.url}
-                        download={`${item.id}.png`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border z-border z-ghost-btn font-medium"
-                        title="下载原图"
-                      >
-                        <Download size={11} />
-                        <span>下载</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => void handleUseAsReference(item)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 cursor-pointer transition"
-                        title="加载为左侧图生图参考底图（可叠加多张爬虫参考图）"
-                      >
-                        <Layers size={11} />
-                        <span>参考</span>
+                        <span className="absolute left-1 bottom-1 px-1 py-0.25 rounded bg-black/65 text-white text-[9px] leading-tight">
+                          {tagLabel}
+                        </span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemix(item)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border z-border z-ghost-btn cursor-pointer"
-                        title="复用该条 Prompt 与模型参数"
-                      >
-                        <Repeat2 size={11} />
-                        <span>Remix</span>
-                      </button>
-                      <div className="ml-auto flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleSendToChatRemix(item)}
-                          className="p-1 rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/20 cursor-pointer transition"
-                          title="将图片与 Prompt 加入 Chat 进行多轮对话 Remix"
-                        >
-                          <MessageSquarePlus size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleSendToDramaCanvas(item, "character")}
-                          className="p-1 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 cursor-pointer transition"
-                          title="发送到短剧无限画布作为角色/分镜参考"
-                        >
-                          <Clapperboard size={12} />
-                        </button>
-                        <QuickSaveAssetButton
-                          label="入库"
-                          savedLabel="已存"
-                          buildPayload={() => ({
-                            type: "image",
-                            sub_type: item.category || "reference",
-                            title: (item.revisedPrompt || item.prompt || item.id).slice(0, 40),
-                            description: item.revisedPrompt || "",
-                            content: item.prompt,
-                            url: item.remoteUrl || item.url,
-                            meta_json: JSON.stringify({
-                              model: item.model,
-                              size: item.size,
-                              mode: item.mode,
-                            }),
-                            tags: item.tags,
-                            source: "image_studio",
-                            source_ref_id: item.id,
-                          })}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleCopyPromptOrUrl(item)}
-                          className="p-1 rounded-lg border z-border z-ghost-btn cursor-pointer"
-                          title="复制链接或 Prompt"
-                        >
-                          {copiedCardId === item.id ? (
-                            <Check size={12} className="text-emerald-500" />
-                          ) : (
-                            <Copy size={12} />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteOne(item)}
-                          className="p-1 rounded-lg border z-border z-ghost-btn cursor-pointer"
-                          style={{ color: "var(--pill-danger-text)" }}
-                          title="从画廊与持久化存储删除"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
+                    ))}
                   </div>
-                ))}
+                </div>
+              ))}
+            </div>
+          ) : activeStageBatch ? (
+            <StudioImageStageGrid
+              items={activeStageBatch.items}
+              selectedIndex={safeSelectedImageIdx}
+              onSelectIndex={setSelectedImageIdx}
+              onOpenLightbox={(item) => setLightboxItem(item)}
+            />
+          ) : null}
+        </StudioStage>
+
+        {/* Bottom Horizontal Filmstrip */}
+        <StudioFilmstrip
+          title="最近作品 · 本工坊"
+          batchCountLabel={
+            studioImageBatches.length > 0
+              ? `${Math.min(filmstripEntries.length, 30)} 项 · 共 ${studioImageBatches.length} 批`
+              : undefined
+          }
+          inProgressItems={
+            loading
+              ? [
+                  {
+                    id: GENERATING_STAGE_ID,
+                    label: `${Math.max(1, Math.round(generatingElapsedSec))}s`,
+                    title: generatingMeta?.prompt || "正在生成图像",
+                    aspect: "square",
+                  },
+                ]
+              : []
+          }
+          items={filmstripTiles}
+          selectedId={filmstripSelectedId}
+          onSelect={handleSelectFilmstripId}
+          onOpenAllWorks={() => {
+            setAllWorksView("time");
+            setAllWorksProjectId(null);
+            setAllWorksDrawerOpen(true);
+          }}
+          allWorksCount={results.length}
+          keyboardEnabled={filmstripKeyboardEnabled}
+          emptyHint="生成的本工坊图片将按批次出现在这里；点击右侧「全部作品 →」查看全量历史与工程合集"
+        />
+      </div>
+
+      {/* Left Slide-Over Prompt Plaza Drawer (「找灵感 ✦」) */}
+      {plazaDrawerOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px] flex justify-start"
+          onClick={() => setPlazaDrawerOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="提示词广场"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[680px] h-full p-surface border-r z-border shadow-2xl flex flex-col overflow-hidden text-xs"
+          >
+            <div className="px-4 py-3 border-b z-border flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Flame size={15} className="text-indigo-500 shrink-0" />
+                <h3 className="text-sm font-semibold">提示词广场</h3>
+                <span className="font-mono-num text-[11px] z-text-muted">
+                  ({plazaItems.length})
+                </span>
               </div>
-              {filteredGalleryResults.length > galleryVisibleLimit && (
-                <div className="flex justify-center pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setGalleryVisibleLimit((n) => n + 24)}
-                    className="px-4 py-2 rounded-xl border z-border z-ghost-btn text-xs font-medium cursor-pointer"
+
+              <div className="flex items-center gap-2">
+                {syncStatus && (syncStatus.active_sources?.length ?? 0) > 0 && (
+                  <span
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full border z-pill-info font-mono-num text-[11px]"
+                    title={`已激活拉取源：${syncStatus.active_sources?.join("、")}`}
                   >
-                    加载更多作品（剩余 {filteredGalleryResults.length - galleryVisibleLimit} 张）
-                  </button>
+                    已接入 {syncStatus.active_sources?.length} 源
+                  </span>
+                )}
+                <span className="hidden md:inline z-text-muted font-mono-num text-[11px]">
+                  同步：{formatSyncTimestamp(syncStatus?.last_synced_at)}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSyncPlaza}
+                  disabled={plazaSyncing}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border z-border z-canvas z-ghost-btn font-medium cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw size={12} className={plazaSyncing ? "animate-spin" : ""} />
+                  <span>{plazaSyncing ? "采集中..." : "同步热榜"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlazaDrawerOpen(false)}
+                  className="p-1.5 rounded-lg border z-border z-canvas z-ghost-btn cursor-pointer"
+                  aria-label="关闭提示词广场"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+              {/* Category & Source Filters */}
+              <div className="p-card rounded-xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PLAZA_CATEGORIES.map((cat) => {
+                    const active = plazaCategory === cat;
+                    const count =
+                      cat === "全部"
+                        ? plazaCategories["all"] ?? plazaItems.length
+                        : cat === "⭐ 我的收藏"
+                          ? favoriteIds.length
+                          : plazaCategories[cat] ?? 0;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setPlazaCategory(cat)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border cursor-pointer transition-all text-[11px] ${
+                          active
+                            ? "p-chip-active font-medium"
+                            : "z-border z-canvas z-text-sec z-ghost-btn"
+                        }`}
+                      >
+                        <span>{cat}</span>
+                        <span className="font-mono-num opacity-75">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t z-border">
+                  <span className="z-text-muted text-[11px] mr-0.5">拉取源:</span>
+                  {SOURCE_OPTIONS.map((opt) => {
+                    const active = plazaSource === opt.value;
+                    const count =
+                      opt.value === "all"
+                        ? plazaSources["all"] ??
+                          syncStatus?.total_count ??
+                          plazaItems.length
+                        : plazaSources[opt.value] ?? 0;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setPlazaSource(opt.value)}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] cursor-pointer transition-all ${
+                          active
+                            ? "p-chip-active font-medium"
+                            : "z-border z-canvas z-text-sec z-ghost-btn"
+                        } ${!active && opt.value !== "all" && count === 0 ? "opacity-60" : ""}`}
+                      >
+                        <span>{opt.label}</span>
+                        <span className="font-mono-num opacity-75">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t z-border">
+                  <div className="relative flex-1 min-w-[160px]">
+                    <Search
+                      size={13}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none"
+                    />
+                    <input
+                      type="text"
+                      value={plazaQuery}
+                      onChange={(e) => setPlazaQuery(e.target.value)}
+                      placeholder="搜索主题、材质、风格关键词..."
+                      className="w-full pl-8 pr-3 py-1.5 rounded-lg p-input"
+                    />
+                  </div>
+
+                  <div className="p-surface p-0.5 rounded-xl inline-flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setPlazaSort("popular")}
+                      className={`px-2.5 py-1 rounded-lg cursor-pointer transition-all ${
+                        plazaSort === "popular"
+                          ? "p-seg-active font-medium"
+                          : "z-text-muted z-ghost-btn"
+                      }`}
+                    >
+                      热门度
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPlazaSort("latest")}
+                      className={`px-2.5 py-1 rounded-lg cursor-pointer transition-all ${
+                        plazaSort === "latest"
+                          ? "p-seg-active font-medium"
+                          : "z-text-muted z-ghost-btn"
+                      }`}
+                    >
+                      最新
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {plazaLoading && plazaItems.length === 0 ? (
+                <div className="p-card rounded-xl p-10 flex flex-col items-center justify-center gap-2 z-text-muted">
+                  <Loader2 size={20} className="animate-spin" />
+                  <span>正在加载热门提示词广场...</span>
+                </div>
+              ) : filteredPlazaItems.length === 0 ? (
+                <div className="p-card rounded-xl p-10 flex flex-col items-center justify-center text-center gap-2">
+                  <Star size={20} className="z-text-muted" />
+                  <div className="text-sm font-semibold">暂无匹配的提示词</div>
+                  <div className="z-text-muted max-w-md">
+                    {plazaCategory === "⭐ 我的收藏"
+                      ? "还没有收藏过提示词卡片，点击卡片右上角星标即可收藏到这里。"
+                      : "尝试更换搜索关键词或切换分类筛选，也可以点击右上角「同步热榜」采集更多社区灵感。"}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {filteredPlazaItems.map((item) => (
+                    <PlazaPromptCard
+                      key={item.id}
+                      item={item}
+                      isFavorite={favoriteIds.includes(item.id)}
+                      onToggleFavorite={handleToggleFavorite}
+                      onApply={handleApplyCard}
+                      onQuickGenerate={handleQuickGenerate}
+                    />
+                  ))}
                 </div>
               )}
-              </>
-            ))}
-          </>
-        )}
-      </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Right Slide-Over All Works & Project Lineage Drawer */}
+      <StudioAllWorksDrawer
+        open={allWorksDrawerOpen}
+        onClose={() => setAllWorksDrawerOpen(false)}
+        title="全部作品"
+        viewMode={allWorksView}
+        onViewModeChange={setAllWorksView}
+        selectedProjectId={allWorksProjectId}
+        onSelectedProjectIdChange={setAllWorksProjectId}
+        headerActions={
+          allWorksView === "time" && results.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleClearGallery()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] cursor-pointer"
+              style={{ color: "var(--pill-danger-text)" }}
+              title="清空全部持久化画廊作品"
+            >
+              <Trash2 size={11} />
+              <span>清空画廊</span>
+            </button>
+          ) : undefined
+        }
+        renderTimeView={renderAllWorksTimeView}
+        onOpenWorkInStudio={handleOpenLineageOrDrawerNode}
+      />
 
       {/* Split Metadata Lightbox Modal */}
       {lightboxItem && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="放大检视原图"
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setLightboxItem(null)}
         >
@@ -2907,9 +3819,13 @@ export const ImageStudio: React.FC = () => {
                       onChange={(e) => setMetadataCategoryDraft(e.target.value)}
                       className="w-full p-input rounded-md px-2 py-1.5"
                     >
-                      {GALLERY_CATEGORIES.filter((category) => category.value !== "all").map((category) => (
-                        <option key={category.value} value={category.value}>{category.label}</option>
-                      ))}
+                      {GALLERY_CATEGORIES.filter((category) => category.value !== "all").map(
+                        (category) => (
+                          <option key={category.value} value={category.value}>
+                            {category.label}
+                          </option>
+                        )
+                      )}
                     </select>
                   </label>
                   <label className="block space-y-1">
@@ -2921,19 +3837,52 @@ export const ImageStudio: React.FC = () => {
                       className="w-full p-input rounded-md px-2 py-1.5"
                     />
                   </label>
-                  {(lightboxItem.projectTitle || lightboxItem.roleName || lightboxItem.source) && (
+                  {(lightboxItem.projectTitle ||
+                    lightboxItem.roleName ||
+                    lightboxItem.source) && (
                     <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] z-text-muted">
-                      <span>来源</span><span className="text-right">{GALLERY_SOURCE_LABELS[lightboxItem.source || ""] || lightboxItem.source || "图像工坊"}</span>
-                      {lightboxItem.projectTitle && <><span>短剧工程</span><span className="text-right truncate" title={lightboxItem.projectTitle}>{lightboxItem.projectTitle}</span></>}
-                      {lightboxItem.roleName && <><span>角色 / 镜头</span><span className="text-right truncate" title={lightboxItem.roleName}>{lightboxItem.roleName}{lightboxItem.shotIndex ? ` / ${lightboxItem.shotIndex}` : ""}</span></>}
+                      <span>来源</span>
+                      <span className="text-right">
+                        {GALLERY_SOURCE_LABELS[lightboxItem.source || ""] ||
+                          lightboxItem.source ||
+                          "图像工坊"}
+                      </span>
+                      {lightboxItem.projectTitle && (
+                        <>
+                          <span>短剧工程</span>
+                          <span
+                            className="text-right truncate"
+                            title={lightboxItem.projectTitle}
+                          >
+                            {lightboxItem.projectTitle}
+                          </span>
+                        </>
+                      )}
+                      {lightboxItem.roleName && (
+                        <>
+                          <span>角色 / 镜头</span>
+                          <span
+                            className="text-right truncate"
+                            title={lightboxItem.roleName}
+                          >
+                            {lightboxItem.roleName}
+                            {lightboxItem.shotIndex ? ` / #${lightboxItem.shotIndex}` : ""}
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
                   <button
                     type="button"
-                    onClick={() => void handleUpdateGalleryMetadata(lightboxItem, {
-                      category: metadataCategoryDraft,
-                      tags: metadataTagsDraft.split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean),
-                    })}
+                    onClick={() =>
+                      void handleUpdateGalleryMetadata(lightboxItem, {
+                        category: metadataCategoryDraft,
+                        tags: metadataTagsDraft
+                          .split(/[,，\n]/)
+                          .map((tag) => tag.trim())
+                          .filter(Boolean),
+                      })
+                    }
                     className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg z-primary-btn font-medium cursor-pointer"
                   >
                     <Check size={13} />
