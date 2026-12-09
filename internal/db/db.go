@@ -294,10 +294,7 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 		}
 	}
 	if needMigrate {
-		migrateTargets := models
-		if useFingerprint {
-			migrateTargets = append(migrateTargets, &SchemaMetaRecord{})
-		}
+		migrateTargets := append(append([]any(nil), models...), &SchemaMetaRecord{})
 		if mErr := db.WithContext(ctx).AutoMigrate(migrateTargets...); mErr != nil {
 			if !allowMemoryFallback {
 				if sqlDB, sqlErr := db.DB(); sqlErr == nil {
@@ -333,6 +330,13 @@ func openDialectorAndMigrate(ctx context.Context, dsn string, allowMemoryFallbac
 		localSQLite := config.ActiveRuntimePaths().ResolvePath("data/ai-web-free.db")
 		if migErr := AutoMigrateSQLiteToPostgres(localSQLite, db); migErr != nil {
 			log.Printf("[DB] 自动同步本地 SQLite 数据至 PostgreSQL 失败: %v", migErr)
+		}
+	}
+
+	// ADR-0027 一次性幂等历史作品血缘补全迁移（通过 schema_meta.work_lineage_backfill_v1 门控，避免重复扫描）
+	if runSeeds {
+		if _, backfillErr := BackfillWorkLineage(ctx, db); backfillErr != nil {
+			log.Printf("[DB] 历史作品血缘补全迁移警告: %v", backfillErr)
 		}
 	}
 

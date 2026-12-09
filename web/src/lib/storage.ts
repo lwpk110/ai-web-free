@@ -30,6 +30,8 @@ export interface StoredImageRecord {
   projectTitle?: string;
   roleName?: string;
   shotIndex?: number;
+  batchId?: string;
+  derivedFrom?: string[];
   tags?: string[];
   latencyMs?: number;
   isFavorite?: boolean;
@@ -56,7 +58,7 @@ export type CopilotSkill =
   | "chat";
 
 const DB_NAME = "ai_web_free_studio_db";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_IMAGES = "images";
 const STORE_CHATS = "chats";
 const STORE_CONVERSATIONS = "conversations";
@@ -79,11 +81,22 @@ function openStudioDB(): Promise<IDBDatabase | null> {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
+        let imgStore: IDBObjectStore | null = null;
         if (!db.objectStoreNames.contains(STORE_IMAGES)) {
-          const imgStore = db.createObjectStore(STORE_IMAGES, {
+          imgStore = db.createObjectStore(STORE_IMAGES, {
             keyPath: "id",
           });
           imgStore.createIndex("by_timestamp", "timestamp", { unique: false });
+        } else if (req.transaction) {
+          imgStore = req.transaction.objectStore(STORE_IMAGES);
+        }
+        if (imgStore) {
+          if (!imgStore.indexNames.contains("by_batch_id")) {
+            imgStore.createIndex("by_batch_id", "batchId", { unique: false });
+          }
+          if (!imgStore.indexNames.contains("by_project_id")) {
+            imgStore.createIndex("by_project_id", "projectId", { unique: false });
+          }
         }
         if (!db.objectStoreNames.contains(STORE_CHATS)) {
           db.createObjectStore(STORE_CHATS, { keyPath: "key" });
@@ -98,7 +111,12 @@ function openStudioDB(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => {
         window.clearTimeout(timer);
-        resolve(req.result);
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
       };
       req.onerror = () => {
         window.clearTimeout(timer);
@@ -350,6 +368,8 @@ export async function syncLocalImagesToServer(
     project_title?: string;
     role_name?: string;
     shot_index?: number;
+    batch_id?: string;
+    derived_from?: string[];
     tags?: string[];
     b64_json?: string;
     url?: string;
@@ -378,6 +398,8 @@ export async function syncLocalImagesToServer(
       project_title: item.projectTitle,
       role_name: item.roleName,
       shot_index: item.shotIndex,
+      batch_id: item.batchId,
+      derived_from: item.derivedFrom,
       tags: item.tags,
       b64_json: b64,
       url: item.remoteUrl,
@@ -444,6 +466,8 @@ export async function loadUnifiedImages(options?: {
         projectTitle: item.project_title,
         roleName: item.role_name,
         shotIndex: item.shot_index,
+        batchId: item.batch_id,
+        derivedFrom: item.derived_from,
         tags: item.tags || [],
         storageType: item.storage_type,
         isFavorite: item.is_favorite,
@@ -487,6 +511,8 @@ export async function saveUnifiedImage(
       project_title: rec.projectTitle,
       role_name: rec.roleName,
       shot_index: rec.shotIndex,
+      batch_id: rec.batchId,
+      derived_from: rec.derivedFrom,
       tags: rec.tags,
       b64_json: payloadB64,
       url: rec.remoteUrl,
@@ -511,6 +537,8 @@ export async function saveUnifiedImage(
       projectTitle: serverWork.project_title,
       roleName: serverWork.role_name,
       shotIndex: serverWork.shot_index,
+      batchId: serverWork.batch_id,
+      derivedFrom: serverWork.derived_from,
       tags: serverWork.tags || [],
       storageType: serverWork.storage_type,
       isFavorite: serverWork.is_favorite,

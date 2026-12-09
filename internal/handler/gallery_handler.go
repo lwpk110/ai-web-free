@@ -104,6 +104,8 @@ type SaveWorkRequest struct {
 	ProjectTitle  string   `json:"project_title"`
 	RoleName      string   `json:"role_name"`
 	ShotIndex     int      `json:"shot_index"`
+	BatchID       string   `json:"batch_id"`
+	DerivedFrom   []string `json:"derived_from"`
 	Tags          []string `json:"tags"`
 	B64JSON       string   `json:"b64_json"`
 	URL           string   `json:"url"`
@@ -120,6 +122,7 @@ func (h *GalleryHandler) ListWorks(c *gin.Context) {
 		category := strings.TrimSpace(c.Query("category"))
 		source := strings.TrimSpace(c.Query("source"))
 		projectID := strings.TrimSpace(c.Query("project_id"))
+		batchID := strings.TrimSpace(c.Query("batch_id"))
 		h.mu.Lock()
 		items := make([]db.GalleryWork, 0, len(h.memWorks))
 		for _, w := range h.memWorks {
@@ -130,6 +133,9 @@ func (h *GalleryHandler) ListWorks(c *gin.Context) {
 				continue
 			}
 			if projectID != "" && w.ProjectID != projectID {
+				continue
+			}
+			if batchID != "" && w.BatchID != batchID {
 				continue
 			}
 			if model != "" && model != "all" && w.Model != model {
@@ -158,6 +164,7 @@ func (h *GalleryHandler) ListWorks(c *gin.Context) {
 	category := strings.TrimSpace(c.Query("category"))
 	source := strings.TrimSpace(c.Query("source"))
 	projectID := strings.TrimSpace(c.Query("project_id"))
+	batchID := strings.TrimSpace(c.Query("batch_id"))
 	favoriteOnly := strings.EqualFold(strings.TrimSpace(c.Query("favorite")), "true")
 	q := strings.TrimSpace(c.Query("q"))
 
@@ -173,6 +180,9 @@ func (h *GalleryHandler) ListWorks(c *gin.Context) {
 	}
 	if projectID != "" {
 		query = query.Where("project_id = ?", projectID)
+	}
+	if batchID != "" {
+		query = query.Where("batch_id = ?", batchID)
 	}
 	if favoriteOnly {
 		query = query.Where("is_favorite = ?", true)
@@ -812,6 +822,12 @@ func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveW
 		createdAt = time.UnixMilli(req.Timestamp).UTC()
 	}
 
+	projectID := strings.TrimSpace(req.ProjectID)
+	projectTitle := strings.TrimSpace(req.ProjectTitle)
+	if projectID != "" && projectTitle == "" && h.db != nil {
+		projectTitle = db.LookupProjectTitle(h.db, projectID)
+	}
+
 	work := db.GalleryWork{
 		ID:            id,
 		Prompt:        req.Prompt,
@@ -822,10 +838,12 @@ func (h *GalleryHandler) processAndSaveSingleWork(ctx context.Context, req SaveW
 		Mode:          req.Mode,
 		Category:      normalizeGalleryCategory(req.Category),
 		Source:        normalizeGallerySource(req.Source),
-		ProjectID:     strings.TrimSpace(req.ProjectID),
-		ProjectTitle:  strings.TrimSpace(req.ProjectTitle),
+		ProjectID:     projectID,
+		ProjectTitle:  projectTitle,
 		RoleName:      strings.TrimSpace(req.RoleName),
 		ShotIndex:     req.ShotIndex,
+		BatchID:       strings.TrimSpace(req.BatchID),
+		DerivedFrom:   db.NormalizeDerivedFrom(req.DerivedFrom),
 		Tags:          normalizeGalleryTags(req.Tags),
 		StorageType:   storageType,
 		FilePath:      filePath,
