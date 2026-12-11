@@ -3,12 +3,19 @@ import assert from "node:assert/strict";
 
 import {
   buildFilmstripEntries,
+  detectNewlySettledVideoTasks,
   formatRelativeTime,
   generateBatchId,
   groupImageBatches,
   groupProjectCollectionRows,
+  groupVideoChains,
+  groupVideoProjectCollectionRows,
   parseStudioHashParams,
+  partitionVideoTasks,
   resolveAspectRatioCss,
+  resolveVideoChainKey,
+  resolveVideoTaskCoverUrl,
+  resolveVideoTaskPlayableUrl,
 } from "../src/components/studio/batchGrouping.ts";
 
 function makeItem(overrides = {}) {
@@ -242,4 +249,273 @@ test("formatRelativeTime and resolveAspectRatioCss format expected display value
   assert.equal(resolveAspectRatioCss("1024x1792"), "9 / 16");
   assert.equal(resolveAspectRatioCss("1024x1024"), "1 / 1");
   assert.equal(resolveAspectRatioCss("4:3"), "4 / 3");
+});
+
+function makeVideoTask(overrides = {}) {
+  const id = overrides.task_id || "vt_1";
+  return {
+    task_id: id,
+    provider: "meta_muse",
+    model: "muse-video",
+    prompt: "雨夜街头少女回眸",
+    duration: 5,
+    status: "SUCCEEDED",
+    progress: 100,
+    video_url: `/v1/videos/files/${id}`,
+    source: "video_studio",
+    created_at: "2026-12-10T10:00:00Z",
+    ...overrides,
+  };
+}
+
+test("partitionVideoTasks isolates running, failed, and succeeded tasks cleanly", () => {
+  const tasks = [
+    makeVideoTask({ task_id: "vt_ok_old", status: "SUCCEEDED", created_at: "2026-12-10T09:00:00Z" }),
+    makeVideoTask({ task_id: "vt_fail_1", status: "FAILED", error_msg: "timeout", created_at: "2026-12-10T10:05:00Z" }),
+    makeVideoTask({ task_id: "vt_run_1", status: "RUNNING", progress: 62, created_at: "2026-12-10T10:10:00Z" }),
+    makeVideoTask({ task_id: "vt_pend_1", status: "PENDING", progress: 10, created_at: "2026-12-10T10:12:00Z" }),
+    makeVideoTask({ task_id: "vt_ok_new", status: "SUCCEEDED", created_at: "2026-12-10T10:08:00Z" }),
+    makeVideoTask({ task_id: "vt_fail_2", status: "FAILED", error_msg: "quota", created_at: "2026-12-10T10:09:00Z" }),
+  ];
+
+  const { inProgressTasks, failedTasks, succeededTasks } = partitionVideoTasks(tasks);
+  assert.deepEqual(
+    inProgressTasks.map((t) => t.task_id),
+    ["vt_pend_1", "vt_run_1"],
+  );
+  assert.deepEqual(
+    failedTasks.map((t) => t.task_id),
+    ["vt_fail_2", "vt_fail_1"],
+  );
+  assert.deepEqual(
+    succeededTasks.map((t) => t.task_id),
+    ["vt_ok_new", "vt_ok_old"],
+  );
+});
+
+test("groupVideoChains folds refinement chains by root_task_id and transitive parent_task_id", () => {
+  const tasks = [
+    // Explicit root_task_id chain: v1 -> v2 -> v3
+    makeVideoTask({
+      task_id: "vt_a1",
+      revision: 1,
+      project_id: "proj-moon",
+      project_title: "月下故事",
+      shot_index: 2,
+      role_name: "林月",
+      cover_path: "/storage/videos/a1.jpg",
+      created_at: "2026-12-10T09:00:00Z",
+    }),
+    makeVideoTask({
+      task_id: "vt_a3",
+      parent_task_id: "vt_a2",
+      root_task_id: "vt_a1",
+      revision: 3,
+      prompt: "雨夜街头少女回眸 · 慢推精修版",
+      cover_path: "/storage/videos/a3.jpg",
+      created_at: "2026-12-10T09:20:00Z",
+    }),
+    makeVideoTask({
+      task_id: "vt_a2",
+      parent_task_id: "vt_a1",
+      root_task_id: "vt_a1",
+      revision: 2,
+      cover_path: "/storage/videos/a2.jpg",
+      created_at: "2026-12-10T09:10:00Z",
+    }),
+    // Legacy parent_task_id chain without explicit root_task_id
+    makeVideoTask({
+      task_id: "vt_b1",
+      revision: 1,
+      created_at: "2026-12-10T08:00:00Z",
+    }),
+    makeVideoTask({
+      task_id: "vt_b2",
+      parent_task_id: "vt_b1",
+      revision: 2,
+      created_at: "2026-12-10T08:05:00Z",
+    }),
+  ];
+
+  const chains = groupVideoChains(tasks);
+  assert.equal(chains.length, 2);
+
+  // Newest chain first (vt_a1 with v3 at 09:20)
+  assert.equal(chains[0].chainKey, "vt_a1");
+  assert.equal(chains[0].versionCount, 3);
+  assert.deepEqual(
+    chains[0].versions.map((v) => v.task_id),
+    ["vt_a1", "vt_a2", "vt_a3"],
+  );
+  assert.equal(chains[0].latestTask.task_id, "vt_a3");
+  assert.equal(chains[0].coverUrl, "/storage/videos/a3.jpg");
+  // Inherited project/shot/role from root v1 when v3 omitted them
+  assert.equal(chains[0].projectId, "proj-moon");
+  assert.equal(chains[0].projectTitle, "月下故事");
+  assert.equal(chains[0].shotIndex, 2);
+  assert.equal(chains[0].roleName, "林月");
+
+  // Legacy chain grouped transitively to vt_b1
+  assert.equal(chains[1].chainKey, "vt_b1");
+  assert.equal(chains[1].versionCount, 2);
+  assert.deepEqual(
+    chains[1].versions.map((v) => v.task_id),
+    ["vt_b1", "vt_b2"],
+  );
+});
+
+test("resolveVideoChainKey handles parent cycles safely without infinite loop", () => {
+  const a = makeVideoTask({ task_id: "cyc_a", parent_task_id: "cyc_b" });
+  const b = makeVideoTask({ task_id: "cyc_b", parent_task_id: "cyc_a" });
+  const map = new Map([
+    ["cyc_a", a],
+    ["cyc_b", b],
+  ]);
+  const key = resolveVideoChainKey(a, map);
+  assert.ok(key === "cyc_a" || key === "cyc_b");
+});
+
+test("groupVideoChains + buildFilmstripEntries collapses same-project video chains and preserves fresh buffer", () => {
+  const tasks = [
+    makeVideoTask({
+      task_id: "v_fresh",
+      project_id: "proj-moon",
+      project_title: "月下故事",
+      cover_path: "/storage/videos/fresh.jpg",
+      created_at: "2026-12-10T12:00:00Z",
+    }),
+    makeVideoTask({
+      task_id: "v_moon_2",
+      project_id: "proj-moon",
+      project_title: "月下故事",
+      cover_path: "/storage/videos/m2.jpg",
+      created_at: "2026-12-10T11:30:00Z",
+    }),
+    makeVideoTask({
+      task_id: "v_moon_1",
+      project_id: "proj-moon",
+      project_title: "月下故事",
+      cover_path: "/storage/videos/m1.jpg",
+      created_at: "2026-12-10T11:00:00Z",
+    }),
+    makeVideoTask({
+      task_id: "v_moon_1_v2",
+      parent_task_id: "v_moon_1",
+      root_task_id: "v_moon_1",
+      revision: 2,
+      cover_path: "/storage/videos/m1_v2.jpg",
+      created_at: "2026-12-10T11:10:00Z",
+    }),
+  ];
+
+  const chains = groupVideoChains(tasks);
+  assert.equal(chains.length, 3);
+
+  const likes = chains.map((c) => ({
+    batchId: c.chainKey,
+    prompt: c.prompt,
+    projectId: c.projectId,
+    projectTitle: c.projectTitle,
+    latestTimestamp: c.latestTimestamp,
+    coverUrl: c.coverUrl,
+    itemCoverUrls: c.versionCoverUrls,
+    itemCount: c.versionCount,
+    badgeText: c.versionCount > 1 ? `v×${c.versionCount}` : undefined,
+  }));
+
+  // While v_fresh is pinned uncollapsed, it stays at index 0 and remaining 2 moon chains collapse into collection
+  const buffered = buildFilmstripEntries(likes, { uncollapsedBatchId: "v_fresh" });
+  assert.equal(buffered.length, 2);
+  assert.equal(buffered[0].kind, "batch");
+  assert.equal(buffered[0].id, "v_fresh");
+  assert.equal(buffered[1].kind, "collection");
+  assert.equal(buffered[1].batchCount, 2);
+  assert.equal(buffered[1].totalItemCount, 3);
+
+  // After switching away, all 3 moon chains fold into one collection card
+  const collapsed = buildFilmstripEntries(likes, { uncollapsedBatchId: null });
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].kind, "collection");
+  assert.equal(collapsed[0].batchCount, 3);
+  assert.equal(collapsed[0].totalItemCount, 4);
+});
+
+test("groupVideoProjectCollectionRows groups video chains into role, shot, and ungrouped rows", () => {
+  const chains = groupVideoChains([
+    makeVideoTask({ task_id: "c_role", project_id: "p1", role_name: "林月", created_at: "2026-12-10T10:00:00Z" }),
+    makeVideoTask({ task_id: "c_s2", project_id: "p1", shot_index: 2, role_name: "林月", created_at: "2026-12-10T10:01:00Z" }),
+    makeVideoTask({ task_id: "c_s1", project_id: "p1", shot_index: 1, created_at: "2026-12-10T10:02:00Z" }),
+    makeVideoTask({ task_id: "c_s1_v2", root_task_id: "c_s1", parent_task_id: "c_s1", revision: 2, created_at: "2026-12-10T10:03:00Z" }),
+    makeVideoTask({ task_id: "c_none", project_id: "p1", created_at: "2026-12-10T10:04:00Z" }),
+  ]);
+
+  const rows = groupVideoProjectCollectionRows(chains);
+  assert.deepEqual(
+    rows.map((r) => r.label),
+    ["角色 · 林月", "镜头 #1", "镜头 #2 · 林月", "未分组产出"],
+  );
+  assert.equal(rows[1].chains[0].tagLabel, "v×2");
+  assert.equal(rows[2].chains[0].tagLabel, "v1");
+});
+
+test("detectNewlySettledVideoTasks identifies background tasks transitioning to SUCCEEDED or FAILED", () => {
+  const prev = [
+    makeVideoTask({ task_id: "t1", status: "RUNNING" }),
+    makeVideoTask({ task_id: "t2", status: "PENDING" }),
+    makeVideoTask({ task_id: "t3", status: "SUCCEEDED" }),
+    makeVideoTask({ task_id: "t4", status: "RUNNING" }),
+  ];
+  const next = [
+    makeVideoTask({ task_id: "t1", status: "SUCCEEDED" }),
+    makeVideoTask({ task_id: "t2", status: "FAILED" }),
+    makeVideoTask({ task_id: "t3", status: "SUCCEEDED" }),
+    makeVideoTask({ task_id: "t4", status: "RUNNING" }),
+  ];
+
+  const { newlySucceeded, newlyFailed } = detectNewlySettledVideoTasks(prev, next);
+  assert.deepEqual(
+    newlySucceeded.map((t) => t.task_id),
+    ["t1"],
+  );
+  assert.deepEqual(
+    newlyFailed.map((t) => t.task_id),
+    ["t2"],
+  );
+});
+
+test("resolveVideoTaskCoverUrl never falls back to MP4 video_url and resolveVideoTaskPlayableUrl prioritizes local_url", () => {
+  assert.equal(
+    resolveVideoTaskCoverUrl({ cover_path: "/storage/videos/c1.jpg", image_url: "/storage/images/i1.png" }),
+    "/storage/videos/c1.jpg",
+  );
+  assert.equal(
+    resolveVideoTaskCoverUrl({ cover_path: "", image_url: "/storage/images/i1.png" }),
+    "/storage/images/i1.png",
+  );
+  assert.equal(resolveVideoTaskCoverUrl({ cover_path: "relative/local.jpg", image_url: "" }), "");
+
+  assert.equal(
+    resolveVideoTaskPlayableUrl({
+      local_url: "/v1/videos/files/t1",
+      storage_url: "https://s3/t1.mp4",
+      video_url: "https://upstream/t1.mp4",
+    }),
+    "/v1/videos/files/t1",
+  );
+});
+
+test("parseStudioHashParams extracts video jump context including image, audio, and derived_from", () => {
+  assert.deepEqual(
+    parseStudioHashParams(
+      "#/video?project=proj-2&shot=4&role=%E6%9E%97%E6%9C%88&image=%2Fstorage%2Fimages%2F1.png&audio=%2Fstorage%2Faudio%2F2.mp3&derived_from=img%3A1",
+    ),
+    {
+      projectId: "proj-2",
+      shotIndex: 4,
+      roleName: "林月",
+      imageUrl: "/storage/images/1.png",
+      audioUrl: "/storage/audio/2.mp3",
+      derivedFrom: "img:1",
+    },
+  );
 });

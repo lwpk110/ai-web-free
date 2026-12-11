@@ -114,6 +114,79 @@ export interface StudioHashParams {
   workId?: string;
   batchId?: string;
   prompt?: string;
+  imageUrl?: string;
+  audioUrl?: string;
+  derivedFrom?: string;
+}
+
+export interface VideoChainTaskInput {
+  task_id: string;
+  provider?: string;
+  model: string;
+  prompt: string;
+  image_url?: string;
+  audio_url?: string;
+  duration?: number;
+  aspect_ratio?: string;
+  resolution?: string;
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
+  progress?: number;
+  video_url?: string;
+  local_url?: string;
+  storage_url?: string;
+  cover_path?: string;
+  error_msg?: string;
+  parent_task_id?: string;
+  root_task_id?: string;
+  revision?: number;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  source?: string;
+  batch_id?: string;
+  derived_from?: string[];
+  created_at: string;
+  completed_at?: string;
+}
+
+export interface StudioVideoChain<T extends VideoChainTaskInput = VideoChainTaskInput> {
+  chainKey: string;
+  versions: T[];
+  latestTask: T;
+  versionCount: number;
+  prompt: string;
+  model: string;
+  duration: number;
+  aspectRatio?: string;
+  resolution?: string;
+  coverUrl: string;
+  versionCoverUrls: string[];
+  source: string;
+  projectId?: string;
+  projectTitle?: string;
+  roleName?: string;
+  shotIndex?: number;
+  latestTimestamp: number;
+  createdAt: string;
+}
+
+export interface PartitionedVideoTasks<T extends VideoChainTaskInput = VideoChainTaskInput> {
+  inProgressTasks: T[];
+  failedTasks: T[];
+  succeededTasks: T[];
+}
+
+export interface VideoProjectCollectionRow<T extends VideoChainTaskInput = VideoChainTaskInput> {
+  rowKey: string;
+  rowType: "role" | "shot" | "ungrouped";
+  label: string;
+  roleName?: string;
+  shotIndex?: number;
+  chains: Array<{
+    chain: StudioVideoChain<T>;
+    tagLabel: string;
+  }>;
 }
 
 const DEFAULT_HEURISTIC_WINDOW_MS = 20_000;
@@ -575,5 +648,313 @@ export function parseStudioHashParams(hash: string): StudioHashParams {
   const prompt = (params.get("prompt") || "").trim();
   if (prompt) out.prompt = prompt;
 
+  const imageUrl = (params.get("image") || params.get("image_url") || "").trim();
+  if (imageUrl) out.imageUrl = imageUrl;
+
+  const audioUrl = (params.get("audio") || params.get("audio_url") || "").trim();
+  if (audioUrl) out.audioUrl = audioUrl;
+
+  const derivedFrom = (params.get("derived_from") || "").trim();
+  if (derivedFrom) out.derivedFrom = derivedFrom;
+
   return out;
+}
+
+function parseIsoTimestamp(iso?: string): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * 解析视频任务的缩略图封面 URL（优先使用服务端生成的 cover_path，其次使用 I2V 首帧 image_url）。
+ * 严禁回退到 MP4 播放地址，保证胶片条与工程合集卡不出现破图或挂载多个 <video>。
+ */
+export function resolveVideoTaskCoverUrl(task?: Pick<VideoChainTaskInput, "cover_path" | "image_url"> | null): string {
+  if (!task) return "";
+  const cover = (task.cover_path || "").trim();
+  if (
+    cover.startsWith("/storage/") ||
+    cover.startsWith("/v1/") ||
+    cover.startsWith("http://") ||
+    cover.startsWith("https://") ||
+    cover.startsWith("data:image/")
+  ) {
+    return cover;
+  }
+  const img = (task.image_url || "").trim();
+  if (img) return img;
+  return "";
+}
+
+/**
+ * 解析视频任务的最佳可播放地址（本地持久化文件优先，其次对象存储，最后上游链接）。
+ */
+export function resolveVideoTaskPlayableUrl(
+  task?: Pick<VideoChainTaskInput, "local_url" | "storage_url" | "video_url"> | null,
+): string {
+  if (!task) return "";
+  return (task.local_url || task.storage_url || task.video_url || "").trim();
+}
+
+/**
+ * 将视频任务列表按运行状态分流为三类（ADR-0027 决策 6）：
+ * - inProgressTasks: PENDING / RUNNING（渲染在胶片条左侧「进行中」分区）
+ * - failedTasks: FAILED（不进入胶片条，收敛至顶栏红色「⚠ 失败 N」抽屉）
+ * - succeededTasks: SUCCEEDED（按精修链归组进入胶片条主区）
+ */
+export function partitionVideoTasks<T extends VideoChainTaskInput>(
+  tasks: T[],
+): PartitionedVideoTasks<T> {
+  const inProgressTasks: T[] = [];
+  const failedTasks: T[] = [];
+  const succeededTasks: T[] = [];
+
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return { inProgressTasks, failedTasks, succeededTasks };
+  }
+
+  for (const task of tasks) {
+    if (task.status === "FAILED") {
+      failedTasks.push(task);
+    } else if (task.status === "PENDING" || task.status === "RUNNING") {
+      inProgressTasks.push(task);
+    } else {
+      succeededTasks.push(task);
+    }
+  }
+
+  const sortDesc = (a: T, b: T) => {
+    const diff = parseIsoTimestamp(b.created_at) - parseIsoTimestamp(a.created_at);
+    if (diff !== 0) return diff;
+    return a.task_id.localeCompare(b.task_id);
+  };
+
+  inProgressTasks.sort(sortDesc);
+  failedTasks.sort(sortDesc);
+  succeededTasks.sort(sortDesc);
+
+  return { inProgressTasks, failedTasks, succeededTasks };
+}
+
+/**
+ * 解析视频精修链根键（root_task_id 优先；若缺省则沿 parent_task_id 向上回溯并带防环保护）。
+ */
+export function resolveVideoChainKey<T extends Pick<VideoChainTaskInput, "task_id" | "root_task_id" | "parent_task_id">>(
+  task: T,
+  taskMap?: ReadonlyMap<string, T>,
+): string {
+  const explicitRoot = (task.root_task_id || "").trim();
+  if (explicitRoot) return explicitRoot;
+
+  let curr: T | undefined = task;
+  const visited = new Set<string>([task.task_id]);
+  while (curr && curr.parent_task_id) {
+    const parentId: string = curr.parent_task_id.trim();
+    if (!parentId || visited.has(parentId)) break;
+    visited.add(parentId);
+    const parent: T | undefined = taskMap?.get(parentId);
+    if (!parent) {
+      return parentId;
+    }
+    const parentRoot = (parent.root_task_id || "").trim();
+    if (parentRoot) return parentRoot;
+    curr = parent;
+  }
+  return curr?.task_id || task.task_id;
+}
+
+/**
+ * 将已完成的视频任务按精修链（root_task_id / parent_task_id）归组（ADR-0027 决策 3）：
+ * - 同一精修链算作「一批」，versions 按版本号升序排列（v1 → v2 → v3）；
+ * - 封面与标题取最新成功版本，元数据（project_id / role_name / shot_index / source）在链内向上/向下补全；
+ * - 链列表按最新产出时间降序排列。
+ */
+export function groupVideoChains<T extends VideoChainTaskInput>(
+  tasks: T[],
+  options?: { allTasksForRootLookup?: T[] },
+): StudioVideoChain<T>[] {
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+
+  const lookupPool = options?.allTasksForRootLookup || tasks;
+  const taskMap = new Map<string, T>();
+  for (const t of lookupPool) {
+    if (t.task_id) taskMap.set(t.task_id, t);
+  }
+  for (const t of tasks) {
+    if (t.task_id && !taskMap.has(t.task_id)) taskMap.set(t.task_id, t);
+  }
+
+  const buckets = new Map<string, T[]>();
+  for (const task of tasks) {
+    const key = resolveVideoChainKey(task, taskMap);
+    const list = buckets.get(key);
+    if (list) {
+      list.push(task);
+    } else {
+      buckets.set(key, [task]);
+    }
+  }
+
+  const chains: StudioVideoChain<T>[] = [];
+  for (const [chainKey, rawList] of buckets.entries()) {
+    const versions = [...rawList].sort((a, b) => {
+      const ra = a.revision && a.revision > 0 ? a.revision : a.parent_task_id ? 2 : 1;
+      const rb = b.revision && b.revision > 0 ? b.revision : b.parent_task_id ? 2 : 1;
+      if (ra !== rb) return ra - rb;
+      const ta = parseIsoTimestamp(a.created_at);
+      const tb = parseIsoTimestamp(b.created_at);
+      if (ta !== tb) return ta - tb;
+      return a.task_id.localeCompare(b.task_id);
+    });
+
+    const latestTask = versions[versions.length - 1];
+    // 反向查找（优先采用最新版本的工程/角色/镜头归属，缺省则向根版本继承）
+    const revVersions = [...versions].reverse();
+    const projectItem = revVersions.find((v) => Boolean(v.project_id?.trim()));
+    const roleItem = revVersions.find((v) => Boolean(v.role_name?.trim()));
+    const shotItem = revVersions.find((v) => typeof v.shot_index === "number" && v.shot_index > 0);
+    const sourceItem = revVersions.find((v) => Boolean(v.source?.trim()));
+
+    const versionCoverUrls: string[] = [];
+    const seenCovers = new Set<string>();
+    for (const v of revVersions) {
+      const u = resolveVideoTaskCoverUrl(v);
+      if (u && !seenCovers.has(u)) {
+        seenCovers.add(u);
+        versionCoverUrls.push(u);
+      }
+    }
+
+    const latestTs = Math.max(
+      ...versions.map((v) => Math.max(parseIsoTimestamp(v.completed_at), parseIsoTimestamp(v.created_at))),
+    );
+
+    chains.push({
+      chainKey,
+      versions,
+      latestTask,
+      versionCount: versions.length,
+      prompt: latestTask.prompt || versions[0]?.prompt || "",
+      model: latestTask.model || "",
+      duration: latestTask.duration || 5,
+      aspectRatio: latestTask.aspect_ratio || undefined,
+      resolution: latestTask.resolution || undefined,
+      coverUrl: versionCoverUrls[0] || "",
+      versionCoverUrls,
+      source: (sourceItem?.source || "").trim() || "video_studio",
+      projectId: projectItem?.project_id?.trim() || undefined,
+      projectTitle:
+        projectItem?.project_title?.trim() || projectItem?.project_id?.trim() || undefined,
+      roleName: roleItem?.role_name?.trim() || undefined,
+      shotIndex: shotItem?.shot_index,
+      latestTimestamp: latestTs,
+      createdAt: latestTask.completed_at || latestTask.created_at || "",
+    });
+  }
+
+  chains.sort((a, b) => {
+    const diff = (b.latestTimestamp || 0) - (a.latestTimestamp || 0);
+    if (diff !== 0) return diff;
+    return a.chainKey.localeCompare(b.chainKey);
+  });
+
+  return chains;
+}
+
+/**
+ * 将某个工程在本工坊下的视频精修链按「角色 / 镜头 / 未分组产出」分行，
+ * 供点击视频胶片条工程合集卡后在舞台按行预览（ADR-0027 决策 9）。
+ */
+export function groupVideoProjectCollectionRows<T extends VideoChainTaskInput>(
+  chains: StudioVideoChain<T>[],
+): VideoProjectCollectionRow<T>[] {
+  const roleMap = new Map<string, VideoProjectCollectionRow<T>>();
+  const shotMap = new Map<number, VideoProjectCollectionRow<T>>();
+  const ungrouped: VideoProjectCollectionRow<T> = {
+    rowKey: "ungrouped",
+    rowType: "ungrouped",
+    label: "未分组产出",
+    chains: [],
+  };
+
+  for (const chain of chains) {
+    const role = (chain.roleName || "").trim();
+    const shot = typeof chain.shotIndex === "number" && chain.shotIndex > 0 ? chain.shotIndex : 0;
+    const tagLabel = chain.versionCount > 1 ? `v×${chain.versionCount}` : "v1";
+
+    if (shot > 0) {
+      let row = shotMap.get(shot);
+      if (!row) {
+        row = {
+          rowKey: `shot:${shot}`,
+          rowType: "shot",
+          label: role ? `镜头 #${shot} · ${role}` : `镜头 #${shot}`,
+          shotIndex: shot,
+          roleName: role || undefined,
+          chains: [],
+        };
+        shotMap.set(shot, row);
+      }
+      row.chains.push({ chain, tagLabel });
+    } else if (role) {
+      let row = roleMap.get(role);
+      if (!row) {
+        row = {
+          rowKey: `role:${role}`,
+          rowType: "role",
+          label: `角色 · ${role}`,
+          roleName: role,
+          chains: [],
+        };
+        roleMap.set(role, row);
+      }
+      row.chains.push({ chain, tagLabel });
+    } else {
+      ungrouped.chains.push({ chain, tagLabel });
+    }
+  }
+
+  const rows: VideoProjectCollectionRow<T>[] = [
+    ...Array.from(roleMap.values()).sort((a, b) => a.label.localeCompare(b.label, "zh-CN")),
+    ...Array.from(shotMap.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, row]) => row),
+  ];
+
+  if (ungrouped.chains.length > 0) {
+    rows.push(ungrouped);
+  }
+
+  return rows;
+}
+
+/**
+ * 对比前后两次轮询的视频任务列表，检测刚从排队/运行中进入终态（SUCCEEDED / FAILED）的任务，
+ * 用于驱动「不抢舞台的 Toast 通知 + 胶片条未读亮点」。
+ */
+export function detectNewlySettledVideoTasks<T extends Pick<VideoChainTaskInput, "task_id" | "status">>(
+  prevTasks: T[],
+  nextTasks: T[],
+): { newlySucceeded: T[]; newlyFailed: T[] } {
+  const prevStatus = new Map<string, T["status"]>();
+  for (const t of prevTasks) {
+    prevStatus.set(t.task_id, t.status);
+  }
+
+  const newlySucceeded: T[] = [];
+  const newlyFailed: T[] = [];
+
+  for (const t of nextTasks) {
+    const before = prevStatus.get(t.task_id);
+    if (before === "PENDING" || before === "RUNNING") {
+      if (t.status === "SUCCEEDED") {
+        newlySucceeded.push(t);
+      } else if (t.status === "FAILED") {
+        newlyFailed.push(t);
+      }
+    }
+  }
+
+  return { newlySucceeded, newlyFailed };
 }

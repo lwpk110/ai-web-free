@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Clock,
   Download,
   ExternalLink,
   Film,
@@ -10,6 +11,7 @@ import {
   Loader2,
   Mic,
   RefreshCw,
+  Search,
   X,
 } from "lucide-react";
 import {
@@ -19,6 +21,7 @@ import {
   type WorkProjectDetailResponse,
   type WorkProjectListResponse,
   type WorkProjectSummary,
+  type WorkVersionSummary,
 } from "../../api/client";
 import { toThumbImageUrl } from "../../lib/mediaUrl";
 import { formatRelativeTime } from "./batchGrouping";
@@ -59,6 +62,31 @@ function kindLabel(kind: WorkNode["kind"]): string {
   if (kind === "video") return "视频";
   if (kind === "audio") return "语音";
   return "图片";
+}
+
+function sourceLabel(source?: string): string {
+  switch ((source || "").trim()) {
+    case "image_studio":
+      return "图像工坊";
+    case "video_studio":
+      return "视频工坊";
+    case "tts_studio":
+      return "语音工坊";
+    case "drama_studio":
+      return "短剧画布";
+    case "mcp":
+      return "MCP 创作";
+    case "crawler":
+      return "网络采集";
+    default:
+      return (source || "").trim();
+  }
+}
+
+function resolveNodeThumbUrl(node: WorkNode): string {
+  if (node.kind === "audio") return "";
+  if (node.kind === "video") return (node.thumb_url || "").trim();
+  return (node.thumb_url || node.url || "").trim();
 }
 
 function ProjectMosaicCover({ urls }: { urls: string[] }) {
@@ -102,11 +130,15 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
   const [projectsRes, setProjectsRes] = useState<WorkProjectListResponse | null>(null);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [projectSearch, setProjectSearch] = useState("");
 
   const [projectDetail, setProjectDetail] = useState<WorkProjectDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
   const [previewNode, setPreviewNode] = useState<WorkNode | null>(null);
+  const [previewRowLabel, setPreviewRowLabel] = useState<string>("");
+  const [previewVersionIdx, setPreviewVersionIdx] = useState<number>(0);
 
   // Escape key closes drawer
   useEffect(() => {
@@ -144,6 +176,8 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
     if (!open || viewMode !== "project" || !selectedProjectId) {
       setProjectDetail(null);
       setPreviewNode(null);
+      setPreviewRowLabel("");
+      setPreviewVersionIdx(0);
       setDetailError(null);
       return;
     }
@@ -153,13 +187,19 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
     setDetailError(null);
     setProjectDetail(null);
     setPreviewNode(null);
+    setPreviewRowLabel("");
+    setPreviewVersionIdx(0);
 
     fetchWorkProjectDetail(selectedProjectId)
       .then((res) => {
         if (cancelled) return;
         setProjectDetail(res);
-        const firstNode = res.rows.find((r) => r.items.length > 0)?.items[0] || null;
+        const firstRow = res.rows.find((r) => r.items.length > 0);
+        const firstNode = firstRow?.items[0] || null;
         setPreviewNode(firstNode);
+        setPreviewRowLabel(firstRow?.label || "");
+        const vers = firstNode?.versions || [];
+        setPreviewVersionIdx(vers.length > 0 ? vers.length - 1 : 0);
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -173,24 +213,61 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, viewMode, selectedProjectId]);
+  }, [open, viewMode, selectedProjectId, detailRefreshTick]);
+
+  const projectCards: WorkProjectSummary[] = useMemo(() => {
+    if (!projectsRes) return [];
+    const list: WorkProjectSummary[] = [
+      ...(projectsRes.projects || []),
+      ...(projectsRes.unassigned && projectsRes.unassigned.total_count > 0
+        ? [projectsRes.unassigned]
+        : []),
+    ];
+    const q = projectSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (p) =>
+        (p.project_title || "").toLowerCase().includes(q) ||
+        (p.project_id || "").toLowerCase().includes(q),
+    );
+  }, [projectsRes, projectSearch]);
 
   if (!open) return null;
 
-  const projectCards: WorkProjectSummary[] = projectsRes
-    ? [
-        ...(projectsRes.projects || []),
-        ...(projectsRes.unassigned && projectsRes.unassigned.total_count > 0
-          ? [projectsRes.unassigned]
-          : []),
-      ]
-    : [];
+  const activePreviewVersions: WorkVersionSummary[] =
+    previewNode?.kind === "video" && Array.isArray(previewNode.versions) && previewNode.versions.length > 0
+      ? previewNode.versions
+      : [];
+  const activePreviewVersion =
+    activePreviewVersions.length > 0
+      ? activePreviewVersions[Math.min(previewVersionIdx, activePreviewVersions.length - 1)]
+      : null;
+  const activePreviewMediaUrl = activePreviewVersion?.url || previewNode?.url || "";
+  const activePreviewThumbUrl =
+    activePreviewVersion?.thumb_url || (previewNode ? resolveNodeThumbUrl(previewNode) : "");
+
+  const handleSelectPreviewNode = (node: WorkNode, rowLabel: string) => {
+    setPreviewNode(node);
+    setPreviewRowLabel(rowLabel);
+    const vers = node.versions || [];
+    setPreviewVersionIdx(vers.length > 0 ? vers.length - 1 : 0);
+  };
 
   const handleOpenWork = (node: WorkNode) => {
+    const targetNode: WorkNode =
+      activePreviewVersion && node.kind === "video"
+        ? {
+            ...node,
+            id: activePreviewVersion.id,
+            revision: activePreviewVersion.revision,
+            url: activePreviewVersion.url || node.url,
+            thumb_url: activePreviewVersion.thumb_url || node.thumb_url,
+          }
+        : node;
     if (onOpenWorkInStudio) {
-      onOpenWorkInStudio(node);
+      onOpenWorkInStudio(targetNode);
     } else {
-      defaultOpenWork(node);
+      defaultOpenWork(targetNode);
       onClose();
     }
   };
@@ -261,14 +338,23 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
               : "点击任意作品可调上舞台审阅"}
           </span>
 
-          {viewMode === "project" && !selectedProjectId && (
+          {viewMode === "project" && (
             <button
               type="button"
-              onClick={() => void loadProjects()}
-              disabled={projectsLoading}
+              onClick={() => {
+                if (selectedProjectId) {
+                  setDetailRefreshTick((t) => t + 1);
+                } else {
+                  void loadProjects();
+                }
+              }}
+              disabled={selectedProjectId ? detailLoading : projectsLoading}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw size={11} className={projectsLoading ? "animate-spin" : ""} />
+              <RefreshCw
+                size={11}
+                className={(selectedProjectId ? detailLoading : projectsLoading) ? "animate-spin" : ""}
+              />
               <span>刷新</span>
             </button>
           )}
@@ -299,47 +385,81 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                     重试加载
                   </button>
                 </div>
-              ) : projectCards.length === 0 ? (
+              ) : projectCards.length === 0 && !projectSearch.trim() ? (
                 <div className="p-card rounded-xl p-10 text-center space-y-1.5 z-text-muted">
                   <FolderKanban size={20} className="mx-auto opacity-60" />
                   <div className="font-medium z-text">暂无工程作品合集</div>
-                  <div>在左栏选择「归属工程」后生成图片，或在短剧画布生成素材，将自动按工程聚合于此。</div>
+                  <div>在左栏选择「归属工程」后生成图片或视频，或在短剧画布生成素材，将自动按工程聚合于此。</div>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                  {projectCards.map((proj) => (
-                    <button
-                      key={proj.project_id}
-                      type="button"
-                      onClick={() => onSelectedProjectIdChange(proj.project_id)}
-                      className="p-card p-card-interactive rounded-xl overflow-hidden text-left cursor-pointer flex flex-col"
-                    >
-                      <ProjectMosaicCover urls={proj.cover_urls || []} />
-                      <div className="p-2.5 space-y-1.5">
-                        <div className="font-semibold truncate z-text">
-                          {proj.project_title || proj.project_id}
-                        </div>
-                        <div className="flex items-center gap-2.5 text-[11px] z-text-muted font-mono-num">
-                          <span className="inline-flex items-center gap-1" title="图片数">
-                            <ImageIcon size={11} />
-                            {proj.image_count}
-                          </span>
-                          <span className="inline-flex items-center gap-1" title="视频数">
-                            <Film size={11} />
-                            {proj.video_count}
-                          </span>
-                          <span className="inline-flex items-center gap-1" title="配音数">
-                            <Mic size={11} />
-                            {proj.audio_count}
-                          </span>
-                          <span className="ml-auto text-[10px]">
-                            {formatSummaryTime(proj.latest_at)}
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
+                <>
+                  {(projectsRes?.projects?.length || 0) >= 4 && (
+                    <div className="relative">
+                      <Search
+                        size={13}
+                        className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none"
+                      />
+                      <input
+                        type="text"
+                        value={projectSearch}
+                        onChange={(e) => setProjectSearch(e.target.value)}
+                        placeholder="搜索工程名称或 ID..."
+                        className="w-full pl-8 pr-8 py-1.5 rounded-lg p-input text-xs"
+                      />
+                      {projectSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setProjectSearch("")}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded z-text-muted hover:z-text cursor-pointer"
+                          aria-label="清除搜索"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {projectCards.length === 0 ? (
+                    <div className="p-card rounded-xl p-8 text-center z-text-muted">
+                      没有匹配「{projectSearch}」的工程合集
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {projectCards.map((proj) => (
+                        <button
+                          key={proj.project_id}
+                          type="button"
+                          onClick={() => onSelectedProjectIdChange(proj.project_id)}
+                          className="p-card p-card-interactive rounded-xl overflow-hidden text-left cursor-pointer flex flex-col"
+                        >
+                          <ProjectMosaicCover urls={proj.cover_urls || []} />
+                          <div className="p-2.5 space-y-1.5">
+                            <div className="font-semibold truncate z-text">
+                              {proj.project_title || proj.project_id}
+                            </div>
+                            <div className="flex items-center gap-2.5 text-[11px] z-text-muted font-mono-num">
+                              <span className="inline-flex items-center gap-1" title="图片数">
+                                <ImageIcon size={11} />
+                                {proj.image_count}
+                              </span>
+                              <span className="inline-flex items-center gap-1" title="视频数">
+                                <Film size={11} />
+                                {proj.video_count}
+                              </span>
+                              <span className="inline-flex items-center gap-1" title="配音数">
+                                <Mic size={11} />
+                                {proj.audio_count}
+                              </span>
+                              <span className="ml-auto text-[10px]">
+                                {formatSummaryTime(proj.latest_at)}
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           ) : (
@@ -373,15 +493,24 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                   <span>正在加载工程血缘管线...</span>
                 </div>
               ) : detailError ? (
-                <div className="p-card rounded-xl p-6 text-center z-text-muted">
-                  {detailError}
+                <div className="p-card rounded-xl p-6 text-center space-y-2">
+                  <div className="font-medium" style={{ color: "var(--pill-danger-text)" }}>
+                    {detailError}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDetailRefreshTick((t) => t + 1)}
+                    className="px-3 py-1.5 rounded-lg border z-border z-ghost-btn cursor-pointer"
+                  >
+                    重试加载
+                  </button>
                 </div>
               ) : !projectDetail || projectDetail.rows.length === 0 ? (
                 <div className="p-card rounded-xl p-8 text-center z-text-muted">
                   该工程下暂无可展示的跨媒体产出。
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-[1fr_230px] gap-3 items-start">
+                <div className="grid grid-cols-1 md:grid-cols-[1fr_248px] gap-3 items-start">
                   {/* Left Rows: Role & Shot Pipelines */}
                   <div className="space-y-2.5 min-w-0">
                     {projectDetail.rows.map((row) => (
@@ -394,7 +523,7 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                           {row.items.map((node, idx) => {
                             const active =
                               previewNode?.kind === node.kind && previewNode?.id === node.id;
-                            const thumb = node.thumb_url || node.url;
+                            const thumb = resolveNodeThumbUrl(node);
                             return (
                               <React.Fragment key={node.ref || `${node.kind}:${node.id}`}>
                                 {idx > 0 && (
@@ -405,13 +534,13 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => setPreviewNode(node)}
+                                  onClick={() => handleSelectPreviewNode(node, row.label)}
                                   title={node.prompt || node.title || node.label || node.id}
                                   className={`relative shrink-0 rounded-lg overflow-hidden border cursor-pointer transition-all ${
                                     node.kind === "video"
                                       ? "w-[82px] h-[48px]"
                                       : node.kind === "audio"
-                                        ? "w-[64px] h-[34px] z-muted flex items-center justify-center gap-1 px-1.5"
+                                        ? "w-[66px] h-[34px] z-muted flex items-center justify-center gap-1 px-1.5"
                                         : "w-[56px] h-[56px]"
                                   } ${
                                     active
@@ -422,7 +551,7 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                                   {node.kind === "audio" ? (
                                     <span className="inline-flex items-center gap-1 text-[10px] z-text-sec truncate">
                                       <Mic size={10} />
-                                      <span>{node.label || "配音"}</span>
+                                      <span className="truncate">{node.label || "配音"}</span>
                                     </span>
                                   ) : thumb ? (
                                     <>
@@ -433,7 +562,7 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                                         decoding="async"
                                         className="w-full h-full object-cover z-muted"
                                       />
-                                      <span className="absolute left-0.5 bottom-0.5 px-1 py-0.25 rounded bg-black/65 text-white text-[9px] leading-tight">
+                                      <span className="absolute left-0.5 bottom-0.5 px-1 py-0.25 rounded bg-black/65 text-white text-[9px] leading-tight font-mono-num">
                                         {node.kind === "video"
                                           ? node.version_count && node.version_count > 1
                                             ? `v×${node.version_count}`
@@ -442,9 +571,16 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                                       </span>
                                     </>
                                   ) : (
-                                    <span className="w-full h-full z-muted flex items-center justify-center z-text-muted">
+                                    <span className="w-full h-full z-muted flex items-center justify-center z-text-muted relative">
                                       {node.kind === "video" ? (
-                                        <Film size={14} />
+                                        <>
+                                          <Film size={14} />
+                                          <span className="absolute left-0.5 bottom-0.5 px-1 py-0.25 rounded bg-black/65 text-white text-[9px] leading-tight font-mono-num">
+                                            {node.version_count && node.version_count > 1
+                                              ? `v×${node.version_count}`
+                                              : `v${node.revision || 1}`}
+                                          </span>
+                                        </>
                                       ) : (
                                         <ImageIcon size={14} />
                                       )}
@@ -463,6 +599,12 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                   <div className="p-card rounded-xl p-3 space-y-2.5 md:sticky md:top-0">
                     {previewNode ? (
                       <>
+                        {previewRowLabel && (
+                          <div className="text-[10px] z-text-muted truncate font-medium">
+                            {previewRowLabel}
+                          </div>
+                        )}
+
                         <div
                           className="rounded-lg overflow-hidden z-muted border z-border flex items-center justify-center"
                           style={{
@@ -475,22 +617,28 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                           }}
                         >
                           {previewNode.kind === "audio" ? (
-                            previewNode.url ? (
-                              <audio controls src={previewNode.url} className="w-full px-2" />
+                            activePreviewMediaUrl ? (
+                              <audio
+                                key={activePreviewMediaUrl}
+                                controls
+                                src={activePreviewMediaUrl}
+                                className="w-full px-2"
+                              />
                             ) : (
                               <Mic size={20} className="z-text-muted" />
                             )
-                          ) : previewNode.kind === "video" && previewNode.url ? (
+                          ) : previewNode.kind === "video" && activePreviewMediaUrl ? (
                             <video
-                              src={previewNode.url}
-                              poster={previewNode.thumb_url}
+                              key={activePreviewMediaUrl}
+                              src={activePreviewMediaUrl}
+                              poster={activePreviewThumbUrl || undefined}
                               controls
                               playsInline
                               className="w-full h-full object-contain bg-black"
                             />
-                          ) : previewNode.url || previewNode.thumb_url ? (
+                          ) : activePreviewThumbUrl ? (
                             <img
-                              src={toThumbImageUrl(previewNode.url || previewNode.thumb_url, 480)}
+                              src={toThumbImageUrl(activePreviewThumbUrl, 480)}
                               alt={previewNode.prompt || previewNode.id}
                               className="w-full h-full object-cover"
                             />
@@ -499,16 +647,57 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                           )}
                         </div>
 
+                        {/* Multi-version switcher for video chains */}
+                        {activePreviewVersions.length > 1 && (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span className="text-[10px] z-text-muted mr-0.5">版本：</span>
+                            {activePreviewVersions.map((ver, vIdx) => (
+                              <button
+                                key={ver.id}
+                                type="button"
+                                onClick={() => setPreviewVersionIdx(vIdx)}
+                                className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono-num cursor-pointer transition-colors ${
+                                  vIdx === Math.min(previewVersionIdx, activePreviewVersions.length - 1)
+                                    ? "p-badge-indigo font-semibold"
+                                    : "z-border z-surface z-text-muted z-ghost-btn"
+                                }`}
+                              >
+                                v{ver.revision || vIdx + 1}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         <div className="space-y-1">
                           <div className="font-semibold z-text line-clamp-2">
                             {previewNode.label || previewNode.title || previewNode.id}
                           </div>
-                          <div className="text-[11px] z-text-muted">
-                            {kindLabel(previewNode.kind)}
-                            {previewNode.model ? ` · ${previewNode.model}` : ""}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] z-text-muted">
+                            <span className="px-1.5 py-0.5 rounded z-muted z-text-sec font-medium">
+                              {kindLabel(previewNode.kind)}
+                            </span>
+                            {previewNode.model && (
+                              <span className="font-mono-num truncate max-w-[140px]">
+                                {previewNode.model}
+                              </span>
+                            )}
+                            {typeof previewNode.duration === "number" && previewNode.duration > 0 && (
+                              <span className="inline-flex items-center gap-0.5 font-mono-num">
+                                <Clock size={9} />
+                                {Math.round(previewNode.duration)}s
+                              </span>
+                            )}
+                            {previewNode.source && (
+                              <span>{sourceLabel(previewNode.source)}</span>
+                            )}
                           </div>
+                          {previewNode.created_at && (
+                            <div className="text-[10px] z-text-muted font-mono-num">
+                              {formatSummaryTime(previewNode.created_at)}
+                            </div>
+                          )}
                           {previewNode.prompt && (
-                            <p className="text-[11px] z-text-sec line-clamp-3 leading-relaxed">
+                            <p className="text-[11px] z-text-sec line-clamp-3 leading-relaxed pt-0.5">
                               {previewNode.prompt}
                             </p>
                           )}
@@ -523,9 +712,9 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                             <ExternalLink size={11} />
                             <span>在工坊打开</span>
                           </button>
-                          {previewNode.url && (
+                          {activePreviewMediaUrl && (
                             <a
-                              href={previewNode.url}
+                              href={activePreviewMediaUrl}
                               download
                               target="_blank"
                               rel="noreferrer"

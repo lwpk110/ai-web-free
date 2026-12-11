@@ -31,7 +31,8 @@ export interface StudioDetailsLineageProps {
   extraContent?: React.ReactNode;
 }
 
-const lineageCache = new Map<string, WorkLineageResponse>();
+const LINEAGE_CACHE_TTL_MS = 30_000;
+const lineageCache = new Map<string, { data: WorkLineageResponse; cachedAt: number }>();
 
 function kindStudioLabel(kind: WorkKind): string {
   switch (kind) {
@@ -55,7 +56,7 @@ function defaultNavigateToNode(node: WorkNode): void {
 }
 
 function renderNodeThumb(node: WorkNode) {
-  const thumb = node.thumb_url || node.url;
+  const thumb = node.kind === "video" ? node.thumb_url : node.thumb_url || node.url;
   if (node.kind === "audio") {
     return (
       <span className="w-5 h-5 rounded z-muted border z-border flex items-center justify-center shrink-0 z-text-muted">
@@ -118,8 +119,8 @@ export const StudioDetailsLineage: React.FC<StudioDetailsLineageProps> = ({
     if (!open || !workKind || !workId) return;
     const cacheKey = `${workKind}:${workId}`;
     const cached = lineageCache.get(cacheKey);
-    if (cached) {
-      setLineage(cached);
+    if (cached && Date.now() - cached.cachedAt < LINEAGE_CACHE_TTL_MS) {
+      setLineage(cached.data);
       setLoadingLineage(false);
       return;
     }
@@ -131,7 +132,7 @@ export const StudioDetailsLineage: React.FC<StudioDetailsLineageProps> = ({
     fetchWorkLineage(workKind, workId)
       .then((res) => {
         if (cancelled) return;
-        lineageCache.set(cacheKey, res);
+        lineageCache.set(cacheKey, { data: res, cachedAt: Date.now() });
         setLineage(res);
       })
       .catch(() => {

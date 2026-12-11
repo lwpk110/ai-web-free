@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import { ArrowRight, FolderKanban, Image as ImageIcon, Loader2 } from "lucide-react";
+import { ArrowRight, Film, FolderKanban, Image as ImageIcon, Loader2 } from "lucide-react";
 
 export interface StudioFilmstripInProgressItem {
   id: string;
@@ -7,6 +7,8 @@ export interface StudioFilmstripInProgressItem {
   title?: string;
   aspect?: "square" | "video";
   coverUrl?: string;
+  /** 0~100 进度百分比（传入时渲染环形进度圈） */
+  progress?: number;
 }
 
 export interface StudioFilmstripTile {
@@ -32,6 +34,7 @@ export interface StudioFilmstripProps {
   onOpenAllWorks: () => void;
   allWorksCount?: number;
   keyboardEnabled?: boolean;
+  tileAspect?: "square" | "video";
   emptyHint?: string;
   className?: string;
 }
@@ -54,6 +57,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
   onOpenAllWorks,
   allWorksCount,
   keyboardEnabled = true,
+  tileAspect = "square",
   emptyHint = "生成的作品将按批次出现在这里",
   className = "",
 }) => {
@@ -128,7 +132,13 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
         {/* In-progress tiles (left section separated by hairline divider) */}
         {inProgressItems.map((prog) => {
           const isSelected = selectedId === prog.id;
-          const sizeCls = prog.aspect === "video" ? "w-[96px] h-[54px]" : "w-[68px] h-[68px]";
+          const isVideo = (prog.aspect || tileAspect) === "video";
+          const sizeCls = isVideo ? "w-[96px] h-[58px]" : "w-[68px] h-[68px]";
+          const hasRing = typeof prog.progress === "number" && Number.isFinite(prog.progress);
+          const pct = hasRing ? Math.max(0, Math.min(100, Math.round(prog.progress!))) : 0;
+          const radius = 14;
+          const circumference = 2 * Math.PI * radius;
+          const dashOffset = circumference * (1 - pct / 100);
           return (
             <button
               key={prog.id}
@@ -151,21 +161,54 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
               ) : (
                 <div className="w-full h-full studio-shimmer" />
               )}
-              <div className="absolute inset-0 bg-black/35 flex flex-col items-center justify-center gap-0.5 text-white text-[11px] font-mono-num font-semibold">
-                <Loader2 size={13} className="animate-spin" />
-                <span>{prog.label}</span>
+              <div className="absolute inset-0 bg-black/40 flex flex-col items-center justify-center gap-0.5 text-white text-[10px] font-mono-num font-semibold">
+                {hasRing ? (
+                  <div className="relative w-9 h-9 flex items-center justify-center">
+                    <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r={radius}
+                        fill="none"
+                        stroke="rgba(255,255,255,0.22)"
+                        strokeWidth="2.5"
+                      />
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r={radius}
+                        fill="none"
+                        stroke="#818cf8"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeDasharray={circumference}
+                        strokeDashoffset={dashOffset}
+                      />
+                    </svg>
+                    <span className="absolute text-[10px] leading-none">{prog.label}</span>
+                  </div>
+                ) : (
+                  <>
+                    <Loader2 size={13} className="animate-spin" />
+                    <span>{prog.label}</span>
+                  </>
+                )}
               </div>
             </button>
           );
         })}
 
         {inProgressItems.length > 0 && items.length > 0 && (
-          <div className="shrink-0 w-px h-11 bg-[var(--hairline-strong)] mx-0.5" />
+          <div className="shrink-0 w-px h-10 bg-[var(--hairline-strong)] mx-0.5" />
         )}
 
         {/* History Batch & Collection Tiles */}
         {items.length === 0 && inProgressItems.length === 0 ? (
-          <div className="flex-1 min-w-[200px] h-[68px] rounded-xl border border-dashed z-border z-surface/60 px-4 flex items-center justify-center text-[11px] z-text-muted">
+          <div
+            className={`flex-1 min-w-[200px] ${
+              tileAspect === "video" ? "h-[58px]" : "h-[68px]"
+            } rounded-xl border border-dashed z-border z-surface/60 px-4 flex items-center justify-center text-[11px] z-text-muted`}
+          >
             {emptyHint}
           </div>
         ) : (
@@ -173,6 +216,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
             const isSelected = selectedId === tile.id;
             if (tile.kind === "collection") {
               const cells = [0, 1, 2, 3].map((idx) => tile.mosaicUrls?.[idx] || "");
+              const collSizeCls = tileAspect === "video" ? "w-[96px] h-[58px]" : "w-[84px] h-[68px]";
               return (
                 <button
                   key={tile.id}
@@ -180,7 +224,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
                   type="button"
                   onClick={() => onSelect(tile.id)}
                   title={`工程合集：${tile.title}（${tile.badgeText || ""}）`}
-                  className={`relative shrink-0 w-[84px] h-[68px] p-0.5 rounded-lg z-surface border grid grid-cols-2 grid-rows-2 gap-0.5 overflow-hidden cursor-pointer transition-all ${
+                  className={`relative shrink-0 ${collSizeCls} p-0.5 rounded-lg z-surface border grid grid-cols-2 grid-rows-2 gap-0.5 overflow-hidden cursor-pointer transition-all ${
                     isSelected
                       ? "ring-2 ring-indigo-500 ring-offset-1 ring-offset-[var(--bg-canvas)] border-indigo-500"
                       : "border-indigo-500/45 hover:border-indigo-500"
@@ -217,7 +261,8 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
               );
             }
 
-            const sizeCls = tile.aspect === "video" ? "w-[96px] h-[54px]" : "w-[68px] h-[68px]";
+            const isVideoTile = (tile.aspect || tileAspect) === "video";
+            const sizeCls = isVideoTile ? "w-[96px] h-[58px]" : "w-[68px] h-[68px]";
             return (
               <button
                 key={tile.id}
@@ -239,6 +284,13 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
                     decoding="async"
                     className="w-full h-full object-cover"
                   />
+                ) : isVideoTile ? (
+                  <div className="w-full h-full bg-gradient-to-br from-zinc-800/85 to-zinc-950/90 text-zinc-200 flex flex-col items-center justify-center gap-0.5 px-1.5">
+                    <Film size={14} className="opacity-80 shrink-0" />
+                    <span className="text-[9px] leading-tight line-clamp-1 opacity-75 w-full text-center">
+                      {tile.title}
+                    </span>
+                  </div>
                 ) : (
                   <div className="w-full h-full flex items-center justify-center z-text-muted">
                     <ImageIcon size={16} />
@@ -275,7 +327,9 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
         <button
           type="button"
           onClick={onOpenAllWorks}
-          className="shrink-0 w-[76px] h-[68px] rounded-lg border border-dashed z-border z-surface hover:border-indigo-500/60 hover:bg-indigo-500/5 text-indigo-600 dark:text-indigo-400 flex flex-col items-center justify-center gap-0.5 px-1.5 text-[11px] font-medium cursor-pointer transition-colors"
+          className={`shrink-0 ${
+            tileAspect === "video" ? "w-[80px] h-[58px]" : "w-[76px] h-[68px]"
+          } rounded-lg border border-dashed z-border z-surface hover:border-indigo-500/60 hover:bg-indigo-500/5 text-indigo-600 dark:text-indigo-400 flex flex-col items-center justify-center gap-0.5 px-1.5 text-[11px] font-medium cursor-pointer transition-colors`}
           title="打开全部作品与按工程血缘合集抽屉"
         >
           <span className="inline-flex items-center gap-0.5">
