@@ -148,6 +148,11 @@ export interface VideoTask {
   video_url?: string;
   local_url?: string;
   storage_url?: string;
+  cover_path?: string;
+  width?: number;
+  height?: number;
+  duration_sec?: number;
+  file_size?: number;
   error_msg?: string;
   upstream_session_id?: string;
   upstream_msg_id?: string;

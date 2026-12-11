@@ -2,6 +2,7 @@ import {
   ArrowDown,
   ArrowUp,
   Copy,
+  ExternalLink,
   Film,
   GitBranch,
   Image as ImageIcon,
@@ -82,6 +83,7 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
   onExportZip,
 }) => {
   const {
+    projectId,
     nodes,
     updateNodeData,
     removeNode,
@@ -90,6 +92,33 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
     addShotVersionBranch,
     switchShotVersionBranch,
   } = useDramaCanvasStore();
+
+  const openInStudio = (
+    target: "image" | "video",
+    opts: {
+      shotIndex?: number;
+      roleName?: string;
+      prompt?: string;
+      imageUrl?: string;
+      audioUrl?: string;
+      workId?: string;
+    },
+  ) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project", projectId);
+    if (opts.shotIndex && opts.shotIndex > 0) params.set("shot", String(opts.shotIndex));
+    if (opts.roleName?.trim()) params.set("role", opts.roleName.trim());
+    if (opts.prompt?.trim()) params.set("prompt", opts.prompt.trim().slice(0, 600));
+    if (opts.imageUrl?.trim() && !opts.imageUrl.trim().startsWith("data:")) {
+      params.set("image", opts.imageUrl.trim());
+    }
+    if (opts.audioUrl?.trim() && !opts.audioUrl.trim().startsWith("data:")) {
+      params.set("audio", opts.audioUrl.trim());
+    }
+    if (opts.workId?.trim()) params.set("work", opts.workId.trim());
+    const qs = params.toString();
+    window.location.hash = qs ? `#/${target}?${qs}` : `#/${target}`;
+  };
 
   const [voiceDesignOpen, setVoiceDesignOpen] = useState(false);
   const [voiceDesignPrompt, setVoiceDesignPrompt] = useState("成熟磁性低沉男性配音，富有戏剧张力");
@@ -417,6 +446,21 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </label>
         </div>
 
+        <button
+          type="button"
+          onClick={() =>
+            openInStudio("image", {
+              roleName: d.name,
+              prompt: d.appearanceBible || d.name,
+            })
+          }
+          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          title="携带当前工程与角色上下文跳转到图像工坊精创"
+        >
+          <ExternalLink className="h-3 w-3" />
+          <span>在图像工坊精创角色图</span>
+        </button>
+
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -611,6 +655,21 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
         >
           <ImageIcon className="h-3.5 w-3.5" />
           {d.imageUrl ? "重绘空镜锚点图" : "生成空镜锚点图"}
+        </button>
+
+        <button
+          type="button"
+          onClick={() =>
+            openInStudio("image", {
+              roleName: d.name,
+              prompt: d.environmentPrompt || d.name,
+            })
+          }
+          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+          title="携带当前工程与场景上下文跳转到图像工坊精创"
+        >
+          <ExternalLink className="h-3 w-3" />
+          <span>在图像工坊精创场景图</span>
         </button>
 
         <button
@@ -1032,6 +1091,50 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           >
             <Video className="h-3.5 w-3.5" />
             出片
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const speakerNode = nodes.find(
+                (n) => n.type === "character" && (n.data as CharacterNodeData).characterId === d.speakerId,
+              );
+              const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
+              openInStudio("image", {
+                shotIndex: d.index,
+                roleName: speakerName,
+                prompt: d.sceneAction || d.dialogue,
+              });
+            }}
+            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            title="携带当前工程与镜头号跳转到图像工坊"
+          >
+            <ExternalLink className="h-3 w-3" />
+            <span>去图片工坊</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const speakerNode = nodes.find(
+                (n) => n.type === "character" && (n.data as CharacterNodeData).characterId === d.speakerId,
+              );
+              const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
+              openInStudio("video", {
+                shotIndex: d.index,
+                roleName: speakerName,
+                prompt: d.polishedVideoPrompt || d.sceneAction || d.dialogue,
+                imageUrl: branch.imageUrl,
+                audioUrl: branch.audioUrl,
+                workId: branch.videoTaskId,
+              });
+            }}
+            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            title="携带当前工程、镜头号与首帧图跳转到视频工坊"
+          >
+            <ExternalLink className="h-3 w-3" />
+            <span>去视频工坊</span>
           </button>
         </div>
       </div>
