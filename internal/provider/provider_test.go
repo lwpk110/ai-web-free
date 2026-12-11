@@ -4,11 +4,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/db"
 	"ai-web-free/internal/proxy"
 )
 
@@ -454,5 +456,163 @@ func TestChatGPTProviderDescriptorImageModelsIsolation(t *testing.T) {
 				t.Fatalf("unexpected non-ChatGPT model %q in ChatGPT Descriptor().FeaturedModels: %+v", m, desc.FeaturedModels)
 			}
 		}
+	}
+}
+
+func TestRunKamiLoginTaskClearsTransientStateBeforePersist(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	t.Cleanup(func() {
+		db.SetDB(nil)
+	})
+
+	pool := accounts.NewPool(nil)
+	p := NewChatGPTProvider(pool, nil, &config.Config{}, nil)
+	p.kamiLoginCooldown = 5 * time.Millisecond
+
+	makeAcct := func(id, email string) *accounts.Account {
+		a := accounts.CreateAccount("", accounts.TypeFree, accounts.DefaultProfiles)
+		a.ID = id
+		a.Email = email
+		a.Password = "pass"
+		a.TOTPSecret = "JBSWY3DPEHPK3PXP"
+		a.Status = accounts.StatusExpired
+		pool.AddAccount(a)
+		return a
+	}
+
+	a1 := makeAcct("persist-order-1", "order1@example.com")
+	a2 := makeAcct("persist-order-2", "order2@example.com")
+
+	type observedPersist struct {
+		a1RenewState  string
+		a1Active      string
+		a1LastAction  string
+		a1LastOK      bool
+		a2RenewState  string
+		a2Active      string
+		dbA1Renew     string
+		dbA2Renew     string
+	}
+	var mu sync.Mutex
+	var observations []observedPersist
+
+	p.persistTokensFn = func() error {
+		snaps := pool.ListSnapshots("", "", "")
+		snapByID := make(map[string]accounts.AccountSnapshot, len(snaps))
+		for _, s := range snaps {
+			snapByID[s.ID] = s
+		}
+		if err := accounts.BatchSaveAccountsToDB(testDB, pool.AllPersistentAccounts()); err != nil {
+			return err
+		}
+		var rows []db.PoolAccountRecord
+		if err := testDB.Find(&rows).Error; err != nil {
+			return err
+		}
+		dbRenew := make(map[string]string, len(rows))
+		for _, r := range rows {
+			dbRenew[r.ID] = r.RenewState
+		}
+		mu.Lock()
+		observations = append(observations, observedPersist{
+			a1RenewState: snapByID[a1.ID].RenewState,
+			a1Active:     snapByID[a1.ID].ActiveAction,
+			a1LastAction: snapByID[a1.ID].LastAction,
+			a1LastOK:     snapByID[a1.ID].LastActionOK,
+			a2RenewState: snapByID[a2.ID].RenewState,
+			a2Active:     snapByID[a2.ID].ActiveAction,
+			dbA1Renew:    dbRenew[a1.ID],
+			dbA2Renew:    dbRenew[a2.ID],
+		})
+		mu.Unlock()
+		return nil
+	}
+
+	p.SetKamiLoginExecutor(func(targets []*accounts.Account, _ string, _ bool, _ KamiPhaseReporter) (map[string]KamiLoginOutcome, error) {
+		out := make(map[string]KamiLoginOutcome, len(targets))
+		for _, acct := range targets {
+			out[strings.ToLower(acct.Email)] = KamiLoginOutcome{
+				Email:            acct.Email,
+				OK:               true,
+				AccessToken:      "fresh-tok-" + acct.ID,
+				ChatGPTAccountID: "cg-" + acct.ID,
+				ExpiresAt:        time.Now().Add(7 * 24 * time.Hour).Unix(),
+			}
+		}
+		return out, nil
+	})
+
+	task, err := p.StartKamiLoginBatch([]string{a1.ID, a2.ID}, true)
+	if err != nil {
+		t.Fatalf("StartKamiLoginBatch failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := p.KamiLoginTaskSnapshot(task.ID)
+		if st.Status == "completed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	finalTask, _ := p.KamiLoginTaskSnapshot(task.ID)
+	if finalTask.Status != "completed" || finalTask.Success != 2 {
+		t.Fatalf("expected both accounts to succeed, got %+v", finalTask)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observations) != 2 {
+		t.Fatalf("expected 2 PersistAccessTokens calls, got %d", len(observations))
+	}
+	// 第一次落库（a1 登录完成、a2 仍在排队）：
+	// a1 在落库前必须已是 idle 且已完成 login 动作；a2 内存中仍为 queued，但写入 DB 的记录已归一化为 idle。
+	first := observations[0]
+	if first.a1RenewState != "idle" || first.a1Active != "" || first.a1LastAction != "login" || !first.a1LastOK {
+		t.Fatalf("expected a1 renew_state=idle and action finished BEFORE PersistAccessTokens, got %+v", first)
+	}
+	if first.a2RenewState != "queued" || first.a2Active != "login" {
+		t.Fatalf("expected a2 still queued in memory during a1 persist, got %+v", first)
+	}
+	if first.dbA1Renew != "idle" || first.dbA2Renew != "idle" {
+		t.Fatalf("expected DB records normalized to idle (no transient running/queued persisted), got %+v", first)
+	}
+
+	// 第二次落库（a2 登录完成）：两者在内存与 DB 均为 idle
+	second := observations[1]
+	if second.a2RenewState != "idle" || second.a2Active != "" || second.dbA2Renew != "idle" {
+		t.Fatalf("expected a2 idle before second persist and in DB, got %+v", second)
+	}
+}
+
+func TestExecuteProbeDoesNotEnqueueWhenKamiWorkerNotStarted(t *testing.T) {
+	pool := accounts.NewPool(nil)
+	acct := accounts.CreateAccount("", accounts.TypeFree, accounts.DefaultProfiles)
+	acct.ID = "probe-no-worker"
+	acct.Email = "probe-noworker@example.com"
+	acct.Password = "pass"
+	acct.TOTPSecret = "JBSWY3DPEHPK3PXP"
+	acct.Status = accounts.StatusPending
+	pool.AddAccount(acct)
+
+	cfg := &config.Config{KamiAutoRenew: false}
+	p := NewChatGPTProvider(pool, nil, cfg, nil)
+	// 创建但未启动 worker（模拟 KAMI_AUTO_RENEW=false）
+	worker := NewKamiRenewWorker(pool, "", true, nil, nil)
+	p.SetKamiWorker(worker)
+
+	_, err := p.ExecuteAccountAction(acct.ID, "probe")
+	if err == nil {
+		t.Fatalf("expected probe error for account without AccessToken")
+	}
+	if st := worker.Stats(); st.QueueLength != 0 || st.Running {
+		t.Fatalf("expected unstarted worker queue to remain empty, got %+v", st)
+	}
+	snaps := pool.ListSnapshots("", "", "probe-noworker@example.com")
+	if len(snaps) != 1 || snaps[0].RenewState != "" || snaps[0].ActiveAction != "" {
+		t.Fatalf("expected account NOT stuck in queued state when worker not started, got %+v", snaps)
 	}
 }
