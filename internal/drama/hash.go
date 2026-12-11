@@ -208,6 +208,26 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		if sh == nil {
 			return ""
 		}
+		onScreenIDs := EffectiveOnScreenCharacterIDs(proj, *sh)
+		type onScreenSnap struct {
+			ID         string               `json:"id"`
+			Appearance string               `json:"appearance"`
+			Portrait   string               `json:"portrait"`
+			Locks      []ContinuityLockSpec `json:"locks"`
+			RefImages  CharacterRefImages   `json:"ref_images"`
+		}
+		var onScreenSnaps []onScreenSnap
+		for _, cid := range onScreenIDs {
+			if c := findChar(proj, cid); c != nil {
+				onScreenSnaps = append(onScreenSnaps, onScreenSnap{
+					ID:         c.ID,
+					Appearance: c.Name + "|" + c.Role + "|" + c.AppearanceBible,
+					Portrait:   c.Portrait,
+					Locks:      c.ContinuityLocks,
+					RefImages:  c.RefImages,
+				})
+			}
+		}
 		ch := findChar(proj, sh.SpeakerID)
 		sc := findScene(proj, sh.SceneID)
 		charAppearance := ""
@@ -241,59 +261,63 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 			}
 		}
 		return hashPayload(struct {
-			Style              string               `json:"style"`
-			StyleSnapshot      string               `json:"style_snapshot"`
-			NegativePrompt     string               `json:"negative_prompt"`
-			AspectRatio        string               `json:"aspect_ratio"`
-			Model              string               `json:"model"`
-			Policy             string               `json:"policy"`
-			KeyframeCandidates int                  `json:"keyframe_candidates"`
-			Index              int                  `json:"index"`
-			ShotType           string               `json:"shot_type"`
-			CameraMove         string               `json:"camera_move"`
-			Action             string               `json:"action"`
-			BlockingNote       string               `json:"blocking_note"`
-			ContinuityNotes    string               `json:"continuity_notes"`
-			Continuous         bool                 `json:"continuous"`
-			CharacterIDs       []string             `json:"character_ids"`
-			PropIDs            []string             `json:"prop_ids"`
-			PropAnchors        []string             `json:"prop_anchors"`
-			ReferenceAssetIDs  []string             `json:"reference_asset_ids"`
-			CharAppearance     string               `json:"char_appearance"`
-			CharLocks          []ContinuityLockSpec `json:"char_locks"`
-			CharPortraitAsset  string               `json:"char_portrait_asset"`
-			CharRefImages      CharacterRefImages   `json:"char_ref_images"`
-			SceneDesc          string               `json:"scene_desc"`
-			SceneVisualAnchors []string             `json:"scene_visual_anchors"`
-			SceneAnchorAsset   string               `json:"scene_anchor_asset"`
-			PrevKeyframeAsset  string               `json:"prev_keyframe_asset"`
+			Style                string               `json:"style"`
+			StyleSnapshot        string               `json:"style_snapshot"`
+			NegativePrompt       string               `json:"negative_prompt"`
+			AspectRatio          string               `json:"aspect_ratio"`
+			Model                string               `json:"model"`
+			Policy               string               `json:"policy"`
+			KeyframeCandidates   int                  `json:"keyframe_candidates"`
+			Index                int                  `json:"index"`
+			ShotType             string               `json:"shot_type"`
+			CameraMove           string               `json:"camera_move"`
+			Action               string               `json:"action"`
+			BlockingNote         string               `json:"blocking_note"`
+			ContinuityNotes      string               `json:"continuity_notes"`
+			Continuous           bool                 `json:"continuous"`
+			CharacterIDs         []string             `json:"character_ids"`
+			OnScreenCharacterIDs []string             `json:"on_screen_character_ids"`
+			OnScreenSnaps        interface{}          `json:"on_screen_snaps"`
+			PropIDs              []string             `json:"prop_ids"`
+			PropAnchors          []string             `json:"prop_anchors"`
+			ReferenceAssetIDs    []string             `json:"reference_asset_ids"`
+			CharAppearance       string               `json:"char_appearance"`
+			CharLocks            []ContinuityLockSpec `json:"char_locks"`
+			CharPortraitAsset    string               `json:"char_portrait_asset"`
+			CharRefImages        CharacterRefImages   `json:"char_ref_images"`
+			SceneDesc            string               `json:"scene_desc"`
+			SceneVisualAnchors   []string             `json:"scene_visual_anchors"`
+			SceneAnchorAsset     string               `json:"scene_anchor_asset"`
+			PrevKeyframeAsset    string               `json:"prev_keyframe_asset"`
 		}{
-			Style:              proj.Script.Style,
-			StyleSnapshot:      proj.Script.StyleSnapshot,
-			NegativePrompt:     proj.Script.NegativePrompt,
-			AspectRatio:        proj.Script.AspectRatio,
-			Model:              effectiveImageModelForHash(proj),
-			Policy:             proj.Script.RoutingPolicy,
-			KeyframeCandidates: proj.Script.KeyframeCandidates,
-			Index:              sh.Index,
-			ShotType:           sh.ShotType,
-			CameraMove:         sh.CameraMove,
-			Action:             sh.Action,
-			BlockingNote:       sh.BlockingNote,
-			ContinuityNotes:    sh.ContinuityNotes,
-			Continuous:         sh.Continuous,
-			CharacterIDs:       sh.CharacterIDs,
-			PropIDs:            sh.PropIDs,
-			PropAnchors:        propAnchors,
-			ReferenceAssetIDs:  sh.ReferenceAssetIDs,
-			CharAppearance:     charAppearance,
-			CharLocks:          charLocks,
-			CharPortraitAsset:  charPortraitAsset,
-			CharRefImages:      charRefs,
-			SceneDesc:          sceneDesc,
-			SceneVisualAnchors: sceneVisualAnchors,
-			SceneAnchorAsset:   sceneAnchorAsset,
-			PrevKeyframeAsset:  prevKeyframeAsset,
+			Style:                proj.Script.Style,
+			StyleSnapshot:        proj.Script.StyleSnapshot,
+			NegativePrompt:       proj.Script.NegativePrompt,
+			AspectRatio:          proj.Script.AspectRatio,
+			Model:                effectiveImageModelForHash(proj),
+			Policy:               proj.Script.RoutingPolicy,
+			KeyframeCandidates:   proj.Script.KeyframeCandidates,
+			Index:                sh.Index,
+			ShotType:             sh.ShotType,
+			CameraMove:           sh.CameraMove,
+			Action:               sh.Action,
+			BlockingNote:         sh.BlockingNote,
+			ContinuityNotes:      sh.ContinuityNotes,
+			Continuous:           sh.Continuous,
+			CharacterIDs:         sh.CharacterIDs,
+			OnScreenCharacterIDs: onScreenIDs,
+			OnScreenSnaps:        onScreenSnaps,
+			PropIDs:              sh.PropIDs,
+			PropAnchors:          propAnchors,
+			ReferenceAssetIDs:    sh.ReferenceAssetIDs,
+			CharAppearance:       charAppearance,
+			CharLocks:            charLocks,
+			CharPortraitAsset:    charPortraitAsset,
+			CharRefImages:        charRefs,
+			SceneDesc:            sceneDesc,
+			SceneVisualAnchors:   sceneVisualAnchors,
+			SceneAnchorAsset:     sceneAnchorAsset,
+			PrevKeyframeAsset:    prevKeyframeAsset,
 		})
 
 	case strings.HasPrefix(nodeKey, "tts.line:"):
@@ -385,34 +409,52 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		if sh == nil {
 			return ""
 		}
+		keyframeURL := ""
+		keyframeSHA := ""
+		if sh.Keyframe != "" {
+			if a, ok := proj.Assets[sh.Keyframe]; ok {
+				keyframeURL = a.URL
+				keyframeSHA = a.SHA256
+			}
+		}
 		return hashPayload(struct {
-			KeyframeAsset       string   `json:"keyframe"`
-			EndFrameAsset       string   `json:"end_frame"`
-			ReferenceAssetIDs   []string `json:"reference_asset_ids"`
-			AudioAsset          string   `json:"audio"`
-			AudioRoute          string   `json:"audio_route"`
-			Action              string   `json:"action"`
-			BlockingNote        string   `json:"blocking_note"`
-			PolishedVideoPrompt string   `json:"polished_video_prompt"`
-			CameraMove          string   `json:"camera_move"`
-			DurationSec         float64  `json:"duration_sec"`
-			VideoModel          string   `json:"video_model"`
-			Policy              string   `json:"policy"`
-			AspectRatio         string   `json:"aspect_ratio"`
+			KeyframeAsset        string   `json:"keyframe"`
+			KeyframeURL          string   `json:"keyframe_url"`
+			KeyframeSHA256       string   `json:"keyframe_sha256"`
+			EndFrameAsset        string   `json:"end_frame"`
+			ReferenceAssetIDs    []string `json:"reference_asset_ids"`
+			SpeakerID            string   `json:"speaker_id"`
+			OnScreenCharacterIDs []string `json:"on_screen_character_ids"`
+			IsTalking            bool     `json:"is_talking"`
+			AudioAsset           string   `json:"audio"`
+			AudioRoute           string   `json:"audio_route"`
+			Action               string   `json:"action"`
+			BlockingNote         string   `json:"blocking_note"`
+			PolishedVideoPrompt  string   `json:"polished_video_prompt"`
+			CameraMove           string   `json:"camera_move"`
+			DurationSec          float64  `json:"duration_sec"`
+			VideoModel           string   `json:"video_model"`
+			Policy               string   `json:"policy"`
+			AspectRatio          string   `json:"aspect_ratio"`
 		}{
-			KeyframeAsset:       sh.Keyframe,
-			EndFrameAsset:       sh.EndFrame,
-			ReferenceAssetIDs:   sh.ReferenceAssetIDs,
-			AudioAsset:          sh.Audio,
-			AudioRoute:          effectiveShotAudioRoute(proj, *sh),
-			Action:              sh.Action,
-			BlockingNote:        sh.BlockingNote,
-			PolishedVideoPrompt: sh.PolishedVideoPrompt,
-			CameraMove:          sh.CameraMove,
-			DurationSec:         sh.DurationSec,
-			VideoModel:          effectiveVideoModelForHash(proj),
-			Policy:              proj.Script.RoutingPolicy,
-			AspectRatio:         proj.Script.AspectRatio,
+			KeyframeAsset:        sh.Keyframe,
+			KeyframeURL:          keyframeURL,
+			KeyframeSHA256:       keyframeSHA,
+			EndFrameAsset:        sh.EndFrame,
+			ReferenceAssetIDs:    sh.ReferenceAssetIDs,
+			SpeakerID:            sh.SpeakerID,
+			OnScreenCharacterIDs: EffectiveOnScreenCharacterIDs(proj, *sh),
+			IsTalking:            IsTalkingShot(proj, *sh),
+			AudioAsset:           sh.Audio,
+			AudioRoute:           effectiveShotAudioRoute(proj, *sh),
+			Action:               sh.Action,
+			BlockingNote:         sh.BlockingNote,
+			PolishedVideoPrompt:  sh.PolishedVideoPrompt,
+			CameraMove:           sh.CameraMove,
+			DurationSec:          sh.DurationSec,
+			VideoModel:           effectiveVideoModelForHash(proj),
+			Policy:               proj.Script.RoutingPolicy,
+			AspectRatio:          proj.Script.AspectRatio,
 		})
 
 	case nodeKey == "timeline.assemble":

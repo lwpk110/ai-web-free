@@ -898,8 +898,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 							return
 						}
 						if st == "SUCCEEDED" && vURL != "" {
-							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
-							h.populateExistingLocalMetadata(task.TaskID)
+							h.finalizeSucceededVideoTask(task.TaskID, vURL)
 							return
 						}
 						if st == "FAILED" {
@@ -959,8 +958,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 							curProgress = prog
 						}
 						if st == "SUCCEEDED" && vURL != "" {
-							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
-							h.populateExistingLocalMetadata(task.TaskID)
+							h.finalizeSucceededVideoTask(task.TaskID, vURL)
 							return
 						}
 						if st == "FAILED" {
@@ -1015,8 +1013,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 						h.updateTaskStatus(task.TaskID, "FAILED", 0, "", fmt.Sprintf("即梦视频探测下载校验失败: %v", saveErr))
 						return
 					}
-					h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
-					h.populateExistingLocalMetadata(task.TaskID)
+					h.finalizeSucceededVideoTask(task.TaskID, vURL)
 					return
 				}
 				if st == "FAILED" {
@@ -1057,8 +1054,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 							curProgress += 8
 						}
 						if st == "SUCCEEDED" && vURL != "" {
-							h.updateTaskStatus(task.TaskID, "SUCCEEDED", 100, vURL, "")
-							h.populateExistingLocalMetadata(task.TaskID)
+							h.finalizeSucceededVideoTask(task.TaskID, vURL)
 							return
 						}
 						if st == "FAILED" {
@@ -1486,7 +1482,9 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 				if resp, respErr := (&http.Client{Timeout: 60 * time.Second}).Do(req); respErr == nil {
 					data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
 					resp.Body.Close()
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 && readErr == nil && len(data) > 0 {
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 && readErr == nil && len(data) > 0 &&
+						(resp.ContentLength <= 0 || int64(len(data)) == resp.ContentLength) &&
+						ValidateMP4BytesIfBMFF(data) == nil {
 						_, _, _ = h.saveVideoBytesLocally(context.Background(), id, data)
 						cancel()
 						serveVideoBytes(c, id+".mp4", data)
@@ -1527,7 +1525,9 @@ func (h *VideoHandler) StreamVideoFile(c *gin.Context) {
 					defer resp.Body.Close()
 					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 						data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-						if readErr == nil && len(data) > 0 {
+						if readErr == nil && len(data) > 0 &&
+							(resp.ContentLength <= 0 || int64(len(data)) == resp.ContentLength) &&
+							ValidateMP4BytesIfBMFF(data) == nil {
 							if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
 								_, _, _ = mse.SaveInCategory(context.Background(), "videos", id, data, "video/mp4")
 							}
@@ -2336,6 +2336,24 @@ func (h *VideoHandler) refreshTaskLocalMetadata(task *VideoTask) {
 	task.LocalFilePath = ""
 }
 
+func (h *VideoHandler) finalizeSucceededVideoTask(taskID, vURL string) {
+	h.updateTaskStatus(taskID, "RUNNING", 98, vURL, "")
+	h.populateExistingLocalMetadata(taskID)
+	if latestTask, ok := h.GetVideoTaskInternal(taskID); ok && latestTask != nil {
+		if latestTask.ExpectedBytes > 0 && latestTask.FileSize > 0 && latestTask.FileSize < latestTask.ExpectedBytes {
+			h.updateTaskStatus(taskID, "FAILED", 0, "", fmt.Sprintf("视频文件不完整 (%d < expected %d bytes)", latestTask.FileSize, latestTask.ExpectedBytes))
+			return
+		}
+		if latestTask.LocalFilePath != "" {
+			if mp4Err := ValidateMP4FileIfBMFF(latestTask.LocalFilePath); mp4Err != nil {
+				h.updateTaskStatus(taskID, "FAILED", 0, "", fmt.Sprintf("视频 MP4 完整性校验失败: %v", mp4Err))
+				return
+			}
+		}
+	}
+	h.updateTaskStatus(taskID, "SUCCEEDED", 100, vURL, "")
+}
+
 func (h *VideoHandler) populateExistingLocalMetadata(taskID string) {
 	task, ok := h.GetVideoTaskInternal(taskID)
 	if !ok || task == nil {
@@ -2398,6 +2416,12 @@ func (h *VideoHandler) fetchAndSaveRemoteVideo(ctx context.Context, id, remoteUR
 	}
 	if len(data) == 0 {
 		return "", fmt.Errorf("empty video response")
+	}
+	if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+		return "", fmt.Errorf("incomplete video download: got %d of %d bytes", len(data), resp.ContentLength)
+	}
+	if mp4Err := ValidateMP4BytesIfBMFF(data); mp4Err != nil {
+		return "", fmt.Errorf("truncated or corrupt MP4 response: %w", mp4Err)
 	}
 	absPath, _, saveErr := h.saveVideoBytesLocally(ctx, id, data)
 	return absPath, saveErr

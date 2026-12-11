@@ -600,8 +600,8 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		if includeBreakdown {
 			deps = append(deps, "storyboard.shots")
 		}
-		if sh.SpeakerID != "" {
-			if ch := findChar(proj, sh.SpeakerID); ch != nil && strings.TrimSpace(ch.Role) != "旁白" {
+		for _, cid := range EffectiveOnScreenCharacterIDs(proj, *sh) {
+			if ch := findChar(proj, cid); ch != nil && !IsNarratorCharacter(ch) {
 				deps = append(deps, PortraitNodeKey(ch.ID))
 			}
 		}
@@ -1093,17 +1093,9 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 					refs = append(refs, u)
 				}
 			}
-			if ch := findChar(projSnap, sh.SpeakerID); ch != nil {
-				// 优先使用单视角全身锚点与面部特写，避免将拼合三视图直接喂给下游模型
-				if ch.RefImages.AnchorFull != "" || ch.RefImages.FaceClose != "" {
-					appendRef(resolveRef(ch.RefImages.AnchorFull))
-					appendRef(resolveRef(ch.RefImages.FaceClose))
-				} else {
-					appendRef(resolveRef(ch.Portrait))
-				}
-			}
-			for _, cid := range sh.CharacterIDs {
-				if ch := findChar(projSnap, cid); ch != nil {
+			for _, cid := range EffectiveOnScreenCharacterIDs(projSnap, *sh) {
+				if ch := findChar(projSnap, cid); ch != nil && !IsNarratorCharacter(ch) {
+					// 优先使用单视角全身锚点与面部特写，避免将拼合三视图直接喂给下游模型
 					if ch.RefImages.AnchorFull != "" || ch.RefImages.FaceClose != "" {
 						appendRef(resolveRef(ch.RefImages.AnchorFull))
 						appendRef(resolveRef(ch.RefImages.FaceClose))
@@ -1210,11 +1202,12 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 			}
 			existingTaskID := ""
 			if !isForced {
-				if prevSt := projSnap.Nodes[nodeKey]; prevSt != nil {
+				if prevSt := projSnap.Nodes[nodeKey]; prevSt != nil && prevSt.Status == StatusRunning && prevSt.InputHash == execHash {
 					existingTaskID = prevSt.TaskID
 				}
-			} else {
-				// 强制重试视频节点时先清空旧 TaskID，避免续轮询旧的失败任务
+			}
+			if existingTaskID == "" {
+				// 输入指纹变更、强制重试或非运行中节点重跑时，先清空旧 TaskID，避免命中旧视频任务缓存
 				lk.Lock()
 				if p, l, r, lErr := e.LoadOrMigrateProject(state.projectID); lErr == nil {
 					if p.Nodes[nodeKey] != nil && p.Nodes[nodeKey].TaskID != "" {

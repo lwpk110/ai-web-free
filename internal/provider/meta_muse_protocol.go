@@ -165,6 +165,9 @@ const museProtoHookJS = `(() => {
 	window.__museReadVideoDataURL = function(targetUrl, expectedSize) {
 		const readBlob = (b) => {
 			if (!b || b.size < 100000) return Promise.resolve('too_small:' + (b ? b.size : 0));
+			if (expectedSize > 0 && b.size < expectedSize) {
+				return Promise.resolve('incomplete_blob:' + b.size + ':' + expectedSize);
+			}
 			return new Promise((resolve) => {
 				const reader = new FileReader();
 				reader.onloadend = () => resolve(reader.result || 'ERR:empty_reader');

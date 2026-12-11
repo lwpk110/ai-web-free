@@ -1356,6 +1356,9 @@ func (e *GatewayDramaExecutor) pickVideoModel(proj *drama.DramaProject, hasAudio
 	if override != "" && !strings.EqualFold(override, "auto") {
 		prov := resolveVideoProviderName(override)
 		if isProviderAllowed(allowed, prov) && e.videoHandler != nil && e.videoHandler.hasActiveCredentials(prov) {
+			if prov == "meta_muse" && !hasAudio && strings.EqualFold(override, "muse-talk") {
+				return "muse-video"
+			}
 			return override
 		}
 	}
@@ -1364,6 +1367,12 @@ func (e *GatewayDramaExecutor) pickVideoModel(proj *drama.DramaProject, hasAudio
 			lockedProv = resolveVideoProviderName(lockedModel)
 		}
 		if isProviderAllowed(allowed, lockedProv) && e.videoHandler.hasActiveCredentials(lockedProv) {
+			if lockedProv == "meta_muse" {
+				if !hasAudio {
+					return "muse-video"
+				}
+				return "muse-talk"
+			}
 			return lockedModel
 		}
 	}
@@ -1392,6 +1401,12 @@ func buildVideoPromptWithLockExemption(proj *drama.DramaProject, shot drama.Shot
 	}
 	if hasFirstFrameImage {
 		// 图生视频已挂载首帧图，遵循 LOCK-* 条件豁免原则：不重复堆砌静态服装/外貌词，避免模型重绘冲突
+		parts = append(parts, "Strict first-frame lock: keep face, hairpins, outfit, and background 100% identical to frame 0")
+		if drama.IsTalkingShot(proj, shot) {
+			parts = append(parts, "Natural subtle lip-sync, avoid exaggerated mouth distortion")
+		} else {
+			parts = append(parts, "Keep mouth closed with natural expression, no lip-sync, subtle natural motion only")
+		}
 		if style := effectiveStyleText(proj); style != "" {
 			parts = append(parts, "Motion style: "+style)
 		}
@@ -1437,14 +1452,15 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 	if audioRoute == "" && proj != nil {
 		audioRoute = strings.ToLower(strings.TrimSpace(proj.Script.AudioRouteDefault))
 	}
+	isTalking := drama.IsTalkingShot(proj, shot)
 	audioURL := ""
-	if audioRoute != "same_pass" && shot.Audio != "" {
+	if audioRoute != "same_pass" && isTalking && shot.Audio != "" {
 		if a, ok := proj.Assets[shot.Audio]; ok {
 			audioURL = a.URL
 		}
 	}
 
-	model := e.pickVideoModel(proj, audioURL != "")
+	model := e.pickVideoModel(proj, isTalking && audioURL != "")
 	taskID := strings.TrimSpace(existingTaskID)
 
 	if taskID == "" {
@@ -1524,6 +1540,14 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 		if ok {
 			switch task.Status {
 			case "SUCCEEDED":
+				if task.ExpectedBytes > 0 && task.FileSize > 0 && task.FileSize < task.ExpectedBytes {
+					return drama.AssetSpec{}, "", false, "", fmt.Errorf("视频文件截断 (%d < expected %d bytes)，拒绝标记为就绪", task.FileSize, task.ExpectedBytes)
+				}
+				if task.LocalFilePath != "" {
+					if mp4Err := ValidateMP4FileIfBMFF(task.LocalFilePath); mp4Err != nil {
+						return drama.AssetSpec{}, "", false, "", fmt.Errorf("视频 MP4 完整性校验失败，拒绝标记为就绪: %w", mp4Err)
+					}
+				}
 				playURL := task.LocalURL
 				if playURL == "" {
 					playURL = "/v1/videos/files/" + task.TaskID
