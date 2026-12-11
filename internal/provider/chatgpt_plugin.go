@@ -29,6 +29,7 @@ type ChatGPTProvider struct {
 	kamiWorker         *KamiRenewWorker
 	auditLog           *audit.RingBuffer
 	fileMu             sync.Mutex
+	persistTokensFn    func() error
 	kamiLoginMu        sync.Mutex
 	kamiLoginTasks     map[string]*KamiLoginTask
 	kamiLoginTaskOrder []string
@@ -864,6 +865,9 @@ func (p *ChatGPTProvider) PersistAccessTokens() error {
 	p.fileMu.Lock()
 	defer p.fileMu.Unlock()
 
+	if p.persistTokensFn != nil {
+		return p.persistTokensFn()
+	}
 	return accounts.BatchSaveAccountsToDB(db.GetDB(), p.pool.AllPersistentAccounts())
 }
 

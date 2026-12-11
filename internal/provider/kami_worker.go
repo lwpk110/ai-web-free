@@ -120,6 +120,16 @@ func (w *KamiRenewWorker) SetLoginExecutor(fn KamiLoginExecutor) {
 	w.mu.Unlock()
 }
 
+// IsStarted 返回后台消费 goroutine 是否已启动且尚未停止。
+func (w *KamiRenewWorker) IsStarted() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.started && !w.closed
+}
+
 // Start 启动单消费者串行消费 goroutine。幂等。
 func (w *KamiRenewWorker) Start() {
 	w.mu.Lock()
@@ -229,7 +239,7 @@ func (w *KamiRenewWorker) Enqueue(acct *accounts.Account, reason string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed {
+	if !w.started || w.closed {
 		return false
 	}
 	if w.queued[acct.ID] || w.runningID == acct.ID {
@@ -351,7 +361,7 @@ func (w *KamiRenewWorker) CancelAllQueued() int {
 
 // EnqueueDue 扫描号池中过期或临期（< within）的卡密账号并入队。
 func (w *KamiRenewWorker) EnqueueDue(within time.Duration) int {
-	if w == nil || w.pool == nil {
+	if w == nil || w.pool == nil || !w.IsStarted() {
 		return 0
 	}
 	candidates := w.pool.NeedsProactiveRenew(within)

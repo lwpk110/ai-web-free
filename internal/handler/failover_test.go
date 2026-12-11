@@ -48,6 +48,22 @@ func TestFailover401EnqueuesKamiAndSwitchesAccount(t *testing.T) {
 
 	auditLog := audit.NewRingBuffer(50, "", 0)
 	worker := provider.NewKamiRenewWorker(pool, "", true, nil, auditLog)
+	enqueuedCh := make(chan string, 1)
+	releaseCh := make(chan struct{})
+	worker.SetLoginExecutor(func(acct *accounts.Account, _ string, _ bool) provider.KamiLoginOutcome {
+		select {
+		case enqueuedCh <- acct.ID:
+		default:
+		}
+		<-releaseCh
+		return provider.KamiLoginOutcome{Email: acct.Email, OK: true, AccessToken: "renewed-tok"}
+	})
+	worker.Start()
+	defer func() {
+		close(releaseCh)
+		worker.Stop()
+	}()
+
 	rt := &GatewayRuntime{
 		AccountPool: pool,
 		KamiWorker:  worker,
@@ -76,13 +92,74 @@ func TestFailover401EnqueuesKamiAndSwitchesAccount(t *testing.T) {
 	if a1.Status != accounts.StatusExpired {
 		t.Fatalf("expected acc-1 marked expired, got %v", a1.Status)
 	}
-	if st := worker.Stats(); st.QueueLength != 1 {
-		t.Fatalf("expected kami worker queue_length=1, got %+v", st)
+	select {
+	case gotID := <-enqueuedCh:
+		if gotID != a1.ID {
+			t.Fatalf("expected acc-1 enqueued to kami worker, got %q", gotID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected kami worker to consume enqueued acc-1, stats=%+v", worker.Stats())
 	}
 	rt.RecordAudit(c, "gpt-image-1", res, http.StatusOK, nil)
 	entries, sum := auditLog.Query("failover", "", 10)
 	if len(entries) != 1 || sum.FailoverRecovered != 1 {
 		t.Fatalf("expected failover audit recorded, entries=%+v sum=%+v", entries, sum)
+	}
+}
+
+func TestFailover401DoesNotEnqueueWhenKamiWorkerNotStarted(t *testing.T) {
+	pool := accounts.NewPool(nil)
+	a1 := accounts.CreateAccount("tok-1", accounts.TypeFree, accounts.DefaultProfiles)
+	a1.ID = "acc-unstarted-1"
+	a1.Email = "one-unstarted@example.com"
+	a1.Password = "pass"
+	a1.TOTPSecret = "SECRET"
+	a1.Status = accounts.StatusActive
+
+	a2 := accounts.CreateAccount("tok-2", accounts.TypeFree, accounts.DefaultProfiles)
+	a2.ID = "acc-unstarted-2"
+	a2.Email = "two-unstarted@example.com"
+	a2.Status = accounts.StatusActive
+	pool.AddAccount(a1)
+	pool.AddAccount(a2)
+
+	auditLog := audit.NewRingBuffer(50, "", 0)
+	// 创建但未 Start（模拟 KAMI_AUTO_RENEW=false）
+	worker := provider.NewKamiRenewWorker(pool, "", true, nil, auditLog)
+	rt := &GatewayRuntime{
+		AccountPool: pool,
+		KamiWorker:  worker,
+		AuditLog:    auditLog,
+		Config:      &config.Config{KamiAutoRenew: false},
+	}
+
+	c, _ := newTestGinContext("")
+	res, err := rt.RunWithFailover(c, pool, rt.Config, FailoverOptions{
+		NeedsPaid:  true,
+		Capability: accounts.CapImageGenerate.Name,
+		Model:      "gpt-image-1",
+		IsImage:    true,
+	}, func(acct *accounts.Account, _ *bogdanfinn.TlsClient) AttemptOutcome {
+		if acct.ID == a1.ID {
+			return AttemptOutcome{StatusCode: http.StatusUnauthorized, Err: chatgpt.NewUpstreamError("image", 401, "invalid_token")}
+		}
+		return AttemptOutcome{StatusCode: http.StatusOK, Payload: "ok-from-acc-2"}
+	})
+	if err != nil {
+		t.Fatalf("expected failover success, got err=%v", err)
+	}
+	if res.Account.ID != a2.ID || res.Attempts != 2 {
+		t.Fatalf("expected acc-2 on 2nd attempt, got acct=%v attempts=%d", res.Account.ID, res.Attempts)
+	}
+	if a1.Status != accounts.StatusExpired {
+		t.Fatalf("expected acc-1 marked expired, got %v", a1.Status)
+	}
+	if st := worker.Stats(); st.QueueLength != 0 || st.Running {
+		t.Fatalf("expected unstarted kami worker queue_length=0, got %+v", st)
+	}
+	snaps := pool.ListSnapshots("", "", a1.Email)
+	if len(snaps) != 1 || snaps[0].RenewState != "" || snaps[0].ActiveAction != "" {
+		t.Fatalf("expected acc-1 not marked queued when worker not started, got %+v", snaps)
 	}
 }
 
@@ -224,6 +301,16 @@ func TestRunWithFailover_AccountBannedMarksBannedWithoutKamiEnqueue(t *testing.T
 
 	auditLog := audit.NewRingBuffer(50, "", 0)
 	worker := provider.NewKamiRenewWorker(pool, "", true, nil, auditLog)
+	executed := make(chan string, 1)
+	worker.SetLoginExecutor(func(acct *accounts.Account, _ string, _ bool) provider.KamiLoginOutcome {
+		select {
+		case executed <- acct.ID:
+		default:
+		}
+		return provider.KamiLoginOutcome{Email: acct.Email, OK: false, Error: "should not be called"}
+	})
+	worker.Start()
+	defer worker.Stop()
 
 	rt := &GatewayRuntime{
 		AccountPool: pool,
@@ -256,6 +343,11 @@ func TestRunWithFailover_AccountBannedMarksBannedWithoutKamiEnqueue(t *testing.T
 	}
 	if worker.Stats().QueueLength != 0 {
 		t.Fatalf("expected banned account NOT enqueued to KamiWorker, got queue=%d", worker.Stats().QueueLength)
+	}
+	select {
+	case gotID := <-executed:
+		t.Fatalf("expected banned account NOT executed by KamiWorker, got %q", gotID)
+	default:
 	}
 }
 

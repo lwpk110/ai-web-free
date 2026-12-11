@@ -1646,11 +1646,12 @@ func (p *ChatGPTProvider) runKamiLoginTask(taskID string) {
 			result.OK = outcome.OK
 			result.Error = outcome.Error
 		}
+		p.pool.SetAccountRenewState(acct.ID, "idle")
 		if result.OK {
+			p.pool.FinishAccountAction(acct.ID, "login", true, "重登成功，Token 已更新")
 			if err := p.PersistAccessTokens(); err != nil {
 				log.Printf("[kami-login] persist access_tokens failed: %v", err)
 			}
-			p.pool.FinishAccountAction(acct.ID, "login", true, "重登成功，Token 已更新")
 		} else {
 			errSummary := summarizeActionError(result.Error)
 			if errSummary == "" {
@@ -1658,7 +1659,6 @@ func (p *ChatGPTProvider) runKamiLoginTask(taskID string) {
 			}
 			p.pool.FinishAccountAction(acct.ID, "login", false, "重登失败: "+errSummary)
 		}
-		p.pool.SetAccountRenewState(acct.ID, "idle")
 
 		p.kamiLoginMu.Lock()
 		if task := p.kamiLoginTasks[taskID]; task != nil {
