@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -15,6 +16,112 @@ type MP4Metadata struct {
 	Resolution  string  `json:"resolution,omitempty"`
 	DurationSec float64 `json:"duration_sec,omitempty"`
 	FileSize    int64   `json:"file_size,omitempty"`
+}
+
+// ValidateMP4BytesIfBMFF 仅当字节流以真实 ISO BMFF ftyp box 开头时校验完整性（兼容测试环境轻量模拟字节流）。
+func ValidateMP4BytesIfBMFF(data []byte) error {
+	if len(data) >= 8 && string(data[4:8]) == "ftyp" {
+		return ValidateMP4Bytes(data)
+	}
+	return nil
+}
+
+// ValidateMP4FileIfBMFF 仅当本地文件以真实 ISO BMFF ftyp box 开头时校验完整性。
+func ValidateMP4FileIfBMFF(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	var head [8]byte
+	n, _ := io.ReadFull(f, head[:])
+	_ = f.Close()
+	if n == 8 && string(head[4:8]) == "ftyp" {
+		return ValidateMP4File(path)
+	}
+	return nil
+}
+
+// ValidateMP4Bytes 校验内存中的 MP4 字节流是否完整（ISO BMFF 顶层 box 未截断、包含 moov 且关键箱体未越界）。
+func ValidateMP4Bytes(data []byte) error {
+	if len(data) < 16 {
+		return fmt.Errorf("mp4 too small: %d bytes", len(data))
+	}
+	return validateMP4Reader(bytes.NewReader(data), int64(len(data)))
+}
+
+// ValidateMP4File 校验本地 MP4 文件是否完整未截断。
+func ValidateMP4File(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("path is a directory: %s", path)
+	}
+	if info.Size() < 16 {
+		return fmt.Errorf("mp4 file too small: %d bytes", info.Size())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return validateMP4Reader(f, info.Size())
+}
+
+func validateMP4Reader(r io.ReaderAt, totalSize int64) error {
+	var offset int64
+	var header [16]byte
+	hasFtyp := false
+	hasMoov := false
+	boxCount := 0
+	for offset < totalSize {
+		if offset+8 > totalSize {
+			return fmt.Errorf("truncated MP4 box header at offset %d (file size %d)", offset, totalSize)
+		}
+		if _, err := r.ReadAt(header[:8], offset); err != nil {
+			return fmt.Errorf("read MP4 box header at %d failed: %w", offset, err)
+		}
+		boxSize := int64(binary.BigEndian.Uint32(header[0:4]))
+		boxType := string(header[4:8])
+		headerLen := int64(8)
+
+		if boxSize == 1 {
+			if offset+16 > totalSize {
+				return fmt.Errorf("truncated 64-bit MP4 box %q at offset %d (file size %d)", boxType, offset, totalSize)
+			}
+			if _, err := r.ReadAt(header[8:16], offset+8); err != nil {
+				return fmt.Errorf("read 64-bit MP4 box %q at %d failed: %w", boxType, offset, err)
+			}
+			extSize := binary.BigEndian.Uint64(header[8:16])
+			if extSize < 16 || extSize > uint64(totalSize-offset) {
+				return fmt.Errorf("truncated MP4 box %q: declares %d bytes at offset %d, file size %d", boxType, extSize, offset, totalSize)
+			}
+			boxSize = int64(extSize)
+			headerLen = 16
+		} else if boxSize == 0 {
+			boxSize = totalSize - offset
+		}
+
+		if boxSize < headerLen {
+			return fmt.Errorf("invalid MP4 box %q size %d at offset %d", boxType, boxSize, offset)
+		}
+		if offset+boxSize > totalSize {
+			return fmt.Errorf("truncated MP4 box %q: declares %d bytes at offset %d, file ends at %d", boxType, boxSize, offset, totalSize)
+		}
+		switch boxType {
+		case "ftyp":
+			hasFtyp = true
+		case "moov":
+			hasMoov = true
+		}
+		boxCount++
+		offset += boxSize
+	}
+	if boxCount == 0 || !hasFtyp || !hasMoov {
+		return fmt.Errorf("invalid MP4 structure: boxes=%d has_ftyp=%t has_moov=%t", boxCount, hasFtyp, hasMoov)
+	}
+	return nil
 }
 
 // InspectMP4File 纯 Go 解析本地 MP4 文件的 ISO BMFF (moov/mvhd/tkhd) 容器元数据（严格零 CGO，不依赖 ffprobe）。

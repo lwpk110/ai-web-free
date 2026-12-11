@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2509,10 +2510,12 @@ func buildMuseVideoPromptWithOptions(prompt, vidID string, duration int, hasRefI
 		extras = append(extras, fmt.Sprintf("分辨率 %s", res))
 	}
 	if hasRefImage {
-		extras = append(extras, "请结合我上传的参考图像执行图生视频")
+		extras = append(extras, "严格以我上传的参考图像作为视频第0帧（首帧）起始画面，100%忠实锁定首帧中的人物五官、发饰、服装纹理、站位与室内外场景环境，禁止重新绘制人物或更换场景，仅在首帧基础上进行自然的微动态运镜与动作演绎")
 	}
 	if hasRefAudio {
-		extras = append(extras, "请结合我上传的参考音频执行对口型或音画同步生成")
+		extras = append(extras, "请结合我上传的参考音频执行对口型与音画同步，保持面部表情自然克制，避免夸张嘟嘴或五官畸变")
+	} else {
+		extras = append(extras, "角色保持闭口自然神态，不要开口说话或做口型动画，动作幅度克制自然，避免面部变形")
 	}
 	extraClause := ""
 	if len(extras) > 0 {
@@ -2824,6 +2827,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			})()`))
 			time.Sleep(600 * time.Millisecond)
 		}
+		prevAttachCount, _ := chromedp.Run(ctx, chromedp.Evaluate[int](`document.querySelectorAll('img[src^="blob:"], img[src^="data:"], audio, [data-testid*="attachment"], [class*="attachment"], [class*="preview"], [class*="file"]').length`))
 		if upErr := chromedp.Do(ctx, chromedp.SetUploadFiles(`input[type="file"]`, []string{mediaPath})); upErr != nil {
 			errMsg := fmt.Sprintf("向 Muse 上传%s失败: %v", label, upErr)
 			log.Printf("[MetaMuse CDP %s] %s", taskID, errMsg)
@@ -2832,7 +2836,21 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			return false
 		}
 		log.Printf("[MetaMuse CDP %s] 已将%s注入 Muse 文件上传控件 (%s)，等待挂载...", taskID, label, filepath.Base(mediaPath))
-		time.Sleep(2 * time.Second)
+		attached := false
+		for w := 0; w < 16; w++ {
+			time.Sleep(500 * time.Millisecond)
+			curCount, _ := chromedp.Run(ctx, chromedp.Evaluate[int](`document.querySelectorAll('img[src^="blob:"], img[src^="data:"], audio, [data-testid*="attachment"], [class*="attachment"], [class*="preview"], [class*="file"]').length`))
+			if curCount > prevAttachCount {
+				attached = true
+				break
+			}
+		}
+		if !attached {
+			log.Printf("[MetaMuse CDP %s] 警告：%s上传后未检测到新增预览节点，继续等待1.5秒后提交", taskID, label)
+			time.Sleep(1500 * time.Millisecond)
+		} else {
+			time.Sleep(600 * time.Millisecond)
+		}
 		return true
 	}
 
@@ -3054,6 +3072,33 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			extractedB64, err := extractMuseVideoBase64(ctx, targetBlobURL, matchedExpectedBytes)
 
 			if err == nil && strings.HasPrefix(extractedB64, "data:") {
+				// 先校验解码后的字节流与 MP4 容器完整性，严禁把 1 MiB 截断坏片当成成功产物
+				b64Parts := strings.SplitN(extractedB64, ",", 2)
+				if len(b64Parts) != 2 {
+					continue
+				}
+				decodedBytes, decErr := base64.StdEncoding.DecodeString(b64Parts[1])
+				if decErr != nil {
+					log.Printf("[MetaMuse CDP %s] Base64 解码失败，继续重试: %v", taskID, decErr)
+					continue
+				}
+				if matchedExpectedBytes > 0 && int64(len(decodedBytes)) < matchedExpectedBytes {
+					log.Printf("[MetaMuse CDP %s] 拦截到截断视频 (%d < expected %d)，尝试从上游直链全量拉取...", taskID, len(decodedBytes), matchedExpectedBytes)
+					if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
+						extractedB64 = dlB64
+					} else {
+						log.Printf("[MetaMuse CDP %s] 上游直链全量拉取未就绪 (%v)，继续等待完整产物...", taskID, dlErr)
+						continue
+					}
+				} else if mp4Err := validateMuseMP4Bytes(decodedBytes); mp4Err != nil {
+					log.Printf("[MetaMuse CDP %s] 拦截到损坏/截断 MP4 (%v)，尝试上游直链或继续等待...", taskID, mp4Err)
+					if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
+						extractedB64 = dlB64
+					} else {
+						continue
+					}
+				}
+
 				if owner, ok := p.claimVideoHash(taskID, extractedB64); !ok {
 					log.Printf("[MetaMuse CDP %s] 视频内容指纹已被任务 %s 认领（防串号拦截），忽略 %s 并继续等待属于 %s 的产物...", taskID, owner, targetBlobURL, vidID)
 					_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
@@ -3066,6 +3111,17 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 				newVideoBase64 = extractedB64
 				log.Printf("[MetaMuse CDP %s] 成功无损提取并认领真实成片 Base64 视频流 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
 				break
+			} else if strings.HasPrefix(extractedB64, "incomplete_blob:") {
+				log.Printf("[MetaMuse CDP %s] 浏览器 Blob 未完整加载 (%s)，尝试上游直链全量拉取...", taskID, extractedB64)
+				if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
+					if owner, ok := p.claimVideoHash(taskID, dlB64); ok {
+						newVideoBase64 = dlB64
+						log.Printf("[MetaMuse CDP %s] 上游直链全量拉取成功并认领成片 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
+						break
+					} else {
+						log.Printf("[MetaMuse CDP %s] 上游直链产物指纹已被任务 %s 认领，继续等待...", taskID, owner)
+					}
+				}
 			} else if strings.HasPrefix(extractedB64, "too_small:") {
 				log.Printf("[MetaMuse CDP %s] 抓取到视频数据过小 (%s)，疑似吉祥物 Avatar 动作，继续等待真实成片...", taskID, extractedB64)
 			} else {
@@ -3108,6 +3164,9 @@ func saveMuseBase64VideoFile(saveTaskID, newVideoBase64 string) (string, error) 
 		}
 		return "", fmt.Errorf("视频二进制内容为空")
 	}
+	if mp4Err := validateMuseMP4Bytes(videoBytes); mp4Err != nil {
+		return "", fmt.Errorf("视频 MP4 完整性校验失败（拒绝写入截断/损坏文件）: %w", mp4Err)
+	}
 
 	outDir := config.ActiveRuntimePaths().ResolvePath(filepath.Join("data", "videos"))
 	_ = os.MkdirAll(outDir, 0755)
@@ -3116,6 +3175,103 @@ func saveMuseBase64VideoFile(saveTaskID, newVideoBase64 string) (string, error) 
 		return "", fmt.Errorf("持久化视频文件失败: %w", err)
 	}
 	return "/v1/videos/files/" + saveTaskID, nil
+}
+
+func (p *MetaMuseProvider) downloadFullUpstreamVideoAsDataURL(ctx context.Context, rawURL, cookie string, expectedBytes int64) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
+		return "", fmt.Errorf("missing upstream asset url")
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, trimmed, nil)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(cookie) != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+	client := p.client
+	if client == nil {
+		client = &http.Client{Timeout: 90 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+		return "", fmt.Errorf("incomplete HTTP body: got %d of %d bytes", len(data), resp.ContentLength)
+	}
+	if expectedBytes > 0 && int64(len(data)) < expectedBytes {
+		return "", fmt.Errorf("downloaded video smaller than expected: %d < %d", len(data), expectedBytes)
+	}
+	if mp4Err := validateMuseMP4Bytes(data); mp4Err != nil {
+		return "", mp4Err
+	}
+	return "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+func validateMuseMP4Bytes(data []byte) error {
+	totalSize := int64(len(data))
+	if totalSize < 16 {
+		return fmt.Errorf("mp4 too small: %d bytes", totalSize)
+	}
+	r := bytes.NewReader(data)
+	var offset int64
+	var header [16]byte
+	hasFtyp := false
+	hasMoov := false
+	boxCount := 0
+	for offset < totalSize {
+		if offset+8 > totalSize {
+			return fmt.Errorf("truncated MP4 box header at %d (size %d)", offset, totalSize)
+		}
+		if _, err := r.ReadAt(header[:8], offset); err != nil {
+			return err
+		}
+		boxSize := int64(binary.BigEndian.Uint32(header[0:4]))
+		boxType := string(header[4:8])
+		headerLen := int64(8)
+		if boxSize == 1 {
+			if offset+16 > totalSize {
+				return fmt.Errorf("truncated 64-bit MP4 box %q at %d", boxType, offset)
+			}
+			if _, err := r.ReadAt(header[8:16], offset+8); err != nil {
+				return err
+			}
+			extSize := binary.BigEndian.Uint64(header[8:16])
+			if extSize < 16 || extSize > uint64(totalSize-offset) {
+				return fmt.Errorf("truncated MP4 box %q: declares %d bytes, file ends at %d", boxType, extSize, totalSize)
+			}
+			boxSize = int64(extSize)
+			headerLen = 16
+		} else if boxSize == 0 {
+			boxSize = totalSize - offset
+		}
+		if boxSize < headerLen || offset+boxSize > totalSize {
+			return fmt.Errorf("truncated MP4 box %q: declares %d bytes at %d, file ends at %d", boxType, boxSize, offset, totalSize)
+		}
+		if boxType == "ftyp" {
+			hasFtyp = true
+		} else if boxType == "moov" {
+			hasMoov = true
+		}
+		boxCount++
+		offset += boxSize
+	}
+	if boxCount == 0 || !hasFtyp || !hasMoov {
+		return fmt.Errorf("invalid MP4 structure: boxes=%d ftyp=%t moov=%t", boxCount, hasFtyp, hasMoov)
+	}
+	return nil
 }
 
 // RescueVideoTask 根据账号、动态 vidID（或提示词前缀）从 Muse 官方历史对话流中抢救拉取已出片但本地标记失败的视频产物

@@ -251,21 +251,23 @@ func BuildGraphJSON(proj *DramaProject, layout *LayoutData) string {
 			Type:     "shot",
 			Position: posOf(nid, NodePosition{X: LayoutShotX, Y: 40 + float64(i)*LayoutShotStepY}),
 			Data: map[string]interface{}{
-				"kind":              "shot",
-				"shotId":            sh.ID,
-				"index":             sh.Index,
-				"speakerId":         sh.SpeakerID,
-				"sceneId":           sh.SceneID,
-				"characterIds":      sh.CharacterIDs,
-				"propIds":           sh.PropIDs,
-				"shotType":          sh.ShotType,
-				"cameraMove":        sh.CameraMove,
-				"dialogue":          sh.Dialogue,
-				"sceneAction":       sh.Action,
-				"continuityNotes":   sh.ContinuityNotes,
-				"transition":        trans,
-				"estimatedDuration": dur,
-				"activeVersionId":   "ver-a",
+				"kind":                 "shot",
+				"shotId":               sh.ID,
+				"index":                sh.Index,
+				"speakerId":            sh.SpeakerID,
+				"silentOnly":           sh.SilentOnly,
+				"sceneId":              sh.SceneID,
+				"characterIds":         sh.CharacterIDs,
+				"onScreenCharacterIds": EffectiveOnScreenCharacterIDs(proj, sh),
+				"propIds":              sh.PropIDs,
+				"shotType":             sh.ShotType,
+				"cameraMove":           sh.CameraMove,
+				"dialogue":             sh.Dialogue,
+				"sceneAction":          sh.Action,
+				"continuityNotes":      sh.ContinuityNotes,
+				"transition":           trans,
+				"estimatedDuration":    dur,
+				"activeVersionId":      "ver-a",
 				"versions": []map[string]interface{}{
 					{
 						"id":             "ver-a",
@@ -278,13 +280,29 @@ func BuildGraphJSON(proj *DramaProject, layout *LayoutData) string {
 				},
 			},
 		})
+		linkedChars := make(map[string]bool)
 		if spNode, ok := charNodeMap[sh.SpeakerID]; ok {
+			linkedChars[sh.SpeakerID] = true
 			edges = append(edges, rfEdge{
 				ID:     "edge-" + spNode + "-" + nid,
 				Source: spNode,
 				Target: nid,
 				Style:  map[string]interface{}{"stroke": "#8b5cf6", "strokeWidth": 1.5},
 			})
+		}
+		for _, cid := range EffectiveOnScreenCharacterIDs(proj, sh) {
+			if linkedChars[cid] {
+				continue
+			}
+			if chNode, ok := charNodeMap[cid]; ok {
+				linkedChars[cid] = true
+				edges = append(edges, rfEdge{
+					ID:     "edge-" + chNode + "-" + nid,
+					Source: chNode,
+					Target: nid,
+					Style:  map[string]interface{}{"stroke": "#a855f7", "strokeWidth": 1.4, "strokeDasharray": "4 2"},
+				})
+			}
 		}
 		if scNode, ok := sceneNodeMap[sh.SceneID]; ok {
 			edges = append(edges, rfEdge{
@@ -327,12 +345,12 @@ func BuildGraphJSON(proj *DramaProject, layout *LayoutData) string {
 		Type:     "composer",
 		Position: posOf(composerNodeID, NodePosition{X: LayoutComposerX, Y: 120}),
 		Data: map[string]interface{}{
-			"kind":          "composer",
-			"title":         proj.Script.Title + " · 成片合流输出",
-			"bgmVolume":     0.22,
-			"showSubtitles": true,
+			"kind":           "composer",
+			"title":          proj.Script.Title + " · 成片合流输出",
+			"bgmVolume":      0.22,
+			"showSubtitles":  true,
 			"exportProgress": 0,
-			"status":        "idle",
+			"status":         "idle",
 		},
 	})
 

@@ -151,32 +151,34 @@ type SceneSpec struct {
 }
 
 type ShotSpec struct {
-	ID                  string   `json:"id"`
-	Index               int      `json:"index"`
-	BeatID              string   `json:"beat_id,omitempty"`
-	SceneID             string   `json:"scene_id,omitempty"`
-	SpeakerID           string   `json:"speaker_id,omitempty"`
-	CharacterIDs        []string `json:"character_ids,omitempty"`
-	PropIDs             []string `json:"prop_ids,omitempty"`
-	Continuous          bool     `json:"continuous,omitempty"`
-	ShotType            string   `json:"shot_type"`
-	CameraMove          string   `json:"camera_move"`
-	Action              string   `json:"action"`
-	Dialogue            string   `json:"dialogue"`
-	HookNote            string   `json:"hook_note,omitempty"`
-	AudioRoute          string   `json:"audio_route,omitempty"` // same_pass | separate
-	BlockingNote        string   `json:"blocking_note,omitempty"`
-	ContinuityNotes     string   `json:"continuity_notes,omitempty"`
-	PolishedVideoPrompt string   `json:"polished_video_prompt,omitempty"`
-	Transition          string   `json:"transition,omitempty"`
-	DurationSec         float64  `json:"duration_sec"`
-	ActualAudioDuration float64  `json:"actual_audio_duration,omitempty"`
-	Keyframe            string   `json:"keyframe,omitempty"` // asset_id
-	EndFrame            string   `json:"end_frame,omitempty"` // asset_id
-	ReferenceAssetIDs   []string `json:"reference_asset_ids,omitempty"`
-	CandidateKeyframes  []string `json:"candidate_keyframes,omitempty"`
-	Audio               string   `json:"audio,omitempty"` // asset_id
-	Video               string   `json:"video,omitempty"` // asset_id
+	ID                   string   `json:"id"`
+	Index                int      `json:"index"`
+	BeatID               string   `json:"beat_id,omitempty"`
+	SceneID              string   `json:"scene_id,omitempty"`
+	SpeakerID            string   `json:"speaker_id,omitempty"`
+	SilentOnly           bool     `json:"silent_only,omitempty"`
+	CharacterIDs         []string `json:"character_ids,omitempty"`
+	OnScreenCharacterIDs []string `json:"on_screen_character_ids,omitempty"`
+	PropIDs              []string `json:"prop_ids,omitempty"`
+	Continuous           bool     `json:"continuous,omitempty"`
+	ShotType             string   `json:"shot_type"`
+	CameraMove           string   `json:"camera_move"`
+	Action               string   `json:"action"`
+	Dialogue             string   `json:"dialogue"`
+	HookNote             string   `json:"hook_note,omitempty"`
+	AudioRoute           string   `json:"audio_route,omitempty"` // same_pass | separate
+	BlockingNote         string   `json:"blocking_note,omitempty"`
+	ContinuityNotes      string   `json:"continuity_notes,omitempty"`
+	PolishedVideoPrompt  string   `json:"polished_video_prompt,omitempty"`
+	Transition           string   `json:"transition,omitempty"`
+	DurationSec          float64  `json:"duration_sec"`
+	ActualAudioDuration  float64  `json:"actual_audio_duration,omitempty"`
+	Keyframe             string   `json:"keyframe,omitempty"`  // asset_id
+	EndFrame             string   `json:"end_frame,omitempty"` // asset_id
+	ReferenceAssetIDs    []string `json:"reference_asset_ids,omitempty"`
+	CandidateKeyframes   []string `json:"candidate_keyframes,omitempty"`
+	Audio                string   `json:"audio,omitempty"` // asset_id
+	Video                string   `json:"video,omitempty"` // asset_id
 }
 
 type AssetSpec struct {
@@ -427,6 +429,7 @@ func MigrateGraphJSON(
 				AvatarColor:     strVal(n.Data, "avatarColor"),
 				AppearanceBible: strVal(n.Data, "appearanceBible"),
 				PortraitPrompt:  strVal(n.Data, "portraitPrompt"),
+				SilentOnly:      boolVal(n.Data, "silentOnly", "silent_only"),
 				Voice: VoiceSpec{
 					Engine: strVal(n.Data, "voiceEngine"),
 					ID:     strVal(n.Data, "voiceId"),
@@ -498,19 +501,28 @@ func MigrateGraphJSON(
 				}
 			}
 			shotSpec := ShotSpec{
-				ID:                  shid,
-				Index:               int(numVal(n.Data, "index", float64(len(proj.Shots)+1))),
-				SpeakerID:           strVal(n.Data, "speakerId"),
-				SceneID:             strVal(n.Data, "sceneId"),
-				ShotType:            strVal(n.Data, "shotType"),
-				CameraMove:          strVal(n.Data, "cameraMove"),
-				Dialogue:            strVal(n.Data, "dialogue"),
-				Action:              strVal(n.Data, "sceneAction"),
-				ContinuityNotes:     strVal(n.Data, "continuityNotes"),
-				PolishedVideoPrompt: strVal(n.Data, "polishedVideoPrompt"),
-				Transition:          strVal(n.Data, "transition"),
-				DurationSec:         numVal(n.Data, "estimatedDuration", 4.5),
-				ActualAudioDuration: numVal(n.Data, "actualAudioDuration", 0),
+				ID:                   shid,
+				Index:                int(numVal(n.Data, "index", float64(len(proj.Shots)+1))),
+				SpeakerID:            strVal(n.Data, "speakerId"),
+				SilentOnly:           boolVal(n.Data, "silentOnly", "silent_only"),
+				CharacterIDs:         strSliceVal(n.Data, "characterIds"),
+				OnScreenCharacterIDs: strSliceVal(n.Data, "onScreenCharacterIds"),
+				PropIDs:              strSliceVal(n.Data, "propIds"),
+				SceneID:              strVal(n.Data, "sceneId"),
+				ShotType:             strVal(n.Data, "shotType"),
+				CameraMove:           strVal(n.Data, "cameraMove"),
+				Dialogue:             strVal(n.Data, "dialogue"),
+				Action:               strVal(n.Data, "sceneAction"),
+				AudioRoute:           strVal(n.Data, "audioRoute"),
+				BlockingNote:         strVal(n.Data, "blockingNote"),
+				ContinuityNotes:      strVal(n.Data, "continuityNotes"),
+				PolishedVideoPrompt:  strVal(n.Data, "polishedVideoPrompt"),
+				Transition:           strVal(n.Data, "transition"),
+				DurationSec:          numVal(n.Data, "estimatedDuration", 4.5),
+				ActualAudioDuration:  numVal(n.Data, "actualAudioDuration", 0),
+			}
+			if cont, ok := n.Data["continuous"].(bool); ok {
+				shotSpec.Continuous = cont
 			}
 			if shotSpec.Transition == "" {
 				shotSpec.Transition = "cut"
@@ -605,4 +617,108 @@ func MigrateGraphJSON(
 
 	SyncNodeHashesAndStates(proj, true)
 	return proj, layout, nil
+}
+
+func boolVal(m map[string]interface{}, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if v, ok := m[k].(bool); ok {
+			return v
+		}
+	}
+	return false
+}
+
+func strSliceVal(m map[string]interface{}, key string) []string {
+	if m == nil {
+		return nil
+	}
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// IsNarratorCharacter 判断角色是否为旁白/静默角色（不生成定妆图、不触发口型驱动）。
+func IsNarratorCharacter(ch *CharacterSpec) bool {
+	if ch == nil {
+		return false
+	}
+	if ch.SilentOnly {
+		return true
+	}
+	role := strings.TrimSpace(ch.Role)
+	name := strings.TrimSpace(ch.Name)
+	return role == "旁白" || strings.EqualFold(role, "narrator") || strings.Contains(name, "旁白")
+}
+
+// EffectiveOnScreenCharacterIDs 返回镜头实际入镜的角色 ID 列表（解耦配音 SpeakerID 与入镜角色）。
+func EffectiveOnScreenCharacterIDs(proj *DramaProject, sh ShotSpec) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || seen[cid] {
+			return
+		}
+		if proj != nil {
+			for i := range proj.Characters {
+				if proj.Characters[i].ID == cid && IsNarratorCharacter(&proj.Characters[i]) {
+					return
+				}
+			}
+		}
+		seen[cid] = true
+		out = append(out, cid)
+	}
+	for _, cid := range sh.OnScreenCharacterIDs {
+		add(cid)
+	}
+	for _, cid := range sh.CharacterIDs {
+		add(cid)
+	}
+	add(sh.SpeakerID)
+	return out
+}
+
+// IsTalkingShot 判断该分镜是否属于角色开口说话镜头（silent_only、旁白或无台词镜头返回 false，不触发口型驱动）。
+func IsTalkingShot(proj *DramaProject, sh ShotSpec) bool {
+	if sh.SilentOnly {
+		return false
+	}
+	if strings.TrimSpace(sh.Dialogue) == "" || strings.TrimSpace(sh.SpeakerID) == "" {
+		return false
+	}
+	if proj != nil {
+		for i := range proj.Characters {
+			if proj.Characters[i].ID == sh.SpeakerID {
+				return !IsNarratorCharacter(&proj.Characters[i])
+			}
+		}
+	}
+	return true
 }
