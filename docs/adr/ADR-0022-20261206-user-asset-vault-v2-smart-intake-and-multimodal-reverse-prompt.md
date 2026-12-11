@@ -1,4 +1,4 @@
-# ADR-0021: 统一资产库 v2：智能收纳器、复合资产画廊、分层 URL 提取与多模态视觉推理反推
+# ADR-0022: 统一资产库 v2：智能收纳器、复合资产画廊、分层 URL 提取与多模态视觉推理反推
 
 <!-- grill-me-session: user-asset-vault-v2 -->
 <!-- grill-me-topic-hash: vaultv20021 -->
