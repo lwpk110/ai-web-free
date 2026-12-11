@@ -1351,3 +1351,37 @@ tr:hover .hover-reveal,
 .openui-scope .spin {
   animation: spin 1s linear infinite;
 }
+
+/* ADR-0027 Studio Stage generating skeleton & indeterminate progress */
+@keyframes studio-shimmer-slide {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.studio-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--bg-muted) 25%,
+    var(--hairline-strong) 50%,
+    var(--bg-muted) 75%
+  );
+  background-size: 200% 100%;
+  animation: studio-shimmer-slide 1.5s ease-in-out infinite;
+}
+
+@keyframes studio-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.studio-indeterminate-bar {
+  animation: studio-indeterminate 1.4s ease-in-out infinite;
+}
