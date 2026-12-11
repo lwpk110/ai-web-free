@@ -304,3 +304,126 @@ func TestDBStore_RemarkPreservationAndExplicitClear(t *testing.T) {
 		t.Fatalf("expected cleared Remark in DB, got %q", loaded[0].Remark)
 	}
 }
+
+func TestDBStore_NormalizeTransientRenewState(t *testing.T) {
+	testDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	// 1. AccountToRecord 必须将瞬态 queued / running 归一化为 idle，保留 cooldown / idle / ""，且不篡改内存态
+	cases := []struct {
+		name     string
+		inState  string
+		wantRec  string
+		wantLoad string
+	}{
+		{name: "queued", inState: "queued", wantRec: "idle", wantLoad: "idle"},
+		{name: "running", inState: "running", wantRec: "idle", wantLoad: "idle"},
+		{name: "running_upper_space", inState: " RUNNING ", wantRec: "idle", wantLoad: "idle"},
+		{name: "cooldown", inState: "cooldown", wantRec: "cooldown", wantLoad: "cooldown"},
+		{name: "idle", inState: "idle", wantRec: "idle", wantLoad: "idle"},
+		{name: "empty", inState: "", wantRec: "", wantLoad: ""},
+	}
+	for _, tc := range cases {
+		acct := CreateAccount("tok-"+tc.name, TypeFree, DefaultProfiles)
+		acct.ID = "acc-" + tc.name
+		acct.Email = tc.name + "@example.com"
+		acct.Status = StatusActive
+		acct.RenewState = tc.inState
+
+		rec := AccountToRecord(acct)
+		if rec.RenewState != tc.wantRec {
+			t.Fatalf("AccountToRecord(%q): want %q, got %q", tc.inState, tc.wantRec, rec.RenewState)
+		}
+		if acct.RenewState != tc.inState {
+			t.Fatalf("AccountToRecord must not mutate in-memory RenewState: want %q, got %q", tc.inState, acct.RenewState)
+		}
+
+		// RecordToAccount 也必须将遗留 DB 中的瞬态状态归一化为 idle
+		legacyRec := &db.PoolAccountRecord{
+			ID:         "legacy-" + tc.name,
+			Provider:   "chatgpt",
+			Type:       "free",
+			Email:      "legacy-" + tc.name + "@example.com",
+			Status:     "active",
+			RenewState: tc.inState,
+		}
+		restored := RecordToAccount(legacyRec, DefaultProfiles)
+		if restored.RenewState != tc.wantLoad {
+			t.Fatalf("RecordToAccount(%q): want %q, got %q", tc.inState, tc.wantLoad, restored.RenewState)
+		}
+	}
+
+	// 2. 端到端落库与历史脏记录加载：
+	//    SaveAccountToDB 不会将 running 写入 DB；且即便 DB 中存在历史 queued/running 脏行，LoadAccountsFromDB 也会恢复为 idle，保留 cooldown。
+	liveRunning := CreateAccount("tok-live", TypeFree, DefaultProfiles)
+	liveRunning.ID = "db-live-running"
+	liveRunning.Email = "live-running@example.com"
+	liveRunning.Status = StatusActive
+	liveRunning.RenewState = "running"
+	if err := SaveAccountToDB(testDB, liveRunning); err != nil {
+		t.Fatalf("SaveAccountToDB failed: %v", err)
+	}
+	var persisted db.PoolAccountRecord
+	if err := testDB.First(&persisted, "id = ?", liveRunning.ID).Error; err != nil {
+		t.Fatalf("query persisted row failed: %v", err)
+	}
+	if persisted.RenewState != "idle" {
+		t.Fatalf("expected persisted renew_state=idle for live running account, got %q", persisted.RenewState)
+	}
+
+	now := time.Now().UTC()
+	if err := testDB.Create(&[]db.PoolAccountRecord{
+		{
+			ID:         "legacy-queued-row",
+			Provider:   "chatgpt",
+			Type:       "free",
+			Email:      "legacy-queued@example.com",
+			Status:     "expired",
+			RenewState: "queued",
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+		{
+			ID:         "legacy-running-row",
+			Provider:   "chatgpt",
+			Type:       "free",
+			Email:      "legacy-running@example.com",
+			Status:     "expired",
+			RenewState: "running",
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+		{
+			ID:         "legacy-cooldown-row",
+			Provider:   "chatgpt",
+			Type:       "free",
+			Email:      "legacy-cooldown@example.com",
+			Status:     "expired",
+			RenewState: "cooldown",
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+	}).Error; err != nil {
+		t.Fatalf("seed legacy rows failed: %v", err)
+	}
+
+	loaded, err := LoadAccountsFromDB(testDB, DefaultProfiles)
+	if err != nil {
+		t.Fatalf("LoadAccountsFromDB failed: %v", err)
+	}
+	stateByID := make(map[string]string, len(loaded))
+	for _, a := range loaded {
+		stateByID[a.ID] = a.RenewState
+	}
+	if stateByID["legacy-queued-row"] != "idle" {
+		t.Fatalf("expected legacy-queued-row normalized to idle, got %q", stateByID["legacy-queued-row"])
+	}
+	if stateByID["legacy-running-row"] != "idle" {
+		t.Fatalf("expected legacy-running-row normalized to idle, got %q", stateByID["legacy-running-row"])
+	}
+	if stateByID["legacy-cooldown-row"] != "cooldown" {
+		t.Fatalf("expected legacy-cooldown-row preserved as cooldown, got %q", stateByID["legacy-cooldown-row"])
+	}
+}

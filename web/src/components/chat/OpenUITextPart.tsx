@@ -1,4 +1,4 @@
-import React, { useDeferredValue } from "react";
+import React, { useCallback, useDeferredValue, useMemo } from "react";
 import { Renderer } from "@openuidev/react-lang";
 import { ThemeProvider } from "@openuidev/react-ui";
 import { useAui, type TextMessagePartProps } from "@assistant-ui/react";
@@ -35,7 +35,7 @@ export interface OpenUITextPartProps extends TextMessagePartProps {
   showSource?: boolean;
 }
 
-export function OpenUITextPart({
+export const OpenUITextPart = React.memo(function OpenUITextPart({
   text,
   themeMode,
   showSource = false,
@@ -45,8 +45,25 @@ export function OpenUITextPart({
   const deferredText = useDeferredValue(text);
   const displayText = branchState.isRunning ? deferredText : text;
 
-  const segments = splitHybridSegments(displayText);
-  const hasOpenUI = segments.some((s) => s.type === "openui");
+  const segments = useMemo(() => splitHybridSegments(displayText), [displayText]);
+  const hasOpenUI = useMemo(
+    () => segments.some((s) => s.type === "openui"),
+    [segments]
+  );
+
+  const handleOpenUIAction = useCallback(
+    (evt: unknown) => {
+      const actionMsg = (evt as { humanFriendlyMessage?: string })
+        ?.humanFriendlyMessage;
+      if (actionMsg && !branchState.isActionLocked) {
+        aui.thread().append({
+          role: "user",
+          content: [{ type: "text", text: actionMsg }],
+        });
+      }
+    },
+    [aui, branchState.isActionLocked]
+  );
 
   if (!hasOpenUI) {
     return (
@@ -94,16 +111,7 @@ export function OpenUITextPart({
                     response={seg.code}
                     isStreaming={branchState.isRunning}
                     toolProvider={aiWebFreeToolProvider}
-                    onAction={(evt) => {
-                      const actionMsg = (evt as { humanFriendlyMessage?: string })
-                        ?.humanFriendlyMessage;
-                      if (actionMsg && !branchState.isActionLocked) {
-                        aui.thread().append({
-                          role: "user",
-                          content: [{ type: "text", text: actionMsg }],
-                        });
-                      }
-                    }}
+                    onAction={handleOpenUIAction}
                   />
                 </div>
               </ThemeProvider>
@@ -113,4 +121,4 @@ export function OpenUITextPart({
       </div>
     </BranchCardStateContext.Provider>
   );
-}
+});

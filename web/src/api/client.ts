@@ -148,6 +148,11 @@ export interface VideoTask {
   video_url?: string;
   local_url?: string;
   storage_url?: string;
+  cover_path?: string;
+  width?: number;
+  height?: number;
+  duration_sec?: number;
+  file_size?: number;
   error_msg?: string;
   upstream_session_id?: string;
   upstream_msg_id?: string;
@@ -159,6 +164,13 @@ export interface VideoTask {
   parent_task_id?: string;
   root_task_id?: string;
   revision?: number;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  source?: string;
+  batch_id?: string;
+  derived_from?: string[];
   created_at: string;
   completed_at?: string;
 }
@@ -1931,6 +1943,8 @@ export interface ServerGalleryWork {
   project_title?: string;
   role_name?: string;
   shot_index?: number;
+  batch_id?: string;
+  derived_from?: string[];
   tags?: string[];
   storage_type: "local" | "s3" | "blob" | "remote";
   file_path?: string;
@@ -1953,6 +1967,7 @@ export interface FetchGalleryOptions {
   category?: string;
   source?: string;
   projectId?: string;
+  batchId?: string;
 }
 
 export async function fetchServerGallery(
@@ -1967,6 +1982,7 @@ export async function fetchServerGallery(
   if (options?.category && options.category !== "all") params.set("category", options.category);
   if (options?.source && options.source !== "all") params.set("source", options.source);
   if (options?.projectId) params.set("project_id", options.projectId);
+  if (options?.batchId) params.set("batch_id", options.batchId);
 
   const query = params.toString();
   const res = await adminFetch(`/admin/api/v1/gallery${query ? `?${query}` : ""}`);
@@ -1991,6 +2007,8 @@ export async function saveServerGalleryWork(work: {
   project_title?: string;
   role_name?: string;
   shot_index?: number;
+  batch_id?: string;
+  derived_from?: string[];
   tags?: string[];
   b64_json?: string;
   url?: string;
@@ -2024,6 +2042,8 @@ export async function batchMigrateServerGallery(items: Array<{
   project_title?: string;
   role_name?: string;
   shot_index?: number;
+  batch_id?: string;
+  derived_from?: string[];
   tags?: string[];
   b64_json?: string;
   url?: string;
@@ -2646,8 +2666,32 @@ export async function submitVideo(
   duration = 5,
   model = "THUDM/CogVideoX-5b",
   audioUrl?: string,
-  options?: { noMockFallback?: boolean; aspectRatio?: string },
-): Promise<{ task_id: string; status: string; provider?: string; local_url?: string }> {
+  options?: {
+    noMockFallback?: boolean;
+    aspectRatio?: string;
+    projectId?: string;
+    projectTitle?: string;
+    roleName?: string;
+    shotIndex?: number;
+    source?: string;
+    batchId?: string;
+    derivedFrom?: string[];
+    parentTaskId?: string;
+    rootTaskId?: string;
+  },
+): Promise<{
+  task_id: string;
+  status: string;
+  provider?: string;
+  local_url?: string;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  source?: string;
+  batch_id?: string;
+  derived_from?: string[];
+}> {
   const res = await adminFetch("/admin/api/v1/videos/generations", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2659,6 +2703,15 @@ export async function submitVideo(
       duration,
       aspect_ratio: options?.aspectRatio,
       no_mock_fallback: Boolean(options?.noMockFallback),
+      project_id: options?.projectId,
+      project_title: options?.projectTitle,
+      role_name: options?.roleName,
+      shot_index: options?.shotIndex,
+      source: options?.source,
+      batch_id: options?.batchId,
+      derived_from: options?.derivedFrom,
+      parent_task_id: options?.parentTaskId,
+      root_task_id: options?.rootTaskId,
       wait: false,
     }),
   });
@@ -2763,6 +2816,13 @@ export interface AudioHistoryItem {
   format: string;
   audio_url: string;
   duration: number;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  source?: string;
+  batch_id?: string;
+  derived_from?: string[];
   created_at: string;
 }
 
@@ -2771,6 +2831,125 @@ export async function fetchAudioHistory(): Promise<{ records: AudioHistoryItem[]
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `Fetch audio history failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+// ─── 跨媒体作品聚合与单作品血缘查询 API (ADR-0027 只读接口) ────────────
+
+export type WorkKind = "image" | "video" | "audio";
+
+export interface WorkVersionSummary {
+  id: string;
+  revision: number;
+  status?: string;
+  url?: string;
+  thumb_url?: string;
+  created_at: string;
+}
+
+export interface WorkNode {
+  id: string;
+  kind: WorkKind;
+  ref: string;
+  title?: string;
+  prompt?: string;
+  model?: string;
+  provider?: string;
+  url?: string;
+  thumb_url?: string;
+  category?: string;
+  label?: string;
+  source?: string;
+  status?: string;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  batch_id?: string;
+  root_task_id?: string;
+  parent_task_id?: string;
+  revision?: number;
+  version_count?: number;
+  versions?: WorkVersionSummary[];
+  duration?: number;
+  derived_from?: string[];
+  created_at: string;
+}
+
+export interface WorkProjectSummary {
+  project_id: string;
+  project_title: string;
+  cover_urls: string[];
+  image_count: number;
+  video_count: number;
+  audio_count: number;
+  total_count: number;
+  latest_at?: string;
+}
+
+export interface WorkProjectListResponse {
+  projects: WorkProjectSummary[];
+  unassigned: WorkProjectSummary;
+  total_projects: number;
+}
+
+export interface WorkProjectRow {
+  row_key: string;
+  row_type: "role" | "shot" | "ungrouped";
+  label: string;
+  role_name?: string;
+  shot_index?: number;
+  items: WorkNode[];
+}
+
+export interface WorkProjectDetailResponse {
+  project_id: string;
+  project_title: string;
+  cover_urls: string[];
+  image_count: number;
+  video_count: number;
+  audio_count: number;
+  total_count: number;
+  latest_at?: string;
+  rows: WorkProjectRow[];
+}
+
+export interface WorkLineageResponse {
+  work: WorkNode;
+  project_id?: string;
+  project_title?: string;
+  role_name?: string;
+  shot_index?: number;
+  sources: WorkNode[];
+  derivatives: WorkNode[];
+}
+
+export async function fetchWorkProjects(): Promise<WorkProjectListResponse> {
+  const res = await adminFetch("/admin/api/v1/works/projects");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `Fetch work projects failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchWorkProjectDetail(projectId: string): Promise<WorkProjectDetailResponse> {
+  const res = await adminFetch(`/admin/api/v1/works/projects/${encodeURIComponent(projectId)}`);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `Fetch work project detail failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchWorkLineage(kind: WorkKind, id: string): Promise<WorkLineageResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/works/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/lineage`,
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `Fetch work lineage failed: HTTP ${res.status}`);
   }
   return data;
 }

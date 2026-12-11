@@ -7,8 +7,8 @@ export interface GenerativeWorkbenchProps {
   themeMode?: "light" | "dark";
 }
 
-export function GenerativeWorkbench({
+export const GenerativeWorkbench = React.memo(function GenerativeWorkbench({
   themeMode = "dark",
 }: GenerativeWorkbenchProps): React.ReactElement {
   return <ChatWorkspace themeMode={themeMode} />;
-}
+});

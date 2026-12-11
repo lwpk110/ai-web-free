@@ -677,11 +677,18 @@ type OpenAIRefreshToken struct {
 }
 
 type TTSAPIRequest struct {
-	Model  string  `json:"model,omitempty"`
-	Input  string  `json:"input"`
-	Voice  string  `json:"voice"`
-	Format string  `json:"response_format"`
-	Speed  float64 `json:"speed,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Input        string   `json:"input"`
+	Voice        string   `json:"voice"`
+	Format       string   `json:"response_format"`
+	Speed        float64  `json:"speed,omitempty"`
+	ProjectID    string   `json:"project_id,omitempty"`
+	ProjectTitle string   `json:"project_title,omitempty"`
+	RoleName     string   `json:"role_name,omitempty"`
+	ShotIndex    int      `json:"shot_index,omitempty"`
+	Source       string   `json:"source,omitempty"`
+	BatchID      string   `json:"batch_id,omitempty"`
+	DerivedFrom  []string `json:"derived_from,omitempty"`
 }
 
 type ImageGenerationRequest struct {

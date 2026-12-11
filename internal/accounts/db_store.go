@@ -41,6 +41,18 @@ func parseAccountStatus(s string) AccountStatus {
 	}
 }
 
+// normalizePersistedRenewState 将仅属于运行期内存的瞬态续期状态（queued / running）归一化为 idle，
+// 避免持久化落库或重启加载后出现无人消费的幽灵排队/运行态；保留 cooldown 等非瞬态状态。
+func normalizePersistedRenewState(state string) string {
+	trimmed := strings.TrimSpace(state)
+	switch strings.ToLower(trimmed) {
+	case "queued", "running":
+		return "idle"
+	default:
+		return trimmed
+	}
+}
+
 // AccountToRecord 将内存 Account 转换为持久化 DB 记录
 func AccountToRecord(a *Account) *db.PoolAccountRecord {
 	if a == nil {
@@ -71,7 +83,7 @@ func AccountToRecord(a *Account) *db.PoolAccountRecord {
 		Remark:           a.Remark,
 		Status:           a.Status.String(),
 		LastError:        a.LastError,
-		RenewState:       a.RenewState,
+		RenewState:       normalizePersistedRenewState(a.RenewState),
 		RenewFailures:    a.RenewFailures,
 		LastRenewError:   a.LastRenewError,
 		TotalCalls:       a.TotalCalls,
@@ -122,7 +134,7 @@ func RecordToAccount(r *db.PoolAccountRecord, profilePool []FingerprintProfile) 
 	acct.Remark = r.Remark
 	acct.Status = parseAccountStatus(r.Status)
 	acct.LastError = r.LastError
-	acct.RenewState = r.RenewState
+	acct.RenewState = normalizePersistedRenewState(r.RenewState)
 	acct.RenewFailures = r.RenewFailures
 	acct.LastRenewError = r.LastRenewError
 	acct.TotalCalls = r.TotalCalls

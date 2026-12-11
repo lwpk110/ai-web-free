@@ -1,0 +1,6 @@
+import{c as t}from"./GenerativeWorkbench-CboZTHb5.js";import"./react-vendor-BPyEI7Lh.js";import"./index-jhLkNOHA.js";import"./assetBridge-DC1WCu3g.js";import"./mediaUrl-BdB9HA1J.js";import"./file-text-CwzIiTDH.js";import"./external-link-Bnt-R62S.js";import"./storage-wfEbqRwl.js";import"./MarkdownContent-Cmi0HR3o.js";import"./shield-check-vPs7KaSr.js";import"./triangle-alert-CuLEpzp8.js";import"./maximize-2-Dl3XMuF7.js";import"./zoom-out-5iVOzRAc.js";import"./d3-interpolate-oYYIhWL3.js";import"./dramaCanvasBridge-CMbrryE7.js";import"./play-BowQsf9O.js";import"./models-BO6Fc-nu.js";import"./activity-D8H_cbUd.js";import"./refresh-cw-BNVJ5S3n.js";import"./trash-2-Bg1cZWfa.js";import"./plus-BgH4lKoC.js";import"./upload-RlxrmU3B.js";import"./message-square-DRtKRDRs.js";import"./image-plus-N-I2wojD.js";import"./layers-BSleRqLj.js";import"./rotate-ccw-CMZx4u4o.js";import"./square-DWWsa9Av.js";import"./chevron-down-B8qYX18W.js";import"./clapperboard-CMJHhi4o.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const o=[["path",{d:"M2 4v16",key:"vw9hq8"}],["path",{d:"M2 8h18a2 2 0 0 1 2 2v10",key:"1dgv2r"}],["path",{d:"M2 17h20",key:"18nfp3"}],["path",{d:"M6 8v9",key:"1yriud"}]],z=t("bed",o);export{o as __iconNode,z as default};

@@ -124,6 +124,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	modelsHandler := NewModelsHandler(accountPool, cfg)
 	adminHandler := NewAdminHandler(registry, proxyPool, cfg)
 	galleryHandler := NewGalleryHandler(rt.DB, rt.StorageEngine)
+	workLineageHandler := NewWorkLineageHandler(rt.DB)
 	chatWorkbenchHandler := NewChatWorkbenchHandler(rt.DB, rt.VectorStore)
 	chatHandler.SetRuntime(rt)
 	imageHandler.SetRuntime(rt)
@@ -350,6 +351,11 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.PUT("/gallery/:id/favorite", galleryHandler.ToggleFavorite)
 		adminGroup.DELETE("/gallery/:id", galleryHandler.DeleteWork)
 		adminGroup.DELETE("/gallery", galleryHandler.ClearWorks)
+
+		// 跨媒体作品聚合与单作品血缘查询（ADR-0027 只读接口）
+		adminGroup.GET("/works/projects", workLineageHandler.ListProjectCollections)
+		adminGroup.GET("/works/projects/:project_id", workLineageHandler.GetProjectWorks)
+		adminGroup.GET("/works/:kind/:id/lineage", workLineageHandler.GetWorkLineage)
 
 		// AI Copilot 会话历史持久化（旧版兼容接口）
 		adminGroup.GET("/chat/messages", galleryHandler.ListChatMessages)

@@ -1,4 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActionBarPrimitive,
   AssistantRuntimeProvider,
@@ -12,6 +20,8 @@ import {
   useAuiState,
   useLocalRuntime,
   useRemoteThreadListRuntime,
+  type TextMessagePartProps,
+  type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import {
   Activity,
@@ -264,20 +274,32 @@ const MessageAttachmentPreview: React.FC = () => {
   );
 };
 
-const UserMessageRow: React.FC = () => {
+const USER_MESSAGE_ATTACHMENT_COMPONENTS = {
+  Attachment: MessageAttachmentPreview,
+};
+
+const UserMessageTextPart: React.FC<TextMessagePartProps> = ({ text }) => (
+  <span>{text}</span>
+);
+
+const USER_MESSAGE_PARTS_COMPONENTS = {
+  Text: UserMessageTextPart,
+};
+
+const COMPOSER_ATTACHMENT_COMPONENTS = {
+  Attachment: UserAttachmentChip,
+};
+
+const UserMessageRow: React.FC = React.memo(() => {
   return (
     <MessagePrimitive.Root className="group flex w-full max-w-5xl flex-col items-end py-2 mx-auto">
       <div className="flex flex-col items-end gap-1.5 max-w-[78ch]">
         <MessagePrimitive.Attachments
-          components={{
-            Attachment: MessageAttachmentPreview,
-          }}
+          components={USER_MESSAGE_ATTACHMENT_COMPONENTS}
         />
         <div className="rounded-2xl rounded-tr-sm border z-border bg-[var(--bg-muted)] z-text px-4 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words shadow-2xs">
           <MessagePrimitive.Parts
-            components={{
-              Text: ({ text }) => <span>{text}</span>,
-            }}
+            components={USER_MESSAGE_PARTS_COMPONENTS}
           />
         </div>
       </div>
@@ -296,9 +318,9 @@ const UserMessageRow: React.FC = () => {
       </div>
     </MessagePrimitive.Root>
   );
-};
+});
 
-const EditUserComposer: React.FC = () => {
+const EditUserComposer: React.FC = React.memo(() => {
   return (
     <MessagePrimitive.Root className="flex w-full max-w-5xl flex-col items-end py-2 mx-auto">
       <ComposerPrimitive.Root className="w-full max-w-[78ch] rounded-2xl border z-border-strong p-surface p-3 space-y-2.5">
@@ -317,17 +339,83 @@ const EditUserComposer: React.FC = () => {
       </ComposerPrimitive.Root>
     </MessagePrimitive.Root>
   );
-};
+});
 
-interface AssistantMessageRowProps {
+interface ChatMessageViewContextValue {
   themeMode: "light" | "dark";
   availableModels: string[];
 }
 
-const AssistantMessageRow: React.FC<AssistantMessageRowProps> = ({
-  themeMode,
-  availableModels,
-}) => {
+const ChatMessageViewContext = createContext<ChatMessageViewContextValue>({
+  themeMode: "dark",
+  availableModels: [],
+});
+
+interface AssistantMessagePartsContextValue {
+  themeMode: "light" | "dark";
+  showSource: boolean;
+  isRunning: boolean;
+}
+
+const AssistantMessagePartsContext =
+  createContext<AssistantMessagePartsContextValue>({
+    themeMode: "dark",
+    showSource: false,
+    isRunning: false,
+  });
+
+const AssistantTextPart: React.FC<TextMessagePartProps> = (partProps) => {
+  const { themeMode, showSource } = useContext(AssistantMessagePartsContext);
+  return (
+    <OpenUITextPart
+      {...partProps}
+      themeMode={themeMode}
+      showSource={showSource}
+    />
+  );
+};
+
+const AssistantEmptyPart: React.FC = () => {
+  const { isRunning } = useContext(AssistantMessagePartsContext);
+  if (!isRunning) return null;
+  return (
+    <div className="flex items-center gap-2 text-xs z-text-muted py-1">
+      <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+      <span>正在连接网关推理引擎...</span>
+    </div>
+  );
+};
+
+const AssistantToolFallbackPart: React.FC<ToolCallMessagePartProps> = ({
+  toolName,
+  status,
+}) => (
+  <div className="my-1 inline-flex items-center gap-2 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1 text-xs z-text-sec">
+    <span
+      className={`h-1.5 w-1.5 rounded-full ${
+        status.type === "running"
+          ? "animate-ping bg-sky-500"
+          : "bg-emerald-500"
+      }`}
+    />
+    <span>
+      {status.type === "running"
+        ? `正在检索数据 (${toolName})...`
+        : `数据已就绪 (${toolName})`}
+    </span>
+  </div>
+);
+
+const ASSISTANT_MESSAGE_PARTS_COMPONENTS = {
+  Text: AssistantTextPart,
+  Empty: AssistantEmptyPart,
+  tools: {
+    Fallback: AssistantToolFallbackPart,
+  },
+};
+
+const AssistantMessageRow: React.FC = React.memo(() => {
+  const { themeMode, availableModels } = useContext(ChatMessageViewContext);
   const aui = useAui();
   const msg = useAuiState((s) => s.message);
   const isLast = useAuiState((s) => s.message.isLast);
@@ -336,6 +424,10 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = ({
   const [copied, setCopied] = useState(false);
 
   const isRunning = msg.status?.type === "running";
+  const partsContextValue = useMemo<AssistantMessagePartsContextValue>(
+    () => ({ themeMode, showSource, isRunning }),
+    [themeMode, showSource, isRunning]
+  );
   const customMeta = ((msg.metadata as { custom?: ChatMessageCustomMeta } | undefined)
     ?.custom || {}) as ChatMessageCustomMeta;
 
@@ -391,42 +483,11 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = ({
         </div>
 
         <div className="pl-7 space-y-2.5">
-          <MessagePrimitive.Parts
-            components={{
-              Text: (partProps) => (
-                <OpenUITextPart
-                  {...partProps}
-                  themeMode={themeMode}
-                  showSource={showSource}
-                />
-              ),
-              Empty: () =>
-                isRunning ? (
-                  <div className="flex items-center gap-2 text-xs z-text-muted py-1">
-                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                    <span>正在连接网关推理引擎...</span>
-                  </div>
-                ) : null,
-              tools: {
-                Fallback: ({ toolName, status }) => (
-                  <div className="my-1 inline-flex items-center gap-2 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1 text-xs z-text-sec">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        status.type === "running"
-                          ? "animate-ping bg-sky-500"
-                          : "bg-emerald-500"
-                      }`}
-                    />
-                    <span>
-                      {status.type === "running"
-                        ? `正在检索数据 (${toolName})...`
-                        : `数据已就绪 (${toolName})`}
-                    </span>
-                  </div>
-                ),
-              },
-            }}
-          />
+          <AssistantMessagePartsContext.Provider value={partsContextValue}>
+            <MessagePrimitive.Parts
+              components={ASSISTANT_MESSAGE_PARTS_COMPONENTS}
+            />
+          </AssistantMessagePartsContext.Provider>
 
           {msg.status?.type === "incomplete" && msg.status.reason === "error" && (
             <div className="max-w-[78ch] rounded-xl border z-pill-danger px-3 py-2 text-xs">
@@ -577,7 +638,71 @@ const AssistantMessageRow: React.FC<AssistantMessageRowProps> = ({
       </div>
     </MessagePrimitive.Root>
   );
+});
+
+const THREAD_MESSAGE_COMPONENTS = {
+  UserMessage: UserMessageRow,
+  EditComposer: EditUserComposer,
+  AssistantMessage: AssistantMessageRow,
 };
+
+const selectSlashQuery = (s: { composer: { text: string } }): string => {
+  const trimmed = s.composer.text.trim();
+  if (!trimmed.startsWith("/") || trimmed.includes(" ")) return "";
+  return trimmed.toLowerCase();
+};
+
+const selectThreadNotRunning = (s: { thread: { isRunning: boolean } }): boolean =>
+  !s.thread.isRunning;
+
+const selectThreadRunning = (s: { thread: { isRunning: boolean } }): boolean =>
+  s.thread.isRunning;
+
+const SlashCommandPopover: React.FC = React.memo(() => {
+  const aui = useAui();
+  const slashQuery = useAuiState(selectSlashQuery);
+
+  const filteredSlashSkills = useMemo(() => {
+    if (!slashQuery) return [];
+    return SLASH_SKILLS.filter((s) => s.command.startsWith(slashQuery));
+  }, [slashQuery]);
+
+  if (filteredSlashSkills.length === 0) return null;
+
+  return (
+    <div className="absolute bottom-full left-0 right-0 mb-2 z-20 rounded-xl border z-border p-surface p-1.5 space-y-0.5">
+      {filteredSlashSkills.map((sk) => {
+        const Icon = sk.icon;
+        return (
+          <button
+            key={sk.command}
+            type="button"
+            onClick={() => {
+              if (sk.command === "/clear") {
+                aui.composer().setText("");
+                aui.threads().switchToNewThread();
+              } else {
+                aui.composer().setText(sk.defaultPrompt);
+              }
+            }}
+            className="w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-surface-hover)] transition cursor-pointer"
+          >
+            <Icon size={14} className="z-text-sec shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 text-xs font-medium z-text">
+                <span className="font-mono">{sk.command}</span>
+                <span>{sk.label}</span>
+              </div>
+              <div className="text-[11px] z-text-muted truncate">
+                {sk.description}
+              </div>
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 const SUGGESTED_MODELS = [
   "gpt-4o",
@@ -615,8 +740,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   onRemoveCustomModel,
 }) => {
   const aui = useAui();
-  const composerText = useAuiState((s) => s.composer.text);
-  const isRunning = useAuiState((s) => s.thread.isRunning);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [presets, setPresets] = useState<ServerChatPreset[]>([]);
@@ -785,19 +908,37 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     }
   };
 
-  const handleImportJson = async (file: File) => {
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      const conversations = Array.isArray(parsed)
-        ? parsed
-        : parsed.conversations || [parsed];
-      await importServerConversations({ conversations });
-      await aui.threads().reload();
-    } catch {
-      // ignore invalid file
-    }
-  };
+  const handleImportJson = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const conversations = Array.isArray(parsed)
+          ? parsed
+          : parsed.conversations || [parsed];
+        await importServerConversations({ conversations });
+        await aui.threads().reload();
+      } catch {
+        // ignore invalid file
+      }
+    },
+    [aui]
+  );
+
+  const handleCloseMobileSidebar = useCallback(() => {
+    setSidebarOpen(false);
+  }, []);
+
+  const handleOpenSearchModal = useCallback(() => {
+    setShowSearchModal(true);
+  }, []);
+
+  const handleImportJsonFile = useCallback(
+    (file: File) => {
+      void handleImportJson(file);
+    },
+    [handleImportJson]
+  );
 
   const handleQuickPrompt = (prompt: string) => {
     if (!prompt.trim()) return;
@@ -814,13 +955,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       content: [{ type: "text", text: prompt }],
     });
   };
-
-  const filteredSlashSkills = useMemo(() => {
-    const trimmed = composerText.trim();
-    if (!trimmed.startsWith("/") || trimmed.includes(" ")) return [];
-    const q = trimmed.toLowerCase();
-    return SLASH_SKILLS.filter((s) => s.command.startsWith(q));
-  }, [composerText]);
 
   const handleSaveCustomModel = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -864,15 +998,28 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       ...config.availableAudioModels,
     ]);
     return Array.from(set);
-  }, [config, customModels]);
+  }, [
+    config.availableChatModels,
+    customModels,
+    config.availableImageModels,
+    config.availableAudioModels,
+  ]);
+
+  const messageViewContextValue = useMemo<ChatMessageViewContextValue>(
+    () => ({
+      themeMode,
+      availableModels: allRetryModels,
+    }),
+    [themeMode, allRetryModels]
+  );
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
       <ThreadSidebar
         open={sidebarOpen}
-        onCloseMobile={() => setSidebarOpen(false)}
-        onOpenSearch={() => setShowSearchModal(true)}
-        onImportJson={(file) => void handleImportJson(file)}
+        onCloseMobile={handleCloseMobileSidebar}
+        onOpenSearch={handleOpenSearchModal}
+        onImportJson={handleImportJsonFile}
       />
 
       <main className="flex flex-1 flex-col min-w-0 h-full bg-[var(--bg-canvas)] relative">
@@ -1084,18 +1231,11 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               </div>
             </ThreadPrimitive.Empty>
 
-            <ThreadPrimitive.Messages
-              components={{
-                UserMessage: UserMessageRow,
-                EditComposer: EditUserComposer,
-                AssistantMessage: () => (
-                  <AssistantMessageRow
-                    themeMode={themeMode}
-                    availableModels={allRetryModels}
-                  />
-                ),
-              }}
-            />
+            <ChatMessageViewContext.Provider value={messageViewContextValue}>
+              <ThreadPrimitive.Messages
+                components={THREAD_MESSAGE_COMPONENTS}
+              />
+            </ChatMessageViewContext.Provider>
 
             <ThreadPrimitive.ScrollToBottom className="sticky bottom-3 mx-auto flex items-center justify-center rounded-full border z-border p-surface px-3 py-1 text-xs z-text-sec hover:z-text cursor-pointer">
               ↓ 回到最新
@@ -1143,39 +1283,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 </div>
               )}
 
-              {filteredSlashSkills.length > 0 && (
-                <div className="absolute bottom-full left-0 right-0 mb-2 z-20 rounded-xl border z-border p-surface p-1.5 space-y-0.5">
-                  {filteredSlashSkills.map((sk) => {
-                    const Icon = sk.icon;
-                    return (
-                      <button
-                        key={sk.command}
-                        type="button"
-                        onClick={() => {
-                          if (sk.command === "/clear") {
-                            aui.composer().setText("");
-                            aui.threads().switchToNewThread();
-                          } else {
-                            aui.composer().setText(sk.defaultPrompt);
-                          }
-                        }}
-                        className="w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-surface-hover)] transition cursor-pointer"
-                      >
-                        <Icon size={14} className="z-text-sec shrink-0" />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 text-xs font-medium z-text">
-                            <span className="font-mono">{sk.command}</span>
-                            <span>{sk.label}</span>
-                          </div>
-                          <div className="text-[11px] z-text-muted truncate">
-                            {sk.description}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              <SlashCommandPopover />
 
               <ComposerPrimitive.AttachmentDropzone className="rounded-2xl">
                 <ComposerPrimitive.Root
@@ -1188,9 +1296,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 >
                   <div className="flex flex-wrap gap-1.5 empty:hidden">
                     <ComposerPrimitive.Attachments
-                      components={{
-                        Attachment: UserAttachmentChip,
-                      }}
+                      components={COMPOSER_ATTACHMENT_COMPONENTS}
                     />
                   </div>
 
@@ -1232,16 +1338,15 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <AuiIf condition={(s) => !s.thread.isRunning}>
+                      <AuiIf condition={selectThreadNotRunning}>
                         <ComposerPrimitive.Send
-                          disabled={isRunning}
                           className="h-7.5 inline-flex items-center gap-1.5 rounded-lg z-primary-btn px-3 text-xs font-medium transition cursor-pointer"
                         >
                           <SendHorizontal size={13} />
                           <span>发送</span>
                         </ComposerPrimitive.Send>
                       </AuiIf>
-                      <AuiIf condition={(s) => s.thread.isRunning}>
+                      <AuiIf condition={selectThreadRunning}>
                         <ComposerPrimitive.Cancel className="h-7.5 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-3 text-xs font-medium transition cursor-pointer">
                           <Square size={12} />
                           <span>停止</span>
@@ -1586,13 +1691,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
     []
   );
 
-  const runtime = useRemoteThreadListRuntime({
-    runtimeHook: () =>
+  const useLocalChatRuntime = useCallback(
+    () =>
       useLocalRuntime(chatModelAdapter, {
         adapters: {
           attachments: attachmentAdapter,
         },
       }),
+    [chatModelAdapter, attachmentAdapter]
+  );
+
+  const runtime = useRemoteThreadListRuntime({
+    runtimeHook: useLocalChatRuntime,
     adapter: threadListAdapter,
   });
 

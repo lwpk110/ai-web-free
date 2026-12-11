@@ -477,6 +477,8 @@ func (e *GatewayDramaExecutor) persistImage(
 	idHint, imgURL, b64JSON, prompt, model, size, category, roleName string,
 	shotIndex int,
 	tags []string,
+	batchID string,
+	derivedFrom []string,
 ) (drama.AssetSpec, error) {
 	var data []byte
 	mimeType := "image/png"
@@ -536,6 +538,7 @@ func (e *GatewayDramaExecutor) persistImage(
 	}
 	enrichedTags = normalizeGalleryTags(enrichedTags)
 
+	normDerived := db.NormalizeDerivedFrom(derivedFrom)
 	if e.galleryHandler != nil {
 		_, _ = e.galleryHandler.SaveWorkInternal(ctx, SaveWorkRequest{
 			ID:           idHint,
@@ -551,6 +554,8 @@ func (e *GatewayDramaExecutor) persistImage(
 			ProjectTitle: proj.Script.Title,
 			RoleName:     roleName,
 			ShotIndex:    shotIndex,
+			BatchID:      strings.TrimSpace(batchID),
+			DerivedFrom:  normDerived,
 			Tags:         enrichedTags,
 		}, "drama-executor")
 	} else if e.db != nil {
@@ -568,6 +573,8 @@ func (e *GatewayDramaExecutor) persistImage(
 			ProjectTitle: proj.Script.Title,
 			RoleName:     roleName,
 			ShotIndex:    shotIndex,
+			BatchID:      strings.TrimSpace(batchID),
+			DerivedFrom:  normDerived,
 			Tags:         enrichedTags,
 		}).Error
 	}
@@ -648,7 +655,7 @@ func (e *GatewayDramaExecutor) GeneratePortrait(ctx context.Context, proj *drama
 		usedModel = model
 	}
 	idHint := fmt.Sprintf("char_%s_%d", char.ID, time.Now().UnixMilli())
-	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "character_portrait", char.Name, 0, []string{"短剧画布", "角色设定", char.Role})
+	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "character_portrait", char.Name, 0, []string{"短剧画布", "角色设定", char.Role}, "", nil)
 	if err == nil && e.assetVault != nil && asset.URL != "" {
 		metaBytes, _ := json.Marshal(map[string]interface{}{
 			"appearance":       char.AppearanceBible,
@@ -699,7 +706,7 @@ func (e *GatewayDramaExecutor) GenerateSceneAnchor(ctx context.Context, proj *dr
 		usedModel = model
 	}
 	idHint := fmt.Sprintf("scene_%s_%d", scene.ID, time.Now().UnixMilli())
-	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, size, "scene_anchor", scene.Name, 0, []string{"短剧画布", "场景设定"})
+	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, size, "scene_anchor", scene.Name, 0, []string{"短剧画布", "场景设定"}, "", nil)
 	if err == nil && e.assetVault != nil && asset.URL != "" {
 		metaBytes, _ := json.Marshal(map[string]interface{}{
 			"lighting":         scene.Lighting,
@@ -746,7 +753,7 @@ func (e *GatewayDramaExecutor) GeneratePropAnchor(ctx context.Context, proj *dra
 		usedModel = model
 	}
 	idHint := fmt.Sprintf("prop_%s_%d", prop.ID, time.Now().UnixMilli())
-	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "prop", prop.Name, 0, []string{"短剧画布", "道具设定"})
+	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, prompt, usedModel, "1024x1024", "prop", prop.Name, 0, []string{"短剧画布", "道具设定"}, "", nil)
 	if err == nil && e.assetVault != nil && asset.URL != "" {
 		metaBytes, _ := json.Marshal(map[string]interface{}{
 			"scale_ref":       prop.ScaleNote,
@@ -773,13 +780,14 @@ func (e *GatewayDramaExecutor) GenerateKeyframeCandidates(ctx context.Context, p
 	if count > 4 {
 		count = 4
 	}
-	primary, usedModel, degraded, statusNote, err := e.GenerateKeyframe(ctx, proj, shot, refImageURLs)
+	batchID := "b_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	primary, usedModel, degraded, statusNote, err := e.generateKeyframeWithBatch(ctx, proj, shot, refImageURLs, batchID)
 	if err != nil || count == 1 {
 		return primary, nil, usedModel, degraded, statusNote, err
 	}
 	extras := make([]drama.AssetSpec, 0, count-1)
 	for i := 1; i < count; i++ {
-		cand, _, _, _, cErr := e.GenerateKeyframe(ctx, proj, shot, refImageURLs)
+		cand, _, _, _, cErr := e.generateKeyframeWithBatch(ctx, proj, shot, refImageURLs, batchID)
 		if cErr == nil && cand.URL != "" {
 			extras = append(extras, cand)
 		}
@@ -788,6 +796,10 @@ func (e *GatewayDramaExecutor) GenerateKeyframeCandidates(ctx context.Context, p
 }
 
 func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, refImageURLs []string) (drama.AssetSpec, string, bool, string, error) {
+	return e.generateKeyframeWithBatch(ctx, proj, shot, refImageURLs, "")
+}
+
+func (e *GatewayDramaExecutor) generateKeyframeWithBatch(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, refImageURLs []string, batchID string) (drama.AssetSpec, string, bool, string, error) {
 	if e.imageHandler == nil {
 		return drama.AssetSpec{}, "", false, "", fmt.Errorf("image handler not initialized")
 	}
@@ -845,6 +857,11 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 	}
 	idHint := fmt.Sprintf("shot_kf_%s_%d", shot.ID, time.Now().UnixMilli())
 	tags := []string{"短剧画布", "分镜首帧", fmt.Sprintf("第%d镜", shot.Index)}
+	lookupDB := e.db
+	if lookupDB == nil {
+		lookupDB = db.GetDB()
+	}
+	derivedFrom := db.ResolveImageDerivedFromURLs(lookupDB, refImageURLs)
 
 	degraded := false
 	statusNote := ""
@@ -881,7 +898,7 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 			}
 			imgURL, b64, _, editErr := e.imageHandler.EditImageData(ctx, editPrompt, editModel, size, sources)
 			if editErr == nil {
-				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, editModel+" (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags)
+				asset, pErr := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, editModel+" (refs-lock)", size, "storyboard_frame", roleName, shot.Index, tags, batchID, derivedFrom)
 				if pErr == nil {
 					return asset, editModel + " (refs-lock)", false, "多参考图视觉锁定生成", nil
 				}
@@ -903,7 +920,7 @@ func (e *GatewayDramaExecutor) GenerateKeyframe(ctx context.Context, proj *drama
 	if usedModel == "" {
 		usedModel = model
 	}
-	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, usedModel, size, "storyboard_frame", roleName, shot.Index, tags)
+	asset, err := e.persistImage(ctx, proj, idHint, imgURL, b64, compositePrompt, usedModel, size, "storyboard_frame", roleName, shot.Index, tags, batchID, derivedFrom)
 	return asset, usedModel, degraded, statusNote, err
 }
 
@@ -993,9 +1010,12 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 		voiceID = "zh-CN-YunxiNeural"
 	}
 
-	audioBytes, usedProv, _, err := e.audioHandler.SynthesizeSpeechDataWithPreferredProvider(ctx, text, voiceID, "tts-1", engine, speed)
+	audioBytes, usedProv, usedVoice, err := e.audioHandler.SynthesizeSpeechDataWithPreferredProvider(ctx, text, voiceID, "tts-1", engine, speed)
 	if err != nil {
 		return drama.AssetSpec{}, 0, err
+	}
+	if usedVoice == "" {
+		usedVoice = voiceID
 	}
 
 	idHint := fmt.Sprintf("shot_aud_%s_%d", shot.ID, time.Now().UnixMilli())
@@ -1019,6 +1039,42 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 			actualDur = 1.8
 		}
 	}
+
+	// 将短剧分镜配音持久化至 audio_generation_records，补齐跨媒体血缘
+	roleName := ""
+	if speaker != nil {
+		roleName = strings.TrimSpace(speaker.Name)
+	}
+	var audDerived []string
+	if proj != nil && shot.Keyframe != "" {
+		if kfAsset, ok := proj.Assets[shot.Keyframe]; ok && kfAsset.URL != "" {
+			lookupDB := e.db
+			if lookupDB == nil {
+				lookupDB = db.GetDB()
+			}
+			audDerived = db.ResolveImageDerivedFromURLs(lookupDB, []string{kfAsset.URL})
+		}
+	}
+	var persistBlob []byte
+	if !strings.HasPrefix(localURL, "/storage/") {
+		persistBlob = audioBytes
+	}
+	var projID, projTitle string
+	if proj != nil {
+		projID = proj.ID
+		projTitle = proj.Script.Title
+	}
+	e.audioHandler.RecordAudioHistoryWithMeta(
+		idHint, usedVoice, usedProv, usedProv, text, localURL, speed, actualDur, persistBlob,
+		AudioLineageMeta{
+			ProjectID:    projID,
+			ProjectTitle: projTitle,
+			RoleName:     roleName,
+			ShotIndex:    shot.Index,
+			Source:       "drama_canvas",
+			DerivedFrom:  audDerived,
+		},
+	)
 
 	return drama.AssetSpec{
 		ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -1418,6 +1474,20 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 				aspectRatio = ""
 			}
 		}
+		roleName := ""
+		if proj != nil && shot.SpeakerID != "" {
+			for i := range proj.Characters {
+				if proj.Characters[i].ID == shot.SpeakerID {
+					roleName = strings.TrimSpace(proj.Characters[i].Name)
+					break
+				}
+			}
+		}
+		var projID, projTitle string
+		if proj != nil {
+			projID = proj.ID
+			projTitle = proj.Script.Title
+		}
 		prompt := buildVideoPromptWithLockExemption(proj, shot, imageURL != "")
 		sub, err := e.videoHandler.SubmitVideoTaskInternal(VideoGenerationRequest{
 			Model:          model,
@@ -1427,6 +1497,11 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 			Duration:       dur,
 			AspectRatio:    aspectRatio,
 			NoMockFallback: true,
+			ProjectID:      projID,
+			ProjectTitle:   projTitle,
+			RoleName:       roleName,
+			ShotIndex:      shot.Index,
+			Source:         "drama_canvas",
 		})
 		if err != nil {
 			if errors.Is(err, ErrNoVideoProvider) {

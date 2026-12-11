@@ -294,3 +294,71 @@ func TestKamiRenewWorkerAccountDeactivatedBanned(t *testing.T) {
 	}
 }
 
+func TestKamiRenewWorkerRejectsEnqueueWhenNotStartedOrStopped(t *testing.T) {
+	pool := accounts.NewPool(nil)
+	acct := accounts.CreateAccount("", accounts.TypeFree, accounts.DefaultProfiles)
+	acct.ID = "kw-unstarted-1"
+	acct.Email = "unstarted@example.com"
+	acct.Password = "p"
+	acct.TOTPSecret = "SECRET"
+	acct.Status = accounts.StatusExpired
+	pool.AddAccount(acct)
+
+	w := NewKamiRenewWorker(pool, "", true, nil, nil)
+	w.SetLoginExecutor(func(a *accounts.Account, _ string, _ bool) KamiLoginOutcome {
+		return KamiLoginOutcome{Email: a.Email, OK: true, AccessToken: "tok-ok"}
+	})
+
+	// 1. Worker 未启动时，严禁入队并严禁将账号标记为 queued
+	if w.IsStarted() {
+		t.Fatalf("expected worker IsStarted=false before Start()")
+	}
+	if w.Enqueue(acct, "unstarted_test") {
+		t.Fatalf("expected Enqueue to return false when worker is not started")
+	}
+	if n := w.EnqueueDue(24 * time.Hour); n != 0 {
+		t.Fatalf("expected EnqueueDue=0 when worker is not started, got %d", n)
+	}
+	if st := w.Stats(); st.QueueLength != 0 || st.Running {
+		t.Fatalf("expected empty worker stats before Start(), got %+v", st)
+	}
+	snap := pool.ListSnapshots("", "", "unstarted@example.com")
+	if len(snap) != 1 || snap[0].RenewState != "" || snap[0].ActiveAction != "" {
+		t.Fatalf("expected account untouched when worker not started, got %+v", snap)
+	}
+
+	// 2. 启动后允许入队并正常消费
+	w.Start()
+	if !w.IsStarted() {
+		t.Fatalf("expected worker IsStarted=true after Start()")
+	}
+	if !w.Enqueue(acct, "started_test") {
+		t.Fatalf("expected Enqueue to succeed after Start()")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := w.Stats()
+		if !st.Running && st.QueueLength == 0 && st.TotalSucceeded == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.Stats().TotalSucceeded != 1 {
+		t.Fatalf("expected worker to consume enqueued account, stats=%+v", w.Stats())
+	}
+
+	// 3. Stop 后再次拒绝入队
+	w.Stop()
+	if w.IsStarted() {
+		t.Fatalf("expected worker IsStarted=false after Stop()")
+	}
+	acct.Status = accounts.StatusExpired
+	acct.Token = ""
+	if w.Enqueue(acct, "after_stop") {
+		t.Fatalf("expected Enqueue to return false after Stop()")
+	}
+	if n := w.EnqueueDue(24 * time.Hour); n != 0 {
+		t.Fatalf("expected EnqueueDue=0 after Stop(), got %d", n)
+	}
+}
+
