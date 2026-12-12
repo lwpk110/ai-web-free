@@ -3,6 +3,8 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -242,6 +244,163 @@ func TestProxyNodeCRUDCrossChannelHotMigrateAndReset(t *testing.T) {
 	_ = json.Unmarshal(wDel.Body.Bytes(), &delResp)
 	if delResp.Migrated != 4 {
 		t.Fatalf("expected 4 accounts migrated on delete, got %d", delResp.Migrated)
+	}
+}
+
+type proxiesListResp struct {
+	Nodes   []proxy.NodeStatus `json:"nodes"`
+	Summary map[string]int     `json:"summary"`
+}
+
+func fetchProxiesList(t *testing.T, router *gin.Engine, path string) proxiesListResp {
+	t.Helper()
+	w := performJSONRequest(t, router, http.MethodGet, path, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s failed: %d %s", path, w.Code, w.Body.String())
+	}
+	var resp proxiesListResp
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal proxies list: %v", err)
+	}
+	return resp
+}
+
+// reserveClosedLoopbackPort 申请并立即释放一个 127.0.0.1 回环端口，得到一个当前必然未监听的端口号。
+func reserveClosedLoopbackPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on loopback ephemeral port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	return port
+}
+
+func findNode(t *testing.T, nodes []proxy.NodeStatus, u string) proxy.NodeStatus {
+	t.Helper()
+	for _, n := range nodes {
+		if n.URL == u {
+			return n
+		}
+	}
+	t.Fatalf("node %q not found in %+v", u, nodes)
+	return proxy.NodeStatus{}
+}
+
+// 调度状态（status）与测活健康（health）必须解耦：非运行 Profile 的节点仅凭数据库记录展示，
+// 从未测活的节点不得显示为 active=在线可用，手动测活失败后必须落库 last_checked / last_error。
+func TestProxyListSeparatesSchedulingStatusFromProbeHealth(t *testing.T) {
+	router, _, proxyPool, _, _, _, _, cfg := setupProxyTestEnv(t)
+	database := db.GetDB()
+
+	// 进程级环境变量快照在同包其他测试中可能已捕获为 false，这里用 Profile 级数据库开关显式固定多端代理为启用
+	if err := db.UpsertSystemSettings(database, "vps", []db.SystemSettingUpsertItem{
+		{Key: "CLASH_MULTIPORT_ENABLED", Category: "proxy", Value: "true"},
+	}, config.ResolveSettingsSecret(cfg), "test"); err != nil {
+		t.Fatalf("enable vps multiport setting failed: %v", err)
+	}
+
+	// 取一个刚释放的本地端口，保证「端口未监听」的测活必然被拒绝（不依赖固定端口在本机恰好空闲）
+	closedPort := reserveClosedLoopbackPort(t)
+	us01, err := db.CreateProxyNode(database, db.ProxyNodeRecord{Profile: "vps", URL: fmt.Sprintf("http://127.0.0.1:%d", closedPort), NodeName: "美国|01", Region: "US", Source: "clash_sub", Port: closedPort})
+	if err != nil {
+		t.Fatalf("create vps node 1: %v", err)
+	}
+	us02, err := db.CreateProxyNode(database, db.ProxyNodeRecord{Profile: "vps", URL: "http://127.0.0.1:20002", NodeName: "美国|02", Region: "US", Source: "clash_sub", Port: 20002})
+	if err != nil {
+		t.Fatalf("create vps node 2: %v", err)
+	}
+	vpsListPath := "/admin/api/v1/proxies?profile=vps&include_all=true"
+
+	// 1. vps 非当前运行 Profile：节点未测活 → 调度态 active，但健康态 unchecked
+	resp := fetchProxiesList(t, router, vpsListPath)
+	for _, u := range []string{us01.URL, us02.URL} {
+		n := findNode(t, resp.Nodes, u)
+		if n.Status != "active" || n.Health != proxy.HealthUnchecked || n.DisplayState() != "unchecked" {
+			t.Fatalf("never-probed node %s must be active+unchecked, got status=%q health=%q", u, n.Status, n.Health)
+		}
+		if n.InRuntimePool || n.LastChecked != "" {
+			t.Fatalf("non-runtime profile node must not claim runtime state: %+v", n)
+		}
+	}
+	if s := resp.Summary; s["total"] != 2 || s["active"] != 2 || s["healthy"] != 0 || s["unchecked"] != 2 || s["failed"] != 0 {
+		t.Fatalf("unexpected summary for unprobed nodes: %+v", s)
+	}
+
+	// 2. 手动单节点测活失败（端口未监听）：无论成功失败都要记录 last_checked，并保持调度态 active
+	wProbe := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/nodes/"+us01.ID+"/probe", map[string]interface{}{})
+	if wProbe.Code != http.StatusOK {
+		t.Fatalf("probe node failed: %d %s", wProbe.Code, wProbe.Body.String())
+	}
+	var probeResp struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(wProbe.Body.Bytes(), &probeResp)
+	if probeResp.OK || probeResp.Error == "" {
+		t.Fatalf("expected refused probe against closed port %d, got %+v", closedPort, probeResp)
+	}
+	rec, err := db.GetProxyNodeByID(database, us01.ID)
+	if err != nil || !rec.HasBeenProbed() || rec.LastError == "" {
+		t.Fatalf("failed manual probe must persist last_checked + last_error: %+v (err=%v)", rec, err)
+	}
+
+	resp = fetchProxiesList(t, router, vpsListPath)
+	failedNode := findNode(t, resp.Nodes, us01.URL)
+	if failedNode.Status != "active" || failedNode.Health != proxy.HealthFailed || failedNode.DisplayState() != "failed" {
+		t.Fatalf("probe-failed node must be active+failed, got status=%q health=%q", failedNode.Status, failedNode.Health)
+	}
+	if failedNode.LastChecked == "" || failedNode.LastError == "" || failedNode.LatencyMs != 0 {
+		t.Fatalf("probe-failed node snapshot incomplete: %+v", failedNode)
+	}
+	if n := findNode(t, resp.Nodes, us02.URL); n.Health != proxy.HealthUnchecked {
+		t.Fatalf("untouched node must stay unchecked: %+v", n)
+	}
+	if s := resp.Summary; s["active"] != 2 || s["healthy"] != 0 || s["unchecked"] != 1 || s["failed"] != 1 {
+		t.Fatalf("unexpected summary after failed probe: %+v", s)
+	}
+
+	// 3. 解除/重置后回到未检测（而不是在线可用）
+	wReset := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/nodes/"+us01.ID+"/reset", map[string]interface{}{})
+	if wReset.Code != http.StatusOK {
+		t.Fatalf("reset node failed: %d %s", wReset.Code, wReset.Body.String())
+	}
+	rec, _ = db.GetProxyNodeByID(database, us01.ID)
+	if rec.HasBeenProbed() || rec.LastError != "" {
+		t.Fatalf("reset must clear persisted probe result: %+v", rec)
+	}
+	resp = fetchProxiesList(t, router, vpsListPath)
+	if n := findNode(t, resp.Nodes, us01.URL); n.Health != proxy.HealthUnchecked {
+		t.Fatalf("reset node must return to unchecked: %+v", n)
+	}
+
+	// 4. 当前运行 Profile（home）的内存池节点：未达熔断阈值的失败 → active + failed；成功后恢复 healthy
+	homeNode, err := db.CreateProxyNode(database, db.ProxyNodeRecord{Profile: "home", URL: "http://home-clash.test:10809", NodeName: "Home Clash"})
+	if err != nil {
+		t.Fatalf("create home node: %v", err)
+	}
+	proxyPool.Replace([]string{homeNode.URL})
+	resp = fetchProxiesList(t, router, "/admin/api/v1/proxies")
+	if n := findNode(t, resp.Nodes, homeNode.URL); n.Health != proxy.HealthUnchecked || !n.InRuntimePool {
+		t.Fatalf("runtime node starts unchecked: %+v", n)
+	}
+	proxyPool.ReportFailure(homeNode.URL, "upstream reachability failed: unexpected EOF")
+	resp = fetchProxiesList(t, router, "/admin/api/v1/proxies")
+	n := findNode(t, resp.Nodes, homeNode.URL)
+	if n.Status != "active" || n.Health != proxy.HealthFailed || n.DisplayState() != "failed" || n.LastChecked == "" {
+		t.Fatalf("sub-threshold traffic failure must be active+failed with last_checked: %+v", n)
+	}
+	if s := resp.Summary; s["active"] != 1 || s["healthy"] != 0 || s["failed"] != 1 {
+		t.Fatalf("unexpected summary for sub-threshold failure: %+v", s)
+	}
+	proxyPool.ReportSuccess(homeNode.URL, 42)
+	resp = fetchProxiesList(t, router, "/admin/api/v1/proxies")
+	if n := findNode(t, resp.Nodes, homeNode.URL); n.DisplayState() != "healthy" || n.LatencyMs != 42 {
+		t.Fatalf("successful request must restore healthy: %+v", n)
+	}
+	if s := resp.Summary; s["active"] != 1 || s["healthy"] != 1 || s["failed"] != 0 {
+		t.Fatalf("unexpected summary after success: %+v", s)
 	}
 }
 

@@ -27,6 +27,28 @@ const (
 	defaultProbeTimeout    = 6 * time.Second
 )
 
+// 测活健康态（Health）：与调度状态（Status: active / cooling / disabled）解耦，
+// 仅描述「最近一次测活或真实请求」的连通性结论，供管理台与 MCP 消费方精确区分展示。
+const (
+	// HealthUnchecked 表示进程启动后尚未测活过（绝不等于在线可用）。
+	HealthUnchecked = "unchecked"
+	// HealthHealthy 表示最近一次测活或请求成功。
+	HealthHealthy = "healthy"
+	// HealthFailed 表示最近一次测活或请求失败（冷却期满后可能已重新参与调度，但在再次成功前仍视为异常）。
+	HealthFailed = "failed"
+)
+
+// DeriveHealth 由「是否测活过」与「最近错误」推导测活健康态（用于持久化记录等无内存状态的节点）。
+func DeriveHealth(checked bool, lastErr string) string {
+	if !checked {
+		return HealthUnchecked
+	}
+	if strings.TrimSpace(lastErr) != "" {
+		return HealthFailed
+	}
+	return HealthHealthy
+}
+
 // BreakerPolicy 控制代理池熔断阈值、基础冷却、指数退避、单节点保护与探活参数。
 type BreakerPolicy struct {
 	FailThreshold     int           `json:"fail_threshold"`
@@ -63,6 +85,8 @@ type NodeMeta struct {
 }
 
 // NodeStatus 描述单个出口代理节点的实时健康状态、元数据与绑定统计。
+// Status 为调度状态（是否参与请求调度），Health 为测活健康状态，两者相互独立：
+// Status=active 仅代表节点在调度池内，展示「在线可用」前必须同时满足 Health=healthy。
 type NodeStatus struct {
 	ID                   string         `json:"id,omitempty"`
 	URL                  string         `json:"url"`
@@ -76,7 +100,9 @@ type NodeStatus struct {
 	Enabled              bool           `json:"enabled"`
 	ExitIP               string         `json:"exit_ip,omitempty"`
 	DetectedRegion       string         `json:"detected_region,omitempty"`
-	Status               string         `json:"status"` // "active" | "cooling" | "disabled"
+	Status               string         `json:"status"` // 调度状态: "active" | "cooling" | "disabled"
+	Health               string         `json:"health"` // 测活健康状态: "healthy" | "failed" | "unchecked"
+	InRuntimePool        bool           `json:"in_runtime_pool"`
 	WAFBlocked           bool           `json:"waf_blocked,omitempty"`
 	LatencyMs            int64          `json:"latency_ms"`
 	ConsecutiveErrors    int            `json:"consecutive_errors"`
@@ -92,6 +118,7 @@ type NodeStatus struct {
 type nodeState struct {
 	meta              NodeMeta
 	status            string
+	health            string // "" 视为 unchecked（见 DeriveHealth / healthStateLocked）
 	wafBlocked        bool
 	latencyMs         int64
 	consecutiveErrors int
@@ -100,6 +127,42 @@ type nodeState struct {
 	lastChecked       time.Time
 	lastError         string
 	cooldownUntil     time.Time
+}
+
+// healthStateLocked 返回节点的测活健康态；未显式记录时按「是否测活过 + 最近错误」回退推导。
+func (st *nodeState) healthStateLocked() string {
+	if st.health != "" {
+		return st.health
+	}
+	return DeriveHealth(!st.lastChecked.IsZero(), st.lastError)
+}
+
+// DisplayState 返回节点面向用户的 5 态展示状态：
+// disabled（已停用）/ cooling（熔断冷却）/ failed（测活异常）/ unchecked（未检测）/ healthy（在线可用）。
+// 优先级：停用 > 熔断 > 测活健康；Status=active 但 Health 非 healthy 的节点绝不会被归为 healthy。
+func (n NodeStatus) DisplayState() string {
+	if n.Status == "disabled" || !n.Enabled {
+		return "disabled"
+	}
+	if n.Status == "cooling" {
+		return "cooling"
+	}
+	switch n.HealthState() {
+	case HealthHealthy:
+		return "healthy"
+	case HealthFailed:
+		return "failed"
+	default:
+		return "unchecked"
+	}
+}
+
+// HealthState 返回节点的测活健康态（healthy / failed / unchecked），兼容未携带 Health 的旧快照。
+func (n NodeStatus) HealthState() string {
+	if n.Health != "" {
+		return n.Health
+	}
+	return DeriveHealth(n.LastChecked != "" || n.LatencyMs > 0, n.LastError)
 }
 
 // Pool 管理代理 IP 的分配、健康状态机与容灾切换。
@@ -366,6 +429,7 @@ func (p *Pool) RenameNodeURL(oldURL, newURL string, meta NodeMeta) {
 }
 
 // ResetNode 立即解除单个节点的熔断状态并恢复为可用（清空连续错误、退避次数、冷却截止时间与上次错误）。
+// 解除后节点回到调度池但尚未重新测活，因此健康态归为 unchecked（未检测）而非在线可用。
 func (p *Pool) ResetNode(proxyURL string) bool {
 	u := strings.TrimSpace(proxyURL)
 	if u == "" {
@@ -377,13 +441,19 @@ func (p *Pool) ResetNode(proxyURL string) bool {
 	if !ok {
 		return false
 	}
+	p.resetNodeStateLocked(st)
+	return true
+}
+
+func (p *Pool) resetNodeStateLocked(st *nodeState) {
 	st.status = "active"
 	st.wafBlocked = false
 	st.consecutiveErrors = 0
 	st.tripCount = 0
 	st.cooldownUntil = time.Time{}
 	st.lastError = ""
-	return true
+	st.health = HealthUnchecked
+	st.latencyMs = 0
 }
 
 // ResetAllCooling 一键解除当前代理池中全部处于熔断冷却状态的节点，返回恢复的节点数量。
@@ -397,19 +467,14 @@ func (p *Pool) ResetAllCooling() int {
 			continue
 		}
 		if st.status == "cooling" || st.consecutiveErrors > 0 || !st.cooldownUntil.IsZero() {
-			st.status = "active"
-			st.wafBlocked = false
-			st.consecutiveErrors = 0
-			st.tripCount = 0
-			st.cooldownUntil = time.Time{}
-			st.lastError = ""
+			p.resetNodeStateLocked(st)
 			recovered++
 		}
 	}
 	return recovered
 }
 
-// ReportSuccess 重置代理连续失败计数与退避阶梯，并标记为健康。
+// ReportSuccess 重置代理连续失败计数与退避阶梯，并标记为健康（最近一次请求成功）。
 func (p *Pool) ReportSuccess(proxyURL string, latencyMs int64) {
 	if proxyURL == "" {
 		return
@@ -423,6 +488,7 @@ func (p *Pool) ReportSuccess(proxyURL string, latencyMs int64) {
 	st.tripCount = 0
 	st.lastError = ""
 	st.cooldownUntil = time.Time{}
+	st.health = HealthHealthy
 	st.lastChecked = time.Now()
 	if latencyMs > 0 {
 		st.latencyMs = latencyMs
@@ -450,6 +516,8 @@ func (p *Pool) ReportFailureWithKind(proxyURL, errMsg string, isWAF bool) bool {
 	st.totalFailures++
 	st.lastError = strings.TrimSpace(errMsg)
 	st.lastChecked = now
+	st.health = HealthFailed
+	st.latencyMs = 0
 	if isWAF {
 		st.wafBlocked = true
 	}
@@ -606,6 +674,8 @@ func (p *Pool) buildNodeStatusLocked(u string, st *nodeState, now time.Time, bou
 		ExitIP:            st.meta.ExitIP,
 		DetectedRegion:    st.meta.DetectedRegion,
 		Status:            st.status,
+		Health:            st.healthStateLocked(),
+		InRuntimePool:     true,
 		WAFBlocked:        st.wafBlocked,
 		LatencyMs:         st.latencyMs,
 		ConsecutiveErrors: st.consecutiveErrors,
@@ -660,15 +730,7 @@ func (p *Pool) ProbeAll(ctx context.Context, probeFn ProbeFn, boundCounts map[st
 			latency, err := probeFn(ctx, u)
 			if err != nil {
 				p.mu.Lock()
-				now := time.Now()
-				st := p.ensureNodeLocked(u)
-				st.consecutiveErrors = p.failThreshold
-				st.totalFailures++
-				st.status = "cooling"
-				st.cooldownUntil = now.Add(p.computeCooldownLocked(st.tripCount))
-				st.tripCount++
-				st.lastChecked = now
-				st.lastError = err.Error()
+				p.applyProbeResultLocked(u, time.Now(), ProbeDetail{}, err, true)
 				p.mu.Unlock()
 			} else {
 				p.ReportSuccess(u, latency)
@@ -700,6 +762,8 @@ func (p *Pool) ProbeAllDetailed(ctx context.Context, boundCounts map[string]int,
 }
 
 // ProbeOne 对单个代理节点发起连通性、延迟与出口 IP/地区测活；支持仅测活不直接硬熔断（tripOnFailure=false）。
+// 无论成功或失败都会记录 last_checked：成功时清空 last_error 并写入 latency_ms，失败时写入 last_error 并将 latency_ms 置 0。
+// 返回的 error 仅为调用方的结果通知，池内状态已同步更新。
 func (p *Pool) ProbeOne(ctx context.Context, proxyURL string, tripOnFailure bool, targetURL string, timeout time.Duration) (ProbeDetail, error) {
 	u := strings.TrimSpace(proxyURL)
 	policy := p.BreakerPolicy()
@@ -713,11 +777,16 @@ func (p *Pool) ProbeOne(ctx context.Context, proxyURL string, tripOnFailure bool
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
-	st, exists := p.nodes[u]
-	if !exists {
+	if _, exists := p.nodes[u]; !exists {
 		return detail, err
 	}
+	p.applyProbeResultLocked(u, time.Now(), detail, err, tripOnFailure)
+	return detail, err
+}
+
+// applyProbeResultLocked 将一次测活结论落入节点状态（调用方须持有 p.mu，且节点已存在于池中）。
+func (p *Pool) applyProbeResultLocked(u string, now time.Time, detail ProbeDetail, probeErr error, tripOnFailure bool) {
+	st := p.ensureNodeLocked(u)
 	st.lastChecked = now
 	if detail.ExitIP != "" {
 		st.meta.ExitIP = detail.ExitIP
@@ -728,9 +797,11 @@ func (p *Pool) ProbeOne(ctx context.Context, proxyURL string, tripOnFailure bool
 			st.meta.Region = detail.DetectedRegion
 		}
 	}
-	if err != nil {
+	if probeErr != nil {
 		st.totalFailures++
-		st.lastError = err.Error()
+		st.lastError = strings.TrimSpace(probeErr.Error())
+		st.health = HealthFailed
+		st.latencyMs = 0
 		st.wafBlocked = detail.WAFBlocked
 		if tripOnFailure && !(detail.WAFBlocked && p.singleNodeProtect && len(p.ipv4List) <= 1) {
 			if st.status != "cooling" || st.cooldownUntil.IsZero() || !now.Before(st.cooldownUntil) {
@@ -740,18 +811,16 @@ func (p *Pool) ProbeOne(ctx context.Context, proxyURL string, tripOnFailure bool
 				st.tripCount++
 			}
 		}
-		return detail, err
+		return
 	}
 	st.status = "active"
 	st.wafBlocked = detail.WAFBlocked
 	st.consecutiveErrors = 0
 	st.tripCount = 0
 	st.lastError = ""
+	st.health = HealthHealthy
 	st.cooldownUntil = time.Time{}
-	if detail.LatencyMs > 0 {
-		st.latencyMs = detail.LatencyMs
-	}
-	return detail, nil
+	st.latencyMs = detail.LatencyMs
 }
 
 // ParseCloudflareTrace 解析 Cloudflare /cdn-cgi/trace 响应体中的真实出口 IP (ip=) 与国家/地区代码 (loc=)。
@@ -867,10 +936,11 @@ func (p *Pool) ensureNodeLocked(u string) *nodeState {
 func (p *Pool) recoverExpiredLocked(now time.Time) {
 	for _, st := range p.nodes {
 		if st.status == "cooling" && !st.cooldownUntil.IsZero() && !now.Before(st.cooldownUntil) {
+			// 冷却期满仅恢复调度资格（半开重试）；最近一次测活/请求仍是失败，
+			// 因此保留 lastError 与 health=failed，直至再次成功前不得展示为「在线可用」。
 			st.status = "active"
 			st.consecutiveErrors = 0
 			st.cooldownUntil = time.Time{}
-			st.lastError = ""
 		}
 	}
 }

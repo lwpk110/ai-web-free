@@ -20,10 +20,12 @@ import (
 )
 
 // ProxySummary 与前端 ProxySummary 对齐，概括代理池节点健康分布。
+// Active/Cooling 为调度口径；Healthy 为测活健康口径（已启用、未熔断且最近一次测活通过），用于「正常节点数」等结论性文案。
 type ProxySummary struct {
 	Total   int `json:"total"`
 	Active  int `json:"active"`
 	Cooling int `json:"cooling"`
+	Healthy int `json:"healthy"`
 }
 
 func summarizeProxies(nodes []proxy.NodeStatus) ProxySummary {
@@ -33,6 +35,9 @@ func summarizeProxies(nodes []proxy.NodeStatus) ProxySummary {
 			out.Cooling++
 		} else {
 			out.Active++
+		}
+		if n.DisplayState() == "healthy" {
+			out.Healthy++
 		}
 	}
 	return out
@@ -429,7 +434,7 @@ func buildDiagnosticHeadline(stats accounts.PoolStats, proxySum ProxySummary, se
 			stats.Total, stats.Banned, stats.Expired, stats.RateLimited, proxySum.Cooling, proxySum.Total)
 	}
 	if len(causes) == 0 {
-		return fmt.Sprintf("平台运行健康：%d/%d 账号可用，%d 个代理节点正常。", stats.Active, stats.Total, proxySum.Active)
+		return fmt.Sprintf("平台运行健康：%d/%d 账号可用，%d 个代理节点测活正常。", stats.Active, stats.Total, proxySum.Healthy)
 	}
 	return fmt.Sprintf("平台处于%s状态：%d/%d 账号可用，发现 %d 类异常根因（%s）。",
 		map[string]string{"critical": "严重告警", "degraded": "降级", "healthy": "健康"}[severity],

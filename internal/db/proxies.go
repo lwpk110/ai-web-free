@@ -453,6 +453,7 @@ func UpdateProxyNode(database *gorm.DB, id string, patch ProxyNodePatch) (oldRec
 			nextRec.Protocol = proto
 			nextRec.Port = port
 			nextRec.LastError = ""
+			nextRec.LastChecked = nil
 			nextRec.LatencyMs = 0
 			nextRec.ExitIP = ""
 			nextRec.DetectedRegion = ""
@@ -488,6 +489,7 @@ func UpdateProxyNode(database *gorm.DB, id string, patch ProxyNodePatch) (oldRec
 		"enabled":         nextRec.IsEnabled(),
 		"status":          nextRec.Status,
 		"last_error":      nextRec.LastError,
+		"last_checked":    nextRec.LastChecked,
 		"latency_ms":      nextRec.LatencyMs,
 		"exit_ip":         nextRec.ExitIP,
 		"detected_region": nextRec.DetectedRegion,
@@ -515,24 +517,57 @@ func DeleteProxyNodeByID(database *gorm.DB, id string) (ProxyNodeRecord, error) 
 }
 
 // UpdateProxyNodeProbeResult 将单节点测活结果（延迟、出口 IP、真实地区与错误）回写持久化。
+// 无论成功或失败均记录 last_checked：成功时清空 last_error 并写入 latency_ms，
+// 失败时（lastErr 非空）将 latency_ms 置 0，避免残留历史成功延迟而误判为在线可用。
 func UpdateProxyNodeProbeResult(database *gorm.DB, profile, rawURL string, latencyMs int64, exitIP, detectedRegion, lastErr string) {
+	SaveProxyProbeResult(database, profile, rawURL, ProxyProbeResult{
+		CheckedAt:      time.Now().UTC(),
+		LatencyMs:      latencyMs,
+		ExitIP:         exitIP,
+		DetectedRegion: detectedRegion,
+		LastError:      lastErr,
+	})
+}
+
+// ProxyProbeResult 描述一次单节点测活（或重置清空）需要回写的健康字段。
+// CheckedAt 为零值表示「清空测活结果」（如解除熔断/重置节点）：last_error、latency_ms 与 last_checked 一并清空。
+type ProxyProbeResult struct {
+	CheckedAt      time.Time
+	LatencyMs      int64
+	ExitIP         string
+	DetectedRegion string
+	LastError      string
+}
+
+// SaveProxyProbeResult 按 ProxyProbeResult 回写指定 Profile 下某代理节点的测活健康字段。
+func SaveProxyProbeResult(database *gorm.DB, profile, rawURL string, result ProxyProbeResult) {
 	if database == nil || strings.TrimSpace(rawURL) == "" {
 		return
 	}
 	normProfile := NormalizeProfileName(profile)
 	cleanURL := strings.TrimSpace(rawURL)
+	lastErr := strings.TrimSpace(result.LastError)
 	updates := map[string]any{
-		"last_error": strings.TrimSpace(lastErr),
 		"updated_at": time.Now().UTC(),
 	}
-	if latencyMs > 0 {
-		updates["latency_ms"] = latencyMs
-	}
-	if strings.TrimSpace(exitIP) != "" {
-		updates["exit_ip"] = strings.TrimSpace(exitIP)
-	}
-	if strings.TrimSpace(detectedRegion) != "" {
-		updates["detected_region"] = strings.ToUpper(strings.TrimSpace(detectedRegion))
+	if result.CheckedAt.IsZero() {
+		updates["last_error"] = ""
+		updates["latency_ms"] = 0
+		updates["last_checked"] = nil
+	} else {
+		updates["last_error"] = lastErr
+		updates["last_checked"] = result.CheckedAt.UTC()
+		if lastErr == "" {
+			updates["latency_ms"] = result.LatencyMs
+		} else {
+			updates["latency_ms"] = 0
+		}
+		if strings.TrimSpace(result.ExitIP) != "" {
+			updates["exit_ip"] = strings.TrimSpace(result.ExitIP)
+		}
+		if strings.TrimSpace(result.DetectedRegion) != "" {
+			updates["detected_region"] = strings.ToUpper(strings.TrimSpace(result.DetectedRegion))
+		}
 	}
 	q := database.Model(&ProxyNodeRecord{}).Where("url = ?", cleanURL)
 	if normProfile == "home" {
@@ -541,6 +576,11 @@ func UpdateProxyNodeProbeResult(database *gorm.DB, profile, rawURL string, laten
 		q = q.Where("profile = ?", normProfile)
 	}
 	_ = q.Updates(updates).Error
+}
+
+// ClearProxyProbeResult 清空指定 Profile 下某代理节点的全部测活结果（解除熔断/重置节点后回到「未检测」）。
+func ClearProxyProbeResult(database *gorm.DB, profile, rawURL string) {
+	SaveProxyProbeResult(database, profile, rawURL, ProxyProbeResult{})
 }
 
 // InsertMissingProxiesByProfile 仅向数据库增量插入该 Profile 尚不存在的代理 URL，绝不覆写既有节点的 NodeName/Region/Source/Remark。

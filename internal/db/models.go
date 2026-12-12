@@ -193,23 +193,24 @@ type PoolAccountRecord struct {
 
 // ProxyNodeRecord 代理节点持久化模型（支持按 Runtime Profile 隔离出口代理 IP 列表、Clash 节点元数据与健康状态持久化）
 type ProxyNodeRecord struct {
-	ID             string    `gorm:"primaryKey;size:64" json:"id"`
-	Profile        string    `gorm:"size:32;default:'home';index" json:"profile"` // home | office | vps | 自定义
-	URL            string    `gorm:"size:255;index" json:"url"`
-	NodeName       string    `gorm:"size:128" json:"node_name,omitempty"`         // 机场原始节点名称（如 "🇺🇸 美国 01"）或手工别名
-	Region         string    `gorm:"size:32;index" json:"region,omitempty"`       // US | JP | SG | TW | KR | OTHER
-	Source         string    `gorm:"size:32;default:'manual'" json:"source"`      // manual | clash_sub | env_seed
-	Port           int       `gorm:"default:0" json:"port,omitempty"`             // 多端口映射端口号（如 20001）
-	Protocol       string    `gorm:"size:32" json:"protocol"`
-	Remark         string    `gorm:"type:text" json:"remark,omitempty"`           // 节点备注
-	Enabled        *bool     `gorm:"default:true;index" json:"enabled,omitempty"` // 独立人工启停开关（nil 兼容旧记录，按 Status != disabled 判定）
-	ExitIP         string    `gorm:"size:64" json:"exit_ip,omitempty"`            // 探活识别的真实出口 IP
-	DetectedRegion string    `gorm:"size:32" json:"detected_region,omitempty"`    // 探活识别的真实出口地区码
-	LatencyMs      int64     `gorm:"default:0" json:"latency_ms"`
-	Status         string    `gorm:"size:32;default:'active';index" json:"status"` // active | cooling | disabled
-	LastError      string    `gorm:"type:text" json:"last_error,omitempty"`
-	CreatedAt      time.Time `gorm:"index" json:"created_at"`
-	UpdatedAt      time.Time `gorm:"index" json:"updated_at"`
+	ID             string     `gorm:"primaryKey;size:64" json:"id"`
+	Profile        string     `gorm:"size:32;default:'home';index" json:"profile"` // home | office | vps | 自定义
+	URL            string     `gorm:"size:255;index" json:"url"`
+	NodeName       string     `gorm:"size:128" json:"node_name,omitempty"`    // 机场原始节点名称（如 "🇺🇸 美国 01"）或手工别名
+	Region         string     `gorm:"size:32;index" json:"region,omitempty"`  // US | JP | SG | TW | KR | OTHER
+	Source         string     `gorm:"size:32;default:'manual'" json:"source"` // manual | clash_sub | env_seed
+	Port           int        `gorm:"default:0" json:"port,omitempty"`        // 多端口映射端口号（如 20001）
+	Protocol       string     `gorm:"size:32" json:"protocol"`
+	Remark         string     `gorm:"type:text" json:"remark,omitempty"`           // 节点备注
+	Enabled        *bool      `gorm:"default:true;index" json:"enabled,omitempty"` // 独立人工启停开关（nil 兼容旧记录，按 Status != disabled 判定）
+	ExitIP         string     `gorm:"size:64" json:"exit_ip,omitempty"`            // 探活识别的真实出口 IP
+	DetectedRegion string     `gorm:"size:32" json:"detected_region,omitempty"`    // 探活识别的真实出口地区码
+	LatencyMs      int64      `gorm:"default:0" json:"latency_ms"`
+	Status         string     `gorm:"size:32;default:'active';index" json:"status"` // active | cooling | disabled
+	LastError      string     `gorm:"type:text" json:"last_error,omitempty"`
+	LastChecked    *time.Time `gorm:"index" json:"last_checked,omitempty"` // 最近一次测活时间（nil = 从未测活，不得视为在线可用）
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
 }
 
 // IsEnabled 返回该代理节点是否处于人工启用状态（与运行期自动熔断 cooling 解耦）。
@@ -218,6 +219,11 @@ func (r ProxyNodeRecord) IsEnabled() bool {
 		return *r.Enabled
 	}
 	return r.Status != "disabled"
+}
+
+// HasBeenProbed 返回该节点是否至少有过一次测活记录（旧库记录无 last_checked 列时视为未测活）。
+func (r ProxyNodeRecord) HasBeenProbed() bool {
+	return r.LastChecked != nil && !r.LastChecked.IsZero()
 }
 
 // AccountProfileProxyRecord 按 Runtime Profile 隔离持久化账号粘性代理映射，
