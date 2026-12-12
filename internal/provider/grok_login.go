@@ -21,12 +21,22 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-const grokSignInURL = "https://accounts.x.ai/sign-in?redirect=grok-com&email=true"
+const (
+	grokSignInURL        = "https://accounts.x.ai/sign-in?redirect=grok-com&email=true"
+	grokEmailSelector    = `input[name="email"], input#email, input[type="email"]`
+	grokPasswordSelector = `input[name="password"], input[type="password"]`
+	grokOTPSelector      = `input[inputmode="numeric"], input[name="code"], input[name="otp"], input[autocomplete="one-time-code"], input[placeholder*="code" i], input[placeholder*="验证码" i]`
+)
 
 var (
-	grokTOTPPattern   = regexp.MustCompile(`^[A-Z2-7]+=*$`)
-	grokCookiePattern = regexp.MustCompile(`(?:^|;\s*)(?:sso|sso-rw)\s*=`)
-	grokJWTPattern    = regexp.MustCompile(`^eyJ[A-Za-z0-9+/=_-]+\.[A-Za-z0-9+/=_-]+\.[A-Za-z0-9+/=_-]+$`)
+	grokTOTPPattern               = regexp.MustCompile(`^[A-Z2-7]+=*$`)
+	grokCookiePattern             = regexp.MustCompile(`(?:^|;\s*)(?:sso|sso-rw)\s*=`)
+	grokJWTPattern                = regexp.MustCompile(`^eyJ[A-Za-z0-9+/=_-]+\.[A-Za-z0-9+/=_-]+\.[A-Za-z0-9+/=_-]+$`)
+	grokAccountBannedPattern      = regexp.MustCompile(`(?i)account(?:\s+has\s+been)?\s+(?:deactivated|suspended|banned|disabled)|permanently\s+banned|已被(?:删除|停用|封禁|禁用)`)
+	grokInvalidCredentialsPattern = regexp.MustCompile(`(?i)invalid\s+(?:email\s+or\s+)?password|incorrect\s+password|wrong\s+password|invalid\s+credentials|密码错误|密码不正确`)
+	grokTurnstileErrorPattern     = regexp.MustCompile(`(?i)complete\s+the\s+verification\s+challenge|verification\s+failed|verify\s+you\s+are\s+human|challenge\s+failed|please\s+refresh\s+the\s+page\s+and\s+try\s+again|验证失败|故障排除|请完成(?:人机)?验证|验证您是人类|请刷新页面并重试`)
+
+	errGrokTurnstileChallenge = errors.New("Cloudflare Turnstile 人机安全验证未通过，请刷新或重试")
 )
 
 // GrokCardAccount describes one email/password/TOTP card line.
@@ -43,6 +53,7 @@ type GrokCardAccount struct {
 type GrokLoginOptions struct {
 	ProxyURL    string
 	BrowserPath string
+	UserDataDir string
 	Headless    bool
 	Timeout     time.Duration
 	OnPhase     KamiPhaseReporter
@@ -221,9 +232,121 @@ func RunGrokCardLogin(ctx context.Context, cards []GrokCardAccount, options Grok
 	return results, nil
 }
 
+func buildGrokLoginAllocatorOptions(options GrokLoginOptions, proxyURL string) []chromedp.ExecAllocatorOption {
+	return buildGrokLoginAllocatorOptionsForOS(options, proxyURL, runtime.GOOS)
+}
+
+func buildGrokLoginAllocatorOptionsForOS(options GrokLoginOptions, proxyURL, goos string) []chromedp.ExecAllocatorOption {
+	// Construct a clean option slice without chromedp.DefaultExecAllocatorOptions so headed
+	// Chrome launches like a normal desktop browser:
+	// - No --enable-automation or invalid --excludeSwitches flags
+	// - No --disable-blink-features=AutomationControlled (avoids Chrome's unsupported-flag infobar;
+	//   without --enable-automation, navigator.webdriver is already false)
+	// - No hardcoded stale --user-agent (keeps native UA + Sec-CH-UA Client Hints consistent)
+	// - No --incognito in headed mode (uses a clean non-incognito profile per run)
+	allocatorOptions := []chromedp.ExecAllocatorOption{
+		chromedp.NoFirstRun,
+		chromedp.NoDefaultBrowserCheck,
+	}
+	if browserPath := strings.TrimSpace(options.BrowserPath); browserPath != "" {
+		allocatorOptions = append(allocatorOptions, chromedp.ExecPath(browserPath))
+	}
+	if userDataDir := strings.TrimSpace(options.UserDataDir); userDataDir != "" {
+		allocatorOptions = append(allocatorOptions, chromedp.UserDataDir(userDataDir))
+	}
+	if goos == "linux" {
+		allocatorOptions = append(allocatorOptions, chromedp.Flag("disable-dev-shm-usage", true))
+	}
+	if options.Headless {
+		allocatorOptions = append(allocatorOptions,
+			chromedp.Flag("headless", "new"),
+			chromedp.WindowSize(1280, 800),
+		)
+	} else {
+		allocatorOptions = append(allocatorOptions,
+			chromedp.WindowSize(1280, 800),
+			chromedp.VisibleWindow,
+		)
+	}
+	if trimmedProxy := strings.TrimSpace(proxyURL); trimmedProxy != "" {
+		allocatorOptions = append(allocatorOptions, chromedp.ProxyServer(trimmedProxy))
+	}
+	return allocatorOptions
+}
+
+func isGrokTurnstileError(err error) bool {
+	return errors.Is(err, errGrokTurnstileChallenge)
+}
+
+func classifyGrokPostSubmitError(pageText string) error {
+	trimmed := strings.TrimSpace(pageText)
+	if trimmed == "" {
+		return nil
+	}
+	if grokAccountBannedPattern.MatchString(trimmed) {
+		return errors.New("account_deactivated: 该账号已被删除或封禁")
+	}
+	if grokInvalidCredentialsPattern.MatchString(trimmed) {
+		return errors.New("邮箱或密码错误")
+	}
+	if grokTurnstileErrorPattern.MatchString(trimmed) {
+		return errGrokTurnstileChallenge
+	}
+	return nil
+}
+
+type grokLoginPageState struct {
+	Present     bool   `json:"present"`
+	Token       string `json:"token"`
+	ReadyState  string `json:"readyState"`
+	BodyText    string `json:"bodyText"`
+	HasPassword bool   `json:"hasPassword"`
+	HasOTP      bool   `json:"hasOtp"`
+}
+
+type grokTurnstileWaitAction int
+
+const (
+	grokTurnstileWaitContinue grokTurnstileWaitAction = iota
+	grokTurnstileWaitResolved
+	grokTurnstileWaitFatal
+)
+
+func evaluateGrokTurnstilePoll(state grokLoginPageState, absentStreak int) (grokTurnstileWaitAction, int, error) {
+	if postErr := classifyGrokPostSubmitError(state.BodyText); postErr != nil {
+		if !isGrokTurnstileError(postErr) {
+			return grokTurnstileWaitFatal, 0, postErr
+		}
+		return grokTurnstileWaitContinue, 0, nil
+	}
+	if state.HasOTP {
+		return grokTurnstileWaitResolved, 0, nil
+	}
+	if state.Present {
+		if strings.TrimSpace(state.Token) != "" {
+			return grokTurnstileWaitResolved, 0, nil
+		}
+		return grokTurnstileWaitContinue, 0, nil
+	}
+	if state.ReadyState == "complete" {
+		absentStreak++
+		if absentStreak >= 3 {
+			return grokTurnstileWaitResolved, absentStreak, nil
+		}
+		return grokTurnstileWaitContinue, absentStreak, nil
+	}
+	return grokTurnstileWaitContinue, 0, nil
+}
+
 func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginOptions) (string, error) {
 	if options.Headless {
 		return "", errors.New("Grok 网页端登录受 Cloudflare Turnstile 防火墙拦截，无头模式已禁用。请使用配套提取工具获取 SSO Cookie 后直接导入，或关闭无头模式手动登录")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if options.Timeout < 30*time.Second {
+		options.Timeout = 180 * time.Second
 	}
 
 	if options.BrowserPath == "" {
@@ -242,44 +365,9 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 		proxyURL = AutoDetectProxy()
 	}
 
-	var defaultUA string
-	switch runtime.GOOS {
-	case "linux":
-		defaultUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-	case "darwin":
-		defaultUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-	default:
-		defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-	}
+	allocatorOptions := buildGrokLoginAllocatorOptions(options, proxyURL)
 
-	allocatorOptions := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.ExecPath(options.BrowserPath),
-		chromedp.NoFirstRun,
-		chromedp.NoDefaultBrowserCheck,
-		chromedp.Flag("incognito", true),
-		chromedp.Flag("disable-blink-features", "AutomationControlled"),
-		chromedp.Flag("enable-automation", false),
-		chromedp.Flag("excludeSwitches", "enable-automation"),
-		chromedp.Flag("user-agent", defaultUA),
-		chromedp.Flag("lang", "zh-CN,zh,en-US,en"),
-		chromedp.WindowSize(1280, 800),
-	)
-	if runtime.GOOS == "linux" {
-		allocatorOptions = append(allocatorOptions,
-			chromedp.Flag("no-sandbox", true),
-			chromedp.Flag("disable-dev-shm-usage", true),
-		)
-	}
-	if options.Headless {
-		allocatorOptions = append(allocatorOptions, chromedp.Flag("headless", "new"))
-	} else {
-		allocatorOptions = append(allocatorOptions, chromedp.VisibleWindow)
-	}
-	if proxyURL != "" {
-		allocatorOptions = append(allocatorOptions, chromedp.ProxyServer(proxyURL))
-	}
-
-	allocatorContext, allocatorCancel := chromedp.NewExecAllocator(context.Background(), allocatorOptions...)
+	allocatorContext, allocatorCancel := chromedp.NewExecAllocator(ctx, allocatorOptions...)
 	defer allocatorCancel()
 
 	browserContext, browserCancel := chromedp.NewContext(allocatorContext)
@@ -291,10 +379,6 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 	if _, err := chromedp.Call(loginContext, network.Enable, network.EnableParams{}); err != nil {
 		return "", fmt.Errorf("enable network events: %w", err)
 	}
-	_, _ = chromedp.Call(loginContext, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
-		Source: `if (!navigator.languages || navigator.languages.length === 0) {` +
-			`Object.defineProperty(navigator, "languages", {get: () => ["zh-CN", "zh", "en-US", "en"]});}`,
-	})
 
 	reportPhase := func(phase string) {
 		if options.OnPhase != nil {
@@ -305,6 +389,45 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 	// 轮询检查是否已在任意页面截获有效 SSO Cookie
 	pollCookie := func() string {
 		return extractGrokSSOCookie(loginContext)
+	}
+
+	// 等待 Turnstile 人机验证通过或捕获 SSO Cookie 的统一循环；
+	// 在有头模式下容忍页面刷新与中英文验证失败提示，持续等待用户手动完成验证，
+	// 同时即时识别邮箱/密码错误或账号封禁等致命错误。
+	waitForTurnstileOrCookie := func(maxWait time.Duration) (bool, error) {
+		deadline := time.Now().Add(maxWait)
+		absentStreak := 0
+		for time.Now().Before(deadline) {
+			select {
+			case <-loginContext.Done():
+				return false, loginContext.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			if cookie := pollCookie(); cookie != "" {
+				return true, nil
+			}
+			state, err := inspectGrokLoginPageState(loginContext)
+			if err != nil {
+				// 用户刷新页面或跳转期间可能出现短暂执行上下文切换，继续等待
+				absentStreak = 0
+				continue
+			}
+			var action grokTurnstileWaitAction
+			var fatalErr error
+			action, absentStreak, fatalErr = evaluateGrokTurnstilePoll(state, absentStreak)
+			switch action {
+			case grokTurnstileWaitFatal:
+				return false, fatalErr
+			case grokTurnstileWaitResolved:
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	challengeWaitMax := 15 * time.Second
+	if !options.Headless {
+		challengeWaitMax = 120 * time.Second
 	}
 
 	reportPhase("open_login")
@@ -320,25 +443,29 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 	}
 
 	reportPhase("enter_email")
-	emailSelector := `input[name="email"], input#email, input[type="email"]`
-	if err := waitGrokVisible(loginContext, emailSelector, 30*time.Second); err != nil {
+	if err := waitGrokVisible(loginContext, grokEmailSelector, 30*time.Second); err != nil {
 		if cookie := pollCookie(); cookie != "" {
 			return cookie, nil
+		}
+		if postErr := checkGrokPostSubmitError(loginContext); postErr != nil && !isGrokTurnstileError(postErr) {
+			return "", postErr
 		}
 		return "", fmt.Errorf("email input not found: %w", err)
 	}
 	if err := chromedp.Do(loginContext,
-		chromedp.Focus(chromedp.CSS(emailSelector)),
-		chromedp.SendKeys(chromedp.CSS(emailSelector), card.Email),
+		chromedp.Focus(chromedp.CSS(grokEmailSelector)),
+		chromedp.SendKeys(chromedp.CSS(grokEmailSelector), card.Email),
 	); err != nil {
 		return "", fmt.Errorf("fill email: %w", err)
 	}
 	time.Sleep(300 * time.Millisecond)
-	if err := clickGrokSubmit(loginContext); err != nil {
-		if cookie := pollCookie(); cookie != "" {
-			return cookie, nil
+	if !isGrokElementVisible(loginContext, grokPasswordSelector) {
+		if err := clickGrokSubmit(loginContext); err != nil {
+			if cookie := pollCookie(); cookie != "" {
+				return cookie, nil
+			}
+			return "", fmt.Errorf("submit email: %w", err)
 		}
-		return "", fmt.Errorf("submit email: %w", err)
 	}
 
 	if cookie := pollCookie(); cookie != "" {
@@ -346,51 +473,33 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 	}
 
 	reportPhase("enter_password")
-	passwordSelector := `input[name="password"], input[type="password"]`
-	if err := waitGrokVisible(loginContext, passwordSelector, 30*time.Second); err != nil {
+	if err := waitGrokVisible(loginContext, grokPasswordSelector, 30*time.Second); err != nil {
 		if cookie := pollCookie(); cookie != "" {
 			return cookie, nil
+		}
+		if postErr := checkGrokPostSubmitError(loginContext); postErr != nil && !isGrokTurnstileError(postErr) {
+			return "", postErr
 		}
 		return "", fmt.Errorf("password input not found: %w", err)
 	}
 	dismissGrokCookieBanner(loginContext)
 	if err := chromedp.Do(loginContext,
-		chromedp.Focus(chromedp.CSS(passwordSelector)),
-		chromedp.SendKeys(chromedp.CSS(passwordSelector), card.Password),
+		chromedp.Focus(chromedp.CSS(grokPasswordSelector)),
+		chromedp.SendKeys(chromedp.CSS(grokPasswordSelector), card.Password),
 	); err != nil {
 		return "", fmt.Errorf("fill password: %w", err)
 	}
 
-	// 等待 Turnstile 人机验证通过或捕获 SSO Cookie 的统一循环
-	waitForTurnstileOrCookie := func(maxWait time.Duration) (bool, error) {
-		deadline := time.Now().Add(maxWait)
-		for time.Now().Before(deadline) {
-			select {
-			case <-loginContext.Done():
-				return false, loginContext.Err()
-			case <-time.After(500 * time.Millisecond):
-			}
-			if cookie := pollCookie(); cookie != "" {
-				return true, nil
-			}
-			present, curToken := checkGrokTurnstileState(loginContext)
-			if !present || curToken != "" {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
 	// 探测 Cloudflare Turnstile 人机验证（密码输入后）
-	turnstilePresent, token := checkGrokTurnstileState(loginContext)
-	if turnstilePresent && token == "" {
+	pageState, _ := inspectGrokLoginPageState(loginContext)
+	postErr := classifyGrokPostSubmitError(pageState.BodyText)
+	if postErr != nil && !isGrokTurnstileError(postErr) {
+		return "", postErr
+	}
+	if (pageState.Present && pageState.Token == "") || isGrokTurnstileError(postErr) {
 		_, _ = chromedp.Call(loginContext, page.BringToFront, cdp.Empty{})
 		reportPhase("waiting_challenge")
-		waitMax := 15 * time.Second
-		if !options.Headless {
-			waitMax = 120 * time.Second
-		}
-		resolved, err := waitForTurnstileOrCookie(waitMax)
+		resolved, err := waitForTurnstileOrCookie(challengeWaitMax)
 		if err != nil {
 			return "", err
 		}
@@ -398,63 +507,55 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 			return cookie, nil
 		}
 		if !resolved {
-			if options.Headless {
-				return "", errors.New("检测到 Cloudflare 人机安全验证 (Turnstile)，在无头模式下被拦截，请关闭无头模式并手动完成验证")
-			}
 			return "", errors.New("等待 Cloudflare 人机安全验证超时，请在浏览器中完成验证后重试")
 		}
 		reportPhase("enter_password")
 	}
 
-	dismissGrokCookieBanner(loginContext)
-	_ = clickGrokSubmit(loginContext)
-
-	time.Sleep(1 * time.Second)
+	if isGrokElementVisible(loginContext, grokPasswordSelector) {
+		dismissGrokCookieBanner(loginContext)
+		_ = clickGrokSubmit(loginContext)
+		time.Sleep(1 * time.Second)
+	}
 	if cookie := pollCookie(); cookie != "" {
 		return cookie, nil
 	}
 
-	// 若点击提交后再次触发 Turnstile 人机验证
-	turnstilePresent, token = checkGrokTurnstileState(loginContext)
-	if turnstilePresent && token == "" {
+	// 若点击提交后再次触发 Turnstile 人机验证或出现错误提示
+	pageState, _ = inspectGrokLoginPageState(loginContext)
+	postErr = classifyGrokPostSubmitError(pageState.BodyText)
+	if postErr != nil && !isGrokTurnstileError(postErr) {
+		if cookie := pollCookie(); cookie != "" {
+			return cookie, nil
+		}
+		return "", postErr
+	}
+	if (pageState.Present && pageState.Token == "") || isGrokTurnstileError(postErr) {
 		_, _ = chromedp.Call(loginContext, page.BringToFront, cdp.Empty{})
 		reportPhase("waiting_challenge")
-		waitMax := 15 * time.Second
-		if !options.Headless {
-			waitMax = 120 * time.Second
-		}
-		resolved, err := waitForTurnstileOrCookie(waitMax)
+		resolved, err := waitForTurnstileOrCookie(challengeWaitMax)
 		if err != nil {
 			return "", err
 		}
 		if cookie := pollCookie(); cookie != "" {
 			return cookie, nil
 		}
-		if resolved {
+		if resolved && isGrokElementVisible(loginContext, grokPasswordSelector) {
 			_ = clickGrokSubmit(loginContext)
 			time.Sleep(1 * time.Second)
 		}
-	}
-
-	if postErr := checkGrokPostSubmitError(loginContext); postErr != nil {
-		if cookie := pollCookie(); cookie != "" {
-			return cookie, nil
-		}
-		if !options.Headless && strings.Contains(postErr.Error(), "Turnstile") {
-			reportPhase("waiting_challenge")
-			_, _ = waitForTurnstileOrCookie(60 * time.Second)
+		if retryErr := checkGrokPostSubmitError(loginContext); retryErr != nil && !isGrokTurnstileError(retryErr) {
 			if cookie := pollCookie(); cookie != "" {
 				return cookie, nil
 			}
-		} else {
-			return "", postErr
+			return "", retryErr
 		}
 	}
 
-	otpSelector := `input[inputmode="numeric"], input[name="code"], input[name="otp"], input[autocomplete="one-time-code"], input[placeholder*="code" i], input[placeholder*="验证码" i]`
-	if err := waitGrokVisible(loginContext, otpSelector, 10*time.Second); err == nil {
+	otpSubmitted := false
+	tryFillAndSubmitOTP := func() (string, bool, error) {
 		if cookie := pollCookie(); cookie != "" {
-			return cookie, nil
+			return cookie, true, nil
 		}
 		reportPhase("enter_totp")
 		if card.TOTPSecret == "" {
@@ -462,37 +563,83 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 				deadline := time.Now().Add(60 * time.Second)
 				for time.Now().Before(deadline) {
 					if cookie := pollCookie(); cookie != "" {
-						return cookie, nil
+						return cookie, true, nil
 					}
-					time.Sleep(1 * time.Second)
+					select {
+					case <-loginContext.Done():
+						return "", false, loginContext.Err()
+					case <-time.After(1 * time.Second):
+					}
 				}
 			}
-			return "", errors.New("该账号需要 2FA 验证码，但卡密中未配置 TOTP Secret")
+			return "", false, errors.New("该账号需要 2FA 验证码，但卡密中未配置 TOTP Secret")
 		}
 		code, _, totpErr := accounts.GenerateTOTP(card.TOTPSecret, time.Now())
 		if totpErr != nil {
-			return "", fmt.Errorf("generate TOTP: %w", totpErr)
+			return "", false, fmt.Errorf("generate TOTP: %w", totpErr)
 		}
+		otpSubmitted = true
 		if err := chromedp.Do(loginContext,
-			chromedp.Focus(chromedp.CSS(otpSelector)),
-			chromedp.SendKeys(chromedp.CSS(otpSelector), code),
+			chromedp.Focus(chromedp.CSS(grokOTPSelector)),
+			chromedp.SendKeys(chromedp.CSS(grokOTPSelector), code),
 		); err != nil {
-			return "", fmt.Errorf("fill OTP: %w", err)
+			return "", false, fmt.Errorf("fill OTP: %w", err)
 		}
 		if err := clickGrokSubmit(loginContext); err != nil {
 			if cookie := pollCookie(); cookie != "" {
-				return cookie, nil
+				return cookie, true, nil
 			}
-			return "", fmt.Errorf("submit OTP: %w", err)
+			return "", false, fmt.Errorf("submit OTP: %w", err)
+		}
+		return "", false, nil
+	}
+
+	if err := waitGrokVisible(loginContext, grokOTPSelector, 10*time.Second); err == nil {
+		cookie, done, otpErr := tryFillAndSubmitOTP()
+		if otpErr != nil {
+			return "", otpErr
+		}
+		if done {
+			return cookie, nil
 		}
 	}
 
 	reportPhase("wait_session_token")
+	waitingChallenge := false
 	deadline := time.Now().Add(options.Timeout)
 	for time.Now().Before(deadline) {
 		cookie := pollCookie()
 		if cookie != "" {
 			return cookie, nil
+		}
+		if state, stateErr := inspectGrokLoginPageState(loginContext); stateErr == nil {
+			if stateErr := classifyGrokPostSubmitError(state.BodyText); stateErr != nil {
+				if !isGrokTurnstileError(stateErr) {
+					return "", stateErr
+				}
+				if !options.Headless && !waitingChallenge {
+					waitingChallenge = true
+					reportPhase("waiting_challenge")
+				}
+			} else if state.Present && state.Token == "" {
+				if !options.Headless && !waitingChallenge {
+					waitingChallenge = true
+					reportPhase("waiting_challenge")
+				}
+			} else if waitingChallenge {
+				waitingChallenge = false
+				reportPhase("wait_session_token")
+			}
+			if state.HasOTP && !otpSubmitted && card.TOTPSecret != "" {
+				cookie, done, otpErr := tryFillAndSubmitOTP()
+				if otpErr != nil {
+					return "", otpErr
+				}
+				if done {
+					return cookie, nil
+				}
+				reportPhase("wait_session_token")
+			}
 		}
 		select {
 		case <-loginContext.Done():
@@ -512,9 +659,10 @@ func waitGrokVisible(ctx context.Context, selector string, timeout time.Duration
 	for {
 		visible, err := chromedp.Run(waitContext, chromedp.Evaluate[bool](expression))
 		if err != nil {
-			return err
-		}
-		if visible {
+			if waitContext.Err() != nil {
+				return waitContext.Err()
+			}
+		} else if visible {
 			return nil
 		}
 		select {
@@ -523,6 +671,13 @@ func waitGrokVisible(ctx context.Context, selector string, timeout time.Duration
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+func isGrokElementVisible(ctx context.Context, selector string) bool {
+	encodedSelector, _ := json.Marshal(selector)
+	expression := `(() => Array.from(document.querySelectorAll(` + string(encodedSelector) + `)).some(element => element.offsetParent !== null))()`
+	visible, err := chromedp.Run(ctx, chromedp.Evaluate[bool](expression))
+	return err == nil && visible
 }
 
 func clickGrokSubmit(ctx context.Context) error {
@@ -562,39 +717,48 @@ func dismissGrokCookieBanner(ctx context.Context) {
 	})()`))
 }
 
-func checkGrokTurnstileState(ctx context.Context) (present bool, token string) {
-	res, err := chromedp.Run(ctx, chromedp.Evaluate[map[string]string](`(() => {
+func inspectGrokLoginPageState(ctx context.Context) (grokLoginPageState, error) {
+	encodedPasswordSel, _ := json.Marshal(grokPasswordSelector)
+	encodedOTPSel, _ := json.Marshal(grokOTPSelector)
+	expression := `(() => {
 		const input = document.querySelector('input[name="cf-turnstile-response"]');
 		const hasIframe = Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"]'));
 		const token = input ? (input.value || '').trim() : '';
-		return {
-			"present": (input || hasIframe) ? "true" : "false",
-			"token": token
-		};
-	})()`))
+		const isVisible = (sel) => Array.from(document.querySelectorAll(sel)).some(el => el.offsetParent !== null);
+		return JSON.stringify({
+			present: Boolean(input || hasIframe),
+			token: token,
+			readyState: document.readyState || '',
+			bodyText: document.body ? (document.body.innerText || '') : '',
+			hasPassword: isVisible(` + string(encodedPasswordSel) + `),
+			hasOtp: isVisible(` + string(encodedOTPSel) + `)
+		});
+	})()`
+	raw, err := chromedp.Run(ctx, chromedp.Evaluate[string](expression))
+	if err != nil {
+		return grokLoginPageState{}, err
+	}
+	var state grokLoginPageState
+	if unmarshalErr := json.Unmarshal([]byte(raw), &state); unmarshalErr != nil {
+		return grokLoginPageState{}, unmarshalErr
+	}
+	return state, nil
+}
+
+func checkGrokTurnstileState(ctx context.Context) (present bool, token string) {
+	state, err := inspectGrokLoginPageState(ctx)
 	if err != nil {
 		return false, ""
 	}
-	return res["present"] == "true", res["token"]
+	return state.Present, state.Token
 }
 
 func checkGrokPostSubmitError(ctx context.Context) error {
-	errKey, _ := chromedp.Run(ctx, chromedp.Evaluate[string](`(() => {
-		const text = (document.body.innerText || '');
-		if (text.includes('Complete the verification challenge')) return 'turnstile_incomplete';
-		if (/invalid (email or )?password|incorrect password|密码错误/i.test(text)) return 'invalid_credentials';
-		if (/account( has been)? (deactivated|suspended)|permanently banned|已被(删除|停用|封禁)/i.test(text)) return 'account_banned';
-		return '';
-	})()`))
-	switch errKey {
-	case "turnstile_incomplete":
-		return errors.New("Cloudflare 人机安全验证未通过，请重试")
-	case "invalid_credentials":
-		return errors.New("邮箱或密码错误")
-	case "account_banned":
-		return errors.New("account_deactivated: 该账号已被删除或封禁")
+	text, err := chromedp.Run(ctx, chromedp.Evaluate[string](`(() => (document.body ? (document.body.innerText || '') : ''))()`))
+	if err != nil {
+		return nil
 	}
-	return nil
+	return classifyGrokPostSubmitError(text)
 }
 
 func extractGrokSSOCookie(ctx context.Context) string {

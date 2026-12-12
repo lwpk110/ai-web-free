@@ -1,11 +1,15 @@
 package provider
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/chromedp/chromedp"
 )
 
 func TestParseGrokCardLine(t *testing.T) {
@@ -216,4 +220,318 @@ func TestResolveChromeExecutableAndAutoDetectProxy(t *testing.T) {
 	proxy := AutoDetectProxy()
 	t.Logf("AutoDetectProxy: %s", proxy)
 }
+
+func captureGrokChromedpCommandArgs(t *testing.T, opts []chromedp.ExecAllocatorOption) (string, []string) {
+	t.Helper()
+	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		t.Setenv("DISPLAY", ":99")
+	}
+
+	var capturedPath string
+	var capturedArgs []string
+	var cancelRun context.CancelFunc
+
+	allOpts := make([]chromedp.ExecAllocatorOption, 0, len(opts)+1)
+	allOpts = append(allOpts, opts...)
+	allOpts = append(allOpts, chromedp.ModifyCmdFunc(func(cmd *exec.Cmd) {
+		capturedPath = cmd.Path
+		capturedArgs = append([]string(nil), cmd.Args...)
+		if cancelRun != nil {
+			cancelRun()
+		}
+	}))
+
+	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), allOpts...)
+	defer allocCancel()
+
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	defer browserCancel()
+
+	runCtx, cancel := context.WithCancel(browserCtx)
+	cancelRun = cancel
+	defer cancel()
+
+	_ = chromedp.Do(runCtx)
+	if len(capturedArgs) == 0 {
+		t.Fatal("failed to capture chromedp command arguments")
+	}
+	return capturedPath, capturedArgs
+}
+
+func hasArgExact(args []string, target string) bool {
+	for _, arg := range args {
+		if arg == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgPrefix(args []string, prefix string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGrokLoginAllocatorOptionsHeaded(t *testing.T) {
+	fakeChrome := filepath.Join(t.TempDir(), "chrome")
+	customProfile := filepath.Join(t.TempDir(), "grok-profile")
+
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			opts := buildGrokLoginAllocatorOptionsForOS(GrokLoginOptions{
+				BrowserPath: fakeChrome,
+				Headless:    false,
+			}, "http://127.0.0.1:7890", goos)
+
+			execPath, args := captureGrokChromedpCommandArgs(t, opts)
+			if execPath != fakeChrome {
+				t.Fatalf("execPath = %q, want %q", execPath, fakeChrome)
+			}
+
+			joined := strings.Join(args, " ")
+			forbidden := []string{
+				"Chrome/133.0.0.0",
+				"--user-agent",
+				"--enable-automation",
+				"--excludeSwitches",
+				"--disable-blink-features",
+				"--incognito",
+				"--headless",
+				"--lang=",
+			}
+			if os.Getuid() != 0 {
+				forbidden = append(forbidden, "--no-sandbox")
+			}
+			for _, bad := range forbidden {
+				if strings.Contains(joined, bad) {
+					t.Fatalf("headed %s args unexpectedly contain %q: %v", goos, bad, args)
+				}
+			}
+
+			for _, required := range []string{
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--window-size=1280,800",
+				"--start-maximized",
+				"--proxy-server=http://127.0.0.1:7890",
+			} {
+				if !hasArgExact(args, required) {
+					t.Fatalf("headed %s args missing %q: %v", goos, required, args)
+				}
+			}
+			if !hasArgPrefix(args, "--user-data-dir=") {
+				t.Fatalf("headed %s args missing non-incognito --user-data-dir: %v", goos, args)
+			}
+
+			hasDevShm := hasArgExact(args, "--disable-dev-shm-usage")
+			if goos == "linux" && !hasDevShm {
+				t.Fatalf("headed linux args missing --disable-dev-shm-usage: %v", args)
+			}
+			if goos != "linux" && hasDevShm {
+				t.Fatalf("headed %s args should not include --disable-dev-shm-usage: %v", goos, args)
+			}
+		})
+	}
+
+	t.Run("custom_user_data_dir_and_no_proxy", func(t *testing.T) {
+		opts := buildGrokLoginAllocatorOptions(GrokLoginOptions{
+			BrowserPath: fakeChrome,
+			UserDataDir: customProfile,
+			Headless:    false,
+		}, "")
+		_, args := captureGrokChromedpCommandArgs(t, opts)
+		if !hasArgExact(args, "--user-data-dir="+customProfile) {
+			t.Fatalf("expected custom --user-data-dir=%s, got %v", customProfile, args)
+		}
+		if hasArgPrefix(args, "--proxy-server=") {
+			t.Fatalf("unexpected --proxy-server when proxy is empty: %v", args)
+		}
+	})
+}
+
+func TestGrokLoginAllocatorOptionsHeadless(t *testing.T) {
+	fakeChrome := filepath.Join(t.TempDir(), "chrome")
+	opts := buildGrokLoginAllocatorOptionsForOS(GrokLoginOptions{
+		BrowserPath: fakeChrome,
+		Headless:    true,
+	}, "", "windows")
+
+	_, args := captureGrokChromedpCommandArgs(t, opts)
+	if !hasArgExact(args, "--headless=new") {
+		t.Fatalf("expected --headless=new in headless args: %v", args)
+	}
+	if hasArgExact(args, "--start-maximized") {
+		t.Fatalf("headless args should not include --start-maximized: %v", args)
+	}
+	joined := strings.Join(args, " ")
+	for _, forbidden := range []string{
+		"Chrome/133.0.0.0",
+		"--user-agent",
+		"--enable-automation",
+		"--excludeSwitches",
+		"--disable-blink-features",
+		"--incognito",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("headless args unexpectedly contain %q: %v", forbidden, args)
+		}
+	}
+}
+
+func TestGrokPostSubmitErrorClassification(t *testing.T) {
+	turnstileCases := []string{
+		"Complete the verification challenge",
+		"Verification failed. Please refresh the page and try again.",
+		"Verify you are human",
+		"验证失败",
+		"故障排除",
+		"验证失败\n故障排除\n验证失败。请刷新页面并重试。",
+		"请完成人机验证后再继续",
+	}
+	for _, text := range turnstileCases {
+		err := classifyGrokPostSubmitError(text)
+		if err == nil {
+			t.Fatalf("expected Turnstile error for %q, got nil", text)
+		}
+		if !isGrokTurnstileError(err) {
+			t.Fatalf("expected isGrokTurnstileError=true for %q, got %v", text, err)
+		}
+	}
+
+	credentialCases := []string{
+		"Invalid email or password",
+		"Incorrect password",
+		"邮箱或密码错误",
+		"密码不正确，请重试",
+		// Credential error must take precedence even if Turnstile widget text is also visible on page.
+		"Invalid email or password\n故障排除\nComplete the verification challenge",
+	}
+	for _, text := range credentialCases {
+		err := classifyGrokPostSubmitError(text)
+		if err == nil {
+			t.Fatalf("expected credential error for %q, got nil", text)
+		}
+		if isGrokTurnstileError(err) {
+			t.Fatalf("credential error %q misclassified as Turnstile error: %v", text, err)
+		}
+		if err.Error() != "邮箱或密码错误" {
+			t.Fatalf("credential error for %q = %q, want %q", text, err.Error(), "邮箱或密码错误")
+		}
+	}
+
+	bannedCases := []string{
+		"Your account has been deactivated",
+		"This account is permanently banned",
+		"该账号已被封禁",
+		"账户已被停用\n验证失败",
+	}
+	for _, text := range bannedCases {
+		err := classifyGrokPostSubmitError(text)
+		if err == nil {
+			t.Fatalf("expected banned error for %q, got nil", text)
+		}
+		if isGrokTurnstileError(err) {
+			t.Fatalf("banned error %q misclassified as Turnstile error: %v", text, err)
+		}
+		if !strings.Contains(err.Error(), "account_deactivated") {
+			t.Fatalf("banned error for %q = %q, want account_deactivated", text, err.Error())
+		}
+	}
+
+	benignCases := []string{
+		"",
+		"Sign in to xAI\nEmail\nPassword\nForgot password?\nContinue",
+		"登录 xAI\n邮箱\n密码\n忘记密码？\n登录",
+	}
+	for _, text := range benignCases {
+		if err := classifyGrokPostSubmitError(text); err != nil {
+			t.Fatalf("expected nil error for benign page text %q, got %v", text, err)
+		}
+	}
+}
+
+func TestGrokTurnstilePollDecisions(t *testing.T) {
+	// Turnstile still active without token -> keep waiting
+	action, streak, err := evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    true,
+		Token:      "",
+		ReadyState: "complete",
+	}, 2)
+	if action != grokTurnstileWaitContinue || streak != 0 || err != nil {
+		t.Fatalf("active turnstile: got (%v, %d, %v), want (continue, 0, nil)", action, streak, err)
+	}
+
+	// Turnstile failure prompt in Chinese -> keep waiting even if widget momentarily absent
+	action, streak, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    false,
+		ReadyState: "complete",
+		BodyText:   "验证失败。请刷新页面并重试。\n故障排除",
+	}, 2)
+	if action != grokTurnstileWaitContinue || streak != 0 || err != nil {
+		t.Fatalf("turnstile retry prompt: got (%v, %d, %v), want (continue, 0, nil)", action, streak, err)
+	}
+
+	// Page reloading -> keep waiting and reset absent streak
+	action, streak, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    false,
+		ReadyState: "loading",
+	}, 2)
+	if action != grokTurnstileWaitContinue || streak != 0 || err != nil {
+		t.Fatalf("reloading page: got (%v, %d, %v), want (continue, 0, nil)", action, streak, err)
+	}
+
+	// Turnstile token populated -> resolved
+	action, _, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    true,
+		Token:      "0.valid-turnstile-token",
+		ReadyState: "complete",
+	}, 0)
+	if action != grokTurnstileWaitResolved || err != nil {
+		t.Fatalf("resolved token: got (%v, %v), want (resolved, nil)", action, err)
+	}
+
+	// User manually submitted and reached OTP -> resolved
+	action, _, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    false,
+		HasOTP:     true,
+		ReadyState: "complete",
+	}, 0)
+	if action != grokTurnstileWaitResolved || err != nil {
+		t.Fatalf("otp reached: got (%v, %v), want (resolved, nil)", action, err)
+	}
+
+	// Absent on stable complete page requires 3 consecutive ticks to resolve
+	streak = 0
+	for i := 1; i <= 2; i++ {
+		action, streak, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+			Present:    false,
+			ReadyState: "complete",
+		}, streak)
+		if action != grokTurnstileWaitContinue || streak != i || err != nil {
+			t.Fatalf("absent tick %d: got (%v, %d, %v), want (continue, %d, nil)", i, action, streak, err, i)
+		}
+	}
+	action, streak, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    false,
+		ReadyState: "complete",
+	}, streak)
+	if action != grokTurnstileWaitResolved || streak != 3 || err != nil {
+		t.Fatalf("absent tick 3: got (%v, %d, %v), want (resolved, 3, nil)", action, streak, err)
+	}
+
+	// Wrong password -> immediate fatal error
+	action, _, err = evaluateGrokTurnstilePoll(grokLoginPageState{
+		Present:    true,
+		ReadyState: "complete",
+		BodyText:   "Invalid email or password",
+	}, 0)
+	if action != grokTurnstileWaitFatal || err == nil || err.Error() != "邮箱或密码错误" {
+		t.Fatalf("wrong password: got (%v, %v), want (fatal, 邮箱或密码错误)", action, err)
+	}
+}
+
 
