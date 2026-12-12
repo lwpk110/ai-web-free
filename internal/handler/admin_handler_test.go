@@ -1553,3 +1553,125 @@ func TestAdminMetaMuseOpenWebAction(t *testing.T) {
 		t.Fatalf("expected hatch_sess hint in error, got %q", errMsg)
 	}
 }
+
+type stubProbeAllPlugin struct {
+	snaps  []accounts.AccountSnapshot
+	probed []string
+}
+
+func (s *stubProbeAllPlugin) Descriptor() provider.ProviderDescriptor {
+	return provider.ProviderDescriptor{ID: "stub_probe", Name: "Stub", Status: "enabled"}
+}
+
+func (s *stubProbeAllPlugin) Stats() accounts.PoolStats {
+	return accounts.PoolStats{Total: len(s.snaps)}
+}
+
+func (s *stubProbeAllPlugin) ListAccounts(typeFilter, statusFilter, search string) []accounts.AccountSnapshot {
+	var out []accounts.AccountSnapshot
+	for _, snap := range s.snaps {
+		if typeFilter != "" && typeFilter != "all" && snap.Type != typeFilter {
+			continue
+		}
+		if statusFilter != "" && statusFilter != "all" && snap.Status != statusFilter {
+			continue
+		}
+		out = append(out, snap)
+	}
+	return out
+}
+
+func (s *stubProbeAllPlugin) ImportCredentials(provider.ImportRequest) (provider.ImportResult, error) {
+	return provider.ImportResult{}, nil
+}
+
+func (s *stubProbeAllPlugin) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
+	if action == "probe" {
+		s.probed = append(s.probed, id)
+		return map[string]interface{}{"id": id, "ok": true}, nil
+	}
+	return nil, nil
+}
+
+func TestProbeAllProviderAccountsIncludesGrokKamiAndSSOCookie(t *testing.T) {
+	grokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/app-chat/conversations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		cookie := r.Header.Get("Cookie")
+		if strings.Contains(cookie, "kami-valid") || strings.Contains(cookie, "cookie-valid") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"conversations":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer grokSrv.Close()
+
+	grokProv := provider.NewGrokProvider(nil, grokSrv.URL, "", accounts.PoolPolicy{})
+	added := grokProv.AddAccounts([]string{
+		"kami1@example.com|pass123|JBSWY3DPEHPK3PXP|sso=kami-valid; sso-rw=kami-valid",
+		"cookie1@example.com----sso=cookie-valid; sso-rw=cookie-valid",
+		"disabled@example.com|pass456|JBSWY3DPEHPK3PXP|sso=disabled-tok; sso-rw=disabled-tok",
+	}, false)
+	if added != 3 {
+		t.Fatalf("expected 3 grok accounts added, got %d", added)
+	}
+	if _, err := grokProv.ExecuteAccountAction("grok-disabled", "disable"); err != nil {
+		t.Fatalf("disable grok-disabled failed: %v", err)
+	}
+
+	// 1. Direct probeAllProviderAccounts call must probe kami + sso_cookie, skipping disabled
+	probed, passed, failed, results := probeAllProviderAccounts(grokProv)
+	if probed != 2 || passed != 2 || failed != 0 || len(results) != 2 {
+		t.Fatalf("expected probed=2 passed=2 failed=0, got probed=%d passed=%d failed=%d results=%+v", probed, passed, failed, results)
+	}
+
+	// 2. End-to-end HTTP POST /admin/api/v1/providers/grok/pool/probe-all
+	pool := accounts.NewPool(nil)
+	cfg := &config.Config{}
+	reg := provider.NewRegistry()
+	cg := provider.NewChatGPTProvider(pool, nil, cfg, nil)
+	reg.Register(cg)
+	reg.Register(grokProv)
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: pool,
+		Registry:    reg,
+		Config:      cfg,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/grok/pool/probe-all", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on grok probe-all, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Provider string `json:"provider"`
+		Probed   int    `json:"probed"`
+		Passed   int    `json:"passed"`
+		Failed   int    `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal probe-all response: %v", err)
+	}
+	if resp.Provider != "grok" || resp.Probed != 2 || resp.Passed != 2 || resp.Failed != 0 {
+		t.Fatalf("unexpected grok probe-all response: %+v", resp)
+	}
+
+	// 3. Generic ProviderPlugin fallback preserves disabled and noauth exclusions while probing kami/free
+	stub := &stubProbeAllPlugin{
+		snaps: []accounts.AccountSnapshot{
+			{ID: "acc-free", Type: "free", Status: "active"},
+			{ID: "acc-kami", Type: "kami", Status: "active"},
+			{ID: "acc-noauth", Type: "noauth", Status: "active"},
+			{ID: "acc-no-auth", Type: "no_auth", Status: "active"},
+			{ID: "acc-disabled", Type: "kami", Status: "disabled"},
+		},
+	}
+	sProbed, sPassed, sFailed, _ := probeAllProviderAccounts(stub)
+	if sProbed != 2 || sPassed != 2 || sFailed != 0 || len(stub.probed) != 2 {
+		t.Fatalf("expected only free & kami probed, got probed=%d passed=%d failed=%d ids=%v", sProbed, sPassed, sFailed, stub.probed)
+	}
+}

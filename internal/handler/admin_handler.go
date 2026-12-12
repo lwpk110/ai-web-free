@@ -889,16 +889,19 @@ func probeAllProviderAccounts(p provider.ProviderPlugin) (probed, passed, failed
 		}
 	}
 
-	snapshots := p.ListAccounts("free", "", "")
-	puidSnaps := p.ListAccounts("puid", "", "")
-	snapshots = append(snapshots, puidSnaps...)
+	snapshots := p.ListAccounts("", "", "")
 
 	sem := make(chan struct{}, 3)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
 	for _, snap := range snapshots {
-		if snap.Status == "disabled" {
+		status := strings.ToLower(strings.TrimSpace(snap.Status))
+		acctType := strings.ToLower(strings.TrimSpace(snap.Type))
+		if status == "disabled" || acctType == "noauth" || acctType == "no_auth" {
+			continue
+		}
+		if snap.ActiveAction == "login" || snap.ActiveAction == "renew" {
 			continue
 		}
 		wg.Add(1)

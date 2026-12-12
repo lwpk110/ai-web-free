@@ -179,7 +179,7 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		return
 	}
 
-	if strings.HasPrefix(strings.ToLower(reqModel), "grok") {
+	if isGrokModelWithRegistry(h.registry, reqModel) {
 		if h.handleGrokChat(c, original_request, reqModel, input_tokens) {
 			return
 		}
@@ -449,7 +449,7 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 	inputText := strings.Join(inputTextParts, "\n")
 
 	streamRequested := responsesRequest.Stream && h.cfg.StreamMode
-	if strings.HasPrefix(strings.ToLower(reqModel), "grok") {
+	if isGrokModelWithRegistry(h.registry, reqModel) {
 		if h.handleGrokChat(c, original_request, reqModel, input_tokens) {
 			return
 		}
@@ -1219,6 +1219,21 @@ func (h *ChatHandler) handleGrokChat(c *gin.Context, req officialtypes.APIReques
 		},
 	})
 	return true
+}
+
+func isGrokModelWithRegistry(reg *provider.Registry, model string) bool {
+	m := strings.TrimSpace(model)
+	if m == "" || strings.EqualFold(m, "auto") {
+		return false
+	}
+	if reg != nil {
+		if p, ok := reg.Get("grok"); ok {
+			if grok, ok := p.(*provider.GrokProvider); ok && grok != nil {
+				return grok.OwnsModel(m)
+			}
+		}
+	}
+	return provider.IsKnownGrokModel(m)
 }
 
 func isGeminiChatModel(model string) bool {

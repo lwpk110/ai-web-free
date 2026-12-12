@@ -368,7 +368,7 @@ func (h *ImageHandler) Generations(c *gin.Context) {
 		h.handleGeminiImageHTTP(c, imageRequest.Prompt, imageRequest.Model, imageRequest.Size, imageRequest.N, imageRequest.ResponseFormat, requestStreamFlag(c, imageRequest.Stream), false, nil)
 		return
 	}
-	if strings.Contains(modelLower, "grok") {
+	if isGrokModelWithRegistry(h.registry, imageRequest.Model) {
 		gr := h.getGrokProvider()
 		if gr == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -1414,7 +1414,7 @@ func (h *ImageHandler) runImageEditFlow(c *gin.Context, asVariation bool) {
 		h.handleGeminiImageHTTP(c, prompt, model, "", n, responseFormat, stream, true, refs)
 		return
 	}
-	if strings.Contains(modelLower, "grok") {
+	if isGrokModelWithRegistry(h.registry, model) {
 		c.JSON(400, gin.H{"error": gin.H{
 			"message": "Grok does not support image editing or variation",
 			"type":    "invalid_request_error",
@@ -1497,7 +1497,8 @@ func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, siz
 		}
 		return res.Images[0].URL, res.Images[0].B64JSON, model, nil
 	}
-	if strings.Contains(modelLower, "wanx") || strings.Contains(modelLower, "jimeng") || strings.Contains(modelLower, "flux") || strings.Contains(modelLower, "grok") {
+	isGrok := isGrokModelWithRegistry(h.registry, model)
+	if strings.Contains(modelLower, "wanx") || strings.Contains(modelLower, "jimeng") || strings.Contains(modelLower, "flux") || isGrok {
 		var genErr error
 		if strings.Contains(modelLower, "wanx") {
 			if ds := h.getDashScopeProvider(); ds != nil {
@@ -1509,8 +1510,11 @@ func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, siz
 				imgURL, genErr = jm.GenerateImage(ctx, prompt, model, size)
 				usedModel = model
 			}
-		} else if strings.Contains(modelLower, "grok") {
-			if gr := h.getGrokProvider(); gr != nil {
+		} else if isGrok {
+			gr := h.getGrokProvider()
+			if gr == nil {
+				genErr = fmt.Errorf("Grok provider not configured or unavailable")
+			} else {
 				res, err := gr.GenerateImageAsset(ctx, prompt, model, size, 1)
 				if err == nil && len(res.Images) > 0 {
 					return res.Images[0].URL, res.Images[0].B64JSON, model, nil

@@ -46,10 +46,11 @@ type grokAccount struct {
 	Cookie        string                 `json:"cookie"`
 	Proxy         string                 `json:"proxy"`
 	Status        accounts.AccountStatus `json:"status"`
-	CreatedAt     time.Time              `json:"created_at"`
-	LastUsed      time.Time              `json:"last_used"`
-	CooldownUntil time.Time              `json:"cooldown_until"`
-	ActivatedAt   time.Time              `json:"activated_at"`
+	CreatedAt      time.Time              `json:"created_at"`
+	LastUsed       time.Time              `json:"last_used"`
+	CooldownUntil  time.Time              `json:"cooldown_until"`
+	ModelCooldowns map[string]time.Time   `json:"model_cooldowns,omitempty"`
+	ActivatedAt    time.Time              `json:"activated_at"`
 	TotalCalls    int64                  `json:"total_calls"`
 	FailedCalls   int64                  `json:"failed_calls"`
 	LastError     string                 `json:"last_error"`
@@ -69,6 +70,30 @@ type grokAccount struct {
 
 func (a *grokAccount) IsInCooldown(now time.Time) bool {
 	return !a.CooldownUntil.IsZero() && now.Before(a.CooldownUntil)
+}
+
+func normalizeGrokModelKey(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
+}
+
+func (a *grokAccount) IsModelInCooldown(model string, now time.Time) bool {
+	key := normalizeGrokModelKey(model)
+	if key == "" || len(a.ModelCooldowns) == 0 {
+		return false
+	}
+	until, ok := a.ModelCooldowns[key]
+	return ok && !until.IsZero() && now.Before(until)
+}
+
+func (a *grokAccount) pruneExpiredModelCooldowns(now time.Time) {
+	if len(a.ModelCooldowns) == 0 {
+		return
+	}
+	for k, until := range a.ModelCooldowns {
+		if until.IsZero() || !now.Before(until) {
+			delete(a.ModelCooldowns, k)
+		}
+	}
 }
 
 func (a *grokAccount) occupiesSlot() bool {
@@ -782,26 +807,90 @@ func (p *GrokProvider) RefreshModels(ctx context.Context) ([]string, error) {
 	for _, item := range payload.Models {
 		if item.ModelID != "" && item.ModelMode != "" {
 			p.modelModes[item.ModelID] = item.ModelMode
+			p.modelModes[strings.ToLower(strings.TrimSpace(item.ModelID))] = item.ModelMode
 		}
 	}
 	p.modelMu.Unlock()
 	return p.CachedModels(), nil
 }
 
-// resolveUpstreamModel 将用户传入的模型别名（如 grok-2-image / grok）映射为 Grok Web 可执行的模型与模式。
+// IsKnownGrokModel 判断模型名是否属于已知 Grok 模型或非 grok 前缀目录模型（不依赖运行时缓存）。
+func IsKnownGrokModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" || m == "auto" {
+		return false
+	}
+	return m == "grok" ||
+		strings.Contains(m, "grok") ||
+		m == "aurora" ||
+		strings.HasPrefix(m, "imagine-agent-mode") ||
+		m == "imagine-video-prompt-enhance" ||
+		m == "build"
+}
+
+// OwnsModel 判断给定模型 ID 是否归属于 Grok 供应商（包含已知静态前缀/别名与实时模型目录缓存）。
+func (p *GrokProvider) OwnsModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" || m == "auto" {
+		return false
+	}
+	if IsKnownGrokModel(m) {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	p.modelMu.RLock()
+	defer p.modelMu.RUnlock()
+	for _, cm := range p.cachedModels {
+		if strings.EqualFold(strings.TrimSpace(cm), m) {
+			return true
+		}
+	}
+	for k := range p.modelModes {
+		if strings.EqualFold(strings.TrimSpace(k), m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGrokAliasModel(model string, forImage bool) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" || m == "grok" || m == "grok-2-image" || m == "aurora" {
+		return true
+	}
+	if forImage && strings.HasPrefix(m, "imagine-agent-mode") {
+		return true
+	}
+	return strings.HasPrefix(m, "imagine-agent-mode")
+}
+
+func (p *GrokProvider) lookupModelModeLocked(model string) string {
+	if p.modelModes == nil || model == "" {
+		return ""
+	}
+	if mode := p.modelModes[model]; mode != "" {
+		return mode
+	}
+	return p.modelModes[strings.ToLower(strings.TrimSpace(model))]
+}
+
+// resolveUpstreamModel 将用户传入的模型别名（如 grok-2-image / aurora / imagine-agent-mode）映射为 Grok Web 可执行的模型与模式。
 func (p *GrokProvider) resolveUpstreamModel(ctx context.Context, requested string, forImage bool) (string, string) {
 	requested = strings.TrimSpace(requested)
 	p.modelMu.RLock()
-	cachedDef := p.defaultModel
-	mode := ""
-	if p.modelModes != nil && requested != "" {
-		mode = p.modelModes[requested]
-	}
+	cachedDef := strings.TrimSpace(p.defaultModel)
+	mode := p.lookupModelModeLocked(requested)
 	p.modelMu.RUnlock()
 
 	targetModel := requested
-	if targetModel == "" || strings.EqualFold(targetModel, "grok") || strings.EqualFold(targetModel, "grok-2-image") || strings.EqualFold(targetModel, "aurora") {
-		if cachedDef != "" {
+	if targetModel == "" ||
+		strings.EqualFold(targetModel, "grok") ||
+		strings.EqualFold(targetModel, "grok-2-image") ||
+		strings.EqualFold(targetModel, "aurora") ||
+		(strings.HasPrefix(strings.ToLower(targetModel), "imagine-agent-mode") && (mode == "" || forImage)) {
+		if cachedDef != "" && !isGrokAliasModel(cachedDef, forImage) {
 			targetModel = cachedDef
 		} else {
 			targetModel = "grok-3"
@@ -810,19 +899,18 @@ func (p *GrokProvider) resolveUpstreamModel(ctx context.Context, requested strin
 
 	if mode == "" {
 		p.modelMu.RLock()
-		if p.modelModes != nil {
-			mode = p.modelModes[targetModel]
-		}
+		mode = p.lookupModelModeLocked(targetModel)
 		p.modelMu.RUnlock()
 	}
 
 	if mode == "" {
+		lowerTarget := strings.ToLower(targetModel)
 		switch {
-		case strings.HasPrefix(targetModel, "grok-4-1-thinking"):
+		case strings.HasPrefix(lowerTarget, "grok-4-1-thinking"):
 			mode = "MODEL_MODE_GROK_4_1_THINKING"
-		case strings.HasPrefix(targetModel, "grok-420"):
+		case strings.HasPrefix(lowerTarget, "grok-420"):
 			mode = "MODEL_MODE_GROK_420"
-		case strings.HasPrefix(targetModel, "grok-3"):
+		case strings.HasPrefix(lowerTarget, "grok-3"):
 			mode = "MODEL_MODE_FAST"
 		default:
 			mode = "MODEL_MODE_FAST"
@@ -840,6 +928,10 @@ type grokAccountLease struct {
 }
 
 func (p *GrokProvider) leaseAccount(excludedIDs map[string]bool) (*grokAccountLease, error) {
+	return p.leaseAccountForModel(excludedIDs, "")
+}
+
+func (p *GrokProvider) leaseAccountForModel(excludedIDs map[string]bool, model string) (*grokAccountLease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -850,7 +942,7 @@ func (p *GrokProvider) leaseAccount(excludedIDs map[string]bool) (*grokAccountLe
 
 	now := time.Now()
 
-	// 候选过滤：排除已被排除、已封禁、已禁用、已失效、冷却中或无凭据的账号
+	// 候选过滤：排除已被排除、已封禁、已禁用、已失效、全局或当前模型冷却中或无凭据的账号
 	isCandidate := func(a *grokAccount) bool {
 		if a == nil || (excludedIDs != nil && excludedIDs[a.ID]) {
 			return false
@@ -859,7 +951,11 @@ func (p *GrokProvider) leaseAccount(excludedIDs map[string]bool) (*grokAccountLe
 			a.Status = accounts.StatusActive
 			a.CooldownUntil = time.Time{}
 		}
+		a.pruneExpiredModelCooldowns(now)
 		if a.Status != accounts.StatusActive || a.IsInCooldown(now) || a.Cookie == "" {
+			return false
+		}
+		if model != "" && a.IsModelInCooldown(model, now) {
 			return false
 		}
 		// 若已有明确凭据失效错误记录且未更换新 Cookie，自动置为 expired 并跳过
@@ -907,7 +1003,108 @@ func (p *GrokProvider) leaseAccount(excludedIDs map[string]bool) (*grokAccountLe
 	return nil, ErrNoGrokAccountAvailable
 }
 
+func readGrokErrorSnippet(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, 4096))
+	return strings.TrimSpace(string(raw))
+}
+
+func extractGrokErrorMessage(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return ""
+	}
+	var parsed struct {
+		Error *struct {
+			Message string `json:"message"`
+			Detail  string `json:"detail"`
+		} `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		if parsed.Error != nil {
+			if msg := strings.TrimSpace(parsed.Error.Message); msg != "" {
+				return msg
+			}
+			if msg := strings.TrimSpace(parsed.Error.Detail); msg != "" {
+				return msg
+			}
+		}
+		if msg := strings.TrimSpace(parsed.Message); msg != "" {
+			return msg
+		}
+		if msg := strings.TrimSpace(parsed.Detail); msg != "" {
+			return msg
+		}
+	}
+	if len(trimmed) > 240 {
+		return trimmed[:240]
+	}
+	return trimmed
+}
+
+func isGrokModelSpecificRateLimit(modelScope, body string) bool {
+	scope := normalizeGrokModelKey(modelScope)
+	if scope == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	if msg := extractGrokErrorMessage(body); msg != "" {
+		lower += " " + strings.ToLower(msg)
+	}
+	if strings.TrimSpace(lower) == "" {
+		return false
+	}
+	if strings.Contains(lower, scope) {
+		return true
+	}
+	for _, kw := range []string{
+		"grok-4",
+		"grok-420",
+		"grok-4-1",
+		"thinking",
+		"deepsearch",
+		"deepersearch",
+		"supergrok",
+		"upgrade",
+		"subscription",
+		"premium",
+		"free tier",
+		"free user",
+		"free account",
+		"entitlement",
+		"model",
+		"quota",
+		"reached your limit",
+		"reached the limit",
+		"you've reached",
+		"limit for",
+		"usage limit",
+		"daily limit",
+		"hourly limit",
+		"message limit",
+		"image limit",
+		"image generation limit",
+		"generation limit",
+		"credits",
+		"switch to",
+		"try grok-3",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *GrokProvider) reportOutcomeByID(id string, success bool, statusCode int, errMsg string) {
+	p.reportOutcomeForModelByID(id, "", success, statusCode, errMsg)
+}
+
+func (p *GrokProvider) reportOutcomeForModelByID(id, modelScope string, success bool, statusCode int, errMsg string) {
 	p.mu.Lock()
 	var acct *grokAccount
 	for _, a := range p.accounts {
@@ -924,6 +1121,9 @@ func (p *GrokProvider) reportOutcomeByID(id string, success bool, statusCode int
 	now := time.Now()
 	if success {
 		acct.LastError = ""
+		if key := normalizeGrokModelKey(modelScope); key != "" && acct.ModelCooldowns != nil {
+			delete(acct.ModelCooldowns, key)
+		}
 		p.mu.Unlock()
 		return
 	}
@@ -939,9 +1139,21 @@ func (p *GrokProvider) reportOutcomeByID(id string, success bool, statusCode int
 		needPersist = true
 		needRebalance = true
 	} else if statusCode == http.StatusTooManyRequests {
-		acct.Status = accounts.StatusRateLimited
-		acct.CooldownUntil = now.Add(10 * time.Minute)
-		needPersist = true
+		if modelScope != "" && isGrokModelSpecificRateLimit(modelScope, errMsg) {
+			if acct.ModelCooldowns == nil {
+				acct.ModelCooldowns = make(map[string]time.Time)
+			}
+			acct.ModelCooldowns[normalizeGrokModelKey(modelScope)] = now.Add(10 * time.Minute)
+			detail := extractGrokErrorMessage(errMsg)
+			if detail == "" {
+				detail = "model quota rate limited"
+			}
+			acct.LastError = fmt.Sprintf("模型 %s 限流 (429): %s", modelScope, detail)
+		} else {
+			acct.Status = accounts.StatusRateLimited
+			acct.CooldownUntil = now.Add(10 * time.Minute)
+			needPersist = true
+		}
 	}
 	if needRebalance {
 		p.rebalanceLocked(now)
@@ -1623,6 +1835,7 @@ func (p *GrokProvider) ExecuteAccountActionWithOpts(id, action string, headless 
 	case "activate", "enable":
 		target.Status = accounts.StatusActive
 		target.CooldownUntil = time.Time{}
+		target.ModelCooldowns = nil
 		target.ActivatedAt = time.Now()
 		p.mu.Unlock()
 		go p.persistToDB()
@@ -1727,6 +1940,7 @@ func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interf
 			a.Status = accounts.StatusActive
 			a.LastError = ""
 			a.CooldownUntil = time.Time{}
+			a.ModelCooldowns = nil
 			a.ActivatedAt = time.Now()
 			a.LastAction = "update_cookie"
 			a.LastActionOK = true
@@ -1789,13 +2003,8 @@ func (p *GrokProvider) UpdateAccountRemark(id, remark string) (map[string]interf
 	}, nil
 }
 
-// ChatCompletion 对话实现（支持流式 SSE 与完整文本）
+// ChatCompletion 对话实现（支持流式 SSE、完整文本与多账号容灾轮转）
 func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialtypes.APIRequest) (<-chan string, func(), error) {
-	lease, err := p.leaseAccount(nil)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	upstreamModel, modelMode := p.resolveUpstreamModel(ctx, originalReq.Model, false)
 
 	// 拼接提示词
@@ -1829,91 +2038,146 @@ func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialt
 		return nil, nil, err
 	}
 
+	excluded := make(map[string]bool)
+	maxAttempts := 10
+	p.mu.RLock()
+	if totalAccs := len(p.accounts); totalAccs > 0 && totalAccs < maxAttempts {
+		maxAttempts = totalAccs
+	}
+	p.mu.RUnlock()
+
 	reqURL := p.baseURL + "/rest/app-chat/conversations/new"
-	resp, _, err := p.doRequestWithProxyFallback(ctx, lease.Proxy, func() (*http.Request, error) {
-		req, reqErr := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewReader(bodyBytes))
-		if reqErr != nil {
-			return nil, reqErr
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", grokBrowserUserAgent)
-		req.Header.Set("Origin", p.baseURL)
-		req.Header.Set("Referer", p.baseURL+"/")
-		req.Header.Set("Cookie", lease.Cookie)
-		req.Header.Set("Accept", "text/event-stream")
-		return req, nil
-	})
-	if err != nil {
-		p.reportOutcomeByID(lease.ID, false, 0, err.Error())
-		return nil, nil, err
-	}
 
-	if resp.StatusCode == 429 {
-		resp.Body.Close()
-		p.reportOutcomeByID(lease.ID, false, 429, "Rate limit 429")
-		return nil, nil, errors.New("grok upstream rate limited (429)")
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		resp.Body.Close()
-		p.reportOutcomeByID(lease.ID, false, resp.StatusCode, "Invalid credentials")
-		return nil, nil, fmt.Errorf("grok upstream invalid credentials (%d)", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		p.reportOutcomeByID(lease.ID, false, resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode))
-		return nil, nil, fmt.Errorf("grok upstream returned HTTP %d", resp.StatusCode)
-	}
-
-	tokenChan := make(chan string, 100)
-	cancel := func() {
-		_ = resp.Body.Close()
-	}
-
-	go func() {
-		defer close(tokenChan)
-		defer resp.Body.Close()
-
-		scanner := bufio.NewScanner(resp.Body)
-		// Grok 可能输出很长的 JSON 行
-		buf := make([]byte, 64*1024)
-		scanner.Buffer(buf, 1024*1024)
-
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
+		lease, leaseErr := p.leaseAccountForModel(excluded, upstreamModel)
+		if leaseErr != nil {
+			if lastErr == nil {
+				lastErr = leaseErr
 			}
-			if strings.HasPrefix(line, "data: ") {
-				line = strings.TrimPrefix(line, "data: ")
-			}
+			break
+		}
+		excluded[lease.ID] = true
 
-			// 解析 Grok 响应行
-			var parsed struct {
-				Token  string `json:"token"`
-				Result struct {
-					Response struct {
-						Token string `json:"token"`
-					} `json:"response"`
-				} `json:"result"`
+		resp, _, reqErr := p.doRequestWithProxyFallback(ctx, lease.Proxy, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewReader(bodyBytes))
+			if err != nil {
+				return nil, err
 			}
-			if err := json.Unmarshal([]byte(line), &parsed); err == nil {
-				delta := parsed.Token
-				if delta == "" {
-					delta = parsed.Result.Response.Token
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", grokBrowserUserAgent)
+			req.Header.Set("Origin", p.baseURL)
+			req.Header.Set("Referer", p.baseURL+"/")
+			req.Header.Set("Cookie", lease.Cookie)
+			req.Header.Set("Accept", "text/event-stream")
+			return req, nil
+		})
+		if reqErr != nil {
+			p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, 0, reqErr.Error())
+			lastErr = reqErr
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			snippet := readGrokErrorSnippet(resp.Body)
+			resp.Body.Close()
+			p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, http.StatusTooManyRequests, snippet)
+			if detail := extractGrokErrorMessage(snippet); detail != "" {
+				lastErr = fmt.Errorf("grok upstream rate limited (429): %s", detail)
+			} else {
+				lastErr = errors.New("grok upstream rate limited (429)")
+			}
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			snippet := readGrokErrorSnippet(resp.Body)
+			resp.Body.Close()
+			errMsg := "Invalid credentials"
+			if detail := extractGrokErrorMessage(snippet); detail != "" {
+				errMsg = "Invalid credentials: " + detail
+			}
+			p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, resp.StatusCode, errMsg)
+			lastErr = fmt.Errorf("grok upstream invalid credentials (%d)", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			snippet := readGrokErrorSnippet(resp.Body)
+			resp.Body.Close()
+			errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+			if detail := extractGrokErrorMessage(snippet); detail != "" {
+				errMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, detail)
+			}
+			p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, resp.StatusCode, errMsg)
+			lastErr = fmt.Errorf("grok upstream returned %s", errMsg)
+			continue
+		}
+
+		tokenChan := make(chan string, 100)
+		cancel := func() {
+			_ = resp.Body.Close()
+		}
+
+		go func(accountID, modelScope string, respBody io.ReadCloser) {
+			defer close(tokenChan)
+			defer respBody.Close()
+
+			scanner := bufio.NewScanner(respBody)
+			// Grok 可能输出很长的 JSON 行
+			buf := make([]byte, 64*1024)
+			scanner.Buffer(buf, 1024*1024)
+
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" {
+					continue
 				}
-				if delta != "" {
-					select {
-					case tokenChan <- delta:
-					case <-ctx.Done():
-						return
+				if strings.HasPrefix(line, "data: ") {
+					line = strings.TrimPrefix(line, "data: ")
+				}
+
+				// 解析 Grok 响应行
+				var parsed struct {
+					Token  string `json:"token"`
+					Result struct {
+						Response struct {
+							Token string `json:"token"`
+						} `json:"response"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(line), &parsed); err == nil {
+					delta := parsed.Token
+					if delta == "" {
+						delta = parsed.Result.Response.Token
+					}
+					if delta != "" {
+						select {
+						case tokenChan <- delta:
+						case <-ctx.Done():
+							return
+						}
 					}
 				}
 			}
-		}
-		p.reportOutcomeByID(lease.ID, true, 200, "")
-	}()
+			p.reportOutcomeForModelByID(accountID, modelScope, true, 200, "")
+		}(lease.ID, upstreamModel, resp.Body)
 
-	return tokenChan, cancel, nil
+		return tokenChan, cancel, nil
+	}
+
+	if lastErr == nil {
+		lastErr = ErrNoGrokAccountAvailable
+	}
+	return nil, nil, lastErr
 }
 
 // GrokImageItem 单张生成的图像元数据。
@@ -2138,6 +2402,10 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 	}
 
 	upstreamModel, modelMode := p.resolveUpstreamModel(ctx, requestedModel, true)
+	rateLimitScope := strings.TrimSpace(requestedModel)
+	if rateLimitScope == "" {
+		rateLimitScope = upstreamModel
+	}
 	if count <= 0 {
 		count = 1
 	}
@@ -2156,7 +2424,7 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 	var traceParts []string
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lease, err := p.leaseAccount(excluded)
+		lease, err := p.leaseAccountForModel(excluded, rateLimitScope)
 		if err != nil {
 			if lastErr == nil {
 				lastErr = err
@@ -2246,15 +2514,20 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
+			snippet := readGrokErrorSnippet(resp.Body)
 			resp.Body.Close()
-			p.reportOutcomeByID(lease.ID, false, resp.StatusCode, "Rate limited")
-			lastErr = fmt.Errorf("grok account %s rate limited (429)", lease.ID)
+			p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, resp.StatusCode, snippet)
+			detail := extractGrokErrorMessage(snippet)
+			if detail == "" {
+				detail = "Rate limited"
+			}
+			lastErr = fmt.Errorf("grok account %s rate limited (429): %s", lease.ID, detail)
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
 				Email:     lease.Email,
 				Proxy:     lease.Proxy,
 				Status:    resp.StatusCode,
-				Error:     "Rate limited",
+				Error:     detail,
 			}
 			res.Spans = append(res.Spans, span)
 			traceParts = append(traceParts, fmt.Sprintf("%s(429:rate_limit)", lease.ID))

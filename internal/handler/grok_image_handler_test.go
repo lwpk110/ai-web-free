@@ -2,8 +2,10 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -237,5 +239,163 @@ func TestGrokImageEditsReturnsBadRequest(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "Grok does not support image editing") {
 		t.Fatalf("expected rejection message, got: %s", w.Body.String())
+	}
+}
+
+func TestGrokNonGrokPrefixedModelsRoutingImageAndChat(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	fakeImageBytes := []byte("GROK_IMAGINE_AGENT_JPEG")
+	expectedB64 := base64.StdEncoding.EncodeToString(fakeImageBytes)
+	var seenImageModelNames []string
+	var seenChatModelNames []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"models": [
+					{"modelId": "grok-3", "modelMode": "MODEL_MODE_FAST"},
+					{"modelId": "imagine-agent-mode"},
+					{"modelId": "imagine-video-prompt-enhance"},
+					{"modelId": "build"},
+					{"modelId": "custom-grok-catalog-canvas"}
+				],
+				"defaultFreeModel": "grok-3"
+			}`))
+		case "/rest/app-chat/conversations/new":
+			var body struct {
+				ModelName             string `json:"modelName"`
+				EnableImageGeneration bool   `json:"enableImageGeneration"`
+			}
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if body.EnableImageGeneration {
+				seenImageModelNames = append(seenImageModelNames, body.ModelName)
+				payload := `data: {"result":{"response":{"cardAttachment":{"jsonData":"{\"image_chunk\":{\"imageUrl\":\"users/test/generated/img-agent/image.jpg\",\"imageUuid\":\"img-agent\"}}","type":"IMAGE"}}}}`
+				_, _ = w.Write([]byte(payload + "\n\n"))
+			} else {
+				seenChatModelNames = append(seenChatModelNames, body.ModelName)
+				payload := `data: {"result":{"response":{"token":"routed:` + body.ModelName + `"}}}`
+				_, _ = w.Write([]byte(payload + "\n\n"))
+			}
+		case "/users/test/generated/img-agent/image.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(fakeImageBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	grokProv := provider.NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	grokProv.SetAssetBaseURL(ts.URL)
+	grokProv.AddAccounts([]string{"sso=grok-routing-tok; sso-rw=grok-routing-tok"}, false)
+	if _, err := grokProv.RefreshModels(context.Background()); err != nil {
+		t.Fatalf("RefreshModels failed: %v", err)
+	}
+
+	reg := provider.NewRegistry()
+	reg.Register(grokProv)
+
+	// Empty ChatGPT pool (no conduit_token / no accounts) ensures any misrouting to ChatGPT fails immediately.
+	emptyPool := accounts.NewPool(nil)
+	cfg := &config.Config{StreamMode: true}
+	rt := &GatewayRuntime{
+		AccountPool: emptyPool,
+		AuditLog:    audit.NewRingBuffer(100, "", 0),
+		Config:      cfg,
+	}
+
+	imgH := NewImageHandler(emptyPool, cfg)
+	imgH.SetRegistry(reg)
+	imgH.SetRuntime(rt)
+
+	chatH := NewChatHandler(emptyPool, cfg)
+	chatH.SetRegistry(reg)
+	chatH.SetRuntime(rt)
+
+	r := gin.New()
+	r.POST("/v1/images/generations", imgH.Generations)
+	r.POST("/v1/images/edits", imgH.Edits)
+	r.POST("/v1/chat/completions", chatH.Nightmare)
+	r.POST("/v1/responses", chatH.Responses)
+
+	// 1. /v1/images/generations routes imagine-agent-mode, imagine-agent-mode-v2, build, and dynamic catalog model to Grok
+	for _, m := range []string{"imagine-agent-mode", "imagine-agent-mode-v2", "build", "custom-grok-catalog-canvas"} {
+		reqBody, _ := json.Marshal(map[string]any{
+			"prompt":          "cinematic neon city",
+			"model":           m,
+			"response_format": "b64_json",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for image model %q, got %d: %s", m, w.Code, w.Body.String())
+		}
+		if w.Header().Get("X-Image-Provider") != "grok" {
+			t.Fatalf("expected X-Image-Provider=grok for %q, got %q", m, w.Header().Get("X-Image-Provider"))
+		}
+	}
+
+	// 2. GenerateImageData (used by studio_image_generate MCP tool) routes imagine-agent-mode to Grok
+	_, b64, usedModel, err := imgH.GenerateImageData(context.Background(), "studio prompt", "imagine-agent-mode", "1024x1024")
+	if err != nil {
+		t.Fatalf("GenerateImageData(imagine-agent-mode) failed: %v", err)
+	}
+	if b64 != expectedB64 || usedModel != "imagine-agent-mode" {
+		t.Fatalf("unexpected GenerateImageData result: usedModel=%q b64Len=%d", usedModel, len(b64))
+	}
+
+	// Verify imagine-agent-mode* resolved to executable upstream model grok-3 for image generation
+	if len(seenImageModelNames) < 2 || seenImageModelNames[0] != "grok-3" || seenImageModelNames[1] != "grok-3" {
+		t.Fatalf("expected imagine-agent-mode* to resolve to grok-3 upstream, got %v", seenImageModelNames)
+	}
+
+	// 3. /v1/images/edits rejects imagine-agent-mode consistently as Grok
+	editReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(`{"prompt":"relight","model":"imagine-agent-mode"}`))
+	editReq.Header.Set("Content-Type", "application/json")
+	editW := httptest.NewRecorder()
+	r.ServeHTTP(editW, editReq)
+	if editW.Code != http.StatusBadRequest || !strings.Contains(editW.Body.String(), "Grok does not support image editing") {
+		t.Fatalf("expected 400 Grok edit rejection for imagine-agent-mode, got %d: %s", editW.Code, editW.Body.String())
+	}
+
+	// 4. /v1/chat/completions and /v1/responses route imagine-agent-mode, imagine-video-prompt-enhance, build, and catalog models to Grok
+	for _, m := range []string{"imagine-agent-mode", "imagine-video-prompt-enhance", "build", "custom-grok-catalog-canvas"} {
+		chatBody, _ := json.Marshal(map[string]any{
+			"model": m,
+			"messages": []map[string]any{
+				{"role": "user", "content": "hello"},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(chatBody))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for chat model %q, got %d: %s", m, w.Code, w.Body.String())
+		}
+	}
+
+	respReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"build","input":"hello"}`))
+	respReq.Header.Set("Content-Type", "application/json")
+	respW := httptest.NewRecorder()
+	r.ServeHTTP(respW, respReq)
+	if respW.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /v1/responses model=build, got %d: %s", respW.Code, respW.Body.String())
+	}
+	if len(seenChatModelNames) != 5 {
+		t.Fatalf("expected 5 chat calls routed to Grok, got %d (%v)", len(seenChatModelNames), seenChatModelNames)
+	}
+	if seenChatModelNames[0] != "grok-3" || seenChatModelNames[2] != "build" {
+		t.Fatalf("unexpected resolved chat upstream models: %v", seenChatModelNames)
 	}
 }
