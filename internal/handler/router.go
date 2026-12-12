@@ -58,9 +58,10 @@ type RouterDeps struct {
 	PromptPlaza   *promptplaza.Manager
 	DB            *gorm.DB
 	SyncEngine    *db.SyncEngine
-	StorageEngine storage.StorageEngine
-	VectorStore   vectorstore.VectorStore
-	HealthTracker *health.Tracker
+	StorageEngine     storage.StorageEngine
+	VectorStore       vectorstore.VectorStore
+	HealthTracker     *health.Tracker
+	RuntimeController *RuntimeController
 	// GatewayKeys 网关 API Key / 分组存储；为空时基于 DB 自动创建。
 	GatewayKeys *gatewaykeys.Store
 }
@@ -95,9 +96,10 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		Config:        cfg,
 		DB:            deps.DB,
 		SyncEngine:    deps.SyncEngine,
-		StorageEngine: deps.StorageEngine,
-		VectorStore:   deps.VectorStore,
-		HealthTracker: deps.HealthTracker,
+		StorageEngine:     deps.StorageEngine,
+		VectorStore:       deps.VectorStore,
+		HealthTracker:     deps.HealthTracker,
+		RuntimeController: deps.RuntimeController,
 	}
 	if rt.VectorStore == nil {
 		rt.VectorStore = vectorstore.NewMemoryVectorStore()

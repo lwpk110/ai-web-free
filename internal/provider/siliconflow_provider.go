@@ -29,11 +29,12 @@ type siliconFlowKey struct {
 
 // SiliconFlowProvider 硅基流动永久免费模型号池与多模态网关插件
 type SiliconFlowProvider struct {
-	mu      sync.RWMutex
-	baseURL string
-	keys    []*siliconFlowKey
-	idx     int
-	client  *http.Client
+	mu         sync.RWMutex
+	baseURL    string
+	keys       []*siliconFlowKey
+	configKeys map[string]bool
+	idx        int
+	client     *http.Client
 }
 
 // NewSiliconFlowProvider 创建硅基流动 Provider 实例
@@ -81,6 +82,65 @@ func (p *SiliconFlowProvider) AddKeys(keys []string) int {
 		}
 	}
 	return added
+}
+
+// SyncConfigKeys 按系统配置同步硅基流动 Key（新增未存在条目，移除仅由旧系统配置注入且已删除的条目，保留手工导入 Key）。
+func (p *SiliconFlowProvider) SyncConfigKeys(keys []string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	desired := make(map[string]bool, len(keys))
+	ordered := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
+		if trimmed != "" && !desired[trimmed] {
+			desired[trimmed] = true
+			ordered = append(ordered, trimmed)
+		}
+	}
+
+	next := make([]*siliconFlowKey, 0, len(p.keys)+len(ordered))
+	existing := make(map[string]bool, len(p.keys))
+	nextConfigKeys := make(map[string]bool, len(ordered))
+	for _, k := range p.keys {
+		if k == nil {
+			continue
+		}
+		if p.configKeys[k.Key] && !desired[k.Key] {
+			continue
+		}
+		next = append(next, k)
+		existing[k.Key] = true
+		if p.configKeys[k.Key] && desired[k.Key] {
+			nextConfigKeys[k.Key] = true
+		}
+	}
+
+	remarksMap := loadProviderRemarksMap("siliconflow")
+	for _, trimmed := range ordered {
+		if existing[trimmed] {
+			continue
+		}
+		item := &siliconFlowKey{Key: trimmed}
+		if remarksMap != nil {
+			item.Remark = remarksMap[stableProviderCredID("siliconflow", trimmed)]
+		}
+		next = append(next, item)
+		existing[trimmed] = true
+		nextConfigKeys[trimmed] = true
+	}
+
+	p.keys = next
+	p.configKeys = nextConfigKeys
+	if len(p.keys) == 0 {
+		p.idx = 0
+	} else {
+		p.idx = p.idx % len(p.keys)
+	}
 }
 
 func (p *SiliconFlowProvider) nextKey() (string, int, error) {

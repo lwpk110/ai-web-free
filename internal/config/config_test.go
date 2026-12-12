@@ -81,3 +81,49 @@ func TestGetBoolEnvInvalid(t *testing.T) {
 		t.Error("getBoolEnv with invalid value should return default (true)")
 	}
 }
+
+func TestCatalogHotReloadMetadataConsistency(t *testing.T) {
+	items := Catalog()
+	if len(items) == 0 {
+		t.Fatal("expected non-empty catalog")
+	}
+
+	byKey := make(map[string]SettingSpec, len(items))
+	for _, spec := range items {
+		byKey[spec.Key] = spec
+		if spec.ReadOnlyBootstrap {
+			if !spec.RequiresRestart {
+				t.Errorf("%s is ReadOnlyBootstrap=true, expected RequiresRestart=true", spec.Key)
+			}
+			if spec.HotReloadable {
+				t.Errorf("%s is ReadOnlyBootstrap=true, expected HotReloadable=false", spec.Key)
+			}
+		} else if spec.RequiresRestart {
+			if spec.HotReloadable {
+				t.Errorf("%s is RequiresRestart=true, expected HotReloadable=false", spec.Key)
+			}
+		} else if !spec.HotReloadable {
+			t.Errorf("%s expected HotReloadable=true when not ReadOnlyBootstrap/RequiresRestart", spec.Key)
+		}
+	}
+
+	if storageSpec, ok := byKey["STORAGE_DIR"]; !ok || !storageSpec.RequiresRestart || storageSpec.HotReloadable || storageSpec.ReadOnlyBootstrap {
+		t.Fatalf("expected STORAGE_DIR to be editable but RequiresRestart=true, got %+v", storageSpec)
+	}
+	for _, hotKey := range []string{
+		"KAMI_AUTO_RENEW",
+		"KAMI_HEADLESS",
+		"FREE_ACCOUNTS",
+		"FREE_ACCOUNTS_NUM",
+		"PROMPT_SYNC_INTERVAL_HOURS",
+		"CLASH_SYNC_INTERVAL_HOURS",
+		"DEBUG_SENTINEL",
+		"AUDIT_LOG_FILE",
+		"QINIU_ACCESS_KEY",
+	} {
+		spec, ok := byKey[hotKey]
+		if !ok || !spec.HotReloadable || spec.RequiresRestart {
+			t.Fatalf("expected %s to be HotReloadable=true, got %+v", hotKey, spec)
+		}
+	}
+}

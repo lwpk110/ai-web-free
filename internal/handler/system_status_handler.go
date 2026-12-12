@@ -296,7 +296,19 @@ func (h *AdminHandler) collectSubsystemHealth() []health.SubsystemHealth {
 		if rp.Source == config.DataSourceWorktreeFallback || rp.Source == config.DataSourceIsolated || rp.Source == config.DataSourceEnvHome {
 			sourceSuffix = fmt.Sprintf("（%s: %s）", rp.Source, rp.DataRoot)
 		}
-		switch h.runtime.StorageEngine.(type) {
+		switch eng := h.runtime.StorageEngine.(type) {
+		case *storage.TieredStorageEngine:
+			detail := "本地磁盘存储引擎就绪" + sourceSuffix
+			if eng != nil && eng.GetQiniuClient() != nil {
+				detail = "分层云备份存储引擎就绪（本地磁盘 + 七牛云 Kodo）" + sourceSuffix
+			}
+			subsystems = append(subsystems, health.SubsystemHealth{
+				Name:   "storage_engine",
+				Label:  "媒体存储引擎",
+				Status: "healthy",
+				Detail: detail,
+				Meta:   storageMeta,
+			})
 		case *storage.LocalStorageEngine:
 			subsystems = append(subsystems, health.SubsystemHealth{
 				Name:   "storage_engine",

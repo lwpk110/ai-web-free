@@ -41,10 +41,11 @@ type GatewayRuntime struct {
 	Config        *config.Config
 	DB            *gorm.DB
 	SyncEngine    *db.SyncEngine
-	StorageEngine storage.StorageEngine
-	VectorStore   vectorstore.VectorStore
-	HealthTracker *health.Tracker
-	MCPRegistry   *mcp.Registry
+	StorageEngine     storage.StorageEngine
+	VectorStore       vectorstore.VectorStore
+	HealthTracker     *health.Tracker
+	RuntimeController *RuntimeController
+	MCPRegistry       *mcp.Registry
 }
 
 // FailoverOptions 控制单次请求账号容灾尝试策略与能力过滤。

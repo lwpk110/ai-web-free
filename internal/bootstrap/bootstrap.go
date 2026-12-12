@@ -388,9 +388,15 @@ func Init() (*App, error) {
 		accountsToPersist = append(accountsToPersist, acct)
 	}
 
-	// 7. FREE_ACCOUNTS — 自动生成 UUID 账号
-	if cfg.FreeAccounts {
-		for i := 0; i < cfg.FreeAccountsNum; i++ {
+	// 7. FREE_ACCOUNTS — 自动生成 UUID 账号（按当前已加载 noauth 缺口补齐，避免重启重复叠加）
+	if cfg.FreeAccounts && cfg.FreeAccountsNum > 0 {
+		existingNoAuth := 0
+		for _, a := range accs {
+			if a != nil && a.Type == accounts.TypeNoAuth && !a.IsTemporary {
+				existingNoAuth++
+			}
+		}
+		for i := existingNoAuth; i < cfg.FreeAccountsNum; i++ {
 			uid := uuid.NewString()
 			acct := accounts.CreateAccount(uid, accounts.TypeNoAuth, profiles)
 			acct.Proxy = proxyPool.Allocate()
@@ -485,78 +491,11 @@ func Init() (*App, error) {
 	provider.ApplyConfig(reg, &cfg)
 
 	// 注册路由与生产级号池运维组件
-	defaultProxy := cfg.ProxyURL
-	if defaultProxy == "" {
-		defaultProxy = cfg.HTTPProxy
-	}
-	if defaultProxy == "" && len(proxies) > 0 {
-		defaultProxy = proxies[0]
-	}
+	defaultProxy := handler.ResolveDefaultProxy(&cfg, proxyPool)
 	auditLog := audit.NewRingBuffer(1000, cfg.AuditLogFile, cfg.AuditLogMaxMB)
 	kamiWorker = provider.NewKamiRenewWorker(accountPool, defaultProxy, cfg.KamiHeadless, chatgptPlugin.PersistAccessTokens, auditLog)
 	chatgptPlugin.SetAuditLog(auditLog)
 	chatgptPlugin.SetKamiWorker(kamiWorker)
-	stopKamiScan := func() {}
-	if cfg.KamiAutoRenew {
-		kamiWorker.Start()
-		healthTracker.RegisterService(
-			"kami_renew_worker",
-			"卡密自动续期 Worker",
-			"worker",
-			"",
-			"串行无头浏览器续期消费者已就绪",
-			true,
-			true,
-		)
-		scanStop := make(chan struct{})
-		stopKamiScan = func() { close(scanStop) }
-		go func() {
-			firstScan := time.NewTimer(15 * time.Second)
-			ticker := time.NewTicker(10 * time.Minute)
-			defer firstScan.Stop()
-			defer ticker.Stop()
-			for {
-				select {
-				case <-scanStop:
-					return
-				case <-firstScan.C:
-					kamiWorker.EnqueueDue(24 * time.Hour)
-					healthTracker.MarkTick("kami_due_scan", "已完成到期卡密扫描入队")
-				case <-ticker.C:
-					kamiWorker.EnqueueDue(24 * time.Hour)
-					healthTracker.MarkTick("kami_due_scan", "已完成定时到期卡密扫描")
-				}
-			}
-		}()
-		healthTracker.RegisterService(
-			"kami_due_scan",
-			"卡密到期扫描调度",
-			"scheduler",
-			(10 * time.Minute).String(),
-			"每 10 分钟扫描 24 小时内到期的卡密账号",
-			true,
-			true,
-		)
-	} else {
-		healthTracker.RegisterService(
-			"kami_renew_worker",
-			"卡密自动续期 Worker",
-			"worker",
-			"",
-			"已禁用（KAMI_AUTO_RENEW=false）",
-			false,
-			false,
-		)
-		healthTracker.RegisterService(
-			"kami_due_scan",
-			"卡密到期扫描调度",
-			"scheduler",
-			(10 * time.Minute).String(),
-			"已禁用（KAMI_AUTO_RENEW=false）",
-			false,
-			false,
-		)
-	}
 	if database != nil {
 		if grokAny, ok := reg.Get("grok"); ok {
 			if grokProvider, ok := grokAny.(*provider.GrokProvider); ok {
@@ -583,10 +522,8 @@ func Init() (*App, error) {
 	localStorage, storageErr := storage.NewLocalStorageEngine(cfg.StorageDir)
 	if storageErr != nil {
 		storageEngine = storage.NewMemoryStorageEngine()
-	} else if qiniuClient != nil {
-		storageEngine = storage.NewTieredStorageEngine(localStorage, qiniuClient)
 	} else {
-		storageEngine = localStorage
+		storageEngine = storage.NewTieredStorageEngine(localStorage, qiniuClient)
 	}
 
 	voiceStore := provider.NewVoiceCatalogStore(storageEngine)
@@ -612,140 +549,20 @@ func Init() (*App, error) {
 		ProxyFunc:    proxyPool.Allocate,
 		ChatExecutor: handler.NewPoolChatExecutor(rtForPlaza, accountPool, &cfg, reg),
 	})
-	promptSyncInterval := time.Duration(cfg.PromptSyncIntervalHours) * time.Hour
-	stopPromptSync := plazaMgr.StartScheduler(promptSyncInterval)
-	healthTracker.RegisterService(
-		"prompt_plaza_sync",
-		"提示词广场热榜同步",
-		"scheduler",
-		promptSyncInterval.String(),
-		func() string {
-			if cfg.PromptSyncIntervalHours > 0 {
-				return "后台周期性拉取多源提示词与预览图"
-			}
-			return "已禁用（PROMPT_SYNC_INTERVAL_HOURS<=0）"
-		}(),
-		cfg.PromptSyncIntervalHours > 0,
-		cfg.PromptSyncIntervalHours > 0,
-	)
 
-	stopClashSync := func() {}
-	clashSyncEnabled := strings.TrimSpace(cfg.ClashSubURL) != "" && cfg.ClashSyncIntervalHours > 0
-	if clashSyncEnabled {
-		clashStop := make(chan struct{})
-		stopClashSync = func() { close(clashStop) }
-		clashInterval := time.Duration(cfg.ClashSyncIntervalHours) * time.Hour
-		runClashSyncOnce := func() {
-			targetProf := db.NormalizeProfileName(cfg.ClashSubProfile)
-			existingPorts := make(map[string]int)
-			if database != nil {
-				if existing, err := db.LoadProxyRecordsByProfile(database, targetProf); err == nil {
-					for _, r := range existing {
-						if r.Source == "clash_sub" && r.NodeName != "" && r.Port > 0 {
-							existingPorts[r.NodeName] = r.Port
-						}
-					}
-				}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancel()
-			res, err := proxy.SyncClashSubscription(ctx, proxy.ClashSyncOptions{
-				SubURL:          cfg.ClashSubURL,
-				TargetProfile:   targetProf,
-				ListenHost:      cfg.ClashMultiportHost,
-				StartPort:       cfg.ClashMultiportStart,
-				MaxPorts:        cfg.ClashMultiportMax,
-				ExcludeRegex:    cfg.ClashExcludeRegex,
-				PriorityRegions: cfg.ClashPriorityRegions,
-				ConfigPath:      cfg.MihomoConfigPath,
-				MihomoAPIURL:    cfg.MihomoAPIURL,
-				MihomoAPISecret: cfg.MihomoAPISecret,
-				WriteConfig:     true,
-				ReloadMihomo:    true,
-				ExistingPorts:   existingPorts,
-			})
-			if err != nil {
-				log.Printf("[ClashSync] 自动同步机场订阅失败: %v", err)
-				healthTracker.MarkTick("clash_multiport_sync", "同步失败: "+err.Error())
-				return
-			}
-			clashRecords := make([]db.ProxyNodeRecord, 0, len(res.MappedNodes))
-			for _, item := range res.MappedNodes {
-				clashRecords = append(clashRecords, db.ProxyNodeRecord{
-					Profile:  targetProf,
-					URL:      item.ProxyURL,
-					NodeName: item.NodeName,
-					Region:   item.Region,
-					Source:   "clash_sub",
-					Port:     item.Port,
-					Protocol: "http",
-					Status:   "active",
-				})
-			}
-			if database != nil {
-				_ = db.ReplaceClashProxiesByProfile(database, targetProf, clashRecords)
-			}
-			if proxyPool.ActiveProfile() == targetProf {
-				records, _ := db.LoadProxyRecordsByProfile(database, targetProf)
-				urls := make([]string, 0, len(records))
-				metas := make(map[string]proxy.NodeMeta, len(records))
-				for _, r := range records {
-					urls = append(urls, r.URL)
-					metas[r.URL] = proxy.NodeMeta{
-						Profile:  r.Profile,
-						NodeName: r.NodeName,
-						Region:   r.Region,
-						Source:   r.Source,
-						Port:     r.Port,
-					}
-				}
-				proxyPool.Replace(urls)
-				proxyPool.SetNodeMetas(metas)
-				accountPool.ReconcileProxies(
-					func(u string) bool { return !proxyPool.Contains(u) || !proxyPool.IsHealthy(u) },
-					func(excl map[string]bool) string { return proxyPool.AllocateHealthy(excl) },
-				)
-			}
-			detail := fmt.Sprintf("已同步 %d 个多端口节点 (%d..%d) 至 Profile %s", res.MappedCount, res.StartPort, res.EndPort, targetProf)
-			log.Printf("[ClashSync] %s", detail)
-			healthTracker.MarkTick("clash_multiport_sync", detail)
-		}
-		go func() {
-			firstTimer := time.NewTimer(5 * time.Second)
-			ticker := time.NewTicker(clashInterval)
-			defer firstTimer.Stop()
-			defer ticker.Stop()
-			for {
-				select {
-				case <-clashStop:
-					return
-				case <-firstTimer.C:
-					runClashSyncOnce()
-				case <-ticker.C:
-					runClashSyncOnce()
-				}
-			}
-		}()
-		healthTracker.RegisterService(
-			"clash_multiport_sync",
-			"Clash 订阅多端口同步器",
-			"scheduler",
-			clashInterval.String(),
-			fmt.Sprintf("自动拉取机场订阅并映射端口 %d..%d 至 Profile %s", cfg.ClashMultiportStart, cfg.ClashMultiportStart+cfg.ClashMultiportMax-1, cfg.ClashSubProfile),
-			true,
-			true,
-		)
-	} else {
-		healthTracker.RegisterService(
-			"clash_multiport_sync",
-			"Clash 订阅多端口同步器",
-			"scheduler",
-			"",
-			"未启用自动定时同步（未设置 CLASH_SUB_URL 或 CLASH_SYNC_INTERVAL_HOURS<=0，支持管理台手动触发）",
-			false,
-			false,
-		)
-	}
+	runtimeCtrl := handler.NewRuntimeController(handler.RuntimeControllerDeps{
+		AccountPool:   accountPool,
+		ProxyPool:     proxyPool,
+		Registry:      reg,
+		Config:        &cfg,
+		KamiWorker:    kamiWorker,
+		AuditLog:      auditLog,
+		PromptPlaza:   plazaMgr,
+		DB:            database,
+		StorageEngine: storageEngine,
+		HealthTracker: healthTracker,
+	})
+	runtimeCtrl.Start(&cfg)
 
 	gwSecret := strings.TrimSpace(os.Getenv("GATEWAY_KEY_SECRET"))
 	if gwSecret == "" {
@@ -843,15 +660,8 @@ func Init() (*App, error) {
 				}
 				if changedTables["system_setting_records"] > 0 {
 					applyDBSystemSettings(database, &cfg, curProf)
-					syncRuntimeAndChatGPTConfig(&cfg, rp)
-					provider.ApplyConfig(reg, &cfg)
-					applyPoolPolicy(accountPool, "chatgpt", accounts.TypeFree)
-					applyPoolPolicy(accountPool, "chatgpt", accounts.TypePUID)
-					accountPool.Rebalance()
-					if cfg.ProxyURL != "" && !proxyPool.Contains(cfg.ProxyURL) {
-						proxyPool.Replace(append(proxyPool.List(), cfg.ProxyURL))
-					}
-					log.Printf("[DB Sync] 检测到远程系统配置变更，已自动热重载内存配置与号池策略 (profile=%s)", curProf)
+					runtimeCtrl.ApplyRuntimeSettings(&cfg)
+					log.Printf("[DB Sync] 检测到远程系统配置变更，已自动热重载内存配置、后台开关与号池策略 (profile=%s)", curProf)
 				}
 			},
 			OnStatusChange: func(st db.SyncStatus) {
@@ -901,19 +711,20 @@ func Init() (*App, error) {
 	}
 
 	router := handler.RegisterRouterWithDeps(handler.RouterDeps{
-		AccountPool:   accountPool,
-		ProxyPool:     proxyPool,
-		Registry:      reg,
-		Config:        &cfg,
-		KamiWorker:    kamiWorker,
-		AuditLog:      auditLog,
-		OpsLog:        opsLog,
-		PromptPlaza:   plazaMgr,
-		DB:            database,
-		SyncEngine:    syncEngine,
-		GatewayKeys:   gwStore,
-		StorageEngine: storageEngine,
-		HealthTracker: healthTracker,
+		AccountPool:       accountPool,
+		ProxyPool:         proxyPool,
+		Registry:          reg,
+		Config:            &cfg,
+		KamiWorker:        kamiWorker,
+		AuditLog:          auditLog,
+		OpsLog:            opsLog,
+		PromptPlaza:       plazaMgr,
+		DB:                database,
+		SyncEngine:        syncEngine,
+		GatewayKeys:       gwStore,
+		StorageEngine:     storageEngine,
+		HealthTracker:     healthTracker,
+		RuntimeController: runtimeCtrl,
 	})
 
 	return &App{
@@ -931,20 +742,7 @@ func Init() (*App, error) {
 			healthTracker.MarkRunning("account_health_check", false, "已停止")
 			stopTempGC()
 			healthTracker.MarkRunning("temp_account_gc", false, "已停止")
-			stopKamiScan()
-			if cfg.KamiAutoRenew {
-				healthTracker.MarkRunning("kami_due_scan", false, "已停止")
-				healthTracker.MarkRunning("kami_renew_worker", false, "已停止")
-			}
-			stopPromptSync()
-			if cfg.PromptSyncIntervalHours > 0 {
-				healthTracker.MarkRunning("prompt_plaza_sync", false, "已停止")
-			}
-			stopClashSync()
-			if clashSyncEnabled {
-				healthTracker.MarkRunning("clash_multiport_sync", false, "已停止")
-			}
-			kamiWorker.Stop()
+			runtimeCtrl.Stop()
 			if instanceLock != nil {
 				_ = instanceLock.Release()
 			}
@@ -1307,4 +1105,5 @@ func syncRuntimeAndChatGPTConfig(cfg *config.Config, rp config.RuntimePaths) {
 	}
 	chatgpt.API_REVERSE_PROXY = cfg.APIReverseProxy
 	chatgpt.FILES_REVERSE_PROXY = cfg.FilesReverseProxy
+	chatgpt.SetDebugSentinel(cfg.DebugSentinel)
 }

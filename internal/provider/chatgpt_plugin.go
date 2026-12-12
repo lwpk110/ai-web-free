@@ -1034,18 +1034,16 @@ func ApplyConfig(reg *Registry, cfg *config.Config) {
 	if reg == nil || cfg == nil {
 		return
 	}
-	if sfKeys := splitConfigKeys(cfg.SiliconFlowAPIKey); len(sfKeys) > 0 {
-		if p, ok := reg.Get("siliconflow"); ok {
-			if sf, ok := p.(*SiliconFlowProvider); ok {
-				sf.AddKeys(sfKeys)
-			}
+	sfKeys := splitConfigKeys(cfg.SiliconFlowAPIKey)
+	if p, ok := reg.Get("siliconflow"); ok {
+		if sf, ok := p.(*SiliconFlowProvider); ok {
+			sf.SyncConfigKeys(sfKeys)
 		}
 	}
-	if dsKeys := splitConfigKeys(cfg.DashScopeAPIKey); len(dsKeys) > 0 {
-		if p, ok := reg.Get("dashscope"); ok {
-			if ds, ok := p.(*DashScopeProvider); ok {
-				ds.AddKeys(dsKeys)
-			}
+	dsKeys := splitConfigKeys(cfg.DashScopeAPIKey)
+	if p, ok := reg.Get("dashscope"); ok {
+		if ds, ok := p.(*DashScopeProvider); ok {
+			ds.SyncConfigKeys(dsKeys)
 		}
 	}
 	if p, ok := reg.Get("local_tts"); ok {
@@ -1066,6 +1064,8 @@ func ApplyConfig(reg *Registry, cfg *config.Config) {
 				grok.SetGrokCredentialLLM(func(ctx context.Context, lines []string) ([]grokCredentialLLMResult, error) {
 					return normalizeGrokCredentialsWithLLM(ctx, siliconFlow, model, lines)
 				})
+			} else {
+				grok.SetGrokCredentialLLM(nil)
 			}
 			polCfg := config.LoadPoolPolicy("grok", "free")
 			grok.SetPolicy(accounts.PoolPolicy{

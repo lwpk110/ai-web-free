@@ -51,6 +51,7 @@ type KamiRenewWorker struct {
 	backoff         []time.Duration
 
 	mu                sync.Mutex
+	lifecycleMu       sync.Mutex
 	queue             []*accounts.Account
 	queued            map[string]bool
 	runningID         string
@@ -63,7 +64,6 @@ type KamiRenewWorker struct {
 	lastRunAt         time.Time
 	lastError         string
 	started           bool
-	closed            bool
 
 	notifyCh chan struct{}
 	stopCh   chan struct{}
@@ -89,8 +89,6 @@ func NewKamiRenewWorker(
 		backoff:         kamiRenewBackoff,
 		queued:          make(map[string]bool),
 		notifyCh:        make(chan struct{}, 1),
-		stopCh:          make(chan struct{}),
-		doneCh:          make(chan struct{}),
 	}
 }
 
@@ -120,43 +118,95 @@ func (w *KamiRenewWorker) SetLoginExecutor(fn KamiLoginExecutor) {
 	w.mu.Unlock()
 }
 
-// IsStarted 返回后台消费 goroutine 是否已启动且尚未停止。
+// SetHeadless 动态更新后台卡密续期是否以无头模式启动浏览器。
+func (w *KamiRenewWorker) SetHeadless(headless bool) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.headless = headless
+	w.mu.Unlock()
+}
+
+// Headless 返回当前配置的无头浏览器模式。
+func (w *KamiRenewWorker) Headless() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.headless
+}
+
+// SetDefaultProxy 动态更新后台卡密续期使用的兜底代理地址。
+func (w *KamiRenewWorker) SetDefaultProxy(proxyURL string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.defaultProxy = strings.TrimSpace(proxyURL)
+	w.mu.Unlock()
+}
+
+// IsStarted 返回后台消费 goroutine 是否处于运行中。
 func (w *KamiRenewWorker) IsStarted() bool {
 	if w == nil {
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.started && !w.closed
+	return w.started
 }
 
-// Start 启动单消费者串行消费 goroutine。幂等。
+// Start 启动单消费者串行消费 goroutine，支持 Stop 后幂等重启。
 func (w *KamiRenewWorker) Start() {
+	if w == nil {
+		return
+	}
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+
 	w.mu.Lock()
-	if w.started || w.closed {
+	if w.started {
 		w.mu.Unlock()
 		return
 	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	w.stopCh = stopCh
+	w.doneCh = doneCh
 	w.started = true
 	w.mu.Unlock()
 
-	go w.loop()
+	go w.loop(stopCh, doneCh)
 }
 
-// Stop 优雅停止后台消费 goroutine。
+// Stop 优雅停止后台消费 goroutine 并清理未开始处理的排队状态，支持重复调用与后续重启。
 func (w *KamiRenewWorker) Stop() {
+	if w == nil {
+		return
+	}
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+
 	w.mu.Lock()
-	if w.closed {
+	if !w.started {
 		w.mu.Unlock()
 		return
 	}
-	wasStarted := w.started
-	w.closed = true
-	close(w.stopCh)
+	stopCh := w.stopCh
+	doneCh := w.doneCh
+	w.started = false
+	w.stopCh = nil
+	w.doneCh = nil
+	w.clearQueueLocked("自动续期已停止，已取消排队")
+	if stopCh != nil {
+		close(stopCh)
+	}
 	w.mu.Unlock()
 
-	if wasStarted {
-		<-w.doneCh
+	if doneCh != nil {
+		<-doneCh
 	}
 }
 
@@ -239,7 +289,7 @@ func (w *KamiRenewWorker) Enqueue(acct *accounts.Account, reason string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.started || w.closed {
+	if !w.started {
 		return false
 	}
 	if w.queued[acct.ID] || w.runningID == acct.ID {
@@ -262,12 +312,15 @@ func (w *KamiRenewWorker) Enqueue(acct *accounts.Account, reason string) bool {
 	return true
 }
 
-func (w *KamiRenewWorker) clearQueuedAccountState(acct *accounts.Account) {
+func (w *KamiRenewWorker) clearQueuedAccountState(acct *accounts.Account, summary string) {
 	if acct == nil {
 		return
 	}
+	if summary == "" {
+		summary = "已取消自动续期排队"
+	}
 	if w.pool != nil {
-		w.pool.ClearAccountQueuedAction(acct.ID, "已取消自动续期排队")
+		w.pool.ClearAccountQueuedAction(acct.ID, summary)
 		w.pool.SetAccountRenewState(acct.ID, "idle")
 		return
 	}
@@ -280,8 +333,26 @@ func (w *KamiRenewWorker) clearQueuedAccountState(acct *accounts.Account) {
 	acct.RenewState = "idle"
 	acct.LastAction = "renew"
 	acct.LastActionOK = false
-	acct.LastActionSummary = "已取消自动续期排队"
+	acct.LastActionSummary = summary
 	acct.LastActionAt = time.Now()
+}
+
+func (w *KamiRenewWorker) clearQueueLocked(summary string) int {
+	if len(w.queue) == 0 {
+		return 0
+	}
+	removed := make([]*accounts.Account, 0, len(w.queue))
+	for _, item := range w.queue {
+		if item != nil {
+			removed = append(removed, item)
+		}
+	}
+	w.queue = nil
+	w.queued = make(map[string]bool)
+	for _, item := range removed {
+		w.clearQueuedAccountState(item, summary)
+	}
+	return len(removed)
 }
 
 // CancelQueued 从自动续期等待队列中移除指定账号（如果尚未开始运行）。
@@ -329,7 +400,7 @@ func (w *KamiRenewWorker) CancelQueuedBatch(accountIDs []string) int {
 	w.queue = next
 	w.refreshQueuePositionsLocked()
 	for _, item := range removed {
-		w.clearQueuedAccountState(item)
+		w.clearQueuedAccountState(item, "已取消自动续期排队")
 	}
 	return len(removed)
 }
@@ -342,21 +413,7 @@ func (w *KamiRenewWorker) CancelAllQueued() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if len(w.queue) == 0 {
-		return 0
-	}
-	removed := make([]*accounts.Account, 0, len(w.queue))
-	for _, item := range w.queue {
-		if item != nil {
-			removed = append(removed, item)
-		}
-	}
-	w.queue = nil
-	w.queued = make(map[string]bool)
-	for _, item := range removed {
-		w.clearQueuedAccountState(item)
-	}
-	return len(removed)
+	return w.clearQueueLocked("已取消自动续期排队")
 }
 
 // EnqueueDue 扫描号池中过期或临期（< within）的卡密账号并入队。
@@ -409,16 +466,21 @@ func (w *KamiRenewWorker) Stats() KamiWorkerStats {
 	return st
 }
 
-func (w *KamiRenewWorker) loop() {
-	defer close(w.doneCh)
+func (w *KamiRenewWorker) loop(stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
 	for {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
 		acct := w.popNext()
 		if acct != nil {
 			w.processOne(acct)
 			continue
 		}
 		select {
-		case <-w.stopCh:
+		case <-stopCh:
 			return
 		case <-w.notifyCh:
 		}

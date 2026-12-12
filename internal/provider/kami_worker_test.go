@@ -362,3 +362,105 @@ func TestKamiRenewWorkerRejectsEnqueueWhenNotStartedOrStopped(t *testing.T) {
 	}
 }
 
+func TestKamiRenewWorkerRestartableSetHeadlessAndStopClearsQueue(t *testing.T) {
+	pool := accounts.NewPool(nil)
+	makeAcct := func(id, email string) *accounts.Account {
+		a := accounts.CreateAccount("", accounts.TypeFree, accounts.DefaultProfiles)
+		a.ID = id
+		a.Email = email
+		a.Password = "p"
+		a.TOTPSecret = "SECRET"
+		a.Status = accounts.StatusExpired
+		pool.AddAccount(a)
+		return a
+	}
+
+	a1 := makeAcct("kw-re-1", "re1@example.com")
+	a2 := makeAcct("kw-re-2", "re2@example.com")
+
+	var muHeadless []bool
+	var proxiesSeen []string
+	started1 := make(chan struct{}, 4)
+	release1 := make(chan struct{})
+
+	w := NewKamiRenewWorker(pool, "http://127.0.0.1:8001", true, nil, nil)
+	w.SetLoginExecutor(func(acct *accounts.Account, defaultProxy string, headless bool) KamiLoginOutcome {
+		muHeadless = append(muHeadless, headless)
+		proxiesSeen = append(proxiesSeen, defaultProxy)
+		if acct.ID == "kw-re-1" {
+			select {
+			case started1 <- struct{}{}:
+			default:
+			}
+			<-release1
+		}
+		return KamiLoginOutcome{
+			Email:       acct.Email,
+			OK:          true,
+			AccessToken: "tok-" + acct.ID,
+			ExpiresAt:   time.Now().Add(48 * time.Hour).Unix(),
+		}
+	})
+
+	// 未启动时 Stop 幂等无 panic
+	w.Stop()
+	w.Start()
+	w.Start() // 重复 Start 幂等
+
+	if !w.Enqueue(a1, "cycle1") || !w.Enqueue(a2, "cycle1") {
+		t.Fatalf("expected both accounts to enqueue in cycle 1")
+	}
+	<-started1
+
+	// Stop 时：kw-re-1 等待完成，仍在队列中的 kw-re-2 必须被清理出瞬态排队状态
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		close(release1)
+	}()
+	w.Stop()
+	w.Stop() // 重复 Stop 幂等无 panic
+
+	if w.IsStarted() {
+		t.Fatalf("expected IsStarted=false after Stop()")
+	}
+	snap2 := pool.ListSnapshots("", "", "re2@example.com")
+	if len(snap2) != 1 || snap2[0].ActiveAction != "" || snap2[0].RenewState != "idle" {
+		t.Fatalf("expected queued account kw-re-2 cleared on Stop(), got %+v", snap2)
+	}
+
+	// 热修改 headless=false 与默认代理后二次 Start
+	w.SetHeadless(false)
+	w.SetDefaultProxy("http://127.0.0.1:9002")
+	if w.Headless() {
+		t.Fatalf("expected Headless()=false after SetHeadless(false)")
+	}
+	w.Start()
+	defer w.Stop()
+
+	if !w.IsStarted() {
+		t.Fatalf("expected IsStarted=true after second Start()")
+	}
+	a2.Status = accounts.StatusExpired
+	a2.Token = ""
+	if !w.Enqueue(a2, "cycle2") {
+		t.Fatalf("expected Enqueue to succeed after second Start()")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := w.Stats()
+		if !st.Running && st.QueueLength == 0 && st.TotalSucceeded == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.Stats().TotalSucceeded != 2 {
+		t.Fatalf("expected 2 succeeded renewals across restart cycles, got %+v", w.Stats())
+	}
+	if len(muHeadless) != 2 || !muHeadless[0] || muHeadless[1] {
+		t.Fatalf("expected headless sequence [true, false], got %+v", muHeadless)
+	}
+	if len(proxiesSeen) != 2 || proxiesSeen[0] != "http://127.0.0.1:8001" || proxiesSeen[1] != "http://127.0.0.1:9002" {
+		t.Fatalf("unexpected proxies seen across SetDefaultProxy: %+v", proxiesSeen)
+	}
+}
+
