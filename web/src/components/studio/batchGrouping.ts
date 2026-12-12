@@ -109,6 +109,9 @@ export interface ProjectCollectionRow<T extends ImageBatchItemInput = ImageBatch
 
 export interface StudioHashParams {
   projectId?: string;
+  seriesId?: string;
+  episodeId?: string;
+  shotId?: string;
   shotIndex?: number;
   roleName?: string;
   workId?: string;
@@ -751,6 +754,15 @@ export function parseStudioHashParams(hash: string): StudioHashParams {
 
   const project = (params.get("project") || params.get("project_id") || "").trim();
   if (project) out.projectId = project;
+
+  const series = (params.get("series") || params.get("series_id") || "").trim();
+  if (series) out.seriesId = series;
+
+  const episode = (params.get("episode") || params.get("episode_id") || "").trim();
+  if (episode) out.episodeId = episode;
+
+  const shotId = (params.get("shot_id") || "").trim();
+  if (shotId) out.shotId = shotId;
 
   const shotRaw = (params.get("shot") || params.get("shot_index") || "").trim();
   if (shotRaw) {
