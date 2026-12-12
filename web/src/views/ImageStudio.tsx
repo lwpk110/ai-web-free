@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   BookmarkPlus,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clapperboard,
   Copy,
   Database,
@@ -11,6 +13,7 @@ import {
   Flame,
   FolderHeart,
   FolderKanban,
+  GitCompare,
   Globe,
   Heart,
   Image as ImageIcon,
@@ -20,6 +23,8 @@ import {
   Loader2,
   Maximize2,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Repeat2,
@@ -68,6 +73,7 @@ import {
   groupProjectCollectionRows,
   parseStudioHashParams,
   resolveAspectRatioCss,
+  resolveImageAspectRatioCss,
   StudioAllWorksDrawer,
   StudioDetailsLineage,
   StudioFilmstrip,
@@ -793,6 +799,17 @@ export const ImageStudio: React.FC = () => {
   const [uncollapsedBatchId, setUncollapsedBatchId] = useState<string | null>(null);
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(false);
+  const [loadedImageMeta, setLoadedImageMeta] = useState<{
+    id: string;
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [comparePair, setComparePair] = useState<{
+    prev: HydratedImageItem;
+    curr: HydratedImageItem;
+  } | null>(null);
 
   // Drawers & Modals state
   const [plazaDrawerOpen, setPlazaDrawerOpen] = useState(false);
@@ -1248,6 +1265,53 @@ export const ImageStudio: React.FC = () => {
     );
   }, [activeCollectionEntry]);
 
+  // 灯箱与对比弹窗键盘快捷键（Escape 关闭，灯箱内 ← / → 切换同批图片）
+  useEffect(() => {
+    if (!lightboxItem && !comparePair) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (comparePair) {
+          setComparePair(null);
+        } else {
+          setLightboxItem(null);
+        }
+        return;
+      }
+      if (!lightboxItem || !activeStageBatch || activeStageBatch.items.length <= 1) {
+        return;
+      }
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const currentIdx = activeStageBatch.items.findIndex(
+        (it) => it.id === lightboxItem.id
+      );
+      if (currentIdx === -1) return;
+      if (e.key === "ArrowRight") {
+        const nextIdx = (currentIdx + 1) % activeStageBatch.items.length;
+        e.preventDefault();
+        setSelectedImageIdx(nextIdx);
+        setLightboxItem(activeStageBatch.items[nextIdx]);
+      } else if (e.key === "ArrowLeft") {
+        const prevIdx =
+          (currentIdx - 1 + activeStageBatch.items.length) %
+          activeStageBatch.items.length;
+        e.preventDefault();
+        setSelectedImageIdx(prevIdx);
+        setLightboxItem(activeStageBatch.items[prevIdx]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxItem, comparePair, activeStageBatch]);
+
   const handleSelectFilmstripId = useCallback(
     (id: string) => {
       setPinnedStageBatchId(null);
@@ -1303,7 +1367,7 @@ export const ImageStudio: React.FC = () => {
         isModalContextActive({
           cloudKeyModalOpen,
           vaultPickerOpen,
-          hasLightboxItem: Boolean(lightboxItem),
+          hasLightboxItem: Boolean(lightboxItem || comparePair),
           target: e.target,
           hasDialogInDom: Boolean(
             document.querySelector('[role="dialog"], [aria-modal="true"]')
@@ -2244,12 +2308,49 @@ export const ImageStudio: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isViewingGenerating, activeCollectionEntry, activeStageItem, handleOpenProjectInDrawer]);
 
+  const derivedFromParentItem = useMemo(() => {
+    if (!activeStageItem?.derivedFrom || activeStageItem.derivedFrom.length === 0) {
+      return null;
+    }
+    for (const ref of activeStageItem.derivedFrom) {
+      const cleanId = ref.replace(/^img:/, "").trim();
+      if (!cleanId) continue;
+      const found = results.find((r) => r.id === cleanId);
+      if (found) return found;
+    }
+    return null;
+  }, [activeStageItem, results]);
+
+  const activeStageMeasuredDim = useMemo(() => {
+    if (
+      activeStageItem &&
+      loadedImageMeta &&
+      loadedImageMeta.id === activeStageItem.id &&
+      loadedImageMeta.url === activeStageItem.url
+    ) {
+      return `${loadedImageMeta.width}×${loadedImageMeta.height}`;
+    }
+    return activeStageItem?.size
+      ? activeStageItem.size.replace("x", "×")
+      : "";
+  }, [activeStageItem, loadedImageMeta]);
+
   // 构造舞台「更多 ⋯」菜单项
   const stageMoreItems: StudioMenuItem[] = useMemo(() => {
     if (isViewingGenerating || activeCollectionEntry || !activeStageItem || !activeStageBatch) {
       return [];
     }
-    const items: StudioMenuItem[] = [
+    const items: StudioMenuItem[] = [];
+    if (derivedFromParentItem) {
+      items.push({
+        id: "compare-source",
+        label: "与参考原图对比",
+        icon: <GitCompare size={13} />,
+        onClick: () =>
+          setComparePair({ prev: derivedFromParentItem, curr: activeStageItem }),
+      });
+    }
+    items.push(
       {
         id: "send-chat",
         label: "发送到 Chat",
@@ -2302,8 +2403,8 @@ export const ImageStudio: React.FC = () => {
         danger: true,
         dividerBefore: true,
         onClick: () => void handleDeleteOne(activeStageItem),
-      },
-    ];
+      }
+    );
 
     if (activeStageBatch.items.length > 1) {
       items.push({
@@ -2316,14 +2417,24 @@ export const ImageStudio: React.FC = () => {
     }
     return items;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isViewingGenerating, activeCollectionEntry, activeStageItem, activeStageBatch]);
+  }, [
+    isViewingGenerating,
+    activeCollectionEntry,
+    activeStageItem,
+    activeStageBatch,
+    derivedFromParentItem,
+  ]);
 
   // 构造「详情」面板元数据项
   const stageDetailsMetadata: StudioMetadataEntry[] = useMemo(() => {
     if (!activeStageItem || !activeStageBatch) return [];
     const list: StudioMetadataEntry[] = [
       { label: "模型", value: activeStageItem.model || "—", mono: true },
-      { label: "尺寸", value: (activeStageItem.size || "1024x1024").replace("x", "×"), mono: true },
+      {
+        label: "尺寸",
+        value: activeStageMeasuredDim || "1024×1024",
+        mono: true,
+      },
       {
         label: "耗时",
         value: activeStageItem.latencyMs
@@ -2366,7 +2477,7 @@ export const ImageStudio: React.FC = () => {
       list.push({ label: "标签", value: activeStageItem.tags.join(" · ") });
     }
     return list;
-  }, [activeStageItem, activeStageBatch]);
+  }, [activeStageItem, activeStageBatch, activeStageMeasuredDim]);
 
   const filmstripSelectedId = isViewingGenerating
     ? GENERATING_STAGE_ID
@@ -2380,6 +2491,7 @@ export const ImageStudio: React.FC = () => {
     !plazaDrawerOpen &&
     !allWorksDrawerOpen &&
     !lightboxItem &&
+    !comparePair &&
     !cloudKeyModalOpen &&
     !vaultPickerOpen;
 
@@ -2388,7 +2500,14 @@ export const ImageStudio: React.FC = () => {
     : activeCollectionEntry
       ? `本工坊 ${activeCollectionEntry.batchCount} 批 · 图片 ${activeCollectionEntry.totalItemCount} 张`
       : activeStageBatch
-        ? `${formatRelativeTime(activeStageBatch.latestTimestamp) || activeStageBatch.createdAt} · ${activeStageBatch.items.length} 张`
+        ? [
+            formatRelativeTime(activeStageBatch.latestTimestamp) ||
+              activeStageBatch.createdAt,
+            `${activeStageBatch.items.length} 张`,
+            activeStageMeasuredDim,
+          ]
+            .filter(Boolean)
+            .join(" · ")
         : "";
 
   const stageHeaderPrompt = isViewingGenerating
@@ -2602,30 +2721,52 @@ export const ImageStudio: React.FC = () => {
   );
 
   return (
-    <div className="flex-1 grid grid-cols-1 md:grid-cols-[336px_1fr] min-h-0 h-full overflow-hidden relative">
+    <div
+      className={`flex-1 grid grid-cols-1 ${
+        leftPanelCollapsed
+          ? "md:grid-cols-1"
+          : "md:grid-cols-[316px_1fr] lg:grid-cols-[340px_1fr] xl:grid-cols-[360px_1fr]"
+      } min-h-0 h-full overflow-y-auto md:overflow-hidden relative`}
+    >
       {/* Left Independent Parameter Studio Panel */}
       <form
         onSubmit={handleSubmit}
-        className="z-surface border-b md:border-b-0 md:border-r z-border flex flex-col min-h-0 max-h-[56vh] md:max-h-none md:h-full overflow-hidden"
+        className={`z-surface border-b md:border-b-0 md:border-r z-border flex flex-col min-h-0 max-h-[46vh] md:max-h-none md:h-full overflow-hidden ${
+          leftPanelCollapsed ? "md:hidden" : ""
+        }`}
       >
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0 text-xs">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">图像创作参数台</h2>
-              <button
-                type="button"
-                onClick={() => setCloudKeyModalOpen(true)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 text-[11px] font-medium cursor-pointer"
-                title="纯云端推理（无需本地硬件），可随时配置 SILICONFLOW_API_KEY / DASHSCOPE_API_KEY / 字节即梦"
-              >
-                <KeyRound size={11} />
-                <span>云端生图 Key</span>
-              </button>
+        {/* 左栏紧凑头部 */}
+        <div className="px-3.5 py-2.5 border-b z-border flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="p-1.5 bg-indigo-500/10 rounded-lg text-indigo-600 dark:text-indigo-400 shrink-0">
+              <ImageIcon className="w-4 h-4" />
             </div>
-            <p className="z-text-muted mt-1 leading-relaxed">
-              纯云端推理调度，遇到 429 自动隔离切号重绘，按批次与工程血缘持久管理。
-            </p>
+            <div className="min-w-0">
+              <h2 className="text-xs font-semibold z-text flex items-center gap-1.5 truncate">
+                <span>图像工坊</span>
+                {activeImageChannel?.name && (
+                  <span className="text-[10px] font-normal px-1.5 py-0.25 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 shrink-0 truncate max-w-[110px]">
+                    {activeImageChannel.name}
+                  </span>
+                )}
+              </h2>
+              <p className="text-[10px] z-text-muted truncate">
+                纯云端推理 · 429 自动隔离切号重绘
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setCloudKeyModalOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 text-[11px] font-medium cursor-pointer shrink-0 transition-colors"
+            title="纯云端推理（无需本地硬件），可随时配置 SILICONFLOW_API_KEY / DASHSCOPE_API_KEY / 字节即梦"
+          >
+            <KeyRound size={11} />
+            <span>云端生图 Key</span>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-3 min-h-0 text-xs">
 
           {/* Mode Toggle */}
           <div className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
@@ -2727,7 +2868,7 @@ export const ImageStudio: React.FC = () => {
                 <span>{modelsLoading || providersLoading ? "拉取中" : "刷新"}</span>
               </button>
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               {activeModelCards.map((m) => {
                 const active = model === m.id;
                 return (
@@ -2735,7 +2876,7 @@ export const ImageStudio: React.FC = () => {
                     key={m.id}
                     type="button"
                     onClick={() => setModel(m.id)}
-                    className={`w-full p-2 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer border transition-all ${
+                    className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer border transition-all ${
                       active
                         ? "p-card-selected"
                         : "z-border z-canvas z-ghost-btn z-text-sec"
@@ -3174,7 +3315,7 @@ export const ImageStudio: React.FC = () => {
         </div>
 
         {/* Sticky Primary Submit Button */}
-        <div className="p-3.5 border-t z-border z-surface shrink-0">
+        <div className="p-3 border-t z-border z-surface shrink-0">
           <button
             type="submit"
             disabled={loading || !prompt.trim()}
@@ -3197,12 +3338,12 @@ export const ImageStudio: React.FC = () => {
       </form>
 
       {/* Right Pure Creation Workspace: Status Bar + Stage + Filmstrip */}
-      <div className="studio-grid-bg flex flex-col min-h-0 min-w-0 h-full overflow-hidden p-4 gap-3 text-xs">
+      <div className="relative flex-1 flex flex-col min-h-[540px] md:min-h-0 min-w-0 h-full overflow-hidden studio-grid-bg p-2 sm:p-3 gap-2 text-xs">
         {/* Top Status Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-medium ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
                 (imageCapableCount ?? 0) > 0 ? "z-pill-success" : "z-pill-warn"
               }`}
             >
@@ -3224,18 +3365,40 @@ export const ImageStudio: React.FC = () => {
               <button
                 type="button"
                 onClick={() => handleOpenProjectInDrawer(selectedProjectId)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border p-badge-indigo font-medium cursor-pointer hover:opacity-90"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border p-badge-indigo text-[11px] font-medium cursor-pointer hover:opacity-90"
                 title="点击查看该工程完整跨媒体合集"
               >
                 <FolderKanban size={11} />
-                <span className="truncate max-w-[180px]">
+                <span className="truncate max-w-[160px] sm:max-w-[200px]">
                   工程：{selectedProjectTitle}
                 </span>
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setLeftPanelCollapsed((prev) => !prev)}
+              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] cursor-pointer transition-colors ${
+                leftPanelCollapsed
+                  ? "p-badge-indigo font-medium"
+                  : "z-border z-surface z-ghost-btn z-text-muted"
+              }`}
+              title={
+                leftPanelCollapsed
+                  ? "恢复左侧参数配置栏"
+                  : "收起左侧参数配置栏，扩大图像舞台显示面积"
+              }
+            >
+              {leftPanelCollapsed ? (
+                <PanelLeftOpen size={11} />
+              ) : (
+                <PanelLeftClose size={11} />
+              )}
+              <span>{leftPanelCollapsed ? "展开参数栏" : "扩大舞台"}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -3243,7 +3406,7 @@ export const ImageStudio: React.FC = () => {
                 setAllWorksProjectId(null);
                 setAllWorksDrawerOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border z-pill-info font-mono-num cursor-pointer hover:opacity-90"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border z-pill-info text-[11px] font-mono-num cursor-pointer hover:opacity-90"
               title="打开全部作品与按工程合集抽屉"
             >
               <Database size={11} />
@@ -3309,6 +3472,7 @@ export const ImageStudio: React.FC = () => {
           generatingAspectRatio={resolveAspectRatioCss(generatingMeta?.size || size)}
           generatingElapsedSec={generatingElapsedSec}
           stretchBody={Boolean(activeCollectionEntry)}
+          viewportClassName={activeCollectionEntry ? "p-3" : "p-2 sm:p-2.5"}
           emptyState={
             !isViewingGenerating && !activeCollectionEntry && !activeStageBatch ? (
               <div className="flex flex-col items-center justify-center p-6 text-center gap-3 max-w-md">
@@ -3332,6 +3496,27 @@ export const ImageStudio: React.FC = () => {
           }
           primaryActions={stagePrimaryActions}
           moreMenuItems={stageMoreItems}
+          footerExtra={
+            derivedFromParentItem &&
+            activeStageItem &&
+            !isViewingGenerating &&
+            !activeCollectionEntry ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setComparePair({
+                    prev: derivedFromParentItem,
+                    curr: activeStageItem,
+                  })
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border z-border z-surface z-ghost-btn text-xs font-medium cursor-pointer"
+                title="并排对比参考原图与当前编辑结果"
+              >
+                <GitCompare size={13} />
+                <span>对比原图</span>
+              </button>
+            ) : undefined
+          }
           detailsOpen={detailsOpen && Boolean(activeStageItem) && !activeCollectionEntry && !isViewingGenerating}
           onToggleDetails={
             activeStageItem && !activeCollectionEntry && !isViewingGenerating
@@ -3377,7 +3562,7 @@ export const ImageStudio: React.FC = () => {
                           focusWorkOnStage({ workId: item.id, batchId });
                         }}
                         title={item.revisedPrompt || item.prompt}
-                        className="relative shrink-0 w-16 h-16 rounded-lg overflow-hidden border z-border hover:border-indigo-500 cursor-pointer group z-muted"
+                        className="relative shrink-0 w-24 h-24 sm:w-28 sm:h-28 rounded-lg overflow-hidden border z-border hover:border-indigo-500 cursor-pointer group z-muted"
                       >
                         <img
                           src={toThumbImageUrl(item.url, 320)}
@@ -3401,6 +3586,25 @@ export const ImageStudio: React.FC = () => {
               selectedIndex={safeSelectedImageIdx}
               onSelectIndex={setSelectedImageIdx}
               onOpenLightbox={(item) => setLightboxItem(item)}
+              onImageDimensionsMeasured={(item, dims) => {
+                setLoadedImageMeta((prev) => {
+                  if (
+                    prev &&
+                    prev.id === item.id &&
+                    prev.url === item.url &&
+                    prev.width === dims.width &&
+                    prev.height === dims.height
+                  ) {
+                    return prev;
+                  }
+                  return {
+                    id: item.id,
+                    url: item.url,
+                    width: dims.width,
+                    height: dims.height,
+                  };
+                });
+              }}
             />
           ) : null}
         </StudioStage>
@@ -3660,14 +3864,14 @@ export const ImageStudio: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-label="放大检视原图"
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
           onClick={() => setLightboxItem(null)}
         >
           <div
-            className="p-surface z-text rounded-2xl max-w-6xl w-[95vw] max-h-[90vh] overflow-hidden shadow-2xl grid grid-cols-1 md:grid-cols-[1.6fr_340px]"
+            className="p-surface z-text rounded-2xl max-w-[1440px] w-[96vw] max-h-[92vh] md:h-[92vh] overflow-y-auto md:overflow-hidden shadow-2xl grid grid-cols-1 md:grid-cols-[1fr_320px] lg:grid-cols-[1fr_350px]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="studio-grid-bg relative min-w-0 min-h-[320px] max-h-[86vh] overflow-auto p-4 flex items-center justify-center">
+            <div className="studio-grid-bg relative min-w-0 min-h-[260px] max-h-[54vh] md:max-h-none md:h-full overflow-auto p-2.5 sm:p-4 flex items-center justify-center">
               <div className="absolute top-3 left-3 z-10 flex items-center gap-1.5">
                 <button
                   type="button"
@@ -3704,6 +3908,45 @@ export const ImageStudio: React.FC = () => {
                   <span>新标签打开</span>
                 </a>
               </div>
+              {activeStageBatch &&
+                activeStageBatch.items.length > 1 &&
+                (() => {
+                  const batchIdx = activeStageBatch.items.findIndex(
+                    (it) => it.id === lightboxItem.id
+                  );
+                  if (batchIdx === -1) return null;
+                  const total = activeStageBatch.items.length;
+                  const stepLightbox = (delta: number) => {
+                    const nextIdx = (batchIdx + delta + total) % total;
+                    setSelectedImageIdx(nextIdx);
+                    setLightboxItem(activeStageBatch.items[nextIdx]);
+                  };
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => stepLightbox(-1)}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 z-10 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs cursor-pointer transition"
+                        title="上一张 (←)"
+                        aria-label="上一张"
+                      >
+                        <ChevronLeft size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stepLightbox(1)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 z-10 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-xs cursor-pointer transition"
+                        title="下一张 (→)"
+                        aria-label="下一张"
+                      >
+                        <ChevronRight size={16} />
+                      </button>
+                      <span className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 px-2.5 py-0.5 rounded-full bg-black/65 text-white text-[11px] font-mono-num backdrop-blur-xs">
+                        {batchIdx + 1} / {total}
+                      </span>
+                    </>
+                  );
+                })()}
               <img
                 src={lightboxItem.url}
                 alt={lightboxItem.prompt}
@@ -3722,12 +3965,12 @@ export const ImageStudio: React.FC = () => {
                 className={
                   lightboxZoom === "actual"
                     ? "max-w-none w-auto h-auto rounded-xl border z-border cursor-zoom-out m-auto"
-                    : "max-w-full max-h-[78vh] w-auto h-auto object-contain rounded-xl border z-border cursor-zoom-in"
+                    : "max-w-full max-h-full w-auto h-auto object-contain rounded-xl border z-border cursor-zoom-in"
                 }
               />
             </div>
 
-            <div className="p-5 flex flex-col justify-between gap-4 border-t md:border-t-0 md:border-l z-border text-xs max-h-[86vh] overflow-y-auto">
+            <div className="p-4 sm:p-5 flex flex-col justify-between gap-4 border-t md:border-t-0 md:border-l z-border text-xs md:h-full md:overflow-y-auto">
               <div className="space-y-4">
                 <div className="flex items-start justify-between gap-2 pb-3 border-b z-border">
                   <div>
@@ -3927,6 +4170,99 @@ export const ImageStudio: React.FC = () => {
                   <span>下载 PNG 原图</span>
                 </a>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Side-by-Side Reference vs Edited Comparison Modal */}
+      {comparePair && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="参考原图与编辑结果对比"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+          onClick={() => setComparePair(null)}
+        >
+          <div
+            className="p-card rounded-2xl border z-border shadow-2xl max-w-6xl w-[95vw] max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 border-b z-border flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <GitCompare className="w-4 h-4 text-indigo-500" />
+                <h3 className="text-sm font-semibold z-text">
+                  参考原图与当前生成双屏对比
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setComparePair(null)}
+                className="p-1.5 rounded-lg z-ghost-btn z-text-muted hover:z-text cursor-pointer"
+                aria-label="关闭对比弹窗"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 gap-4 overflow-y-auto flex-1 min-h-0">
+              <div className="space-y-2 rounded-xl border z-border p-3 z-canvas/40 flex flex-col">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold z-text">参考原图</span>
+                  <span className="font-mono-num text-[11px] z-text-muted">
+                    {comparePair.prev.model} · {comparePair.prev.size.replace("x", "×")}
+                  </span>
+                </div>
+                <div className="flex-1 min-h-[200px] flex items-center justify-center rounded-lg overflow-hidden z-muted border z-border">
+                  <img
+                    src={comparePair.prev.url}
+                    alt={comparePair.prev.prompt}
+                    style={{
+                      aspectRatio: resolveImageAspectRatioCss(comparePair.prev),
+                    }}
+                    className="w-full max-h-[54vh] object-contain"
+                  />
+                </div>
+                <p className="text-xs z-text-sec leading-relaxed line-clamp-3">
+                  {comparePair.prev.revisedPrompt || comparePair.prev.prompt}
+                </p>
+              </div>
+              <div className="space-y-2 rounded-xl border border-indigo-500/40 p-3 bg-indigo-500/[0.03] flex flex-col">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                    当前结果（派生）
+                  </span>
+                  <span className="font-mono-num text-[11px] z-text-muted">
+                    {comparePair.curr.model} · {comparePair.curr.size.replace("x", "×")}
+                  </span>
+                </div>
+                <div className="flex-1 min-h-[200px] flex items-center justify-center rounded-lg overflow-hidden z-muted border z-border">
+                  <img
+                    src={comparePair.curr.url}
+                    alt={comparePair.curr.prompt}
+                    style={{
+                      aspectRatio: resolveImageAspectRatioCss(comparePair.curr),
+                    }}
+                    className="w-full max-h-[54vh] object-contain"
+                  />
+                </div>
+                <p className="text-xs z-text leading-relaxed line-clamp-3">
+                  {comparePair.curr.revisedPrompt || comparePair.curr.prompt}
+                </p>
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t z-border flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const curr = comparePair.curr;
+                  setComparePair(null);
+                  void handleUseAsReference(curr);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg p-seg-active text-xs font-semibold cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>基于当前结果继续编辑</span>
+              </button>
             </div>
           </div>
         </div>

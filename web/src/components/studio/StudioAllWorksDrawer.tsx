@@ -640,7 +640,7 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                             <img
                               src={toThumbImageUrl(activePreviewThumbUrl, 480)}
                               alt={previewNode.prompt || previewNode.id}
-                              className="w-full h-full object-cover"
+                              className="w-full h-full object-contain bg-black/[0.03] dark:bg-white/[0.03]"
                             />
                           ) : (
                             <ImageIcon size={20} className="z-text-muted" />
