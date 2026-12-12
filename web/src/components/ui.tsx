@@ -1528,7 +1528,7 @@ export const ActionMenu: React.FC<{
         ) : (
           <MoreHorizontal size={13} className="shrink-0" />
         )}
-        <span>{triggerLabel}</span>
+        {triggerLabel && <span>{triggerLabel}</span>}
       </button>
       {open &&
         typeof document !== "undefined" &&
