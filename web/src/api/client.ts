@@ -612,6 +612,11 @@ export interface AccountView {
   has_totp_secret?: boolean;
   is_temporary?: boolean;
   image_limited?: boolean;
+  image_quota_available?: boolean;
+  image_quota_remaining?: number;
+  image_quota_reset_at?: string;
+  image_quota_checked_at?: string;
+  image_quota_reason?: string;
   cooldown_until?: string;
   image_cooldown_until?: string;
   renew_state?: string;
@@ -883,6 +888,7 @@ export async function cleanBannedAccounts(
 
 export type AccountActionType =
   | "probe"
+  | "refresh_quota"
   | "refresh"
   | "enable"
   | "disable"

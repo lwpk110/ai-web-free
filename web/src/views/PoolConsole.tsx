@@ -534,6 +534,16 @@ export const PoolConsole: React.FC<{
     return () => window.clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (activeProvider !== "grok") return;
+    const timer = window.setInterval(() => {
+      const targets = accounts.filter((a) => a.status === "active" && a.id);
+      void Promise.allSettled(targets.map((a) => executeAccountAction("grok", a.id, "refresh_quota")))
+        .then(() => loadData(true));
+    }, 30 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [activeProvider, accounts, loadData]);
+
   // TOTP auto-refresh countdown
   useEffect(() => {
     if (!totpInfo) return;
