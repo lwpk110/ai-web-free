@@ -22,6 +22,11 @@ type museChatProvider interface {
 	MaterializeMuseChatVideo(ctx context.Context, accountID string, video provider.MuseChatVideo) (provider.MuseChatVideo, error)
 	ConfirmMuseChat(ctx context.Context, accountID string, req provider.MuseChatConfirmRequest) (*provider.MuseChatConfirmResult, error)
 	CloseMuseChatSession(accountID string) error
+	ListMuseBindings(ctx context.Context, accountID string, filter db.MuseBindingFilter) (*provider.MuseBindingsQueryResult, error)
+	CreateMuseSideChat(ctx context.Context, accountID string, req provider.MuseCreateSideChatRequest) (*provider.MuseCreateSideChatResult, error)
+	ArchiveMuseBinding(ctx context.Context, accountID, bindingID, reason string) (*db.MuseSessionBindingRecord, bool, error)
+	RolloverMuseBinding(ctx context.Context, accountID, bindingID, reason string) (*provider.MuseRolloverResult, error)
+	ListMuseWorkspaceFiles(ctx context.Context, accountID, scopeKey, workspaceDir string) (*provider.MuseWorkspaceListResult, error)
 }
 
 func (h *AdminHandler) resolveMuseChatProvider(c *gin.Context) (museChatProvider, string, string, bool) {
@@ -292,6 +297,9 @@ func (h *AdminHandler) MuseChatSendMessage(c *gin.Context) {
 				if req.AnchorVidID == "" {
 					req.AnchorVidID = pt.VidID
 				}
+				if req.WorkspaceDir == "" && pt.MuseWorkspaceDir != "" {
+					req.WorkspaceDir = pt.MuseWorkspaceDir
+				}
 				if req.CrossAccountRef {
 					if strings.TrimSpace(req.VideoURL) == "" {
 						if art, artErr := h.videoHandler.EnsureVideoLocal(c.Request.Context(), pt.TaskID); artErr == nil && art != nil && art.LocalURL != "" {
@@ -418,6 +426,29 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 			return
 		}
 	}
+	if h.videoHandler != nil && strings.TrimSpace(req.ParentTaskID) != "" {
+		if pt, exists := h.videoHandler.GetVideoTaskInternal(strings.TrimSpace(req.ParentTaskID)); exists && pt != nil {
+			if req.SeriesID == "" {
+				req.SeriesID = pt.SeriesID
+			}
+			if req.ProjectID == "" {
+				req.ProjectID = pt.ProjectID
+			}
+			if req.EpisodeID == "" {
+				req.EpisodeID = pt.EpisodeID
+			}
+			if req.ShotID == "" {
+				req.ShotID = pt.ShotID
+			}
+			if req.BatchID == "" {
+				req.BatchID = pt.BatchID
+			}
+			if req.RootTaskID == "" {
+				req.RootTaskID = pt.RootTaskID
+			}
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 65*time.Second)
 	defer cancel()
 
@@ -441,23 +472,61 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 		if acctEmail == "" {
 			acctEmail = res.AccountID
 		}
+		seriesID := strings.TrimSpace(req.SeriesID)
+		episodeID := strings.TrimSpace(req.EpisodeID)
+		shotID := strings.TrimSpace(req.ShotID)
+		projectID := strings.TrimSpace(req.ProjectID)
+		batchID := strings.TrimSpace(req.BatchID)
+		museBindingID := strings.TrimSpace(req.BindingID)
+		museSessionRole := ""
+		museWorkspaceDir := ""
+		if res.Binding != nil {
+			if museBindingID == "" {
+				museBindingID = res.Binding.ID
+			}
+			museSessionRole = res.Binding.Role
+			museWorkspaceDir = res.Binding.WorkspaceDir
+			if seriesID == "" {
+				seriesID = res.Binding.SeriesID
+			}
+			if projectID == "" {
+				projectID = res.Binding.ProjectID
+			}
+			if episodeID == "" {
+				episodeID = res.Binding.EpisodeID
+			}
+			if shotID == "" {
+				shotID = res.Binding.ShotID
+			}
+			if batchID == "" {
+				batchID = res.Binding.BatchID
+			}
+		}
 		vt := h.videoHandler.RegisterConfirmedMuseVideoWithProvenance(MuseConfirmedVideoParams{
-			Prompt:       prompt,
-			LocalURL:     res.Video.LocalURL,
-			AccountEmail: acctEmail,
-			SessionID:    res.SessionID,
-			MessageID:    res.MessageID,
-			UpstreamSeq:  req.UpstreamSeq,
-			AssetPath:    res.Video.Path,
-			AssetURL:     res.Video.OriginalURL,
-			ByteLen:      res.Video.ByteLen,
-			ParentTaskID: req.ParentTaskID,
-			RootTaskID:   req.RootTaskID,
-			Duration:     req.Duration,
-			AspectRatio:  req.AspectRatio,
-			Resolution:   req.Resolution,
-			ImageURL:     req.ImageURL,
-			AudioURL:     req.AudioURL,
+			Prompt:           prompt,
+			LocalURL:         res.Video.LocalURL,
+			AccountEmail:     acctEmail,
+			SessionID:        res.SessionID,
+			MessageID:        res.MessageID,
+			UpstreamSeq:      req.UpstreamSeq,
+			AssetPath:        res.Video.Path,
+			AssetURL:         res.Video.OriginalURL,
+			ByteLen:          res.Video.ByteLen,
+			ParentTaskID:     req.ParentTaskID,
+			RootTaskID:       req.RootTaskID,
+			Duration:         req.Duration,
+			AspectRatio:      req.AspectRatio,
+			Resolution:       req.Resolution,
+			ImageURL:         req.ImageURL,
+			AudioURL:         req.AudioURL,
+			ProjectID:        projectID,
+			BatchID:          batchID,
+			SeriesID:         seriesID,
+			EpisodeID:        episodeID,
+			ShotID:           shotID,
+			MuseBindingID:    museBindingID,
+			MuseSessionRole:  museSessionRole,
+			MuseWorkspaceDir: museWorkspaceDir,
 		})
 		if vt != nil {
 			registeredTaskID = vt.TaskID
@@ -489,5 +558,242 @@ func (h *AdminHandler) MuseChatCloseSession(c *gin.Context) {
 		"provider":   providerID,
 		"account_id": accountID,
 		"message":    "已关闭 Muse Chat 交互浏览器会话",
+	})
+}
+
+// MuseChatListBindings 查询作用域对应的主聊、Rollover 链与旁聊列表:
+// GET /admin/api/v1/providers/:provider/accounts/:id/muse-chat/bindings
+func (h *AdminHandler) MuseChatListBindings(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	includeArchived := false
+	if raw := strings.TrimSpace(c.Query("include_archived")); raw != "" {
+		includeArchived = raw == "true" || raw == "1"
+	}
+	limit := 0
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	filter := db.MuseBindingFilter{
+		ScopeKey:        strings.TrimSpace(c.Query("scope_key")),
+		ScopeType:       strings.TrimSpace(c.Query("scope_type")),
+		SeriesID:        strings.TrimSpace(c.Query("series_id")),
+		ProjectID:       strings.TrimSpace(c.Query("project_id")),
+		EpisodeID:       strings.TrimSpace(c.Query("episode_id")),
+		ShotID:          strings.TrimSpace(c.Query("shot_id")),
+		BatchID:         strings.TrimSpace(c.Query("batch_id")),
+		RootTaskID:      strings.TrimSpace(c.Query("root_task_id")),
+		Role:            strings.TrimSpace(c.Query("role")),
+		IncludeArchived: includeArchived,
+		Limit:           limit,
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	res, err := mp.ListMuseBindings(ctx, accountID, filter)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"provider":         providerID,
+		"account_id":       accountID,
+		"scope_key":        res.ScopeKey,
+		"workspace_dir":    res.WorkspaceDir,
+		"master":           res.Master,
+		"rollover_chain":   res.RolloverChain,
+		"sidechats":        res.SideChats,
+		"protocol_mode":    res.ProtocolMode,
+		"protocol_level":   res.ProtocolLevel,
+		"manifest_version": res.ManifestVersion,
+		"rollover_config":  res.RolloverConfig,
+	})
+}
+
+// MuseChatCreateSideChat 一键创建干净旁聊（支持基于定稿/镜头/勾选 Workspace 文件初始化）:
+// POST /admin/api/v1/providers/:provider/accounts/:id/muse-chat/sidechats
+func (h *AdminHandler) MuseChatCreateSideChat(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	var req provider.MuseCreateSideChatRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+		return
+	}
+
+	if h.videoHandler != nil && strings.TrimSpace(req.ParentTaskID) != "" {
+		if pt, exists := h.videoHandler.GetVideoTaskInternal(strings.TrimSpace(req.ParentTaskID)); exists && pt != nil {
+			if req.SeriesID == "" {
+				req.SeriesID = pt.SeriesID
+			}
+			if req.ProjectID == "" {
+				req.ProjectID = pt.ProjectID
+			}
+			if req.ProjectTitle == "" {
+				req.ProjectTitle = pt.ProjectTitle
+			}
+			if req.EpisodeID == "" {
+				req.EpisodeID = pt.EpisodeID
+			}
+			if req.ShotID == "" {
+				req.ShotID = pt.ShotID
+			}
+			if req.BatchID == "" {
+				req.BatchID = pt.BatchID
+			}
+			if req.RootTaskID == "" {
+				req.RootTaskID = pt.RootTaskID
+			}
+			if req.WorkspaceDir == "" {
+				req.WorkspaceDir = pt.MuseWorkspaceDir
+			}
+			if req.SeedVideoPath == "" {
+				req.SeedVideoPath = pt.UpstreamAssetPath
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+
+	res, err := mp.CreateMuseSideChat(ctx, accountID, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                     true,
+		"provider":               providerID,
+		"account_id":             accountID,
+		"binding":                res.Binding,
+		"master":                 res.Master,
+		"session":                res.Session,
+		"protocol_mode":          res.ProtocolMode,
+		"protocol_level":         res.ProtocolLevel,
+		"manifest_path":          res.ManifestPath,
+		"manifest_version":       res.ManifestVersion,
+		"seed_workspace_refs":    res.SeedWorkspaceRefs,
+		"synced_files":           res.SyncedFiles,
+		"suggest_fresh_sidechat": res.SuggestFreshSideChat,
+		"reused_existing":        res.ReusedExisting,
+	})
+}
+
+// MuseChatArchiveBinding 手动归档指定旁聊或主聊绑定:
+// POST /admin/api/v1/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/archive
+func (h *AdminHandler) MuseChatArchiveBinding(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	bindingID := strings.TrimSpace(c.Param("bindingID"))
+	if bindingID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "bindingID 不能为空"}})
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	rec, upstreamArchived, err := mp.ArchiveMuseBinding(ctx, accountID, bindingID, body.Reason)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":                true,
+		"provider":          providerID,
+		"account_id":        accountID,
+		"binding":           rec,
+		"upstream_archived": upstreamArchived,
+	})
+}
+
+// MuseChatRolloverBinding 手动触发指定主聊绑定的 Rollover:
+// POST /admin/api/v1/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/rollover
+func (h *AdminHandler) MuseChatRolloverBinding(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	bindingID := strings.TrimSpace(c.Param("bindingID"))
+	if bindingID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "bindingID 不能为空"}})
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+
+	res, err := mp.RolloverMuseBinding(ctx, accountID, bindingID, body.Reason)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"provider":         providerID,
+		"account_id":       accountID,
+		"old_binding":      res.OldBinding,
+		"new_binding":      res.NewBinding,
+		"reason":           res.Reason,
+		"manifest_version": res.ManifestVersion,
+	})
+}
+
+// MuseChatListWorkspaceFiles 列举当前作用域 Workspace 标准化目录下的文件（支持 L1 Noise-FS 与 L3 虚拟目录树降级）:
+// GET /admin/api/v1/providers/:provider/accounts/:id/muse-chat/workspace/files
+func (h *AdminHandler) MuseChatListWorkspaceFiles(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	scopeKey := strings.TrimSpace(c.Query("scope_key"))
+	workspaceDir := strings.TrimSpace(c.Query("workspace_dir"))
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
+	defer cancel()
+
+	res, err := mp.ListMuseWorkspaceFiles(ctx, accountID, scopeKey, workspaceDir)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"provider":         providerID,
+		"account_id":       accountID,
+		"workspace_dir":    res.WorkspaceDir,
+		"sandbox_dir":      res.SandboxDir,
+		"source":           res.Source,
+		"protocol_level":   res.ProtocolLevel,
+		"manifest_version": res.ManifestVersion,
+		"files":            res.Files,
 	})
 }
