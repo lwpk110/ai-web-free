@@ -362,7 +362,7 @@ func TestPR2_AdminWorkspaceSyncConfirmAndDramaExecutorLazySync(t *testing.T) {
 	}
 
 	// 验证 confirmDramaShotToMuseWorkspace 回写 finals/ + manifest.md + 归档旁聊
-	dramaExec.confirmDramaShotToMuseWorkspace(context.Background(), proj, proj.Shots[0], &VideoTask{
+	confirmDramaShotToMuseWorkspace(context.Background(), dramaExec.registry, proj, proj.Shots[0], &VideoTask{
 		TaskID:            "vtask_drama_s1",
 		Provider:          "meta_muse",
 		Model:             "muse-video",
