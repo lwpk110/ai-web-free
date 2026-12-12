@@ -455,6 +455,18 @@ func (p *GrokProvider) completeGrokLoginTaskLocked(taskID string) {
 	}
 }
 
+// SetGrokLoginExecutor overrides the Grok browser login executor and cooldown (primarily for testing).
+func (p *GrokProvider) SetGrokLoginExecutor(fn func(context.Context, GrokCardAccount, GrokLoginOptions) (string, error), cooldown time.Duration) {
+	p.grokLoginMu.Lock()
+	defer p.grokLoginMu.Unlock()
+	if fn != nil {
+		p.grokLoginFn = fn
+	}
+	if cooldown >= 0 {
+		p.grokLoginCooldown = cooldown
+	}
+}
+
 func (p *GrokProvider) grokLoginCooldownDuration() time.Duration {
 	p.grokLoginMu.Lock()
 	cooldown := p.grokLoginCooldown
@@ -469,7 +481,9 @@ func (p *GrokProvider) runGrokLoginTask(taskID string) {
 	p.updateGrokLoginTask(taskID, func(task *KamiLoginTask) {
 		task.Status = "running"
 	})
+	p.grokLoginMu.Lock()
 	loginFn := p.grokLoginFn
+	p.grokLoginMu.Unlock()
 	cooldown := p.grokLoginCooldownDuration()
 	ranBrowser := false
 
