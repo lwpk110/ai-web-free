@@ -163,10 +163,15 @@ func (h *AdminHandler) boundProxyCounts() map[string]int {
 	return totals
 }
 
+// buildProxySummary 汇总代理节点分布：active/cooling/disabled 为调度口径（保持既有契约），
+// healthy/unchecked/failed 为测活健康口径（仅统计已启用且未熔断的节点），避免把未检测或测活失败的节点混算为「在线可用」。
 func buildProxySummary(nodes []proxy.NodeStatus) gin.H {
 	active := 0
 	cooling := 0
 	disabled := 0
+	healthy := 0
+	unchecked := 0
+	failed := 0
 	for _, n := range nodes {
 		switch n.Status {
 		case "cooling":
@@ -176,12 +181,23 @@ func buildProxySummary(nodes []proxy.NodeStatus) gin.H {
 		default:
 			active++
 		}
+		switch n.DisplayState() {
+		case "healthy":
+			healthy++
+		case "unchecked":
+			unchecked++
+		case "failed":
+			failed++
+		}
 	}
 	return gin.H{
-		"total":    len(nodes),
-		"active":   active,
-		"cooling":  cooling,
-		"disabled": disabled,
+		"total":     len(nodes),
+		"active":    active,
+		"cooling":   cooling,
+		"disabled":  disabled,
+		"healthy":   healthy,
+		"unchecked": unchecked,
+		"failed":    failed,
 	}
 }
 
@@ -2034,28 +2050,7 @@ func (h *AdminHandler) ListProxies(c *gin.Context) {
 				if st == "" {
 					st = "active"
 				}
-				region := r.Region
-				if region == "" && r.DetectedRegion != "" {
-					region = r.DetectedRegion
-				}
-				nodes = append(nodes, proxy.NodeStatus{
-					ID:             r.ID,
-					URL:            r.URL,
-					Profile:        r.Profile,
-					NodeName:       r.NodeName,
-					Region:         region,
-					Source:         r.Source,
-					Port:           r.Port,
-					Protocol:       r.Protocol,
-					Remark:         r.Remark,
-					Enabled:        r.IsEnabled(),
-					ExitIP:         r.ExitIP,
-					DetectedRegion: r.DetectedRegion,
-					Status:         st,
-					LatencyMs:      r.LatencyMs,
-					LastError:      r.LastError,
-					BoundAccounts:  boundByURL[r.URL],
-				})
+				nodes = append(nodes, nodeStatusFromRecord(r, st, boundByURL[r.URL], nil))
 			}
 		}
 	}

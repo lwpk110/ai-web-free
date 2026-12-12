@@ -171,6 +171,29 @@ func TestSingleProxyNodeCRUDAndProbeMetaPersistence(t *testing.T) {
 	if err != nil || fetched.ExitIP != "198.51.100.10" || fetched.DetectedRegion != "US" || fetched.LatencyMs != 145 {
 		t.Fatalf("unexpected probe meta persisted: %+v (err=%v)", fetched, err)
 	}
+	if !fetched.HasBeenProbed() {
+		t.Fatalf("successful probe must persist last_checked: %+v", fetched)
+	}
+	successCheckedAt := fetched.LastChecked
+
+	// 3b. 测活失败同样记录 last_checked，写入 last_error 并将历史成功延迟清零
+	UpdateProxyNodeProbeResult(database, "vps", newURL, 0, "", "", "proxy dial failed: dial tcp 127.0.0.1:28080: connectex: connection refused")
+	fetched, err = GetProxyNodeByID(database, created.ID)
+	if err != nil || fetched.LastError == "" || fetched.LatencyMs != 0 || !fetched.HasBeenProbed() {
+		t.Fatalf("failed probe must record last_checked + last_error and zero latency: %+v (err=%v)", fetched, err)
+	}
+	if fetched.LastChecked.Before(*successCheckedAt) {
+		t.Fatalf("failed probe should refresh last_checked: success=%v failure=%v", successCheckedAt, fetched.LastChecked)
+	}
+	ClearProxyProbeResult(database, "vps", newURL)
+	fetched, _ = GetProxyNodeByID(database, created.ID)
+	if fetched.HasBeenProbed() || fetched.LastError != "" || fetched.LatencyMs != 0 {
+		t.Fatalf("cleared probe result must return node to never-probed state: %+v", fetched)
+	}
+	UpdateProxyNodeProbeResult(database, "vps", newURL, 145, "198.51.100.10", "US", "")
+	if fetched, _ = GetProxyNodeByID(database, created.ID); fetched.LastChecked == nil || fetched.LastError != "" {
+		t.Fatalf("successful probe must clear last_error and set last_checked: %+v", fetched)
+	}
 
 	// 4. Legacy SHA1 ID compatibility: pre-existing SHA1 record can still be queried & updated & deleted
 	legacyID := proxyProfileID("home", "http://127.0.0.1:7890")
@@ -196,5 +219,36 @@ func TestSingleProxyNodeCRUDAndProbeMetaPersistence(t *testing.T) {
 	}
 	if _, err := GetProxyNodeByID(database, created.ID); err == nil {
 		t.Fatal("expected deleted node lookup to fail")
+	}
+}
+
+// 节点 URL 被原地修改后，旧地址的测活结论（延迟 / 错误 / last_checked）必须一并失效，新地址回到「未检测」。
+func TestUpdateProxyNodeURLChangeClearsProbeResult(t *testing.T) {
+	database, err := InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	created, err := CreateProxyNode(database, ProxyNodeRecord{Profile: "vps", URL: "http://127.0.0.1:20001", NodeName: "US-01"})
+	if err != nil {
+		t.Fatalf("CreateProxyNode failed: %v", err)
+	}
+	rename := "US-01 renamed"
+	UpdateProxyNodeProbeResult(database, "vps", created.URL, 0, "", "", "proxy dial failed: connection refused")
+	_, nextRec, err := UpdateProxyNode(database, created.ID, ProxyNodePatch{NodeName: &rename})
+	if err != nil {
+		t.Fatalf("rename node failed: %v", err)
+	}
+	if nextRec.LastError == "" || !nextRec.HasBeenProbed() {
+		t.Fatalf("metadata-only edit must keep probe result: %+v", nextRec)
+	}
+
+	newURL := "http://127.0.0.1:20002"
+	_, nextRec, err = UpdateProxyNode(database, created.ID, ProxyNodePatch{URL: &newURL})
+	if err != nil {
+		t.Fatalf("change node url failed: %v", err)
+	}
+	fetched, err := GetProxyNodeByID(database, created.ID)
+	if err != nil || fetched.URL != newURL || fetched.LastError != "" || fetched.LatencyMs != 0 || fetched.HasBeenProbed() {
+		t.Fatalf("url change must clear probe result: %+v (err=%v)", fetched, err)
 	}
 }

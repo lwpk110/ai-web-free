@@ -232,6 +232,44 @@ func recordToNodeMeta(r db.ProxyNodeRecord) proxy.NodeMeta {
 	}
 }
 
+// nodeStatusFromRecord 由持久化节点记录构造展示快照，用于不在运行内存池中的节点
+// （非当前 Profile、人工停用或多端开关关闭）。status 仅表示是否参与调度；
+// 测活健康由 Health 单独表达，避免把从未测活或最近测活失败的节点误报为「在线可用」。
+func nodeStatusFromRecord(r db.ProxyNodeRecord, status string, boundCount int, provCounts map[string]int) proxy.NodeStatus {
+	region := r.Region
+	if region == "" && r.DetectedRegion != "" {
+		region = r.DetectedRegion
+	}
+	health := proxy.DeriveHealth(r.HasBeenProbed(), r.LastError)
+	item := proxy.NodeStatus{
+		ID:              r.ID,
+		URL:             strings.TrimSpace(r.URL),
+		Profile:         r.Profile,
+		NodeName:        r.NodeName,
+		Region:          region,
+		Source:          r.Source,
+		Port:            r.Port,
+		Protocol:        r.Protocol,
+		Remark:          r.Remark,
+		Enabled:         r.IsEnabled(),
+		ExitIP:          r.ExitIP,
+		DetectedRegion:  r.DetectedRegion,
+		Status:          status,
+		Health:          health,
+		LastError:       r.LastError,
+		BoundAccounts:   boundCount,
+		BoundByProvider: provCounts,
+	}
+	// 仅在最近一次测活成功时展示延迟，避免沿用历史成功延迟误导判断。
+	if health == proxy.HealthHealthy {
+		item.LatencyMs = r.LatencyMs
+	}
+	if r.HasBeenProbed() {
+		item.LastChecked = r.LastChecked.UTC().Format(time.RFC3339)
+	}
+	return item
+}
+
 // syncActivePoolFromDB 根据数据库最新记录、当前 Profile 的多端代理开关以及全局 PROXY_URL，无损刷新内存 proxyPool。
 func (h *AdminHandler) syncActivePoolFromDB(profile string) {
 	if h.proxyPool == nil {
@@ -348,14 +386,13 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 				if snap.Region == "" && snap.DetectedRegion != "" {
 					snap.Region = snap.DetectedRegion
 				}
-				if snap.LatencyMs == 0 && r.LatencyMs > 0 {
-					snap.LatencyMs = r.LatencyMs
-				}
 				nodes = append(nodes, snap)
 				continue
 			}
 		}
 
+		// 不在运行池中的节点（非当前 Profile / 人工停用 / 多端开关关闭）：仅持久化记录可参考，
+		// status 表示是否参与调度，测活健康见 Health（从未测活 = unchecked，绝不等于在线可用）。
 		st := "active"
 		if !enabled {
 			st = "disabled"
@@ -368,29 +405,7 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 			bc = boundTotals[u]
 			bProv = boundByProv[u]
 		}
-		region := r.Region
-		if region == "" && r.DetectedRegion != "" {
-			region = r.DetectedRegion
-		}
-		nodes = append(nodes, proxy.NodeStatus{
-			ID:              r.ID,
-			URL:             u,
-			Profile:         r.Profile,
-			NodeName:        r.NodeName,
-			Region:          region,
-			Source:          r.Source,
-			Port:            r.Port,
-			Protocol:        r.Protocol,
-			Remark:          r.Remark,
-			Enabled:         enabled,
-			ExitIP:          r.ExitIP,
-			DetectedRegion:  r.DetectedRegion,
-			Status:          st,
-			LatencyMs:       r.LatencyMs,
-			LastError:       r.LastError,
-			BoundAccounts:   bc,
-			BoundByProvider: bProv,
-		})
+		nodes = append(nodes, nodeStatusFromRecord(r, st, bc, bProv))
 	}
 
 	// 兼容纯内存模式（或测试中直接构造 NewPool 未写库）
@@ -756,7 +771,7 @@ func (h *AdminHandler) ResetSingleProxyNode(c *gin.Context) {
 		resetOK = h.proxyPool.ResetNode(targetURL)
 	}
 	if database != nil {
-		db.UpdateProxyNodeProbeResult(database, targetProfile, targetURL, 0, "", "", "")
+		db.ClearProxyProbeResult(database, targetProfile, targetURL)
 	}
 
 	var probeDetail *proxy.ProbeDetail

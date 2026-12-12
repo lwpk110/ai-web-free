@@ -711,9 +711,9 @@ export const PlatformDiagnosisCard = defineComponent({
                 </strong>
               </div>
               <div className="genui-kpi-tile">
-                <span>代理健康</span>
+                <span>代理在线可用</span>
                 <strong>
-                  {report.proxy_summary.active}/{report.proxy_summary.total}
+                  {report.proxy_summary.healthy ?? report.proxy_summary.active}/{report.proxy_summary.total}
                 </strong>
               </div>
             </div>
