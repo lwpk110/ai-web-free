@@ -18,6 +18,11 @@ import (
 	officialtypes "ai-web-free/typings/official"
 )
 
+func TestParseGrokImageQuota(t *testing.T) {
+	available, remaining, reset, reason, err := ParseGrokImageQuota([]byte(`{"imagePro":{"available":false,"remaining":0,"resetAt":"2026-12-14T00:00:00Z","reason":"IMAGINE_USAGE_REASON_NOT_IN_PLAN"}}`))
+	if err != nil || available || remaining == nil || *remaining != 0 || reset.IsZero() || reason == "" { t.Fatalf("unexpected quota parse: %v %v %v %v %v", available, remaining, reset, reason, err) }
+}
+
 func TestGrokLeaseAccountPrioritizesHealthyAndSkipsExpired(t *testing.T) {
 	p := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
 
@@ -903,19 +908,20 @@ func TestGrokOwnsModelAndResolveUpstreamModel(t *testing.T) {
 }
 
 func TestGrokBulkUpdateAccountProxyPersistsAndRebinds(t *testing.T) {
+	prevDB := db.GetDB()
 	database, err := db.InitDB(":memory:")
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	prevDB := db.GetDB()
-	db.SetDB(database)
 	defer db.SetDB(prevDB)
 
 	p := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
 	p.AddAccounts([]string{
 		"g1@example.com----sso=tok_g1; sso-rw=rw_g1",
 		"g2@example.com----sso=tok_g2; sso-rw=rw_g2",
-	}, true)
+	}, false)
+	p.SetGrokCredentialPatternDB(database)
+	p.persistToDB()
 
 	list := p.ListAccounts("", "", "")
 	if len(list) != 2 {

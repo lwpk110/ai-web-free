@@ -40,27 +40,35 @@ import (
 const grokBrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
 var (
-	ErrNoGrokAccountAvailable = errors.New("no active grok account available in pool")
+	ErrNoGrokAccountAvailable    = errors.New("no active grok account available in pool")
+	ErrNoGrokImageQuotaAvailable = errors.New("no grok account has available image quota; refresh quota and try again")
 )
 
 type grokAccount struct {
-	ID            string                 `json:"id"`
-	Email         string                 `json:"email"`
-	Password      string                 `json:"password,omitempty"`
-	TOTPSecret    string                 `json:"totp_secret,omitempty"`
-	LegacyToken   string                 `json:"legacy_token,omitempty"`
-	Cookie        string                 `json:"cookie"`
-	Proxy         string                 `json:"proxy"`
-	Status        accounts.AccountStatus `json:"status"`
-	CreatedAt      time.Time              `json:"created_at"`
-	LastUsed       time.Time              `json:"last_used"`
-	CooldownUntil  time.Time              `json:"cooldown_until"`
-	ModelCooldowns map[string]time.Time   `json:"model_cooldowns,omitempty"`
-	ActivatedAt    time.Time              `json:"activated_at"`
-	TotalCalls    int64                  `json:"total_calls"`
-	FailedCalls   int64                  `json:"failed_calls"`
-	LastError     string                 `json:"last_error"`
-	Remark        string                 `json:"remark,omitempty"`
+	ID                      string                 `json:"id"`
+	Email                   string                 `json:"email"`
+	Password                string                 `json:"password,omitempty"`
+	TOTPSecret              string                 `json:"totp_secret,omitempty"`
+	LegacyToken             string                 `json:"legacy_token,omitempty"`
+	Cookie                  string                 `json:"cookie"`
+	Proxy                   string                 `json:"proxy"`
+	Status                  accounts.AccountStatus `json:"status"`
+	CreatedAt               time.Time              `json:"created_at"`
+	LastUsed                time.Time              `json:"last_used"`
+	CooldownUntil           time.Time              `json:"cooldown_until"`
+	ModelCooldowns          map[string]time.Time   `json:"model_cooldowns,omitempty"`
+	ActivatedAt             time.Time              `json:"activated_at"`
+	TotalCalls              int64                  `json:"total_calls"`
+	FailedCalls             int64                  `json:"failed_calls"`
+	LastError               string                 `json:"last_error"`
+	ImageQuotaAvailable     *bool                  `json:"image_quota_available,omitempty"`
+	ImageQuotaRemaining     *int64                 `json:"image_quota_remaining,omitempty"`
+	ImageQuotaResetAt       time.Time              `json:"image_quota_reset_at,omitempty"`
+	ImageQuotaCheckedAt     time.Time              `json:"image_quota_checked_at,omitempty"`
+	ImageQuotaReason        string                 `json:"image_quota_reason,omitempty"`
+	ImageQuotaCooldownUntil time.Time
+	imageQuotaLastAttempt   time.Time
+	Remark                  string `json:"remark,omitempty"`
 
 	ActiveAction      string    `json:"active_action,omitempty"`
 	ActionPhase       string    `json:"action_phase,omitempty"`
@@ -108,15 +116,16 @@ func (a *grokAccount) occupiesSlot() bool {
 
 // GrokProvider xAI Grok.com / X Web 免费号池插件
 type GrokProvider struct {
-	mu           sync.RWMutex
-	baseURL      string
-	assetBaseURL string
-	accounts     []*grokAccount
-	idx          int
-	policy       accounts.PoolPolicy
-	lastRotate   time.Time
-	proxyPool    *proxy.Pool
-	persistFile  string
+	mu                    sync.RWMutex
+	baseURL               string
+	assetBaseURL          string
+	accounts              []*grokAccount
+	idx                   int
+	policy                accounts.PoolPolicy
+	lastRotate            time.Time
+	proxyPool             *proxy.Pool
+	persistFile           string
+	imageQuotaSubscribers map[chan struct{}]struct{}
 
 	grokLoginMu        sync.Mutex
 	grokLoginTasks     map[string]*KamiLoginTask
@@ -476,7 +485,7 @@ func (p *GrokProvider) addAccounts(tokens []string, persist bool) (int, []string
 				credentialsChanged = true
 			}
 			if cookie != "" && cookie != target.Cookie && !existingCookie[cookie] {
-				target.Cookie = cookie
+				p.updateGrokCookieLocked(target, cookie)
 				target.Status = accounts.StatusActive
 				target.LastError = ""
 				target.ActivatedAt = now
@@ -530,6 +539,7 @@ func (p *GrokProvider) addAccounts(tokens []string, persist bool) (int, []string
 	}
 
 	if added > 0 {
+		p.notifyImageQuotaLocked()
 		p.rebalanceLocked(now)
 		if persist {
 			go p.persistToDisk()
@@ -947,6 +957,10 @@ func (p *GrokProvider) leaseAccount(excludedIDs map[string]bool) (*grokAccountLe
 }
 
 func (p *GrokProvider) leaseAccountForModel(excludedIDs map[string]bool, model string) (*grokAccountLease, error) {
+	return p.leaseGrokAccount(excludedIDs, model, isGrokImageModel(model))
+}
+
+func (p *GrokProvider) leaseGrokAccount(excludedIDs map[string]bool, model string, forImage bool) (*grokAccountLease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -971,6 +985,9 @@ func (p *GrokProvider) leaseAccountForModel(excludedIDs map[string]bool, model s
 			return false
 		}
 		if model != "" && a.IsModelInCooldown(model, now) {
+			return false
+		}
+		if forImage && a.imageQuotaLimited(now) {
 			return false
 		}
 		// 若已有明确凭据失效错误记录且未更换新 Cookie，自动置为 expired 并跳过
@@ -1015,7 +1032,15 @@ func (p *GrokProvider) leaseAccountForModel(excludedIDs map[string]bool, model s
 		}
 	}
 
+	if forImage {
+		return nil, ErrNoGrokImageQuotaAvailable
+	}
 	return nil, ErrNoGrokAccountAvailable
+}
+
+func isGrokImageModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return m == "grok-2-image" || m == "aurora" || strings.Contains(m, "imagine")
 }
 
 func readGrokErrorSnippet(body io.Reader) string {
@@ -1420,35 +1445,47 @@ func (p *GrokProvider) ListAccounts(typeFilter, statusFilter, search string) []a
 		if !a.LastActionAt.IsZero() {
 			lastActionAt = a.LastActionAt.Format(time.RFC3339)
 		}
+		quotaReset, quotaChecked := "", ""
+		if !a.ImageQuotaResetAt.IsZero() {
+			quotaReset = a.ImageQuotaResetAt.Format(time.RFC3339)
+		}
+		if !a.ImageQuotaCheckedAt.IsZero() {
+			quotaChecked = a.ImageQuotaCheckedAt.Format(time.RFC3339)
+		}
 
 		out = append(out, accounts.AccountSnapshot{
-			ID:                 a.ID,
-			Email:              a.Email,
-			Remark:             a.Remark,
-			Type:               accountType,
-			Status:             st,
-			PlanType:           "grok_free",
-			TokenPreview:       preview,
-			HasKamiCredentials: a.Password != "",
-			HasTOTPSecret:      a.TOTPSecret != "",
-			Proxy:              a.Proxy,
-			TotalCalls:         a.TotalCalls,
-			FailedCalls:        a.FailedCalls,
-			CooldownUntil:      cd,
-			ActiveAction:       a.ActiveAction,
-			ActionPhase:        a.ActionPhase,
-			ActionPhaseLabel:   a.ActionPhaseLabel,
-			ActionQueuePos:     a.ActionQueuePos,
-			ActionTaskID:       a.ActionTaskID,
-			ActionStartedAt:    actionStartedAt,
-			LastAction:         a.LastAction,
-			LastActionOK:       a.LastActionOK,
-			LastActionSummary:  a.LastActionSummary,
-			LastActionAt:       lastActionAt,
-			LastUsed:           lastUsed,
-			LastError:          a.LastError,
-			CreatedAt:          a.CreatedAt.Format(time.RFC3339),
-			Capabilities:       []string{"chat", "image_generation"},
+			ID:                  a.ID,
+			Email:               a.Email,
+			Remark:              a.Remark,
+			Type:                accountType,
+			Status:              st,
+			PlanType:            "grok_free",
+			TokenPreview:        preview,
+			HasKamiCredentials:  a.Password != "",
+			HasTOTPSecret:       a.TOTPSecret != "",
+			Proxy:               a.Proxy,
+			TotalCalls:          a.TotalCalls,
+			FailedCalls:         a.FailedCalls,
+			CooldownUntil:       cd,
+			ActiveAction:        a.ActiveAction,
+			ActionPhase:         a.ActionPhase,
+			ActionPhaseLabel:    a.ActionPhaseLabel,
+			ActionQueuePos:      a.ActionQueuePos,
+			ActionTaskID:        a.ActionTaskID,
+			ActionStartedAt:     actionStartedAt,
+			LastAction:          a.LastAction,
+			LastActionOK:        a.LastActionOK,
+			LastActionSummary:   a.LastActionSummary,
+			LastActionAt:        lastActionAt,
+			LastUsed:            lastUsed,
+			LastError:           a.LastError,
+			ImageQuotaAvailable: a.ImageQuotaAvailable,
+			ImageQuotaRemaining: a.ImageQuotaRemaining,
+			ImageQuotaResetAt:   quotaReset,
+			ImageQuotaCheckedAt: quotaChecked,
+			ImageQuotaReason:    a.ImageQuotaReason,
+			CreatedAt:           a.CreatedAt.Format(time.RFC3339),
+			Capabilities:        []string{"chat", "image_generation"},
 		})
 	}
 	return out
@@ -1728,6 +1765,138 @@ func (p *GrokProvider) executeGrokProbe(id string) (map[string]interface{}, erro
 	}, nil
 }
 
+// ParseGrokImageQuota accepts the quota_info response used by Grok Web. The
+// response has changed shape over time, so the parser intentionally searches
+// the imagePro object and its common aliases.
+func ParseGrokImageQuota(data []byte) (available bool, remaining *int64, reset time.Time, reason string, err error) {
+	var root map[string]interface{}
+	if err = json.Unmarshal(data, &root); err != nil {
+		return false, nil, time.Time{}, "", err
+	}
+	var find func(map[string]interface{}) map[string]interface{}
+	find = func(m map[string]interface{}) map[string]interface{} {
+		for k, v := range m {
+			if strings.EqualFold(k, "imagePro") || strings.EqualFold(k, "image_pro") || strings.EqualFold(k, "image") {
+				if x, ok := v.(map[string]interface{}); ok {
+					return x
+				}
+			}
+		}
+		return m
+	}
+	m := find(root)
+	if v, ok := m["available"].(bool); ok {
+		available = v
+	} else if v, ok := m["isAvailable"].(bool); ok {
+		available = v
+	}
+	if v, ok := m["remaining"].(float64); ok {
+		n := int64(v)
+		remaining = &n
+	}
+	if remaining == nil {
+		if v, ok := m["remainingCount"].(float64); ok {
+			n := int64(v)
+			remaining = &n
+		}
+	}
+	_, hasAvailable := m["available"].(bool)
+	_, hasAlias := m["isAvailable"].(bool)
+	if !hasAvailable && !hasAlias {
+		if remaining == nil {
+			return false, nil, time.Time{}, "", errors.New("missing Grok image quota availability")
+		}
+		available = *remaining > 0
+	}
+	if remaining != nil && *remaining <= 0 {
+		available = false
+	}
+	for _, key := range []string{"reason", "message", "status"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			reason = v
+			break
+		}
+	}
+	for _, key := range []string{"resetAt", "reset_at", "nextResetAt"} {
+		if v, ok := m[key].(string); ok {
+			reset, _ = time.Parse(time.RFC3339, v)
+			if !reset.IsZero() {
+				break
+			}
+		}
+	}
+	return available, remaining, reset, reason, nil
+}
+
+// RefreshImageQuota probes one account and records the result for scheduling
+// and the admin pool view. It never falls back to another image provider.
+func (p *GrokProvider) RefreshImageQuota(ctx context.Context, id string) (map[string]interface{}, error) {
+	p.mu.Lock()
+	a := p.findGrokAccountLocked(id)
+	if a == nil {
+		p.mu.Unlock()
+		return nil, errors.New("账号不存在")
+	}
+	cookie, proxyURL := a.Cookie, a.Proxy
+	started := time.Now()
+	a.imageQuotaLastAttempt = started
+	p.mu.Unlock()
+	if cookie == "" {
+		return nil, errors.New("账号尚未配置 Grok Cookie")
+	}
+	resp, _, err := p.doRequestWithProxyFallback(ctx, proxyURL, func() (*http.Request, error) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/rest/media/imagine/quota_info", nil)
+		if e == nil {
+			req.Header.Set("User-Agent", grokBrowserUserAgent)
+			req.Header.Set("Cookie", cookie)
+			req.Header.Set("Referer", p.baseURL+"/")
+		}
+		return req, e
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		p.mu.Lock()
+		if a = p.findGrokAccountLocked(id); a != nil && a.Cookie == cookie && a.imageQuotaLastAttempt == started && !a.ImageQuotaCheckedAt.After(started) {
+			available := false
+			a.ImageQuotaAvailable = &available
+			a.ImageQuotaRemaining = nil
+			a.ImageQuotaResetAt = time.Time{}
+			a.ImageQuotaReason = fmt.Sprintf("凭据失效 HTTP %d", resp.StatusCode)
+			a.ImageQuotaCheckedAt = time.Now()
+			p.notifyImageQuotaLocked()
+		}
+		p.mu.Unlock()
+		return nil, fmt.Errorf("grok quota HTTP %d", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("grok quota HTTP %d", resp.StatusCode)
+	}
+	available, remaining, reset, reason, err := ParseGrokImageQuota(body)
+	if err != nil {
+		return nil, err
+	}
+	checked := time.Now()
+	p.mu.Lock()
+	if a = p.findGrokAccountLocked(id); a != nil && a.Cookie == cookie && a.imageQuotaLastAttempt == started && !a.ImageQuotaCheckedAt.After(started) {
+		a.ImageQuotaAvailable = &available
+		a.ImageQuotaRemaining = remaining
+		a.ImageQuotaResetAt = reset
+		a.ImageQuotaCheckedAt = checked
+		a.ImageQuotaReason = reason
+		a.ImageQuotaCooldownUntil = time.Time{}
+		if !available && reason == "" {
+			a.ImageQuotaReason = "上游报告生图额度不可用"
+		}
+		p.notifyImageQuotaLocked()
+	}
+	p.mu.Unlock()
+	return map[string]interface{}{"id": id, "available": available, "remaining": remaining, "reset_at": reset, "checked_at": checked, "reason": reason}, nil
+}
+
 // GetLoginHelper 返回指定 Grok 卡密账号的一次性手动登录辅助信息（邮箱、密码与实时 6 位 TOTP），
 // 仅限受 AdminAuthorization 保护的显式管理端点按需读取，绝不随 ListAccounts 下发。
 func (p *GrokProvider) GetLoginHelper(id string) (map[string]interface{}, error) {
@@ -1872,6 +2041,11 @@ func (p *GrokProvider) ExecuteAccountActionWithLoginOpts(id, action string, head
 	if action == "probe" || action == "test" {
 		return p.executeGrokProbe(id)
 	}
+	if action == "refresh_quota" || action == "quota" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return p.RefreshImageQuota(ctx, id)
+	}
 
 	p.mu.Lock()
 	var target *grokAccount
@@ -1910,6 +2084,7 @@ func (p *GrokProvider) ExecuteAccountActionWithLoginOpts(id, action string, head
 	case "delete":
 		deletedID := id
 		p.accounts = append(p.accounts[:targetIdx], p.accounts[targetIdx+1:]...)
+		p.notifyImageQuotaLocked()
 		p.mu.Unlock()
 		go p.persistToDisk()
 		if gdb := p.grokCredentialPatternDB; gdb != nil || db.GetDB() != nil {
@@ -2061,6 +2236,9 @@ func (p *GrokProvider) PurgeBannedAccounts(clearRestrictions bool) (BannedDataPu
 		kept = append(kept, a)
 	}
 	p.accounts = kept
+	if res.RemovedMemory > 0 {
+		p.notifyImageQuotaLocked()
+	}
 	gdb := p.grokCredentialPatternDB
 	if gdb == nil {
 		gdb = db.GetDB()
@@ -2090,7 +2268,7 @@ func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interf
 
 	for _, a := range p.accounts {
 		if a.ID == id {
-			a.Cookie = strings.TrimSpace(cookie)
+			p.updateGrokCookieLocked(a, strings.TrimSpace(cookie))
 			a.Status = accounts.StatusActive
 			a.LastError = ""
 			a.CooldownUntil = time.Time{}
@@ -2376,9 +2554,9 @@ var grokPlaceholderDecoys = []struct {
 }
 
 type grokDecoyImageError struct {
-	Label string
-	Hash  uint64
-	Width int
+	Label  string
+	Hash   uint64
+	Width  int
 	Height int
 }
 
@@ -2975,7 +3153,7 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 	var traceParts []string
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lease, err := p.leaseAccountForModel(excluded, rateLimitScope)
+		lease, err := p.leaseGrokAccount(excluded, rateLimitScope, true)
 		if err != nil {
 			if lastErr == nil {
 				lastErr = err
@@ -3051,9 +3229,15 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 		}
 
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			detail := readGrokErrorSnippet(resp.Body)
 			resp.Body.Close()
-			p.reportOutcomeByID(lease.ID, false, resp.StatusCode, "Invalid credentials")
-			lastErr = fmt.Errorf("grok account %s invalid credentials (%d)", lease.ID, resp.StatusCode)
+			if isGrokImagePlanLimit(detail) {
+				p.recordImageQuotaLimit(lease, detail)
+				lastErr = ErrNoGrokImageQuotaAvailable
+			} else {
+				p.reportOutcomeByID(lease.ID, false, resp.StatusCode, "Invalid credentials")
+				lastErr = fmt.Errorf("grok account %s invalid credentials (%d)", lease.ID, resp.StatusCode)
+			}
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
 				Email:     lease.Email,
@@ -3069,12 +3253,20 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 		if resp.StatusCode == http.StatusTooManyRequests {
 			snippet := readGrokErrorSnippet(resp.Body)
 			resp.Body.Close()
-			p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, resp.StatusCode, snippet)
+			p.recordImageQuotaLimit(lease, snippet)
+			if isGrokImagePlanLimit(snippet) {
+				p.reportOutcomeByID(lease.ID, false, http.StatusOK, "当前方案不含生图额度")
+			} else {
+				p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, resp.StatusCode, snippet)
+			}
 			detail := extractGrokErrorMessage(snippet)
 			if detail == "" {
 				detail = "Rate limited"
 			}
 			lastErr = fmt.Errorf("grok account %s rate limited (429): %s", lease.ID, detail)
+			if isGrokImagePlanLimit(snippet) {
+				lastErr = ErrNoGrokImageQuotaAvailable
+			}
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
 				Email:     lease.Email,
@@ -3091,8 +3283,14 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 			bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			resp.Body.Close()
 			errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
+			if isGrokImagePlanLimit(errMsg) {
+				p.recordImageQuotaLimit(lease, errMsg)
+			}
 			p.reportOutcomeByID(lease.ID, false, resp.StatusCode, errMsg)
 			lastErr = fmt.Errorf("grok upstream returned %s", errMsg)
+			if isGrokImagePlanLimit(errMsg) {
+				lastErr = ErrNoGrokImageQuotaAvailable
+			}
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
 				Email:     lease.Email,
@@ -3113,14 +3311,20 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 		resp.Body.Close()
 		if parseErr != nil {
 			log.Printf("[GrokImage] attempt=%d account=%s model=%s->%s parse failed (rateLimited=%v): %v", attempt, lease.ID, requestedModel, upstreamModel, streamRateLimited, parseErr)
-			if streamRateLimited {
+			lastErr = parseErr
+			if isGrokImagePlanLimit(parseErr.Error()) {
+				p.recordImageQuotaLimit(lease, parseErr.Error())
+				p.reportOutcomeByID(lease.ID, false, http.StatusOK, "当前方案不含生图额度")
+				traceParts = append(traceParts, fmt.Sprintf("%s(429:image_plan_limit)", lease.ID))
+				lastErr = ErrNoGrokImageQuotaAvailable
+			} else if streamRateLimited {
+				p.recordImageQuotaLimit(lease, parseErr.Error())
 				p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, http.StatusTooManyRequests, parseErr.Error())
 				traceParts = append(traceParts, fmt.Sprintf("%s(429:stream_rate_limit)", lease.ID))
 			} else {
 				p.reportOutcomeByID(lease.ID, false, 200, parseErr.Error())
 				traceParts = append(traceParts, fmt.Sprintf("%s(200:parse_err)", lease.ID))
 			}
-			lastErr = parseErr
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
 				Email:     lease.Email,
@@ -3154,6 +3358,7 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 			log.Printf("[GrokImage] attempt=%d account=%s asset validation failed url=%q bytes=%d: %v", attempt, lease.ID, rawImageURL, len(imgBytes), valErr)
 			var decoyErr *grokDecoyImageError
 			if errors.As(valErr, &decoyErr) {
+				p.recordImageQuotaLimit(lease, "上游返回占位图，生图暂时冷却")
 				p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, http.StatusTooManyRequests, valErr.Error())
 				traceParts = append(traceParts, fmt.Sprintf("%s(200:decoy_err)", lease.ID))
 			} else {

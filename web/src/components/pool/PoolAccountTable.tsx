@@ -511,6 +511,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                   const isRefreshing =
                     acc.active_action === "refresh" ||
                     actionLoadingKey === `${acc.id}:refresh`;
+                  const isQuotaRefreshing = actionLoadingKey === `${acc.id}:refresh_quota`;
                   const isSyncingProfile =
                     actionLoadingKey === `${acc.id}:sync_profile`;
                   const isBanned = acc.status === "banned";
@@ -628,6 +629,16 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                       onClick: () => onOpenEditRemark(acc),
                     },
                   ];
+                  if (activeProvider === "grok") {
+                    inspectItems.push({
+                      key: "refresh_quota",
+                      label: isQuotaRefreshing ? "刷新额度中..." : "刷新生图额度",
+                      icon: isQuotaRefreshing ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />,
+                      disabled: isQuotaRefreshing,
+                      loading: isQuotaRefreshing,
+                      onClick: () => onAction(acc, "refresh_quota"),
+                    });
+                  }
                   if (activeProvider === "meta_muse" || activeProvider === "gemini") {
                     inspectItems.push({
                       key: "probe",
@@ -995,6 +1006,16 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                             {fullCool ? `全局 ${fullCool} ` : ""}
                             {imgCool ? `生图 ${imgCool} ` : ""}
                             {renewCool ? `退避 ${renewCool}` : ""}
+                          </div>
+                        )}
+                        {activeProvider === "grok" && (
+                          <div className="mt-1 text-[10.5px] z-text-muted">
+                            生图额度 {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? "冷却中" : acc.image_quota_available === undefined ? acc.image_quota_checked_at ? "待复查" : "未探测" : acc.image_quota_available ? "可用" : "无额度"}
+                            {typeof acc.image_quota_remaining === "number" ? ` · 剩余 ${acc.image_quota_remaining}` : ""}
+                            {acc.image_quota_reset_at ? ` · 重置 ${new Date(acc.image_quota_reset_at).toLocaleString()}` : ""}
+                            {acc.image_quota_reason ? ` · ${acc.image_quota_reason}` : ""}
+                            {acc.image_quota_checked_at ? ` · 探测 ${new Date(acc.image_quota_checked_at).toLocaleString()}` : ""}
+                            {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? ` · 冷却至 ${new Date(acc.image_quota_cooldown_until!).toLocaleString()}` : ""}
                           </div>
                         )}
                         {lastSummary && (

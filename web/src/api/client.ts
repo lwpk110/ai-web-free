@@ -606,7 +606,16 @@ export interface OverviewResponse {
   providers: ProviderSummary[];
 }
 
-export interface AccountView {
+export interface GrokImageQuota {
+  image_quota_available?: boolean;
+  image_quota_remaining?: number;
+  image_quota_reset_at?: string;
+  image_quota_checked_at?: string;
+  image_quota_reason?: string;
+  image_quota_cooldown_until?: string;
+}
+
+export interface AccountView extends GrokImageQuota {
   id: string;
   email?: string;
   account_name?: string;
@@ -895,6 +904,7 @@ export async function cleanBannedAccounts(
 
 export type AccountActionType =
   | "probe"
+  | "refresh_quota"
   | "refresh"
   | "enable"
   | "disable"
@@ -3956,13 +3966,36 @@ export function subscribeDramaRunEvents(
     onDone?: () => void;
   },
 ): () => void {
-  const controller = new AbortController();
   const url = `/admin/api/v1/drama/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events`;
+  return subscribeAdminEvents(url, handlers);
+}
 
-  (async () => {
+export function subscribeGrokImageQuota(
+  onEvent: (quota: Array<GrokImageQuota & { id: string }>) => void,
+): () => void {
+  return subscribeAdminEvents(
+    "/admin/api/v1/providers/grok/pool/image-quota/events",
+    { onEvent },
+    true,
+  );
+}
+
+function subscribeAdminEvents<T>(
+  url: string,
+  handlers: { onEvent: (event: T) => void; onError?: (err: Error) => void; onDone?: () => void },
+  reconnect = false,
+): () => void {
+  const controller = new AbortController();
+  let retryTimer: number | undefined;
+  let retryDelay = 1000;
+
+  const connect = async () => {
     try {
-      const res = await adminFetch(url, { signal: controller.signal });
-      if (!res.ok || !res.body) {
+      const res = await adminFetch(url, {
+        signal: controller.signal,
+        headers: { Accept: "text/event-stream" },
+      });
+      if (!res.ok || !res.body || !res.headers.get("content-type")?.includes("text/event-stream")) {
         throw new Error(`SSE stream failed: HTTP ${res.status}`);
       }
       const reader = res.body.getReader();
@@ -3981,7 +4014,8 @@ export function subscribeDramaRunEvents(
               const raw = line.slice(5).trim();
               if (!raw) continue;
               try {
-                const ev = JSON.parse(raw) as DramaRunEvent;
+                const ev = JSON.parse(raw) as T;
+                retryDelay = 1000;
                 handlers.onEvent(ev);
               } catch {
                 // ignore malformed chunk
@@ -3992,13 +4026,20 @@ export function subscribeDramaRunEvents(
       }
       handlers.onDone?.();
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
-      }
+      if (controller.signal.aborted || err instanceof AdminUnauthorizedError) return;
+      handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
-  })();
+    if (reconnect && !controller.signal.aborted) {
+      retryTimer = window.setTimeout(() => void connect(), retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30_000);
+    }
+  };
+  void connect();
 
-  return () => controller.abort();
+  return () => {
+    controller.abort();
+    window.clearTimeout(retryTimer);
+  };
 }
 
 export async function transcribeAudio(
