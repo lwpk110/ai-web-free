@@ -27,6 +27,7 @@ type museChatProvider interface {
 	ArchiveMuseBinding(ctx context.Context, accountID, bindingID, reason string) (*db.MuseSessionBindingRecord, bool, error)
 	RolloverMuseBinding(ctx context.Context, accountID, bindingID, reason string) (*provider.MuseRolloverResult, error)
 	ListMuseWorkspaceFiles(ctx context.Context, accountID, scopeKey, workspaceDir string) (*provider.MuseWorkspaceListResult, error)
+	SyncMuseWorkspaceAssets(ctx context.Context, accountID string, req provider.MuseSyncRequest) (*provider.MuseSyncResult, error)
 }
 
 func (h *AdminHandler) resolveMuseChatProvider(c *gin.Context) (museChatProvider, string, string, bool) {
@@ -300,6 +301,21 @@ func (h *AdminHandler) MuseChatSendMessage(c *gin.Context) {
 				if req.WorkspaceDir == "" && pt.MuseWorkspaceDir != "" {
 					req.WorkspaceDir = pt.MuseWorkspaceDir
 				}
+				if req.SeriesID == "" && pt.SeriesID != "" {
+					req.SeriesID = pt.SeriesID
+				}
+				if req.ProjectID == "" && pt.ProjectID != "" {
+					req.ProjectID = pt.ProjectID
+				}
+				if req.EpisodeID == "" && pt.EpisodeID != "" {
+					req.EpisodeID = pt.EpisodeID
+				}
+				if req.ShotID == "" && pt.ShotID != "" {
+					req.ShotID = pt.ShotID
+				}
+				if req.BatchID == "" && pt.BatchID != "" {
+					req.BatchID = pt.BatchID
+				}
 				if req.CrossAccountRef {
 					if strings.TrimSpace(req.VideoURL) == "" {
 						if art, artErr := h.videoHandler.EnsureVideoLocal(c.Request.Context(), pt.TaskID); artErr == nil && art != nil && art.LocalURL != "" {
@@ -531,6 +547,9 @@ func (h *AdminHandler) MuseChatConfirm(c *gin.Context) {
 		if vt != nil {
 			registeredTaskID = vt.TaskID
 			registeredTask = vt
+			if req.SyncToDrama && h.dramaHandler != nil && projectID != "" && shotID != "" {
+				_, _ = h.dramaHandler.BindConfirmedVideoToShotInternal(c.Request.Context(), projectID, shotID, vt.LocalURL, vt.Model, vt.Prompt, true)
+			}
 		}
 	}
 
@@ -795,5 +814,42 @@ func (h *AdminHandler) MuseChatListWorkspaceFiles(c *gin.Context) {
 		"protocol_level":   res.ProtocolLevel,
 		"manifest_version": res.ManifestVersion,
 		"files":            res.Files,
+	})
+}
+
+// MuseChatWorkspaceSync 显式按需同步指定统一资产库资产与 manifest.md 至目标 Muse 账号 Workspace:
+// POST /admin/api/v1/providers/:provider/accounts/:id/muse-chat/workspace/sync
+func (h *AdminHandler) MuseChatWorkspaceSync(c *gin.Context) {
+	mp, providerID, accountID, ok := h.resolveMuseChatProvider(c)
+	if !ok {
+		return
+	}
+	var req provider.MuseSyncRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+	defer cancel()
+
+	res, err := mp.SyncMuseWorkspaceAssets(ctx, accountID, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":               true,
+		"provider":         providerID,
+		"account_id":       res.AccountID,
+		"scope_key":        res.ScopeKey,
+		"workspace_dir":    res.WorkspaceDir,
+		"manifest_path":    res.ManifestPath,
+		"manifest_version": res.ManifestVersion,
+		"synced":           res.Synced,
+		"skipped":          res.Skipped,
+		"fallback_uploads": res.FallbackUploads,
+		"resolved_refs":    res.ResolvedRefs,
+		"errors":           res.Errors,
 	})
 }

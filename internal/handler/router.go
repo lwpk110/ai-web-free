@@ -150,9 +150,11 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	mediaLibraryHandler := NewMediaLibraryHandler(audioHandler, galleryHandler, videoHandler, rt.StorageEngine)
 	assetVaultHandler := NewAssetVaultHandler(rt.DB, rt.StorageEngine, rt.PromptPlaza, videoHandler, audioHandler)
 	assetVaultHandler.SetGatewayDeps(rt, accountPool, cfg, registry)
+	adminHandler.SetAssetVaultHandler(assetVaultHandler)
 	dramaHandler := NewDramaHandler(rt.DB, accountPool, registry, rt.StorageEngine)
 	dramaHandler.SetAssetVault(assetVaultHandler)
 	dramaHandler.SetGalleryHandler(galleryHandler)
+	adminHandler.SetDramaHandler(dramaHandler)
 	dramaExecutor := NewGatewayDramaExecutor(
 		rt.DB, accountPool, registry, rt.StorageEngine,
 		imageHandler, audioHandler, videoHandler,
@@ -364,6 +366,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/archive", adminHandler.MuseChatArchiveBinding)
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/rollover", adminHandler.MuseChatRolloverBinding)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/workspace/files", adminHandler.MuseChatListWorkspaceFiles)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/workspace/sync", adminHandler.MuseChatWorkspaceSync)
 		adminGroup.POST("/providers/:provider/pool/rebalance", adminHandler.RebalancePool)
 		adminGroup.POST("/providers/:provider/pool/probe-all", adminHandler.ProbeAllAccounts)
 		adminGroup.GET("/prompts", adminHandler.ListPrompts)

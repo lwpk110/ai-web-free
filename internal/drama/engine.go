@@ -65,12 +65,35 @@ type PropExecutor interface {
 }
 
 type RunOptions struct {
-	Targets          []string `json:"targets,omitempty"`
-	Force            []string `json:"force,omitempty"`
-	Until            string   `json:"until,omitempty"`
-	ImageConcurrency int      `json:"image_concurrency,omitempty"`
-	TTSConcurrency   int      `json:"tts_concurrency,omitempty"`
-	VideoConcurrency int      `json:"video_concurrency,omitempty"`
+	Targets           []string `json:"targets,omitempty"`
+	Force             []string `json:"force,omitempty"`
+	Until             string   `json:"until,omitempty"`
+	ImageConcurrency  int      `json:"image_concurrency,omitempty"`
+	TTSConcurrency    int      `json:"tts_concurrency,omitempty"`
+	VideoConcurrency  int      `json:"video_concurrency,omitempty"`
+	MuseSessionPolicy string   `json:"muse_session_policy,omitempty"` // auto_isolated (default) | legacy_primary
+}
+
+type museSessionPolicyCtxKey struct{}
+
+// WithMuseSessionPolicy 将短剧运行的 Muse 会话隔离策略写入 context（不破坏 VideoExecutor 接口签名）。
+func WithMuseSessionPolicy(ctx context.Context, policy string) context.Context {
+	clean := strings.TrimSpace(policy)
+	if clean == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, museSessionPolicyCtxKey{}, clean)
+}
+
+// MuseSessionPolicyFromContext 读取短剧运行的 Muse 会话隔离策略（默认 auto_isolated）。
+func MuseSessionPolicyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return "auto_isolated"
+	}
+	if v, ok := ctx.Value(museSessionPolicyCtxKey{}).(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return "auto_isolated"
 }
 
 type RunLogEntry struct {
@@ -348,6 +371,9 @@ func (e *Engine) StartRun(ctx context.Context, projectID string, opts RunOptions
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
+	if policy := strings.TrimSpace(opts.MuseSessionPolicy); policy != "" {
+		runCtx = WithMuseSessionPolicy(runCtx, policy)
+	}
 	state := &activeRunState{
 		runID:     runID,
 		projectID: projectID,
@@ -476,6 +502,9 @@ func (e *Engine) ResumeInterruptedRuns(ctx context.Context) {
 		e.mu.Lock()
 		if _, exists := e.activeRuns[r.ProjectID]; !exists {
 			runCtx, cancel := context.WithCancel(context.Background())
+	if policy := strings.TrimSpace(opts.MuseSessionPolicy); policy != "" {
+		runCtx = WithMuseSessionPolicy(runCtx, policy)
+	}
 			state := &activeRunState{
 				runID:     r.ID,
 				projectID: r.ProjectID,
