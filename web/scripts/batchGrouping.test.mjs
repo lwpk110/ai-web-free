@@ -14,6 +14,8 @@ import {
   parseStudioHashParams,
   partitionVideoTasks,
   resolveAspectRatioCss,
+  resolveImageAspectRatioCss,
+  resolveImageStageGridLayout,
   resolveVideoAspectRatioCss,
   resolveVideoChainKey,
   resolveVideoTaskCoverUrl,
@@ -549,4 +551,81 @@ test("resolveVideoAspectRatioCss prioritizes measured dimensions, then task meta
   assert.equal(resolveVideoAspectRatioCss({ resolution: "1024x1024" }), "1 / 1");
   assert.equal(resolveVideoAspectRatioCss({}), "16 / 9");
   assert.equal(resolveVideoAspectRatioCss(null), "16 / 9");
+});
+
+test("resolveImageAspectRatioCss prioritizes measured dimensions, then item dimensions/size, defaulting to 1 / 1", () => {
+  assert.equal(
+    resolveImageAspectRatioCss(
+      { width: 1024, height: 1024, size: "1792x1024" },
+      { width: 1344, height: 768 },
+    ),
+    "1344 / 768",
+  );
+  assert.equal(
+    resolveImageAspectRatioCss({ width: 832, height: 1216, size: "1024x1024" }),
+    "832 / 1216",
+  );
+  assert.equal(resolveImageAspectRatioCss({ size: "1792x1024" }), "16 / 9");
+  assert.equal(resolveImageAspectRatioCss({ size: "1024x1792" }), "9 / 16");
+  assert.equal(resolveImageAspectRatioCss({}), "1 / 1");
+  assert.equal(resolveImageAspectRatioCss(null), "1 / 1");
+});
+
+test("resolveImageStageGridLayout adapts columns by count, portrait orientation, and container width", () => {
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 1,
+      aspectRatios: ["16 / 9"],
+      containerWidth: 1100,
+    }),
+    { columns: 1, rows: 1, isPortraitRow: false },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 2,
+      aspectRatios: ["1 / 1", "1 / 1"],
+      containerWidth: 900,
+    }),
+    { columns: 2, rows: 1, isPortraitRow: false },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 4,
+      aspectRatios: ["9 / 16", "9 / 16", "9 / 16", "9 / 16"],
+      containerWidth: 960,
+    }),
+    { columns: 4, rows: 1, isPortraitRow: true },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 4,
+      aspectRatios: ["9 / 16", "9 / 16", "9 / 16", "9 / 16"],
+      containerWidth: 520,
+    }),
+    { columns: 2, rows: 2, isPortraitRow: false },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 4,
+      aspectRatios: ["16 / 9", "16 / 9", "16 / 9", "16 / 9"],
+      containerWidth: 1100,
+    }),
+    { columns: 2, rows: 2, isPortraitRow: false },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 6,
+      aspectRatios: Array(6).fill("1 / 1"),
+      containerWidth: 960,
+    }),
+    { columns: 4, rows: 2, isPortraitRow: false },
+  );
+  assert.deepEqual(
+    resolveImageStageGridLayout({
+      count: 6,
+      aspectRatios: Array(6).fill("1 / 1"),
+      containerWidth: 640,
+    }),
+    { columns: 3, rows: 2, isPortraitRow: false },
+  );
 });

@@ -1,0 +1,6 @@
+import{c as o}from"./GenerativeWorkbench-VHFiMPsX.js";import"./react-vendor-BPyEI7Lh.js";import"./index-Crgsc-5N.js";import"./assetBridge-KCRagZHF.js";import"./mediaUrl-BdB9HA1J.js";import"./file-text-DOVrttVL.js";import"./external-link-DDiVAls2.js";import"./storage-C8sBFLQl.js";import"./MarkdownContent-DG8s647T.js";import"./shield-check-CU4O6Aqd.js";import"./triangle-alert-DmirgoKk.js";import"./maximize-2-BfES7WJ1.js";import"./zoom-out-B4D2_xBZ.js";import"./d3-interpolate-oYYIhWL3.js";import"./dramaCanvasBridge-SJjQ7IgP.js";import"./play-DRT5D5m2.js";import"./models-so8d_vsf.js";import"./activity-DbQ0vWfX.js";import"./refresh-cw-BiCABG32.js";import"./trash-2-DfbTo3ol.js";import"./plus-B9AkSp7q.js";import"./upload-Rpwxm57V.js";import"./message-square-CMPWc8fV.js";import"./image-plus-ByYOy7sF.js";import"./layers-DN6Q5jU1.js";import"./rotate-ccw-Bsmkq0ye.js";import"./square-XU9KlVuW.js";import"./chevron-down-B9MKAGtT.js";import"./clapperboard-COf0QeAm.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const t=[["path",{d:"M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z",key:"1jg4f8"}]],V=o("facebook",t);export{t as __iconNode,V as default};

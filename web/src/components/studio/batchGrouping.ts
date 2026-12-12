@@ -631,6 +631,89 @@ export function parseAspectRatioTuple(sizeOrCss?: string): [number, number] {
   return [1, 1];
 }
 
+function formatPositiveDimensionsRatio(
+  dims?: { width?: number; height?: number } | null,
+): string | null {
+  if (
+    dims &&
+    typeof dims.width === "number" &&
+    typeof dims.height === "number" &&
+    Number.isFinite(dims.width) &&
+    Number.isFinite(dims.height) &&
+    dims.width > 0 &&
+    dims.height > 0
+  ) {
+    return `${dims.width} / ${dims.height}`;
+  }
+  return null;
+}
+
+/**
+ * 解析图像作品的展示宽高比 CSS（优先实测自然尺寸，其次作品显式宽高、size 字符串，默认 1 / 1）。
+ */
+export function resolveImageAspectRatioCss(
+  item?: {
+    size?: string;
+    width?: number;
+    height?: number;
+  } | null,
+  measured?: { width?: number; height?: number } | null,
+): string {
+  const measuredRatio = formatPositiveDimensionsRatio(measured);
+  if (measuredRatio) return measuredRatio;
+  const itemRatio = formatPositiveDimensionsRatio(item);
+  if (itemRatio) return itemRatio;
+  if (item?.size?.trim()) {
+    return resolveAspectRatioCss(item.size);
+  }
+  return "1 / 1";
+}
+
+export interface ImageStageGridLayout {
+  columns: number;
+  rows: number;
+  isPortraitRow: boolean;
+}
+
+/**
+ * 计算图像舞台网格的自适应行列布局：
+ * - 1 张：1×1 占满可用舞台；
+ * - 2 张：桌面 2 列并排；
+ * - 3~4 张：全为竖图且容器宽度 >= 680px 时单行横排充分拉高，其余采用 2×2；
+ * - 5+ 张：按容器宽度自适应 2~4 列。
+ */
+export function resolveImageStageGridLayout(options: {
+  count: number;
+  aspectRatios: string[];
+  containerWidth: number;
+}): ImageStageGridLayout {
+  const { count, aspectRatios, containerWidth } = options;
+  if (count <= 1) {
+    return { columns: 1, rows: 1, isPortraitRow: false };
+  }
+  if (count === 2) {
+    return { columns: 2, rows: 1, isPortraitRow: false };
+  }
+  if (count === 3 || count === 4) {
+    const allPortrait =
+      aspectRatios.length === count &&
+      aspectRatios.every((css) => {
+        const [w, h] = parseAspectRatioTuple(css);
+        return w < h;
+      });
+    if (allPortrait && containerWidth >= 680) {
+      return { columns: count, rows: 1, isPortraitRow: true };
+    }
+    return { columns: 2, rows: 2, isPortraitRow: false };
+  }
+  const columns = containerWidth >= 880 ? 4 : containerWidth >= 560 ? 3 : 2;
+  return {
+    columns,
+    rows: Math.ceil(count / columns),
+    isPortraitRow: false,
+  };
+}
+
 /**
  * 解析视频任务的展示宽高比 CSS（优先实测媒体尺寸，其次任务宽高、aspect_ratio、resolution，默认 16 / 9）。
  */
@@ -643,28 +726,10 @@ export function resolveVideoAspectRatioCss(
     | null,
   measured?: { width?: number; height?: number } | null,
 ): string {
-  if (
-    measured &&
-    typeof measured.width === "number" &&
-    typeof measured.height === "number" &&
-    Number.isFinite(measured.width) &&
-    Number.isFinite(measured.height) &&
-    measured.width > 0 &&
-    measured.height > 0
-  ) {
-    return `${measured.width} / ${measured.height}`;
-  }
-  if (
-    task &&
-    typeof task.width === "number" &&
-    typeof task.height === "number" &&
-    Number.isFinite(task.width) &&
-    Number.isFinite(task.height) &&
-    task.width > 0 &&
-    task.height > 0
-  ) {
-    return `${task.width} / ${task.height}`;
-  }
+  const measuredRatio = formatPositiveDimensionsRatio(measured);
+  if (measuredRatio) return measuredRatio;
+  const taskRatio = formatPositiveDimensionsRatio(task);
+  if (taskRatio) return taskRatio;
   if (task?.aspect_ratio?.trim()) {
     return resolveAspectRatioCss(task.aspect_ratio);
   }
