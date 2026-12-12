@@ -1010,11 +1010,12 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                         )}
                         {activeProvider === "grok" && (
                           <div className="mt-1 text-[10.5px] z-text-muted">
-                            生图额度 {acc.image_quota_available === undefined ? "未探测" : acc.image_quota_available ? "可用" : "无额度"}
+                            生图额度 {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? "冷却中" : acc.image_quota_available === undefined ? acc.image_quota_checked_at ? "待复查" : "未探测" : acc.image_quota_available ? "可用" : "无额度"}
                             {typeof acc.image_quota_remaining === "number" ? ` · 剩余 ${acc.image_quota_remaining}` : ""}
                             {acc.image_quota_reset_at ? ` · 重置 ${new Date(acc.image_quota_reset_at).toLocaleString()}` : ""}
                             {acc.image_quota_reason ? ` · ${acc.image_quota_reason}` : ""}
-                            {acc.image_quota_checked_at ? ` · ${new Date(acc.image_quota_checked_at).toLocaleString()}` : ""}
+                            {acc.image_quota_checked_at ? ` · 探测 ${new Date(acc.image_quota_checked_at).toLocaleString()}` : ""}
+                            {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? ` · 冷却至 ${new Date(acc.image_quota_cooldown_until!).toLocaleString()}` : ""}
                           </div>
                         )}
                         {lastSummary && (

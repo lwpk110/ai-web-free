@@ -908,19 +908,20 @@ func TestGrokOwnsModelAndResolveUpstreamModel(t *testing.T) {
 }
 
 func TestGrokBulkUpdateAccountProxyPersistsAndRebinds(t *testing.T) {
+	prevDB := db.GetDB()
 	database, err := db.InitDB(":memory:")
 	if err != nil {
 		t.Fatalf("InitDB failed: %v", err)
 	}
-	prevDB := db.GetDB()
-	db.SetDB(database)
 	defer db.SetDB(prevDB)
 
 	p := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
 	p.AddAccounts([]string{
 		"g1@example.com----sso=tok_g1; sso-rw=rw_g1",
 		"g2@example.com----sso=tok_g2; sso-rw=rw_g2",
-	}, true)
+	}, false)
+	p.SetGrokCredentialPatternDB(database)
+	p.persistToDB()
 
 	list := p.ListAccounts("", "", "")
 	if len(list) != 2 {

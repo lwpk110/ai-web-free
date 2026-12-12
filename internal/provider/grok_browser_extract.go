@@ -300,7 +300,7 @@ func (p *GrokProvider) ExtractFromChromeCDP(req GeminiCDPExtractRequest) (map[st
 		created = true
 	}
 
-	matched.Cookie = cookie
+	p.updateGrokCookieLocked(matched, cookie)
 	if reqEmail != "" && matched.Email == "" {
 		matched.Email = reqEmail
 	}

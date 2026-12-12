@@ -748,12 +748,24 @@ func Init() (*App, error) {
 		RuntimeController: runtimeCtrl,
 	})
 
+	quotaCtx, stopQuotaRefresh := context.WithCancel(context.Background())
+	quotaRefreshDone := make(chan struct{})
+	go func() {
+		defer close(quotaRefreshDone)
+		if plugin, _ := reg.Get("grok"); plugin != nil {
+			if grok, ok := plugin.(*provider.GrokProvider); ok {
+				grok.RunImageQuotaRefresh(quotaCtx)
+			}
+		}
+	}()
 	return &App{
 		Router:        router,
 		Config:        &cfg,
 		AccountPool:   accountPool,
 		HealthTracker: healthTracker,
 		Cleanup: func() {
+			stopQuotaRefresh()
+			<-quotaRefreshDone
 			if syncEngine != nil {
 				syncEngine.Stop(5 * time.Second)
 				healthTracker.MarkRunning("db_materialized_sync", false, "已完成停机刷盘并停止")

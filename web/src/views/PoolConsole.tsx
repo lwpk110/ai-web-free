@@ -25,11 +25,13 @@ import {
   fetchProxies,
   loginKamiAccounts,
   probeAllAccounts,
+  subscribeGrokImageQuota,
   updateAccountRemark,
   type AccountActionType,
   type AccountLoginHelperResponse,
   type AccountView,
   type BulkActionTask,
+  type GrokImageQuota,
   type KamiLoginTask,
   type KamiWorkerStats,
   type PoolStats,
@@ -77,7 +79,24 @@ export const PoolConsole: React.FC<{
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [activeProvider, setActiveProvider] = useState<string>(resolveInitialProvider);
   const [stats, setStats] = useState<PoolStats | null>(null);
-  const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const [listedAccounts, setAccounts] = useState<AccountView[]>([]);
+  const [grokQuotas, setGrokQuotas] = useState<Map<string, GrokImageQuota> | null>(null);
+  const accounts = useMemo(() => {
+    if (activeProvider !== "grok" || !grokQuotas) return listedAccounts;
+    return listedAccounts.map((account) => {
+      const quota = grokQuotas.get(account.id);
+      if (!quota) return account;
+      return {
+        ...account,
+        image_quota_available: quota.image_quota_available,
+        image_quota_remaining: quota.image_quota_remaining,
+        image_quota_reset_at: quota.image_quota_reset_at,
+        image_quota_checked_at: quota.image_quota_checked_at,
+        image_quota_reason: quota.image_quota_reason,
+        image_quota_cooldown_until: quota.image_quota_cooldown_until,
+      };
+    });
+  }, [activeProvider, grokQuotas, listedAccounts]);
   const [workerStats, setWorkerStats] = useState<KamiWorkerStats | null>(null);
 
   const [statusFilter, setStatusFilter] = useState("");
@@ -535,14 +554,12 @@ export const PoolConsole: React.FC<{
   }, []);
 
   useEffect(() => {
+    setGrokQuotas(null);
     if (activeProvider !== "grok") return;
-    const timer = window.setInterval(() => {
-      const targets = accounts.filter((a) => a.status === "active" && a.id);
-      void Promise.allSettled(targets.map((a) => executeAccountAction("grok", a.id, "refresh_quota")))
-        .then(() => loadData(true));
-    }, 30 * 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [activeProvider, accounts, loadData]);
+    return subscribeGrokImageQuota((snapshot) => {
+      setGrokQuotas(new Map(snapshot.map((quota) => [quota.id, quota])));
+    });
+  }, [activeProvider]);
 
   // TOTP auto-refresh countdown
   useEffect(() => {

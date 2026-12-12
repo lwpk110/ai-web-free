@@ -10,6 +10,11 @@
 
 ## 2. 核心子系统设计
 
+### Grok 生图额度推送
+
+- 管理端通过 GET /admin/api/v1/providers/grok/pool/image-quota/events 接收 SSE。首次连接和断线重连都会收到全量额度快照，额度变更时由服务端发送更新。
+- 服务端启动后探测额度，每分钟检查到期账号，常规探测间隔为 30 分钟。手动探测和生图请求识别到的额度限制也触发推送。额度冷却与已有账号状态共同参与 Grok 生图调度。
+
 ### 2.1 分级冷却与全链路 Failover 状态机
 - **账号冷却字段**（`internal/accounts/account.go`）：
   - `CooldownUntil`：全能力 429 冷却截至时间；当状态为 `StatusRateLimited` 且到期后，后台巡检自动恢复为 `StatusActive`。

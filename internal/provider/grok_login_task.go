@@ -415,7 +415,7 @@ func (p *GrokProvider) applyGrokLoginResult(accountID string, result KamiLoginTa
 	account := p.findGrokAccountLocked(accountID)
 	if account != nil {
 		if result.OK {
-			account.Cookie = strings.TrimSpace(cookie)
+			p.updateGrokCookieLocked(account, strings.TrimSpace(cookie))
 			account.Status = accounts.StatusActive
 			account.CooldownUntil = time.Time{}
 			account.ActivatedAt = time.Now()
