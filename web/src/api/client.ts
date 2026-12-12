@@ -4708,13 +4708,14 @@ export interface MuseWorkspaceFilesResponse {
 }
 
 export interface MuseFallbackUpload {
-  local_path?: string;
-  workspace_path?: string;
-  sandbox_uri?: string;
+  workspace_path: string;
+  sandbox_uri: string;
   vault_asset_id?: string;
   content_hash?: string;
   mime_type?: string;
-  note?: string;
+  size?: number;
+  local_temp_path?: string;
+  fallback_note?: string;
 }
 
 export interface MuseWorkspaceSyncPayload {

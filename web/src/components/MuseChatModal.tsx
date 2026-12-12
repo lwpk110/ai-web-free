@@ -242,6 +242,10 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       if (found) return found;
     }
     if (initialAccount) return initialAccount;
+    // 无原始 Muse 账号/会话绑定（如短剧画布直接精修非 Muse 成片或本地片段）时，直接选用当前可用 Muse 账号
+    if (!target && !anchorTask.upstream_session_id) {
+      return museAccounts.find((a) => isMuseAccountUsable(a)) || museAccounts[0] || null;
+    }
     return null;
   }, [anchorTask, initialAccount, museAccounts]);
 
@@ -459,7 +463,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   const pollTimerRef = useRef<number | null>(null);
 
   const loadBindings = useCallback(
-    async (opts?: { targetAccountId?: string; silent?: boolean }) => {
+    async (opts?: {
+      targetAccountId?: string;
+      silent?: boolean;
+      preferredBindingId?: string;
+      selectedSessionId?: string;
+    }) => {
       const targetAcc = opts?.targetAccountId ?? accountId;
       if (!targetAcc || !resolvedScope) return null;
       if (!opts?.silent) setLoadingBindings(true);
@@ -476,10 +485,15 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           includeArchived: true,
         });
         setBindingsData(res);
+        const targetPrefId =
+          opts?.preferredBindingId !== undefined ? opts.preferredBindingId : activeBindingId;
+        const targetSessId =
+          opts?.selectedSessionId !== undefined ? opts.selectedSessionId : selectedSessionId;
         const matched = resolveActiveMuseBinding(res, {
-          selectedSessionId,
-          preferredBindingId: activeBindingId,
+          selectedSessionId: targetSessId,
+          preferredBindingId: targetPrefId,
           shotId: resolvedScope.shotId,
+          strictSessionMatch: Boolean(targetSessId && !targetPrefId),
         });
         if (matched) {
           setActiveBindingId(matched.id);
@@ -493,12 +507,15 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               (res.rollover_config.sidechat_max_turns_hint
                 ? res.rollover_config.sidechat_max_turns_hint * 2
                 : 24);
-            if (maxMsgs > 0 && matched.message_count >= maxMsgs) {
-              setSuggestFreshSideChat(true);
-            }
+            setSuggestFreshSideChat(maxMsgs > 0 && matched.message_count >= maxMsgs);
+          } else {
+            setSuggestFreshSideChat(false);
           }
+        } else if (opts?.preferredBindingId === "" || (targetSessId && !targetPrefId)) {
+          setActiveBindingId("");
+          setSuggestFreshSideChat(false);
         }
-        return res;
+        return { data: res, matched };
       } catch {
         return null;
       } finally {
@@ -686,24 +703,68 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   useEffect(() => {
     if (!accountsLoaded) return;
     if (!accountId) return;
-    if (resolvedScope) {
-      void loadBindings({ targetAccountId: accountId });
-      void loadWorkspaceFiles({ targetAccountId: accountId });
-    }
-    if (anchorTask && !origAccountUnavailable && contextMode === "anchor") {
-      void loadAnchorContext({ targetAccountId: accountId });
-    } else if (anchorTask && origAccountUnavailable) {
-      // 情形 B：跨账号兜底模式下加载新选定活跃账号的会话列表，不强行拉取原账号历史
-      setMessages([]);
-      setAnchorMeta(null);
-      setSelectedSessionId("");
-      setStatusNotice(
-        `已切换至活跃账号 ${activeAccount?.email || activeAccount?.id}，可直接输入微调指令（发送时将自动附带本地原片作为参考素材）`
-      );
-      void loadMessages({ sessionId: "", limit: 10, includeSessions: true, targetAccountId: accountId });
-    } else {
-      void loadMessages({ sessionId: selectedSessionId || "", limit: 20, includeSessions: true, targetAccountId: accountId });
-    }
+    let cancelled = false;
+
+    const init = async () => {
+      if (resolvedScope) {
+        void loadWorkspaceFiles({ targetAccountId: accountId });
+      }
+      if (anchorTask && origAccountUnavailable) {
+        if (resolvedScope) {
+          void loadBindings({ targetAccountId: accountId });
+        }
+        // 情形 B：跨账号兜底模式下加载新选定活跃账号的会话列表，不强行拉取原账号历史
+        setMessages([]);
+        setAnchorMeta(null);
+        setSelectedSessionId("");
+        setStatusNotice(
+          `已切换至活跃账号 ${activeAccount?.email || activeAccount?.id}，可直接输入微调指令（发送时将自动附带本地原片作为参考素材）`
+        );
+        void loadMessages({ sessionId: "", limit: 10, includeSessions: true, targetAccountId: accountId });
+        return;
+      }
+
+      let boundSessionId = selectedSessionId;
+      if (resolvedScope && !anchorTask?.upstream_session_id) {
+        const bindRes = await loadBindings({ targetAccountId: accountId });
+        if (cancelled) return;
+        const matchedSessId = bindRes?.matched?.upstream_session_id || "";
+        if (matchedSessId) {
+          boundSessionId = matchedSessId;
+          setSelectedSessionId(matchedSessId);
+        } else if (scopeContext?.syncToDrama || resolvedScope.shotId) {
+          // 短剧分镜尚无已绑定旁聊时，严禁拉取账号无关主聊污染上下文；留空等待首条指令自动创建干净旁聊
+          setSelectedSessionId("");
+          setMessages([]);
+          setAnchorMeta(null);
+          setStatusNotice(
+            "当前分镜尚无绑定旁聊，发送首条指令将自动创建独立干净旁聊，或点击上方「新开干净旁聊」提前初始化"
+          );
+          return;
+        }
+      } else if (resolvedScope) {
+        void loadBindings({ targetAccountId: accountId });
+      }
+
+      if (anchorTask && contextMode === "anchor" && (anchorTask.upstream_session_id || anchorTask.upstream_asset_path || anchorTask.upstream_msg_id || anchorTask.vid_id || boundSessionId)) {
+        void loadAnchorContext({
+          sessionId: boundSessionId || anchorTask.upstream_session_id || undefined,
+          targetAccountId: accountId,
+        });
+      } else {
+        void loadMessages({
+          sessionId: boundSessionId || "",
+          limit: 20,
+          includeSessions: true,
+          targetAccountId: accountId,
+        });
+      }
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, accountsLoaded, origAccountUnavailable]);
 
@@ -794,6 +855,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
         selectedSessionId,
         preferredBindingId: activeBindingId,
         shotId: resolvedScope?.shotId,
+        strictSessionMatch: Boolean(selectedSessionId && !activeBindingId),
       }),
     [bindingsData, selectedSessionId, activeBindingId, resolvedScope?.shotId]
   );
@@ -965,7 +1027,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           }`
         );
         await Promise.all([
-          loadBindings({ targetAccountId: accountId, silent: true }),
+          loadBindings({
+            targetAccountId: accountId,
+            preferredBindingId: newBinding?.id || "",
+            selectedSessionId: newSessionId,
+            silent: true,
+          }),
           loadWorkspaceFiles({
             targetAccountId: accountId,
             workspaceDir: newBinding?.workspace_dir,
@@ -1028,7 +1095,15 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
         setSelectedSessionId(res.new_binding.upstream_session_id);
       }
       await Promise.all([
-        loadBindings({ targetAccountId: accountId, silent: true }),
+        loadBindings({
+          targetAccountId: accountId,
+          preferredBindingId: activeBinding?.id === master.id ? res.new_binding.id : activeBindingId,
+          selectedSessionId:
+            activeBinding?.id === master.id
+              ? res.new_binding.upstream_session_id
+              : selectedSessionId,
+          silent: true,
+        }),
         loadWorkspaceFiles({ targetAccountId: accountId, silent: true }),
       ]);
     } catch (e: any) {
@@ -1036,7 +1111,16 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     } finally {
       setRollingOverMaster(false);
     }
-  }, [accountId, bindingsData?.master, rollingOverMaster, activeBinding?.id, loadBindings, loadWorkspaceFiles]);
+  }, [
+    accountId,
+    bindingsData?.master,
+    rollingOverMaster,
+    activeBinding?.id,
+    activeBindingId,
+    selectedSessionId,
+    loadBindings,
+    loadWorkspaceFiles,
+  ]);
 
   const handleSelectBinding = useCallback(
     (binding: MuseSessionBinding) => {
@@ -1044,6 +1128,16 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       const sessId = binding.upstream_session_id || "";
       setSelectedSessionId(sessId);
       setSelectedVideo(null);
+      if (binding.role === "sidechat" && binding.status === "active" && bindingsData?.rollover_config) {
+        const maxMsgs =
+          bindingsData.rollover_config.sidechat_max_messages_hint ||
+          (bindingsData.rollover_config.sidechat_max_turns_hint
+            ? bindingsData.rollover_config.sidechat_max_turns_hint * 2
+            : 24);
+        setSuggestFreshSideChat(maxMsgs > 0 && binding.message_count >= maxMsgs);
+      } else {
+        setSuggestFreshSideChat(false);
+      }
       if (sessId) {
         setSessions((prev) => {
           if (prev.some((s) => s.session_id === sessId)) return prev;
@@ -1091,24 +1185,34 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     setStatusNotice("正在发送调整指令到 Muse Chat...");
     stopPolling();
 
-    const useCrossAccountMedia =
-      Boolean(anchorTask) &&
-      origAccountUnavailable &&
-      (!activeAnchor || !activeAnchor.belongsToActiveSession);
+    const useCrossAccountMedia = Boolean(
+      anchorTask &&
+        (origAccountUnavailable ||
+          (!anchorTask.account_email && !anchorTask.upstream_session_id && !anchorTask.upstream_asset_path)) &&
+        (!activeAnchor || !activeAnchor.belongsToActiveSession || !activeAnchor.path)
+    );
     const refVideoUrl = useCrossAccountMedia
       ? activeAnchor?.localUrl || anchorTask?.local_url || anchorTask?.video_url
       : undefined;
     const refImageUrl = useCrossAccountMedia ? anchorTask?.image_url : undefined;
+    const effectiveBinding =
+      activeBinding &&
+      activeBinding.status === "active" &&
+      (!selectedSessionId ||
+        !activeBinding.upstream_session_id ||
+        activeBinding.upstream_session_id === selectedSessionId)
+        ? activeBinding
+        : null;
+    const effectiveSessionId =
+      selectedSessionId || effectiveBinding?.upstream_session_id || undefined;
     const shouldAutoCreateSideChat = Boolean(
-      resolvedScope &&
-        !selectedSessionId &&
-        (!activeBinding || activeBinding.status !== "active")
+      resolvedScope && !effectiveSessionId && !effectiveBinding
     );
 
     try {
       const res = await sendMuseChatMessage(accountId, {
-        session_id: selectedSessionId || undefined,
-        binding_id: activeBinding && activeBinding.status === "active" ? activeBinding.id : undefined,
+        session_id: effectiveSessionId,
+        binding_id: effectiveBinding?.id,
         scope_key: resolvedScope?.scopeKey,
         series_id: resolvedScope?.seriesId,
         project_id: resolvedScope?.projectId,
@@ -1149,7 +1253,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           const cur = poll.task;
           setActiveTask(cur);
           if (cur.binding_id) setActiveBindingId(cur.binding_id);
-          if (cur.session_id && !selectedSessionId) setSelectedSessionId(cur.session_id);
+          if (cur.session_id) setSelectedSessionId((prev) => prev || cur.session_id || "");
           if (cur.suggest_fresh_sidechat) setSuggestFreshSideChat(true);
           if (cur.new_messages && cur.new_messages.length > 0) {
             setMessages((prev) => mergeMessagesUnique(prev, cur.new_messages || []));
@@ -1168,7 +1272,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                 : "本轮交互已完成回复，可继续输入或确认完成"
             );
             if (resolvedScope) {
-              void loadBindings({ targetAccountId: accountId, silent: true });
+              void loadBindings({
+                targetAccountId: accountId,
+                preferredBindingId: cur.binding_id || task.binding_id || activeBindingId,
+                selectedSessionId: cur.session_id || task.session_id || effectiveSessionId || "",
+                silent: true,
+              });
               void loadWorkspaceFiles({ targetAccountId: accountId, silent: true });
             }
             if (cur.new_messages && cur.new_messages.length > 0) {
@@ -1680,6 +1789,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                   const nextId = e.target.value;
                   setSelectedSessionId(nextId);
                   setSelectedVideo(null);
+                  const matchedForSession = resolveActiveMuseBinding(bindingsData, {
+                    selectedSessionId: nextId,
+                    strictSessionMatch: true,
+                  });
+                  setActiveBindingId(matchedForSession?.id || "");
+                  setSuggestFreshSideChat(false);
                   if (isAnchorMode && !origAccountUnavailable && contextMode === "anchor") {
                     void loadAnchorContext({ sessionId: nextId, afterLim: afterLimit });
                   } else {

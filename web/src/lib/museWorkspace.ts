@@ -336,6 +336,7 @@ export function resolveActiveMuseBinding(
     selectedSessionId?: string;
     preferredBindingId?: string;
     shotId?: string;
+    strictSessionMatch?: boolean;
   } = {},
 ): MuseSessionBinding | null {
   if (!data) return null;
@@ -356,6 +357,7 @@ export function resolveActiveMuseBinding(
   if (sessId) {
     const bySession = all.find((b) => b.upstream_session_id === sessId);
     if (bySession) return bySession;
+    if (opts.strictSessionMatch) return null;
   }
 
   const shotId = (opts.shotId || "").trim();
