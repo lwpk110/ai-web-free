@@ -8,8 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
+	"log"
 	"math"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
@@ -864,7 +870,7 @@ func (p *GrokProvider) OwnsModel(model string) bool {
 
 func isGrokAliasModel(model string, forImage bool) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	if m == "" || m == "grok" || m == "grok-2-image" || m == "aurora" {
+	if m == "" || m == "grok" || m == "grok-2-image" || m == "aurora" || strings.HasPrefix(m, "grok-imagine-image") {
 		return true
 	}
 	if forImage && strings.HasPrefix(m, "imagine-agent-mode") {
@@ -892,11 +898,13 @@ func (p *GrokProvider) resolveUpstreamModel(ctx context.Context, requested strin
 	p.modelMu.RUnlock()
 
 	targetModel := requested
+	lowerReq := strings.ToLower(targetModel)
 	if targetModel == "" ||
 		strings.EqualFold(targetModel, "grok") ||
 		strings.EqualFold(targetModel, "grok-2-image") ||
 		strings.EqualFold(targetModel, "aurora") ||
-		(strings.HasPrefix(strings.ToLower(targetModel), "imagine-agent-mode") && (mode == "" || forImage)) {
+		strings.HasPrefix(lowerReq, "grok-imagine-image") ||
+		(strings.HasPrefix(lowerReq, "imagine-agent-mode") && (mode == "" || forImage)) {
 		if cachedDef != "" && !isGrokAliasModel(cachedDef, forImage) {
 			targetModel = cachedDef
 		} else {
@@ -2355,46 +2363,215 @@ type GrokImageResult struct {
 	Spans      []GrokImageAttemptSpan `json:"spans"`
 }
 
-func parseGrokCardAttachmentJSON(rawJSON string) string {
-	rawJSON = strings.TrimSpace(rawJSON)
-	if rawJSON == "" {
-		return ""
+var grokPlaceholderDecoys = []struct {
+	Name   string
+	Width  int
+	Height int
+	Hash   uint64
+}{
+	{Name: "stock_lighthouse", Width: 832, Height: 1248, Hash: 0xfff9f9f9fc7e1e4e},
+	{Name: "stock_misty_lake_landscape", Width: 1248, Height: 832, Hash: 0x0f0f0d0f0f0f0f1b},
+	{Name: "stock_autumn_maple_portrait", Width: 832, Height: 1248, Hash: 0x3a1c0c0e160719b2},
+	{Name: "stock_autumn_maple_landscape", Width: 1248, Height: 832, Hash: 0x1e9f4e4c0c0f1713},
+}
+
+type grokDecoyImageError struct {
+	Label string
+	Hash  uint64
+	Width int
+	Height int
+}
+
+func (e *grokDecoyImageError) Error() string {
+	return fmt.Sprintf("grok upstream returned known stock decoy placeholder (%s, %dx%d, dhash=0x%016x)", e.Label, e.Width, e.Height, e.Hash)
+}
+
+func isValidGrokGeneratedImageURL(raw, assetBaseURL string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return false
 	}
-	var card struct {
-		ImageChunk struct {
-			ImageURL  string `json:"imageUrl"`
-			ImageUUID string `json:"imageUuid"`
-		} `json:"image_chunk"`
-		ImageURL string `json:"imageUrl"`
-		URL      string `json:"url"`
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "-part-") {
+		return false
 	}
-	if err := json.Unmarshal([]byte(rawJSON), &card); err == nil {
-		if card.ImageChunk.ImageURL != "" {
-			return card.ImageChunk.ImageURL
-		}
-		if card.ImageURL != "" {
-			return card.ImageURL
-		}
-		if card.URL != "" {
-			return card.URL
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		clean := strings.TrimLeft(raw, "/")
+		return strings.HasPrefix(clean, "users/") || strings.Contains(clean, "/generated/")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	trustedHost := host == "assets.grok.com" ||
+		host == "imagine-public.x.ai" ||
+		host == "imgen.x.ai" ||
+		host == "cdn.grok.com" ||
+		strings.HasSuffix(host, ".grok.com") ||
+		strings.HasSuffix(host, ".x.ai")
+	if !trustedHost && assetBaseURL != "" {
+		if baseU, bErr := url.Parse(assetBaseURL); bErr == nil && baseU.Hostname() != "" {
+			trustedHost = strings.EqualFold(host, baseU.Hostname())
 		}
 	}
-	if idx := strings.Index(rawJSON, `"imageUrl":"`); idx != -1 {
-		rest := rawJSON[idx+12:]
-		if end := strings.Index(rest, `"`); end != -1 {
-			return rest[:end]
+	if !trustedHost {
+		return false
+	}
+	cleanPath := strings.TrimLeft(u.Path, "/")
+	if cleanPath == "" {
+		return false
+	}
+	if host == "grok.com" {
+		return strings.HasPrefix(cleanPath, "users/") || strings.Contains(cleanPath, "/generated/")
+	}
+	if host == "imagine-public.x.ai" || host == "imgen.x.ai" || host == "cdn.grok.com" {
+		return true
+	}
+	return strings.HasPrefix(cleanPath, "users/") || strings.Contains(cleanPath, "/generated/")
+}
+
+func isAllowedGrokCardMeta(cardType, typ string) bool {
+	ct := strings.ToLower(strings.TrimSpace(cardType))
+	t := strings.ToLower(strings.TrimSpace(typ))
+	if ct != "" && ct != "generated_image_card" {
+		return false
+	}
+	if t != "" && t != "render_generated_image" && t != "image" {
+		return false
+	}
+	return true
+}
+
+func extractNestedGeneratedImageURL(v interface{}, assetBaseURL string) string {
+	switch node := v.(type) {
+	case map[string]interface{}:
+		if rawURL, ok := node["imageUrl"].(string); ok {
+			if isValidGrokGeneratedImageURL(rawURL, assetBaseURL) {
+				return strings.TrimSpace(rawURL)
+			}
+		}
+		for k, child := range node {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			switch lk {
+			case "image", "images", "search", "websearch", "websearchresults", "citation", "citations", "thumbnail", "thumbnails", "metadata":
+				continue
+			}
+			if found := extractNestedGeneratedImageURL(child, assetBaseURL); found != "" {
+				return found
+			}
+		}
+	case []interface{}:
+		for _, item := range node {
+			if found := extractNestedGeneratedImageURL(item, assetBaseURL); found != "" {
+				return found
+			}
 		}
 	}
 	return ""
 }
 
+func parseGrokCardAttachmentJSON(rawJSON string) string {
+	u, _ := parseGrokCardAttachmentJSONWithBase(rawJSON, "")
+	return u
+}
+
+func parseGrokCardAttachmentJSONWithBase(rawJSON, assetBaseURL string) (string, string) {
+	rawJSON = strings.TrimSpace(rawJSON)
+	if rawJSON == "" {
+		return "", ""
+	}
+	var card struct {
+		Type       string `json:"type"`
+		CardType   string `json:"cardType"`
+		ImageChunk *struct {
+			ImageURL      string `json:"imageUrl"`
+			ImageUUID     string `json:"imageUuid"`
+			Moderated     bool   `json:"moderated"`
+			SystemErrCode int    `json:"systemErrCode"`
+			Progress      *int   `json:"progress"`
+		} `json:"image_chunk"`
+		ImageURL string `json:"imageUrl"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &card); err != nil {
+		return "", "invalid card attachment json"
+	}
+	if !isAllowedGrokCardMeta(card.CardType, card.Type) {
+		return "", fmt.Sprintf("disallowed card type=%q cardType=%q", card.Type, card.CardType)
+	}
+	if card.ImageChunk != nil {
+		if card.ImageChunk.Moderated {
+			return "", "image moderated by upstream"
+		}
+		if card.ImageChunk.SystemErrCode != 0 {
+			return "", fmt.Sprintf("image generation systemErrCode=%d", card.ImageChunk.SystemErrCode)
+		}
+		if card.ImageChunk.Progress != nil && *card.ImageChunk.Progress < 100 {
+			return "", fmt.Sprintf("incomplete card progress=%d", *card.ImageChunk.Progress)
+		}
+		if card.ImageChunk.ImageURL != "" {
+			if isValidGrokGeneratedImageURL(card.ImageChunk.ImageURL, assetBaseURL) {
+				return strings.TrimSpace(card.ImageChunk.ImageURL), ""
+			}
+			return "", fmt.Sprintf("invalid generated image_chunk url=%q", card.ImageChunk.ImageURL)
+		}
+	}
+	if card.ImageURL != "" {
+		if isValidGrokGeneratedImageURL(card.ImageURL, assetBaseURL) {
+			return strings.TrimSpace(card.ImageURL), ""
+		}
+		return "", fmt.Sprintf("invalid generated card imageUrl=%q", card.ImageURL)
+	}
+	if strings.TrimSpace(card.Type) == "" && strings.TrimSpace(card.CardType) == "" {
+		var generic interface{}
+		if json.Unmarshal([]byte(rawJSON), &generic) == nil {
+			if found := extractNestedGeneratedImageURL(generic, assetBaseURL); found != "" {
+				return found, ""
+			}
+		}
+	}
+	return "", "no valid generated image url in card"
+}
+
+func isGrokStreamRateLimitHint(msg string) bool {
+	lm := strings.ToLower(msg)
+	return strings.Contains(lm, "imagine_usage_reason_") ||
+		strings.Contains(lm, "rate_limit") ||
+		strings.Contains(lm, "ratelimit") ||
+		strings.Contains(lm, "too many requests") ||
+		strings.Contains(lm, "quota") ||
+		strings.Contains(lm, "limit exceeded")
+}
+
 func parseGrokImageStream(r io.Reader) (string, error) {
+	u, _, err := parseGrokImageStreamWithBase(r, "")
+	return u, err
+}
+
+func parseGrokImageStreamWithBase(r io.Reader, assetBaseURL string) (string, bool, error) {
 	scanner := bufio.NewScanner(r)
 	buf := make([]byte, 64*1024)
 	scanner.Buffer(buf, 2*1024*1024)
 
 	var foundURL string
 	var lastErr string
+	var rateLimited bool
+	var moderated bool
+	var rejectedReasons []string
+
+	recordReject := func(reason string) {
+		reason = strings.TrimSpace(reason)
+		if reason == "" || len(rejectedReasons) >= 4 {
+			return
+		}
+		for _, existing := range rejectedReasons {
+			if existing == reason {
+				return
+			}
+		}
+		rejectedReasons = append(rejectedReasons, reason)
+	}
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -2404,19 +2581,33 @@ func parseGrokImageStream(r io.Reader) (string, error) {
 		if strings.HasPrefix(line, "data: ") {
 			line = strings.TrimPrefix(line, "data: ")
 		}
+		if line == "[DONE]" {
+			continue
+		}
 
 		var chunk struct {
 			Error *struct {
-				Message string `json:"message"`
-				Code    any    `json:"code"`
+				Message               string          `json:"message"`
+				Code                  any             `json:"code"`
+				RenderToolRateLimited json.RawMessage `json:"renderToolRateLimited"`
+				Details               json.RawMessage `json:"details"`
 			} `json:"error"`
 			Result struct {
 				Response struct {
+					StreamingImageGenerationResponse *struct {
+						ImageURL  string `json:"imageUrl"`
+						Progress  *int   `json:"progress"`
+						Moderated bool   `json:"moderated"`
+					} `json:"streamingImageGenerationResponse"`
 					CardAttachment struct {
+						Type     string `json:"type"`
+						CardType string `json:"cardType"`
 						JSONData string `json:"jsonData"`
 					} `json:"cardAttachment"`
 					ModelResponse struct {
-						CardAttachmentsJson []string `json:"cardAttachmentsJson"`
+						CardAttachmentsJson []string          `json:"cardAttachmentsJson"`
+						GeneratedImageURLs  []string          `json:"generatedImageUrls"`
+						StreamErrors        []json.RawMessage `json:"streamErrors"`
 					} `json:"modelResponse"`
 					ModelOutput struct {
 						ImageURLs []string `json:"imageUrls"`
@@ -2426,47 +2617,138 @@ func parseGrokImageStream(r io.Reader) (string, error) {
 			ImageURL string `json:"imageUrl"`
 		}
 
-		if err := json.Unmarshal([]byte(line), &chunk); err == nil {
-			if chunk.Error != nil && chunk.Error.Message != "" {
+		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+			continue
+		}
+
+		if chunk.Error != nil {
+			rawErrBytes, _ := json.Marshal(chunk.Error)
+			rawErrStr := string(rawErrBytes)
+			if len(chunk.Error.RenderToolRateLimited) > 0 && string(chunk.Error.RenderToolRateLimited) != "null" {
+				rateLimited = true
+				lastErr = "renderToolRateLimited: " + string(chunk.Error.RenderToolRateLimited)
+			} else if chunk.Error.Message != "" {
 				lastErr = chunk.Error.Message
 			}
-			// 1. Check cardAttachment.jsonData
-			if chunk.Result.Response.CardAttachment.JSONData != "" {
-				if u := parseGrokCardAttachmentJSON(chunk.Result.Response.CardAttachment.JSONData); u != "" {
-					foundURL = u
-					break
+			if fmt.Sprint(chunk.Error.Code) == "429" || isGrokStreamRateLimitHint(rawErrStr) {
+				rateLimited = true
+				if lastErr == "" {
+					lastErr = rawErrStr
 				}
 			}
-			// 2. Check modelResponse.cardAttachmentsJson
-			for _, cardStr := range chunk.Result.Response.ModelResponse.CardAttachmentsJson {
-				if u := parseGrokCardAttachmentJSON(cardStr); u != "" {
-					foundURL = u
-					break
+		}
+
+		for _, se := range chunk.Result.Response.ModelResponse.StreamErrors {
+			seStr := strings.TrimSpace(string(se))
+			if seStr == "" || seStr == "null" {
+				continue
+			}
+			lastErr = seStr
+			if isGrokStreamRateLimitHint(seStr) {
+				rateLimited = true
+			}
+		}
+
+		// 1. Streaming image generation progressive/final event
+		if sig := chunk.Result.Response.StreamingImageGenerationResponse; sig != nil {
+			if sig.Moderated {
+				moderated = true
+				foundURL = ""
+				recordReject("streaming image moderated by upstream")
+			} else if sig.Progress != nil && *sig.Progress < 100 {
+				recordReject(fmt.Sprintf("incomplete streaming progress=%d", *sig.Progress))
+			} else if sig.ImageURL != "" {
+				if isValidGrokGeneratedImageURL(sig.ImageURL, assetBaseURL) {
+					foundURL = strings.TrimSpace(sig.ImageURL)
+				} else {
+					recordReject(fmt.Sprintf("invalid streaming imageUrl=%q", sig.ImageURL))
 				}
 			}
-			if foundURL != "" {
+		}
+
+		// 2. Check cardAttachment.jsonData
+		if chunk.Result.Response.CardAttachment.JSONData != "" {
+			if !isAllowedGrokCardMeta(chunk.Result.Response.CardAttachment.CardType, chunk.Result.Response.CardAttachment.Type) {
+				recordReject(fmt.Sprintf("disallowed attachment type=%q cardType=%q", chunk.Result.Response.CardAttachment.Type, chunk.Result.Response.CardAttachment.CardType))
+			} else {
+				u, reason := parseGrokCardAttachmentJSONWithBase(chunk.Result.Response.CardAttachment.JSONData, assetBaseURL)
+				if u != "" {
+					foundURL = u
+				} else if reason != "" {
+					if strings.Contains(reason, "moderated") {
+						moderated = true
+					}
+					recordReject(reason)
+				}
+			}
+		}
+
+		// 3. Check modelResponse.cardAttachmentsJson
+		for _, cardStr := range chunk.Result.Response.ModelResponse.CardAttachmentsJson {
+			u, reason := parseGrokCardAttachmentJSONWithBase(cardStr, assetBaseURL)
+			if u != "" {
+				foundURL = u
+			} else if reason != "" {
+				if strings.Contains(reason, "moderated") {
+					moderated = true
+				}
+				recordReject(reason)
+			}
+		}
+
+		// 4. Check modelResponse.generatedImageUrls
+		for _, u := range chunk.Result.Response.ModelResponse.GeneratedImageURLs {
+			if isValidGrokGeneratedImageURL(u, assetBaseURL) {
+				foundURL = strings.TrimSpace(u)
 				break
 			}
-			// 3. Check modelOutput.imageUrls
-			if len(chunk.Result.Response.ModelOutput.ImageURLs) > 0 && chunk.Result.Response.ModelOutput.ImageURLs[0] != "" {
-				foundURL = chunk.Result.Response.ModelOutput.ImageURLs[0]
+			if strings.TrimSpace(u) != "" {
+				recordReject(fmt.Sprintf("invalid generatedImageUrl=%q", u))
+			}
+		}
+
+		// 5. Check modelOutput.imageUrls (must pass strict generated-asset URL validation)
+		for _, u := range chunk.Result.Response.ModelOutput.ImageURLs {
+			if isValidGrokGeneratedImageURL(u, assetBaseURL) {
+				if foundURL == "" {
+					foundURL = strings.TrimSpace(u)
+				}
 				break
 			}
-			// 4. Check top-level imageUrl
-			if chunk.ImageURL != "" {
-				foundURL = chunk.ImageURL
-				break
+			if strings.TrimSpace(u) != "" {
+				recordReject(fmt.Sprintf("rejected modelOutput non-generated imageUrl=%q", u))
+			}
+		}
+
+		// 6. Check top-level imageUrl (must pass strict generated-asset URL validation)
+		if chunk.ImageURL != "" {
+			if isValidGrokGeneratedImageURL(chunk.ImageURL, assetBaseURL) {
+				if foundURL == "" {
+					foundURL = strings.TrimSpace(chunk.ImageURL)
+				}
+			} else {
+				recordReject(fmt.Sprintf("rejected top-level non-generated imageUrl=%q", chunk.ImageURL))
 			}
 		}
 	}
 
+	if len(rejectedReasons) > 0 {
+		log.Printf("[GrokImage] stream candidate diagnostics: %s (foundURL=%q rateLimited=%v)", strings.Join(rejectedReasons, "; "), foundURL, rateLimited)
+	}
+
+	if moderated && foundURL == "" {
+		return "", rateLimited, errors.New("grok upstream moderated the generated image")
+	}
 	if foundURL == "" {
 		if lastErr != "" {
-			return "", fmt.Errorf("grok stream error: %s", lastErr)
+			return "", rateLimited, fmt.Errorf("grok stream error: %s", lastErr)
 		}
-		return "", errors.New("grok upstream did not return image url")
+		if len(rejectedReasons) > 0 {
+			return "", rateLimited, fmt.Errorf("grok upstream did not return valid generated image (%s)", strings.Join(rejectedReasons, "; "))
+		}
+		return "", rateLimited, errors.New("grok upstream did not return image url")
 	}
-	return foundURL, nil
+	return foundURL, false, nil
 }
 
 func resolveGrokAssetURL(assetBaseURL, raw string) string {
@@ -2482,11 +2764,128 @@ func resolveGrokAssetURL(assetBaseURL, raw string) string {
 	return assetBaseURL + "/" + raw
 }
 
+func validateGrokAssetContentType(ct string) error {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if ct == "" {
+		return nil
+	}
+	if semi := strings.Index(ct, ";"); semi != -1 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	if strings.HasPrefix(ct, "image/") || ct == "application/octet-stream" || ct == "binary/octet-stream" {
+		return nil
+	}
+	return fmt.Errorf("grok asset returned unexpected content-type %q", ct)
+}
+
+func computeGrokImageDHash(img image.Image) (uint64, int, int) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return 0, w, h
+	}
+	var avg [8][9]uint64
+	for y := 0; y < 8; y++ {
+		y0, y1 := y*h/8, (y+1)*h/8
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := 0; x < 9; x++ {
+			x0, x1 := x*w/9, (x+1)*w/9
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var sum, cnt uint64
+			for py := y0; py < y1; py++ {
+				sy := b.Min.Y + py
+				if sy >= b.Max.Y {
+					sy = b.Max.Y - 1
+				}
+				for px := x0; px < x1; px++ {
+					sx := b.Min.X + px
+					if sx >= b.Max.X {
+						sx = b.Max.X - 1
+					}
+					r, g, bl, _ := img.At(sx, sy).RGBA()
+					sum += uint64(299*(r>>8) + 587*(g>>8) + 114*(bl>>8))
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				avg[y][x] = sum / (cnt * 1000)
+			}
+		}
+	}
+	var hash uint64
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			hash <<= 1
+			if avg[y][x] > avg[y][x+1] {
+				hash |= 1
+			}
+		}
+	}
+	return hash, w, h
+}
+
+func hasKnownRasterMagic(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	// JPEG
+	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return true
+	}
+	// PNG
+	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
+		return true
+	}
+	// GIF
+	if data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' {
+		return true
+	}
+	return false
+}
+
+func validateGrokDownloadedImage(imgBytes []byte) error {
+	if len(imgBytes) == 0 {
+		return errors.New("grok downloaded asset is empty")
+	}
+	head := strings.ToLower(strings.TrimSpace(string(imgBytes[:min(len(imgBytes), 256)])))
+	if strings.HasPrefix(head, "<html") || strings.HasPrefix(head, "<!doctype") || strings.HasPrefix(head, "<?xml") || strings.HasPrefix(head, "{") || strings.HasPrefix(head, "[") {
+		return errors.New("grok downloaded asset appears to be HTML/JSON rather than an image")
+	}
+	if !hasKnownRasterMagic(imgBytes) {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(imgBytes))
+	if err != nil {
+		return fmt.Errorf("grok downloaded asset failed image decode: %w", err)
+	}
+	hash, w, h := computeGrokImageDHash(img)
+	for _, decoy := range grokPlaceholderDecoys {
+		dist := bits.OnesCount64(hash ^ decoy.Hash)
+		if (w == decoy.Width && h == decoy.Height && dist <= 3) || dist <= 1 {
+			return &grokDecoyImageError{
+				Label:  decoy.Name,
+				Hash:   hash,
+				Width:  w,
+				Height: h,
+			}
+		}
+	}
+	return nil
+}
+
 func (p *GrokProvider) downloadGrokImageAsset(ctx context.Context, rawURL, cookie, proxyURL string) ([]byte, error) {
 	p.mu.RLock()
 	assetBaseURL := p.assetBaseURL
 	p.mu.RUnlock()
+	if !isValidGrokGeneratedImageURL(rawURL, assetBaseURL) {
+		return nil, fmt.Errorf("refusing non-generated grok image url %q", rawURL)
+	}
 	targetURL := resolveGrokAssetURL(assetBaseURL, rawURL)
+	const maxAssetBytes = 32 * 1024 * 1024
 
 	resp, effectiveProxy, err := p.doRequestWithProxyFallback(ctx, proxyURL, func() (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -2521,7 +2920,10 @@ func (p *GrokProvider) downloadGrokImageAsset(ctx context.Context, rawURL, cooki
 		tlsResp, doErr := tlsClient.Request(httpclient.GET, targetURL, headers, nil, nil)
 		if doErr == nil && tlsResp.StatusCode == http.StatusOK {
 			defer tlsResp.Body.Close()
-			return io.ReadAll(tlsResp.Body)
+			if ctErr := validateGrokAssetContentType(tlsResp.Header.Get("Content-Type")); ctErr != nil {
+				return nil, ctErr
+			}
+			return io.ReadAll(io.LimitReader(tlsResp.Body, maxAssetBytes))
 		}
 		if tlsResp != nil {
 			_ = tlsResp.Body.Close()
@@ -2536,7 +2938,10 @@ func (p *GrokProvider) downloadGrokImageAsset(ctx context.Context, rawURL, cooki
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download grok asset returned HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	if ctErr := validateGrokAssetContentType(resp.Header.Get("Content-Type")); ctErr != nil {
+		return nil, ctErr
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxAssetBytes))
 }
 
 // GenerateImageAsset 使用 Grok Web Aurora 逆向生图（带多账号容灾轮转与资源安全回传）。
@@ -2593,9 +2998,11 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 			"disableSearch":         true,
 			"enableImageGeneration": true,
 			"returnImageBytes":      false,
-			"enableImageStreaming":  false,
+			"enableImageStreaming":  true,
+			"enableSideBySide":      true,
+			"skipResponseCache":     true,
 			"imageGenerationCount":  count,
-			"toolOverrides":         map[string]interface{}{"imageGen": true},
+			"toolOverrides":         map[string]interface{}{"webSearch": false, "xSearch": false},
 			"sendFinalMetadata":     true,
 		}
 
@@ -2698,11 +3105,21 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 			continue
 		}
 
-		// 解析图像流响应
-		rawImageURL, parseErr := parseGrokImageStream(resp.Body)
+		// 解析图像流响应（仅接受有效生成图 card / 最终图，排除搜索卡与限流错误）
+		p.mu.RLock()
+		assetBaseURL := p.assetBaseURL
+		p.mu.RUnlock()
+		rawImageURL, streamRateLimited, parseErr := parseGrokImageStreamWithBase(resp.Body, assetBaseURL)
 		resp.Body.Close()
 		if parseErr != nil {
-			p.reportOutcomeByID(lease.ID, false, 200, parseErr.Error())
+			log.Printf("[GrokImage] attempt=%d account=%s model=%s->%s parse failed (rateLimited=%v): %v", attempt, lease.ID, requestedModel, upstreamModel, streamRateLimited, parseErr)
+			if streamRateLimited {
+				p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, http.StatusTooManyRequests, parseErr.Error())
+				traceParts = append(traceParts, fmt.Sprintf("%s(429:stream_rate_limit)", lease.ID))
+			} else {
+				p.reportOutcomeByID(lease.ID, false, 200, parseErr.Error())
+				traceParts = append(traceParts, fmt.Sprintf("%s(200:parse_err)", lease.ID))
+			}
 			lastErr = parseErr
 			span := GrokImageAttemptSpan{
 				AccountID: lease.ID,
@@ -2712,13 +3129,13 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 				Error:     parseErr.Error(),
 			}
 			res.Spans = append(res.Spans, span)
-			traceParts = append(traceParts, fmt.Sprintf("%s(200:parse_err)", lease.ID))
 			continue
 		}
 
 		// 使用当前已登录账号的鉴权 Cookie 与实际生效出口下载图像字节
 		imgBytes, dlErr := p.downloadGrokImageAsset(ctx, rawImageURL, lease.Cookie, effectiveProxy)
 		if dlErr != nil {
+			log.Printf("[GrokImage] attempt=%d account=%s asset download failed url=%q: %v", attempt, lease.ID, rawImageURL, dlErr)
 			p.reportOutcomeByID(lease.ID, false, 200, dlErr.Error())
 			lastErr = dlErr
 			span := GrokImageAttemptSpan{
@@ -2730,6 +3147,28 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 			}
 			res.Spans = append(res.Spans, span)
 			traceParts = append(traceParts, fmt.Sprintf("%s(200:dl_err)", lease.ID))
+			continue
+		}
+
+		if valErr := validateGrokDownloadedImage(imgBytes); valErr != nil {
+			log.Printf("[GrokImage] attempt=%d account=%s asset validation failed url=%q bytes=%d: %v", attempt, lease.ID, rawImageURL, len(imgBytes), valErr)
+			var decoyErr *grokDecoyImageError
+			if errors.As(valErr, &decoyErr) {
+				p.reportOutcomeForModelByID(lease.ID, rateLimitScope, false, http.StatusTooManyRequests, valErr.Error())
+				traceParts = append(traceParts, fmt.Sprintf("%s(200:decoy_err)", lease.ID))
+			} else {
+				p.reportOutcomeByID(lease.ID, false, 200, valErr.Error())
+				traceParts = append(traceParts, fmt.Sprintf("%s(200:invalid_asset)", lease.ID))
+			}
+			lastErr = valErr
+			span := GrokImageAttemptSpan{
+				AccountID: lease.ID,
+				Email:     lease.Email,
+				Proxy:     lease.Proxy,
+				Status:    200,
+				Error:     valErr.Error(),
+			}
+			res.Spans = append(res.Spans, span)
 			continue
 		}
 
@@ -2745,9 +3184,6 @@ func (p *GrokProvider) GenerateImageAsset(ctx context.Context, prompt, requested
 		traceParts = append(traceParts, fmt.Sprintf("%s(200:ok)", lease.ID))
 
 		b64 := base64.StdEncoding.EncodeToString(imgBytes)
-		p.mu.RLock()
-		assetBaseURL := p.assetBaseURL
-		p.mu.RUnlock()
 		fullAssetURL := resolveGrokAssetURL(assetBaseURL, rawImageURL)
 		res.Images = []GrokImageItem{
 			{

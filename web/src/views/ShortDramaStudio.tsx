@@ -19,6 +19,7 @@ import {
   FolderKanban,
   FolderHeart,
   FolderPlus,
+  GitBranch,
   Globe,
   Image as ImageIcon,
   KeyRound,
@@ -47,14 +48,21 @@ import {
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   exportDramaJianyingDraft,
+  fetchAccounts,
+  fetchDramaProject,
   fetchUserAssetById,
   fetchVoices,
+  getVideoTask,
   validateDramaProject,
+  type AccountView,
   type DramaRoutingPolicy,
   type DramaValidationReport,
   type UserAsset,
+  type VideoTask,
   type VoiceDescriptor,
 } from "../api/client";
+import { MuseChatModal } from "../components/MuseChatModal";
+import { resolveMuseScopeContext, type MuseScopeContext } from "../lib/museWorkspace";
 import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
 import {
   AssetVaultPickerModal,
@@ -86,6 +94,7 @@ import {
   type CharacterNodeData,
   type ComposerNodeData,
   type DramaFlowNode,
+  type PropNodeData,
   type SceneNodeData,
   type ScriptNodeData,
   type ShotNodeData,
@@ -180,6 +189,8 @@ export const ShortDramaStudio: React.FC = () => {
     autoLayout,
     updateNodeData,
     updateScriptNode,
+    updateShotBranch,
+    syncFromBackendProject,
     addNode,
     removeNode,
     addShotVersionBranch,
@@ -205,6 +216,14 @@ export const ShortDramaStudio: React.FC = () => {
   const [jianyingMsg, setJianyingMsg] = useState<string | null>(null);
   const [assetDrawer, setAssetDrawer] = useState<"gallery" | "audio" | "prompts" | null>(null);
   const [playerOpen, setPlayerOpen] = useState(false);
+  const [museAccounts, setMuseAccounts] = useState<AccountView[]>([]);
+  const [museRefineTarget, setMuseRefineTarget] = useState<{
+    shotNodeId: string;
+    shotId: string;
+    versionId: string;
+    scopeContext: MuseScopeContext;
+    anchorTask: VideoTask | null;
+  } | null>(null);
   const [themeMode, setThemeMode] = useState<"light" | "dark">(() =>
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
@@ -759,6 +778,125 @@ export const ShortDramaStudio: React.FC = () => {
     ).length;
   }, [runLogs, chronoNodeStates]);
 
+  const handleOpenMuseRefine = useCallback(
+    async (shotNodeId: string) => {
+      const state = useDramaCanvasStore.getState();
+      const targetNode = state.nodes.find((n) => n.id === shotNodeId && n.type === "shot");
+      if (!targetNode || targetNode.type !== "shot") return;
+      const d = targetNode.data as ShotNodeData;
+      const branch = getActiveShotBranch(d);
+      const script = state.nodes.find((n) => n.type === "script") as
+        | (DramaFlowNode & { data: ScriptNodeData })
+        | undefined;
+
+      // 收集本镜头关联角色、场景、道具在统一资产库 v2 中的 VaultAssetID，供跨账号懒同步使用
+      const vaultAssetIds = new Set<string>();
+      const charIdSet = new Set<string>([
+        ...(d.speakerId ? [d.speakerId] : []),
+        ...(d.characterIds || []),
+      ]);
+      for (const n of state.nodes) {
+        if (n.type === "character") {
+          const cd = n.data as CharacterNodeData;
+          if (cd.vaultAssetId && (charIdSet.size === 0 || charIdSet.has(cd.charId))) {
+            vaultAssetIds.add(cd.vaultAssetId);
+          }
+        } else if (n.type === "scene") {
+          const sd = n.data as SceneNodeData;
+          if (sd.vaultAssetId && (!d.sceneId || sd.sceneId === d.sceneId)) {
+            vaultAssetIds.add(sd.vaultAssetId);
+          }
+        } else if (n.type === "prop") {
+          const pd = n.data as PropNodeData;
+          if (pd.vaultAssetId && d.propIds?.includes(pd.propId)) {
+            vaultAssetIds.add(pd.vaultAssetId);
+          }
+        }
+      }
+      for (const refId of d.referenceAssetIds || []) {
+        if (refId && refId.trim()) vaultAssetIds.add(refId.trim());
+      }
+
+      const scopeContext: MuseScopeContext = {
+        scopeType: "drama_episode",
+        seriesId: script?.data.seriesId || state.backendProject?.series_id || undefined,
+        projectId: state.projectId,
+        projectTitle: script?.data.title || state.backendProject?.script.title || undefined,
+        episodeNumber: script?.data.episodeNumber || state.backendProject?.episode_number || undefined,
+        shotId: d.shotId,
+        shotIndex: d.index,
+        requiredVaultAssetIds: vaultAssetIds.size > 0 ? Array.from(vaultAssetIds) : undefined,
+        syncToDrama: true,
+      };
+
+      const [accountsRes, existingTask] = await Promise.all([
+        fetchAccounts("meta_muse")
+          .then((res) => res.accounts || [])
+          .catch(() => museAccounts),
+        branch.videoTaskId
+          ? getVideoTask(branch.videoTaskId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setMuseAccounts(accountsRes);
+
+      const resolvedAnchor: VideoTask | null =
+        existingTask ||
+        (branch.videoUrl
+          ? {
+              task_id: branch.videoTaskId || `drama_${state.projectId}_${d.shotId}`,
+              provider: "meta_muse",
+              model: branch.modelUsed || "muse-video",
+              prompt: d.polishedVideoPrompt || d.sceneAction || d.dialogue || `分镜 #${d.index}`,
+              image_url: branch.imageUrl,
+              audio_url: branch.audioUrl,
+              duration: Math.max(4, Math.round(d.actualAudioDuration || d.estimatedDuration || 5)),
+              aspect_ratio: script?.data.aspectRatio || "9:16",
+              status: "SUCCEEDED",
+              progress: 100,
+              local_url: branch.videoUrl,
+              video_url: branch.videoUrl,
+              project_id: state.projectId,
+              project_title: script?.data.title || state.backendProject?.script.title,
+              series_id: scopeContext.seriesId,
+              shot_id: d.shotId,
+              shot_index: d.index,
+              source: "drama_canvas",
+              created_at: new Date().toISOString(),
+            }
+          : null);
+
+      setMuseRefineTarget({
+        shotNodeId: targetNode.id,
+        shotId: d.shotId,
+        versionId: branch.id,
+        scopeContext,
+        anchorTask: resolvedAnchor,
+      });
+    },
+    [museAccounts],
+  );
+
+  const episodeMuseScope = useMemo(
+    () =>
+      resolveMuseScopeContext({
+        scopeType: "drama_episode",
+        seriesId: scriptNode?.data.seriesId || backendProject?.series_id,
+        projectId,
+        projectTitle: scriptNode?.data.title || backendProject?.script.title,
+        episodeNumber: scriptNode?.data.episodeNumber || backendProject?.episode_number,
+      }),
+    [scriptNode?.data.seriesId, scriptNode?.data.title, scriptNode?.data.episodeNumber, backendProject?.series_id, backendProject?.script.title, backendProject?.episode_number, projectId],
+  );
+
+  const museVideoChannelAvailable = useMemo(
+    () =>
+      Boolean(
+        capabilities?.video.providers?.meta_muse?.available ||
+          museAccounts.some((a) => a.status === "active" || a.status === "standby"),
+      ),
+    [capabilities?.video.providers, museAccounts],
+  );
+
   const nodeActionCallbacks = useMemo(
     () => ({
       isPipelineRunning: isRunning,
@@ -1234,6 +1372,15 @@ export const ShortDramaStudio: React.FC = () => {
                 </>
               )}
             </span>
+            {episodeMuseScope && (museVideoChannelAvailable || capabilities?.video.available) && (
+              <span
+                title={`ADR-0028 Muse 隔离目录：${episodeMuseScope.sandboxDir}（整集轻主聊 + 每分镜独立旁聊，定稿自动入 finals/）`}
+                className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-mono text-violet-700 dark:text-violet-300"
+              >
+                <GitBranch className="h-3 w-3 shrink-0" />
+                <span>Muse 隔离: {episodeMuseScope.scopeKey}</span>
+              </span>
+            )}
             <button
               type="button"
               onClick={() => void refreshCapabilities()}
@@ -1550,12 +1697,14 @@ export const ShortDramaStudio: React.FC = () => {
                   selectedNode={selectedNode}
                   capabilities={capabilities}
                   voices={voices}
+                  museAvailable={museVideoChannelAvailable}
                   onRunBreakdown={handleRunBreakdown}
                   onGenerateCharacter={nodeActionCallbacks.onGenerateCharacter}
                   onGenerateScene={nodeActionCallbacks.onGenerateScene}
                   onGenerateShotAudio={nodeActionCallbacks.onGenerateShotAudio}
                   onGenerateShotKeyframe={nodeActionCallbacks.onGenerateShotKeyframe}
                   onGenerateShotVideo={nodeActionCallbacks.onGenerateShotVideo}
+                  onOpenMuseRefine={(shotNodeId) => void handleOpenMuseRefine(shotNodeId)}
                   onTranscribeAudio={(id) => void transcribeAudioImportToScript(id).catch(() => {})}
                   onOpenPlayer={() => setPlayerOpen(true)}
                   onExportVideo={() => void handleExportSingleVideo()}
@@ -1796,6 +1945,50 @@ export const ShortDramaStudio: React.FC = () => {
           allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
           title="从资产库引用角色、场景、道具、剧本或素材到画布"
         />
+
+        {museRefineTarget && (
+          <MuseChatModal
+            anchorTask={museRefineTarget.anchorTask}
+            accounts={museAccounts}
+            scopeContext={museRefineTarget.scopeContext}
+            onClose={() => setMuseRefineTarget(null)}
+            onConfirmed={async (res) => {
+              const target = museRefineTarget;
+              const reg = res.registered_task;
+              const finalUrl =
+                reg?.local_url ||
+                res.result?.video?.local_url ||
+                reg?.storage_url ||
+                res.result?.video?.storage_url ||
+                reg?.video_url ||
+                "";
+              if (finalUrl) {
+                updateShotBranch(target.shotNodeId, target.versionId, {
+                  videoUrl: finalUrl,
+                  videoTaskId: reg?.task_id || res.registered_task_id || undefined,
+                  modelUsed: reg?.model || "muse-video",
+                  renderMode: "video",
+                  videoStatus: "ready",
+                  progress: 100,
+                  statusNote: res.result?.archived_sidechat
+                    ? "Muse 旁聊定稿已回写并归档"
+                    : "Muse 旁聊定稿已回写",
+                  error: undefined,
+                });
+              }
+              if (projectId) {
+                try {
+                  const freshRec = await fetchDramaProject(projectId);
+                  if (freshRec?.project) {
+                    syncFromBackendProject(freshRec.project);
+                  }
+                } catch {
+                  // 若服务端回拉失败，已通过本地 updateShotBranch 更新画布节点
+                }
+              }
+            }}
+          />
+        )}
 
         {validationOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">

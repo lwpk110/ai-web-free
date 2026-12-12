@@ -1,5 +1,11 @@
-import React, { useEffect, useRef } from "react";
-import { ArrowRight, Film, FolderKanban, Image as ImageIcon, Loader2 } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowRight, ChevronLeft, ChevronRight, Film, FolderKanban, Image as ImageIcon, Loader2 } from "lucide-react";
+import {
+  clampScrollLeft,
+  decideWheelRedirect,
+  dragExceededClickThreshold,
+  pageScrollDelta,
+} from "./filmstripScroll";
 
 export interface StudioFilmstripInProgressItem {
   id: string;
@@ -62,6 +68,46 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
   className = "",
 }) => {
   const tileRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const edgesSyncRef = useRef<() => void>(() => {});
+  const dragRef = useRef({
+    pointerId: -1,
+    startX: 0,
+    startScroll: 0,
+    dragging: false,
+    active: false,
+  });
+  const suppressClickRef = useRef<((event: MouseEvent) => void) | null>(null);
+  const suppressTimerRef = useRef<number | null>(null);
+  const [edges, setEdges] = useState({ overflow: false, canLeft: false, canRight: false });
+  const [dragging, setDragging] = useState(false);
+
+  const clearClickSuppress = () => {
+    if (suppressClickRef.current) {
+      window.removeEventListener("click", suppressClickRef.current, true);
+      suppressClickRef.current = null;
+    }
+    if (suppressTimerRef.current != null) {
+      window.clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+  };
+
+  const armClickSuppress = () => {
+    clearClickSuppress();
+    const handler = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearClickSuppress();
+    };
+    suppressClickRef.current = handler;
+    window.addEventListener("click", handler, true);
+    // Click is dispatched immediately after pointerup. Drop the guard if it never arrives
+    // so a later real click is not swallowed.
+    suppressTimerRef.current = window.setTimeout(clearClickSuppress, 100);
+  };
+
+  useEffect(() => clearClickSuppress, []);
 
   const navigableIds = React.useMemo(
     () => [
@@ -116,6 +162,129 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
     }
   };
 
+  const edgeKey = `${tileAspect}|${inProgressItems.map((item) => item.id).join(",")}|${items
+    .map((item) => item.id)
+    .join(",")}`;
+
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+
+    const updateEdges = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      const overflow = max > 1;
+      const next = {
+        overflow,
+        canLeft: overflow && el.scrollLeft > 1,
+        canRight: overflow && el.scrollLeft < max - 1,
+      };
+      setEdges((prev) =>
+        prev.overflow === next.overflow && prev.canLeft === next.canLeft && prev.canRight === next.canRight
+          ? prev
+          : next,
+      );
+    };
+    edgesSyncRef.current = updateEdges;
+
+    const onWheel = (event: WheelEvent) => {
+      const max = el.scrollWidth - el.clientWidth;
+      const decision = decideWheelRedirect({
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        overflow: max > 1,
+        pageSize: el.clientWidth,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+      });
+      if (!decision.preventPageScroll && decision.scrollDelta === 0) return;
+      if (decision.preventPageScroll) event.preventDefault();
+      if (decision.scrollDelta !== 0) {
+        el.scrollLeft = clampScrollLeft(el.scrollLeft, decision.scrollDelta, max);
+        updateEdges();
+      }
+    };
+
+    updateEdges();
+    el.addEventListener("scroll", updateEdges, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
+    const observer = new ResizeObserver(updateEdges);
+    observer.observe(el);
+    return () => {
+      el.removeEventListener("scroll", updateEdges);
+      el.removeEventListener("wheel", onWheel);
+      observer.disconnect();
+      edgesSyncRef.current = () => {};
+    };
+  }, [edgeKey]);
+
+  const scrollByPage = (direction: -1 | 1) => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    el.scrollLeft = clampScrollLeft(el.scrollLeft, pageScrollDelta(el.clientWidth, direction), max);
+    edgesSyncRef.current();
+  };
+
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== "mouse" || event.button !== 0) return;
+    const el = scrollerRef.current;
+    if (!el || el.scrollWidth - el.clientWidth <= 1) return;
+    const rect = el.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    if (x >= el.clientWidth || y >= el.clientHeight) return;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startScroll: el.scrollLeft,
+      dragging: false,
+      active: true,
+    };
+  };
+
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag.active || event.pointerId !== drag.pointerId) return;
+    const deltaX = event.clientX - drag.startX;
+    if (!drag.dragging) {
+      if (!dragExceededClickThreshold(deltaX)) return;
+      drag.dragging = true;
+      setDragging(true);
+      const scroller = scrollerRef.current;
+      if (scroller) {
+        try {
+          scroller.setPointerCapture(event.pointerId);
+        } catch {
+          // A pointer that is already gone cannot be captured. Panning still follows the move.
+        }
+      }
+    }
+    const el = scrollerRef.current;
+    if (!el) return;
+    event.preventDefault();
+    const max = el.scrollWidth - el.clientWidth;
+    el.scrollLeft = clampScrollLeft(drag.startScroll, -deltaX, max);
+    edgesSyncRef.current();
+  };
+
+  const endDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag.active || event.pointerId !== drag.pointerId) return;
+    if (drag.dragging) {
+      armClickSuppress();
+      if (scrollerRef.current?.hasPointerCapture(event.pointerId)) {
+        scrollerRef.current.releasePointerCapture(event.pointerId);
+      }
+    }
+    drag.active = false;
+    drag.dragging = false;
+    setDragging(false);
+  };
+
+  const pageButtonClass =
+    "shrink-0 inline-flex items-center justify-center p-1.5 rounded-lg border z-border z-surface z-ghost-btn cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed";
+
   return (
     <div className={`shrink-0 pt-1 ${className}`}>
       <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] z-text-muted">
@@ -128,7 +297,31 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
         </span>
       </div>
 
-      <div className="flex items-center gap-2 overflow-x-auto pb-1.5 pt-0.5 px-0.5">
+      <div className="flex items-center gap-1">
+        {edges.overflow && (
+          <button
+            type="button"
+            aria-label="向左翻页"
+            title="向左翻页"
+            disabled={!edges.canLeft}
+            onClick={() => scrollByPage(-1)}
+            className={pageButtonClass}
+          >
+            <ChevronLeft size={14} />
+          </button>
+        )}
+      <div
+        ref={scrollerRef}
+        data-studio-filmstrip-scroller
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onDragStart={(event) => event.preventDefault()}
+        className={`min-w-0 flex-1 flex items-center gap-2 overflow-x-auto overscroll-x-contain pb-1.5 pt-0.5 px-0.5 ${
+          dragging ? "cursor-grabbing select-none [&_*]:cursor-grabbing" : ""
+        }`}
+      >
         {/* In-progress tiles (left section separated by hairline divider) */}
         {inProgressItems.map((prog) => {
           const isSelected = selectedId === prog.id;
@@ -156,6 +349,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
                 <img
                   src={prog.coverUrl}
                   alt={prog.title || prog.label}
+                  draggable={false}
                   className="w-full h-full object-cover opacity-50"
                 />
               ) : (
@@ -236,6 +430,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
                         key={`${tile.id}-cell-${idx}`}
                         src={src}
                         alt=""
+                        draggable={false}
                         loading="lazy"
                         decoding="async"
                         className="w-full h-full object-cover rounded-[4px] z-muted"
@@ -280,6 +475,7 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
                   <img
                     src={tile.coverUrl}
                     alt={tile.title}
+                    draggable={false}
                     loading="lazy"
                     decoding="async"
                     className="w-full h-full object-cover"
@@ -342,6 +538,19 @@ export const StudioFilmstrip: React.FC<StudioFilmstripProps> = ({
             </span>
           )}
         </button>
+      </div>
+        {edges.overflow && (
+          <button
+            type="button"
+            aria-label="向右翻页"
+            title="向右翻页"
+            disabled={!edges.canRight}
+            onClick={() => scrollByPage(1)}
+            className={pageButtonClass}
+          >
+            <ChevronRight size={14} />
+          </button>
+        )}
       </div>
     </div>
   );

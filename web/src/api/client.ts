@@ -171,6 +171,12 @@ export interface VideoTask {
   source?: string;
   batch_id?: string;
   derived_from?: string[];
+  series_id?: string;
+  episode_id?: string;
+  shot_id?: string;
+  muse_binding_id?: string;
+  muse_session_role?: "master" | "sidechat" | "legacy" | string;
+  muse_workspace_dir?: string;
   created_at: string;
   completed_at?: string;
 }
@@ -3050,6 +3056,17 @@ export async function submitVideo(
     derivedFrom?: string[];
     parentTaskId?: string;
     rootTaskId?: string;
+    seriesId?: string;
+    episodeId?: string;
+    episodeNumber?: number;
+    shotId?: string;
+    scopeKey?: string;
+    museSessionMode?: "auto" | "sidechat" | "master" | string;
+    workspaceDir?: string;
+    workspaceRefs?: string[];
+    requiredVaultAssetIds?: string[];
+    museBindingId?: string;
+    preferredAccountId?: string;
   },
 ): Promise<{
   task_id: string;
@@ -3063,6 +3080,12 @@ export async function submitVideo(
   source?: string;
   batch_id?: string;
   derived_from?: string[];
+  series_id?: string;
+  episode_id?: string;
+  shot_id?: string;
+  muse_binding_id?: string;
+  muse_session_role?: string;
+  muse_workspace_dir?: string;
 }> {
   const res = await adminFetch("/admin/api/v1/videos/generations", {
     method: "POST",
@@ -3084,6 +3107,17 @@ export async function submitVideo(
       derived_from: options?.derivedFrom,
       parent_task_id: options?.parentTaskId,
       root_task_id: options?.rootTaskId,
+      series_id: options?.seriesId,
+      episode_id: options?.episodeId,
+      episode_number: options?.episodeNumber,
+      shot_id: options?.shotId,
+      scope_key: options?.scopeKey,
+      muse_session_mode: options?.museSessionMode,
+      workspace_dir: options?.workspaceDir,
+      workspace_refs: options?.workspaceRefs,
+      required_vault_asset_ids: options?.requiredVaultAssetIds,
+      muse_binding_id: options?.museBindingId,
+      preferred_account_id: options?.preferredAccountId,
       wait: false,
     }),
   });
@@ -4543,10 +4577,200 @@ export interface MuseChatHistoryResponse {
   messages: MuseChatMessage[];
 }
 
+export interface MuseSessionBinding {
+  id: string;
+  scope_type: "drama_episode" | "studio_batch" | "studio_task" | string;
+  scope_key: string;
+  series_id?: string;
+  project_id?: string;
+  episode_id?: string;
+  shot_id?: string;
+  batch_id?: string;
+  root_task_id?: string;
+  role: "master" | "sidechat" | string;
+  protocol_mode: "native_sidechat" | "degraded_thread" | "legacy_primary" | string;
+  status: "active" | "archiving" | "archived" | "rolled_over" | "failed" | string;
+  account_id: string;
+  account_email?: string;
+  upstream_session_id: string;
+  title?: string;
+  workspace_dir: string;
+  manifest_version: number;
+  master_binding_id?: string;
+  root_binding_id?: string;
+  prev_binding_id?: string;
+  next_binding_id?: string;
+  generation: number;
+  message_count: number;
+  shot_count: number;
+  last_seq: number;
+  confirmed_task_id?: string;
+  confirmed_path?: string;
+  archive_reason?: string;
+  meta_json?: string;
+  last_activity_at?: string;
+  archived_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MuseRolloverConfig {
+  max_messages: number;
+  max_seq: number;
+  max_shots: number;
+  max_age_days: number;
+  sidechat_max_turns_hint: number;
+  sidechat_max_messages_hint: number;
+}
+
+export interface MuseBindingsResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  scope_key?: string;
+  workspace_dir?: string;
+  master?: MuseSessionBinding | null;
+  rollover_chain: MuseSessionBinding[];
+  sidechats: MuseSessionBinding[];
+  protocol_mode: string;
+  protocol_level: string;
+  manifest_version: number;
+  rollover_config: MuseRolloverConfig;
+}
+
+export interface MuseCreateSideChatPayload {
+  scope_type?: "drama_episode" | "studio_batch" | "studio_task" | string;
+  scope_key?: string;
+  series_id?: string;
+  project_id?: string;
+  project_title?: string;
+  episode_id?: string;
+  episode_number?: number;
+  shot_id?: string;
+  batch_id?: string;
+  root_task_id?: string;
+  parent_task_id?: string;
+  title?: string;
+  workspace_dir?: string;
+  workspace_refs?: string[];
+  required_vault_asset_ids?: string[];
+  seed_video_path?: string;
+  force_new?: boolean;
+}
+
+export interface MuseCreateSideChatResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  binding: MuseSessionBinding;
+  master?: MuseSessionBinding | null;
+  session: MuseChatSession;
+  protocol_mode: string;
+  protocol_level: string;
+  manifest_path?: string;
+  manifest_version: number;
+  seed_workspace_refs?: string[];
+  synced_files?: string[];
+  suggest_fresh_sidechat?: boolean;
+  reused_existing?: boolean;
+}
+
+export interface MuseArchiveBindingResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  binding: MuseSessionBinding;
+  upstream_archived: boolean;
+}
+
+export interface MuseRolloverBindingResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  old_binding: MuseSessionBinding;
+  new_binding: MuseSessionBinding;
+  reason: string;
+  manifest_version: number;
+}
+
+export interface MuseWorkspaceFile {
+  path: string;
+  sandbox_uri: string;
+  name: string;
+  group: "manifest" | "refs" | "shots" | "takes" | "finals" | "other" | string;
+  is_dir?: boolean;
+  size?: number;
+  mod_time_ms?: number;
+  synced: boolean;
+  vault_asset_id?: string;
+  local_url?: string;
+  source?: "noise_fs" | "sync_cache" | "manifest_db" | "chat_history" | string;
+}
+
+export interface MuseWorkspaceFilesResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  workspace_dir: string;
+  sandbox_dir: string;
+  source: "noise_fs" | "virtual_cache" | string;
+  protocol_level: string;
+  manifest_version: number;
+  files: MuseWorkspaceFile[];
+}
+
+export interface MuseFallbackUpload {
+  workspace_path: string;
+  sandbox_uri: string;
+  vault_asset_id?: string;
+  content_hash?: string;
+  mime_type?: string;
+  size?: number;
+  local_temp_path?: string;
+  fallback_note?: string;
+}
+
+export interface MuseWorkspaceSyncPayload {
+  scope_type?: string;
+  scope_key?: string;
+  series_id?: string;
+  project_id?: string;
+  project_title?: string;
+  episode_id?: string;
+  episode_number?: number;
+  batch_id?: string;
+  root_task_id?: string;
+  workspace_dir?: string;
+  collection_id?: string;
+  vault_asset_ids?: string[];
+  workspace_refs?: string[];
+  include_manifest?: boolean;
+  verify_upstream?: boolean;
+}
+
+export interface MuseWorkspaceSyncResponse {
+  ok: boolean;
+  provider: string;
+  account_id: string;
+  scope_key: string;
+  workspace_dir: string;
+  manifest_path?: string;
+  manifest_version?: number;
+  synced: MuseWorkspaceFile[];
+  skipped: MuseWorkspaceFile[];
+  fallback_uploads: MuseFallbackUpload[];
+  resolved_refs: string[];
+  errors?: string[];
+}
+
 export interface MuseChatSendTask {
   task_id: string;
   account_id: string;
   session_id?: string;
+  binding_id?: string;
+  protocol_mode?: string;
+  workspace_dir?: string;
+  suggest_fresh_sidechat?: boolean;
   prompt: string;
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
   progress: number;
@@ -4571,6 +4795,12 @@ export interface MuseChatConfirmResponse {
     message_id?: string;
     video?: MuseChatVideo;
     session_closed: boolean;
+    binding?: MuseSessionBinding | null;
+    archived_sidechat?: boolean;
+    final_workspace_path?: string;
+    manifest_version?: number;
+    master_rolled_over?: boolean;
+    new_master_binding_id?: string;
     message: string;
   };
 }
@@ -4686,6 +4916,17 @@ export async function sendMuseChatMessage(
   accountId: string,
   payload: {
     session_id?: string;
+    binding_id?: string;
+    scope_key?: string;
+    series_id?: string;
+    project_id?: string;
+    episode_id?: string;
+    shot_id?: string;
+    batch_id?: string;
+    workspace_dir?: string;
+    workspace_refs?: string[];
+    required_vault_asset_ids?: string[];
+    auto_create_sidechat?: boolean;
     prompt: string;
     duration?: number;
     aspect_ratio?: string;
@@ -4764,6 +5005,13 @@ export async function confirmMuseChat(
   accountId: string,
   payload: {
     session_id?: string;
+    binding_id?: string;
+    scope_key?: string;
+    series_id?: string;
+    project_id?: string;
+    episode_id?: string;
+    shot_id?: string;
+    batch_id?: string;
     message_id?: string;
     upstream_seq?: number;
     video_path?: string;
@@ -4780,6 +5028,9 @@ export async function confirmMuseChat(
     image_url?: string;
     audio_url?: string;
     close_session?: boolean;
+    write_back_final?: boolean;
+    archive_sidechat?: boolean;
+    sync_to_drama?: boolean;
   },
   provider = "meta_muse"
 ): Promise<MuseChatConfirmResponse> {
@@ -4809,6 +5060,154 @@ export async function closeMuseChatSession(
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `关闭 Muse Chat 会话失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMuseChatBindings(
+  accountId: string,
+  params?: {
+    provider?: string;
+    scopeKey?: string;
+    scopeType?: string;
+    seriesId?: string;
+    projectId?: string;
+    episodeId?: string;
+    shotId?: string;
+    batchId?: string;
+    rootTaskId?: string;
+    role?: string;
+    includeArchived?: boolean;
+    limit?: number;
+  }
+): Promise<MuseBindingsResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.scopeKey) qs.set("scope_key", params.scopeKey);
+  if (params?.scopeType) qs.set("scope_type", params.scopeType);
+  if (params?.seriesId) qs.set("series_id", params.seriesId);
+  if (params?.projectId) qs.set("project_id", params.projectId);
+  if (params?.episodeId) qs.set("episode_id", params.episodeId);
+  if (params?.shotId) qs.set("shot_id", params.shotId);
+  if (params?.batchId) qs.set("batch_id", params.batchId);
+  if (params?.rootTaskId) qs.set("root_task_id", params.rootTaskId);
+  if (params?.role) qs.set("role", params.role);
+  if (typeof params?.includeArchived === "boolean") {
+    qs.set("include_archived", params.includeArchived ? "true" : "false");
+  }
+  if (params?.limit && params.limit > 0) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/bindings${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `获取 Muse 会话绑定失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createMuseSideChat(
+  accountId: string,
+  payload: MuseCreateSideChatPayload,
+  provider = "meta_muse"
+): Promise<MuseCreateSideChatResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/sidechats`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `创建 Muse 干净旁聊失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function archiveMuseBinding(
+  accountId: string,
+  bindingId: string,
+  reason = "manual",
+  provider = "meta_muse"
+): Promise<MuseArchiveBindingResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/bindings/${encodeURIComponent(bindingId)}/archive`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason }),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `归档 Muse 会话失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function rolloverMuseBinding(
+  accountId: string,
+  bindingId: string,
+  reason = "manual",
+  provider = "meta_muse"
+): Promise<MuseRolloverBindingResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/bindings/${encodeURIComponent(bindingId)}/rollover`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason }),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `滚动 Muse 主聊失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMuseWorkspaceFiles(
+  accountId: string,
+  params?: {
+    provider?: string;
+    scopeKey?: string;
+    workspaceDir?: string;
+  }
+): Promise<MuseWorkspaceFilesResponse> {
+  const provider = params?.provider || "meta_muse";
+  const qs = new URLSearchParams();
+  if (params?.scopeKey) qs.set("scope_key", params.scopeKey);
+  if (params?.workspaceDir) qs.set("workspace_dir", params.workspaceDir);
+  const query = qs.toString();
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/workspace/files${query ? `?${query}` : ""}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `获取 Muse Workspace 文件失败: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function syncMuseWorkspaceAssets(
+  accountId: string,
+  payload: MuseWorkspaceSyncPayload,
+  provider = "meta_muse"
+): Promise<MuseWorkspaceSyncResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/muse-chat/workspace/sync`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `同步 Muse Workspace 素材失败: HTTP ${res.status}`);
   }
   return data;
 }
