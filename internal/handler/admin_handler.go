@@ -31,6 +31,8 @@ type AdminHandler struct {
 	cfg             *config.Config
 	runtime         *GatewayRuntime
 	videoHandler    *VideoHandler
+	assetVault      *AssetVaultHandler
+	dramaHandler    *DramaHandler
 	startedAt       time.Time
 	bulkTaskMu      sync.Mutex
 	currentBulkTask *BulkActionTask
@@ -54,6 +56,7 @@ func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.
 type museVideoResolverTarget interface {
 	SetStorageEngine(storage.StorageEngine)
 	SetVideoTaskLookup(func() []provider.MuseVideoTaskHint)
+	SetVaultAssetReader(provider.MuseVaultAssetReader)
 }
 
 func (h *AdminHandler) syncMuseVideoResolver() {
@@ -76,6 +79,9 @@ func (h *AdminHandler) syncMuseVideoResolver() {
 	if h.videoHandler != nil {
 		target.SetVideoTaskLookup(h.videoHandler.LookupMuseVideoHints)
 	}
+	if h.assetVault != nil {
+		target.SetVaultAssetReader(h.assetVault.ReadAssetPayloadForMuse)
+	}
 }
 
 // SetRuntime 注入运维句柄所需的号池、队列与审计运行态。
@@ -88,6 +94,17 @@ func (h *AdminHandler) SetRuntime(rt *GatewayRuntime) {
 func (h *AdminHandler) SetVideoHandler(vh *VideoHandler) {
 	h.videoHandler = vh
 	h.syncMuseVideoResolver()
+}
+
+// SetAssetVaultHandler 注入资产库处理器，以便 Muse 跨账号按需懒同步读取资产。
+func (h *AdminHandler) SetAssetVaultHandler(av *AssetVaultHandler) {
+	h.assetVault = av
+	h.syncMuseVideoResolver()
+}
+
+// SetDramaHandler 注入短剧处理器，以便 Muse Chat 确认成片后可选直接回写分镜视频节点。
+func (h *AdminHandler) SetDramaHandler(dh *DramaHandler) {
+	h.dramaHandler = dh
 }
 
 func (h *AdminHandler) accountPool() *accounts.Pool {

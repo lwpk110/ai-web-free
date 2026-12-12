@@ -145,9 +145,12 @@ type MetaMuseProvider struct {
 	capCache    map[string]*MuseProtocolCapabilities
 	auditLogger *audit.RingBuffer
 
-	lifecycleMu  sync.Mutex
-	lifecycleMgr *MuseSessionManager
-	customStore  *db.MuseStore
+	lifecycleMu      sync.Mutex
+	lifecycleMgr     *MuseSessionManager
+	customStore      *db.MuseStore
+	syncerMu         sync.Mutex
+	workspaceSyncer  *MuseWorkspaceSyncer
+	vaultAssetReader MuseVaultAssetReader
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
@@ -2876,6 +2879,17 @@ func (p *MetaMuseProvider) resolveVideoRouteForGeneration(
 	opts VideoSubmitOptions,
 	sess *metaMuseSession,
 ) (targetURL string, binding *db.MuseSessionBindingRecord, resolvedOpts VideoSubmitOptions) {
+	targetURL, binding, resolvedOpts, fallbacks := p.resolveVideoRouteWithSync(ctx, taskID, opts, sess)
+	CleanupMuseFallbackUploads(fallbacks)
+	return targetURL, binding, resolvedOpts
+}
+
+func (p *MetaMuseProvider) resolveVideoRouteWithSync(
+	ctx context.Context,
+	taskID string,
+	opts VideoSubmitOptions,
+	sess *metaMuseSession,
+) (targetURL string, binding *db.MuseSessionBindingRecord, resolvedOpts VideoSubmitOptions, fallbackUploads []MuseFallbackUpload) {
 	baseURL := strings.TrimRight(strings.TrimSpace(p.loginURL), "/")
 	if baseURL == "" {
 		baseURL = "https://muse.ai"
@@ -2883,17 +2897,45 @@ func (p *MetaMuseProvider) resolveVideoRouteForGeneration(
 	defaultURL := baseURL + "/"
 	resolvedOpts = opts
 	if opts.MuseRoute == nil || strings.EqualFold(strings.TrimSpace(opts.MuseRoute.SessionMode), "legacy") {
-		return defaultURL, nil, resolvedOpts
+		return defaultURL, nil, resolvedOpts, nil
 	}
 
 	routeCopy := *opts.MuseRoute
 	routeCopy.WorkspaceRefs = append([]string(nil), opts.MuseRoute.WorkspaceRefs...)
+	routeCopy.RequiredVaultAssetIDs = append([]string(nil), opts.MuseRoute.RequiredVaultAssetIDs...)
 	resolvedOpts.MuseRoute = &routeCopy
 
 	scope := MuseScopeFromRoute(&routeCopy, taskID)
 	routeCopy.ScopeType = scope.ScopeType
 	routeCopy.ScopeKey = scope.ScopeKey
 	routeCopy.WorkspaceDir = scope.WorkspaceDir
+
+	// ADR-0028 §7: 在目标账号执行生成前，按需将所需 Vault 资产与 manifest.md 懒同步至当前账号 Workspace
+	if sess != nil && (len(routeCopy.RequiredVaultAssetIDs) > 0 || len(routeCopy.WorkspaceRefs) > 0) {
+		if syncer := p.GetSyncer(); syncer != nil {
+			if syncRes, sErr := syncer.SyncAssetsToAccount(ctx, sess, MuseSyncRequest{
+				ScopeType:     scope.ScopeType,
+				ScopeKey:      scope.ScopeKey,
+				SeriesID:      routeCopy.SeriesID,
+				ProjectID:     routeCopy.ProjectID,
+				ProjectTitle:  routeCopy.ProjectTitle,
+				EpisodeID:     routeCopy.EpisodeID,
+				EpisodeNumber: routeCopy.EpisodeNumber,
+				BatchID:       routeCopy.BatchID,
+				RootTaskID:    firstNonEmptyStr(routeCopy.RootTaskID, taskID),
+				WorkspaceDir:  scope.WorkspaceDir,
+				VaultAssetIDs: routeCopy.RequiredVaultAssetIDs,
+				WorkspaceRefs: routeCopy.WorkspaceRefs,
+			}); sErr == nil && syncRes != nil {
+				if len(syncRes.ResolvedRefs) > 0 {
+					routeCopy.WorkspaceRefs = syncRes.ResolvedRefs
+				}
+				if len(syncRes.FallbackUploads) > 0 {
+					fallbackUploads = append(fallbackUploads, syncRes.FallbackUploads...)
+				}
+			}
+		}
+	}
 
 	if store := p.getMuseStore(); store != nil && sess != nil {
 		if bid := strings.TrimSpace(routeCopy.BindingID); bid != "" {
@@ -2945,9 +2987,9 @@ func (p *MetaMuseProvider) resolveVideoRouteForGeneration(
 	}
 	routePath := buildMuseChatRoutePath(upstreamSessID, isPrimary)
 	if routePath == "" || routePath == "/" {
-		return defaultURL, binding, resolvedOpts
+		return defaultURL, binding, resolvedOpts, fallbackUploads
 	}
-	return baseURL + routePath, binding, resolvedOpts
+	return baseURL + routePath, binding, resolvedOpts, fallbackUploads
 }
 
 func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL, audioURL string, duration int, submitOpts VideoSubmitOptions, sess *metaMuseSession, sessIdx int) {
@@ -2964,8 +3006,9 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	}
 
 	routeCtx, routeCancel := context.WithTimeout(context.Background(), 45*time.Second)
-	targetURL, activeBinding, resolvedOpts := p.resolveVideoRouteForGeneration(routeCtx, taskID, submitOpts, sess)
+	targetURL, activeBinding, resolvedOpts, fallbackUploads := p.resolveVideoRouteWithSync(routeCtx, taskID, submitOpts, sess)
 	routeCancel()
+	defer CleanupMuseFallbackUploads(fallbackUploads)
 
 	if activeBinding != nil {
 		p.setTaskUpstreamMeta(taskID, MuseUpstreamMeta{
@@ -3176,6 +3219,34 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	hasRefAudio := strings.TrimSpace(audioURL) != ""
 	if hasRefAudio && !uploadRefMedia(audioURL, ".mp3", "参考音频") {
 		return
+	}
+	if len(fallbackUploads) > 0 {
+		var uploadedFallbacks []MuseFallbackUpload
+		for _, fb := range fallbackUploads {
+			if strings.TrimSpace(fb.LocalTempPath) == "" {
+				continue
+			}
+			hasFileInput, _ := chromedp.Run(ctx, chromedp.Evaluate[bool](`document.querySelector('input[type="file"]') !== null`))
+			if !hasFileInput {
+				_, _ = chromedp.Run(ctx, chromedp.Evaluate[bool](`(() => {
+					const btn = document.querySelector('button[aria-label*="上传"], button[aria-label*="图片"], button[aria-label*="附件"], button[aria-label*="Upload"], button[aria-label*="Attach"], button[aria-label*="Image"]');
+					if (btn) { btn.click(); return true; }
+					return false;
+				})()`))
+				time.Sleep(600 * time.Millisecond)
+			}
+			if upErr := chromedp.Do(ctx, chromedp.SetUploadFiles(`input[type="file"]`, []string{fb.LocalTempPath})); upErr == nil {
+				uploadedFallbacks = append(uploadedFallbacks, fb)
+				time.Sleep(1200 * time.Millisecond)
+			}
+		}
+		if len(uploadedFallbacks) > 0 {
+			scopeKey := ""
+			if resolvedOpts.MuseRoute != nil {
+				scopeKey = resolvedOpts.MuseRoute.ScopeKey
+			}
+			p.GetSyncer().MarkFallbackUploadsSynced(sess.SessionID, scopeKey, uploadedFallbacks)
+		}
 	}
 
 	// 5. 注入包含唯一动态视频ID与标准化工作空间指令的提示词（要求在回复中必须原样包含该动态视频ID）

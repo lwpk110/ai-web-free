@@ -2,7 +2,7 @@
 
 | 字段 | 内容 |
 | :--- | :--- |
-| 状态 | Accepted（PR 1 落地，PR 2–3 按序跟进） |
+| 状态 | Accepted（PR 1–3 已全部落地） |
 | 日期 | 2026-12-12 |
 | 关联决策 | 衔接 ADR-0010（Muse Web 逆向与抗串号）、ADR-0021（单条短片锚定微调与版本链）、ADR-0022（统一资产库 v2）、ADR-0024（统一 MCP 与短剧内生闭环）、ADR-0025（短剧无限画布逐集创作）、ADR-0027（工坊舞台与四层作品血缘） |
 | 适用范围 | 视频工坊（`#/video`）、短剧工坊（`#/drama`）、统一 MCP（`studio_video_tasks` / `drama_run` / `studio_asset_vault`）、Meta Muse Provider 与 `MuseChatModal` |

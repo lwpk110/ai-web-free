@@ -18,6 +18,7 @@ import (
 	"ai-web-free/internal/drama"
 	"ai-web-free/internal/mcp"
 	"ai-web-free/internal/opslog"
+	"ai-web-free/internal/provider"
 
 	"github.com/gin-gonic/gin"
 )
@@ -769,7 +770,7 @@ func (h *MCPHandler) registerDramaTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "drama_run",
-		Description: "异步触发后台 DAG 引擎执行指定节点或全流水线，立即返回 run_id 句柄",
+		Description: "异步触发后台 DAG 引擎执行指定节点或全流水线，立即返回 run_id 句柄与本集 Muse Workspace 作用域摘要",
 		Scope:       mcp.ScopeDrama,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Run Drama Pipeline", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},
@@ -777,10 +778,11 @@ func (h *MCPHandler) registerDramaTools() {
 			"type":     "object",
 			"required": []string{"project_id"},
 			"properties": map[string]interface{}{
-				"project_id": map[string]interface{}{"type": "string"},
-				"targets":    map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-				"force":      map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-				"until":      map[string]interface{}{"type": "string"},
+				"project_id":          map[string]interface{}{"type": "string"},
+				"targets":             map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"force":               map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"until":               map[string]interface{}{"type": "string"},
+				"muse_session_policy": map[string]interface{}{"type": "string", "enum": []string{"auto_isolated", "legacy_primary"}, "default": "auto_isolated"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -788,26 +790,54 @@ func (h *MCPHandler) registerDramaTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
 			}
 			var p struct {
-				ProjectID string   `json:"project_id"`
-				Targets   []string `json:"targets"`
-				Force     []string `json:"force"`
-				Until     string   `json:"until"`
+				ProjectID         string   `json:"project_id"`
+				Targets           []string `json:"targets"`
+				Force             []string `json:"force"`
+				Until             string   `json:"until"`
+				MuseSessionPolicy string   `json:"muse_session_policy"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
-			runRec, dup, err := dh.engine.StartRun(ctx, strings.TrimSpace(p.ProjectID), drama.RunOptions{
-				Targets: p.Targets,
-				Force:   p.Force,
-				Until:   p.Until,
+			pid := strings.TrimSpace(p.ProjectID)
+			policy := strings.TrimSpace(p.MuseSessionPolicy)
+			if policy == "" {
+				policy = "auto_isolated"
+			}
+			runRec, dup, err := dh.engine.StartRun(ctx, pid, drama.RunOptions{
+				Targets:           p.Targets,
+				Force:             p.Force,
+				Until:             p.Until,
+				MuseSessionPolicy: policy,
 			})
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
 			}
-			return map[string]interface{}{
+			resp := map[string]interface{}{
 				"run":             runRec,
 				"already_running": dup,
-			}, nil
+			}
+			if proj, _, _, pErr := dh.engine.LoadOrMigrateProject(pid); pErr == nil && proj != nil {
+				sc := provider.ResolveMuseScope(buildDramaMuseScopeInput(proj, ""))
+				scopeInfo := map[string]interface{}{
+					"scope_type":          sc.ScopeType,
+					"scope_key":           sc.ScopeKey,
+					"series_id":           sc.SeriesID,
+					"episode_id":          sc.EpisodeID,
+					"workspace_dir":       sc.WorkspaceDir,
+					"manifest_path":       sc.SandboxManifestURI(),
+					"muse_session_policy": policy,
+				}
+				if store := db.NewMuseStore(dh.db); store != nil {
+					if master, mErr := store.FindLatestActiveMasterByScope(sc.ScopeKey); mErr == nil && master != nil {
+						scopeInfo["master_binding_id"] = master.ID
+						scopeInfo["master_generation"] = master.Generation
+						scopeInfo["master_account_id"] = master.AccountID
+					}
+				}
+				resp["muse_scope"] = scopeInfo
+			}
+			return resp, nil
 		},
 	})
 
@@ -1185,7 +1215,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_video_tasks",
-		Description: "多模态视频生成与任务管理：generate / get_task / wait_task / export_artifact / list / list_models / rescue / delete / clear（delete 与 clear 需 confirm=true）",
+		Description: "多模态视频生成与任务管理：generate / get_task / wait_task / export_artifact / list / list_models / rescue / delete / clear / muse_session（支持 series_id/project_id/episode_id/shot_id/batch_id/workspace_refs 会话与 Workspace 隔离透传；delete 与 clear 需 confirm=true）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Video Generation & Tasks", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -1193,21 +1223,39 @@ func (h *MCPHandler) registerStudioTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action":           map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "wait_task", "export_artifact", "list", "list_models", "rescue", "delete", "clear"}},
-				"task_id":          map[string]interface{}{"type": "string"},
-				"prompt":           map[string]interface{}{"type": "string"},
-				"model":            map[string]interface{}{"type": "string"},
-				"image_url":        map[string]interface{}{"type": "string"},
-				"audio_url":        map[string]interface{}{"type": "string"},
-				"duration":         map[string]interface{}{"type": "integer"},
-				"aspect_ratio":     map[string]interface{}{"type": "string", "description": "如 9:16、16:9、1:1"},
-				"resolution":       map[string]interface{}{"type": "string", "description": "如 720x1280、1280x720、1024x1024"},
-				"no_mock_fallback": map[string]interface{}{"type": "boolean"},
-				"timeout_sec":      map[string]interface{}{"type": "integer", "default": 120},
-				"ensure_local":     map[string]interface{}{"type": "boolean", "default": false},
-				"query":            map[string]interface{}{"type": "string"},
-				"limit":            map[string]interface{}{"type": "integer", "default": 20},
-				"confirm":          map[string]interface{}{"type": "boolean"},
+				"action":                   map[string]interface{}{"type": "string", "enum": []string{"generate", "get_task", "wait_task", "export_artifact", "list", "list_models", "rescue", "delete", "clear", "muse_session"}},
+				"task_id":                  map[string]interface{}{"type": "string"},
+				"prompt":                   map[string]interface{}{"type": "string"},
+				"model":                    map[string]interface{}{"type": "string"},
+				"image_url":                map[string]interface{}{"type": "string"},
+				"audio_url":                map[string]interface{}{"type": "string"},
+				"duration":                 map[string]interface{}{"type": "integer"},
+				"aspect_ratio":             map[string]interface{}{"type": "string", "description": "如 9:16、16:9、1:1"},
+				"resolution":               map[string]interface{}{"type": "string", "description": "如 720x1280、1280x720、1024x1024"},
+				"no_mock_fallback":         map[string]interface{}{"type": "boolean"},
+				"series_id":                map[string]interface{}{"type": "string"},
+				"project_id":               map[string]interface{}{"type": "string"},
+				"episode_id":               map[string]interface{}{"type": "string"},
+				"episode_number":           map[string]interface{}{"type": "integer"},
+				"shot_id":                  map[string]interface{}{"type": "string"},
+				"batch_id":                 map[string]interface{}{"type": "string"},
+				"root_task_id":             map[string]interface{}{"type": "string"},
+				"scope_key":                map[string]interface{}{"type": "string"},
+				"muse_session_mode":        map[string]interface{}{"type": "string", "enum": []string{"auto", "sidechat", "master", "legacy"}, "default": "auto"},
+				"workspace_dir":            map[string]interface{}{"type": "string"},
+				"workspace_refs":           map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"required_vault_asset_ids": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"preferred_account_id":     map[string]interface{}{"type": "string"},
+				"account_id":               map[string]interface{}{"type": "string"},
+				"binding_id":               map[string]interface{}{"type": "string"},
+				"create_sidechat":          map[string]interface{}{"type": "boolean", "default": false},
+				"force_new":                map[string]interface{}{"type": "boolean", "default": false},
+				"refresh_remote":           map[string]interface{}{"type": "boolean", "default": false},
+				"timeout_sec":              map[string]interface{}{"type": "integer", "default": 120},
+				"ensure_local":             map[string]interface{}{"type": "boolean", "default": false},
+				"query":                    map[string]interface{}{"type": "string"},
+				"limit":                    map[string]interface{}{"type": "integer", "default": 20},
+				"confirm":                  map[string]interface{}{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -1215,21 +1263,39 @@ func (h *MCPHandler) registerStudioTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "video handler not initialized")
 			}
 			var p struct {
-				Action         string `json:"action"`
-				TaskID         string `json:"task_id"`
-				Prompt         string `json:"prompt"`
-				Model          string `json:"model"`
-				ImageURL       string `json:"image_url"`
-				AudioURL       string `json:"audio_url"`
-				Duration       int    `json:"duration"`
-				AspectRatio    string `json:"aspect_ratio"`
-				Resolution     string `json:"resolution"`
-				NoMockFallback bool   `json:"no_mock_fallback"`
-				TimeoutSec     int    `json:"timeout_sec"`
-				EnsureLocal    bool   `json:"ensure_local"`
-				Query          string `json:"query"`
-				Limit          int    `json:"limit"`
-				Confirm        bool   `json:"confirm"`
+				Action                string   `json:"action"`
+				TaskID                string   `json:"task_id"`
+				Prompt                string   `json:"prompt"`
+				Model                 string   `json:"model"`
+				ImageURL              string   `json:"image_url"`
+				AudioURL              string   `json:"audio_url"`
+				Duration              int      `json:"duration"`
+				AspectRatio           string   `json:"aspect_ratio"`
+				Resolution            string   `json:"resolution"`
+				NoMockFallback        bool     `json:"no_mock_fallback"`
+				SeriesID              string   `json:"series_id"`
+				ProjectID             string   `json:"project_id"`
+				EpisodeID             string   `json:"episode_id"`
+				EpisodeNumber         int      `json:"episode_number"`
+				ShotID                string   `json:"shot_id"`
+				BatchID               string   `json:"batch_id"`
+				RootTaskID            string   `json:"root_task_id"`
+				ScopeKey              string   `json:"scope_key"`
+				MuseSessionMode       string   `json:"muse_session_mode"`
+				WorkspaceDir          string   `json:"workspace_dir"`
+				WorkspaceRefs         []string `json:"workspace_refs"`
+				RequiredVaultAssetIDs []string `json:"required_vault_asset_ids"`
+				PreferredAccountID    string   `json:"preferred_account_id"`
+				AccountID             string   `json:"account_id"`
+				BindingID             string   `json:"binding_id"`
+				CreateSideChat        bool     `json:"create_sidechat"`
+				ForceNew              bool     `json:"force_new"`
+				RefreshRemote         bool     `json:"refresh_remote"`
+				TimeoutSec            int      `json:"timeout_sec"`
+				EnsureLocal           bool     `json:"ensure_local"`
+				Query                 string   `json:"query"`
+				Limit                 int      `json:"limit"`
+				Confirm               bool     `json:"confirm"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
@@ -1240,14 +1306,28 @@ func (h *MCPHandler) registerStudioTools() {
 					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "prompt or image_url is required")
 				}
 				task, err := video.SubmitVideoTaskInternal(VideoGenerationRequest{
-					Prompt:         p.Prompt,
-					Model:          p.Model,
-					ImageURL:       p.ImageURL,
-					AudioURL:       p.AudioURL,
-					Duration:       p.Duration,
-					AspectRatio:    p.AspectRatio,
-					Resolution:     p.Resolution,
-					NoMockFallback: p.NoMockFallback,
+					Prompt:                p.Prompt,
+					Model:                 p.Model,
+					ImageURL:              p.ImageURL,
+					AudioURL:              p.AudioURL,
+					Duration:              p.Duration,
+					AspectRatio:           p.AspectRatio,
+					Resolution:            p.Resolution,
+					NoMockFallback:        p.NoMockFallback,
+					SeriesID:              p.SeriesID,
+					ProjectID:             p.ProjectID,
+					EpisodeID:             p.EpisodeID,
+					EpisodeNumber:         p.EpisodeNumber,
+					ShotID:                p.ShotID,
+					BatchID:               p.BatchID,
+					RootTaskID:            p.RootTaskID,
+					ScopeKey:              p.ScopeKey,
+					MuseSessionMode:       p.MuseSessionMode,
+					WorkspaceDir:          p.WorkspaceDir,
+					WorkspaceRefs:         p.WorkspaceRefs,
+					RequiredVaultAssetIDs: p.RequiredVaultAssetIDs,
+					MuseBindingID:         p.BindingID,
+					PreferredAccountID:    firstNonEmptyString(p.PreferredAccountID, p.AccountID),
 				})
 				if err != nil {
 					if errors.Is(err, ErrNoVideoProvider) {
@@ -1326,7 +1406,19 @@ func (h *MCPHandler) registerStudioTools() {
 				if limit <= 0 {
 					limit = 20
 				}
-				return map[string]interface{}{"tasks": video.ListTasksSnapshot(p.Query, limit)}, nil
+				return map[string]interface{}{
+					"tasks": video.ListTasksFiltered(VideoTaskFilter{
+						Query:     p.Query,
+						ProjectID: p.ProjectID,
+						SeriesID:  p.SeriesID,
+						EpisodeID: p.EpisodeID,
+						ShotID:    p.ShotID,
+						BatchID:   p.BatchID,
+						Limit:     limit,
+					}),
+				}, nil
+			case "muse_session":
+				return h.handleStudioVideoMuseSession(ctx, video, p.AccountID, p.PreferredAccountID, p.ScopeKey, p.SeriesID, p.ProjectID, p.EpisodeID, p.EpisodeNumber, p.ShotID, p.BatchID, p.RootTaskID, p.WorkspaceDir, p.WorkspaceRefs, p.RequiredVaultAssetIDs, p.CreateSideChat, p.ForceNew, p.RefreshRemote)
 			case "rescue":
 				if p.TaskID == "" {
 					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "task_id is required")
@@ -1474,7 +1566,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_asset_vault",
-		Description: "统一用户收藏与创意资产库：list / search / get / create / fetch_url / update / delete / list_collections / create_collection（支持 scene/prop、local_path、image_base64、gallery_work_id、sub_images 复合图组与 bind_to_drama；delete 需 confirm=true）",
+		Description: "统一用户收藏与创意资产库：list / search / get / create / fetch_url / update / delete / list_collections / create_collection / sync_to_muse_workspace（支持 scene/prop、local_path、image_base64、gallery_work_id、sub_images 复合图组、bind_to_drama 与 Muse Workspace 懒同步；delete 需 confirm=true）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "User Asset Vault", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -1482,32 +1574,41 @@ func (h *MCPHandler) registerStudioTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action":          map[string]interface{}{"type": "string", "enum": []string{"list", "search", "get", "create", "fetch_url", "update", "delete", "list_collections", "create_collection"}},
-				"id":              map[string]interface{}{"type": "string"},
-				"type":            map[string]interface{}{"type": "string", "enum": []string{"all", "prompt", "image", "video", "audio", "character", "scene", "prop", "text", "file"}},
-				"sub_type":        map[string]interface{}{"type": "string"},
-				"title":           map[string]interface{}{"type": "string"},
-				"description":     map[string]interface{}{"type": "string"},
-				"content":         map[string]interface{}{"type": "string"},
-				"negative_prompt": map[string]interface{}{"type": "string"},
-				"variables_json":  map[string]interface{}{"type": "string"},
-				"meta_json":       map[string]interface{}{"type": "string"},
-				"collection_id":   map[string]interface{}{"type": "string"},
-				"collection_name": map[string]interface{}{"type": "string"},
-				"name":            map[string]interface{}{"type": "string"},
-				"tags":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-				"url":             map[string]interface{}{"type": "string"},
-				"local_path":      map[string]interface{}{"type": "string"},
-				"image_base64":    map[string]interface{}{"type": "string"},
-				"b64_json":        map[string]interface{}{"type": "string"},
-				"gallery_work_id": map[string]interface{}{"type": "string"},
-				"sub_images":      map[string]interface{}{"type": "array"},
-				"bind_to_drama":   map[string]interface{}{"type": "object"},
-				"query":           map[string]interface{}{"type": "string"},
-				"pinned":          map[string]interface{}{"type": "boolean"},
-				"favorite":        map[string]interface{}{"type": "boolean"},
-				"limit":           map[string]interface{}{"type": "integer", "default": 20},
-				"confirm":         map[string]interface{}{"type": "boolean"},
+				"action":           map[string]interface{}{"type": "string", "enum": []string{"list", "search", "get", "create", "fetch_url", "update", "delete", "list_collections", "create_collection", "sync_to_muse_workspace"}},
+				"id":               map[string]interface{}{"type": "string"},
+				"type":             map[string]interface{}{"type": "string", "enum": []string{"all", "prompt", "image", "video", "audio", "character", "scene", "prop", "text", "file"}},
+				"sub_type":         map[string]interface{}{"type": "string"},
+				"title":            map[string]interface{}{"type": "string"},
+				"description":      map[string]interface{}{"type": "string"},
+				"content":          map[string]interface{}{"type": "string"},
+				"negative_prompt":  map[string]interface{}{"type": "string"},
+				"variables_json":   map[string]interface{}{"type": "string"},
+				"meta_json":        map[string]interface{}{"type": "string"},
+				"collection_id":    map[string]interface{}{"type": "string"},
+				"collection_name":  map[string]interface{}{"type": "string"},
+				"name":             map[string]interface{}{"type": "string"},
+				"tags":             map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"url":              map[string]interface{}{"type": "string"},
+				"local_path":       map[string]interface{}{"type": "string"},
+				"image_base64":     map[string]interface{}{"type": "string"},
+				"b64_json":         map[string]interface{}{"type": "string"},
+				"gallery_work_id":  map[string]interface{}{"type": "string"},
+				"sub_images":       map[string]interface{}{"type": "array"},
+				"bind_to_drama":    map[string]interface{}{"type": "object"},
+				"scope_key":        map[string]interface{}{"type": "string"},
+				"series_id":        map[string]interface{}{"type": "string"},
+				"project_id":       map[string]interface{}{"type": "string"},
+				"episode_id":       map[string]interface{}{"type": "string"},
+				"episode_number":   map[string]interface{}{"type": "integer"},
+				"batch_id":         map[string]interface{}{"type": "string"},
+				"account_id":       map[string]interface{}{"type": "string"},
+				"vault_asset_ids":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"include_manifest": map[string]interface{}{"type": "boolean", "default": true},
+				"query":            map[string]interface{}{"type": "string"},
+				"pinned":           map[string]interface{}{"type": "boolean"},
+				"favorite":         map[string]interface{}{"type": "boolean"},
+				"limit":            map[string]interface{}{"type": "integer", "default": 20},
+				"confirm":          map[string]interface{}{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {

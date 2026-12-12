@@ -962,10 +962,15 @@ func (p *MetaMuseProvider) WriteWorkspaceFileWithFallback(
 				c.FSWrite = MuseCapSupported
 			})
 			if store := p.getMuseStore(); store != nil {
+				vaultAssetID := ""
+				if sourceRefType == "vault_asset" {
+					vaultAssetID = strings.TrimSpace(sourceRefID)
+				}
 				_ = store.UpsertSyncCache(&db.MuseWorkspaceSyncCacheRecord{
 					AccountID:     sess.SessionID,
 					WorkspacePath: normPath,
 					ScopeKey:      scopeKey,
+					VaultAssetID:  vaultAssetID,
 					SourceRefType: firstNonEmptyStr(sourceRefType, "inline"),
 					SourceRefID:   sourceRefID,
 					ContentHash:   hashHex,

@@ -7,6 +7,7 @@ import {
   GitBranch,
   Image as ImageIcon,
   Layers,
+  MessageSquare,
   Mic,
   Play,
   RefreshCw,
@@ -40,18 +41,21 @@ import {
   type ShotNodeData,
 } from "../../lib/dramaPresets";
 import { toThumbImageUrl } from "../../lib/mediaUrl";
+import { resolveMuseScopeContext } from "../../lib/museWorkspace";
 import { useDramaCanvasStore } from "../../stores/dramaCanvasStore";
 
 interface DramaNodeInspectorProps {
   selectedNode: DramaFlowNode | undefined;
   capabilities: DramaCapabilities | null;
   voices: VoiceDescriptor[];
+  museAvailable?: boolean;
   onRunBreakdown: () => void;
   onGenerateCharacter: (nodeId: string) => void;
   onGenerateScene: (nodeId: string) => void;
   onGenerateShotAudio: (nodeId: string) => void;
   onGenerateShotKeyframe: (nodeId: string) => void;
   onGenerateShotVideo: (nodeId: string) => void;
+  onOpenMuseRefine?: (nodeId: string) => void;
   onTranscribeAudio: (nodeId: string) => void;
   onOpenPlayer: () => void;
   onExportVideo: () => void;
@@ -71,12 +75,14 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
   selectedNode,
   capabilities,
   voices,
+  museAvailable,
   onRunBreakdown,
   onGenerateCharacter,
   onGenerateScene,
   onGenerateShotAudio,
   onGenerateShotKeyframe,
   onGenerateShotVideo,
+  onOpenMuseRefine,
   onTranscribeAudio,
   onOpenPlayer,
   onExportVideo,
@@ -84,6 +90,7 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
 }) => {
   const {
     projectId,
+    backendProject,
     nodes,
     updateNodeData,
     removeNode,
@@ -93,10 +100,17 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
     switchShotVersionBranch,
   } = useDramaCanvasStore();
 
+  const scriptNode = nodes.find((n) => n.type === "script") as
+    | (DramaFlowNode & { data: ScriptNodeData })
+    | undefined;
+
   const openInStudio = (
     target: "image" | "video",
     opts: {
       shotIndex?: number;
+      shotId?: string;
+      seriesId?: string;
+      episodeId?: string;
       roleName?: string;
       prompt?: string;
       imageUrl?: string;
@@ -106,6 +120,9 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
   ) => {
     const params = new URLSearchParams();
     if (projectId) params.set("project", projectId);
+    if (opts.seriesId?.trim()) params.set("series", opts.seriesId.trim());
+    if (opts.episodeId?.trim()) params.set("episode", opts.episodeId.trim());
+    if (opts.shotId?.trim()) params.set("shot_id", opts.shotId.trim());
     if (opts.shotIndex && opts.shotIndex > 0) params.set("shot", String(opts.shotIndex));
     if (opts.roleName?.trim()) params.set("role", opts.roleName.trim());
     if (opts.prompt?.trim()) params.set("prompt", opts.prompt.trim().slice(0, 600));
@@ -1094,49 +1111,112 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              const speakerNode = nodes.find(
-                (n) => n.type === "character" && (n.data as CharacterNodeData).characterId === d.speakerId,
-              );
-              const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
-              openInStudio("image", {
-                shotIndex: d.index,
-                roleName: speakerName,
-                prompt: d.sceneAction || d.dialogue,
-              });
-            }}
-            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-            title="携带当前工程与镜头号跳转到图像工坊"
-          >
-            <ExternalLink className="h-3 w-3" />
-            <span>去图片工坊</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const speakerNode = nodes.find(
-                (n) => n.type === "character" && (n.data as CharacterNodeData).characterId === d.speakerId,
-              );
-              const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
-              openInStudio("video", {
-                shotIndex: d.index,
-                roleName: speakerName,
-                prompt: d.polishedVideoPrompt || d.sceneAction || d.dialogue,
-                imageUrl: branch.imageUrl,
-                audioUrl: branch.audioUrl,
-                workId: branch.videoTaskId,
-              });
-            }}
-            className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-            title="携带当前工程、镜头号与首帧图跳转到视频工坊"
-          >
-            <ExternalLink className="h-3 w-3" />
-            <span>去视频工坊</span>
-          </button>
-        </div>
+        {(() => {
+          const shotMuseScope = resolveMuseScopeContext({
+            scopeType: "drama_episode",
+            seriesId: scriptNode?.data.seriesId || backendProject?.series_id,
+            projectId,
+            projectTitle: scriptNode?.data.title || backendProject?.script.title,
+            episodeNumber: scriptNode?.data.episodeNumber || backendProject?.episode_number,
+            shotId: d.shotId,
+            shotIndex: d.index,
+          });
+          const isMuseChannelPreferred = Boolean(
+            museAvailable ||
+              (branch.modelUsed || "").toLowerCase().includes("muse") ||
+              (scriptNode?.data.lockedVideoProvider || "") === "meta_muse" ||
+              (scriptNode?.data.videoModelOverride || "").toLowerCase().includes("muse") ||
+              (scriptNode?.data.allowedVideoProviders || []).includes("meta_muse")
+          );
+          return (
+            <>
+              {onOpenMuseRefine && (
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenMuseRefine(selectedNode.id)}
+                    className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 px-2.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                      isMuseChannelPreferred
+                        ? "border border-violet-500/50 bg-violet-600 text-white hover:bg-violet-500 shadow-xs"
+                        : "border border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20"
+                    }`}
+                    title={
+                      shotMuseScope
+                        ? `在短剧画布内直接拉起 Muse 旁聊精修（作用域 ${shotMuseScope.scopeKey} / 镜头 ${d.shotId}），定稿自动回写本分镜`
+                        : "在短剧画布内直接拉起 Muse 旁聊精修，定稿自动回写本分镜"
+                    }
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" />
+                    <span>Muse 旁聊精修</span>
+                    {branch.videoUrl ? (
+                      <span className="px-1.5 py-0.2 rounded-full bg-white/15 text-[9px]">
+                        基于当前片
+                      </span>
+                    ) : null}
+                  </button>
+                  {shotMuseScope && (
+                    <div
+                      className="flex items-center justify-between gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-muted)] px-2 py-1 text-[10px] text-[var(--text-muted)]"
+                      title={`Muse 隔离目录：${shotMuseScope.sandboxDir}`}
+                    >
+                      <span className="truncate font-mono">{shotMuseScope.scopeKey}</span>
+                      <span className="shrink-0 font-mono text-violet-600 dark:text-violet-400">
+                        {d.shotId}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const speakerNode = nodes.find(
+                      (n) => n.type === "character" && (n.data as CharacterNodeData).charId === d.speakerId,
+                    );
+                    const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
+                    openInStudio("image", {
+                      shotIndex: d.index,
+                      roleName: speakerName,
+                      prompt: d.sceneAction || d.dialogue,
+                    });
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                  title="携带当前工程与镜头号跳转到图像工坊"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>去图片工坊</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const speakerNode = nodes.find(
+                      (n) => n.type === "character" && (n.data as CharacterNodeData).charId === d.speakerId,
+                    );
+                    const speakerName = speakerNode ? (speakerNode.data as CharacterNodeData).name : undefined;
+                    openInStudio("video", {
+                      seriesId: shotMuseScope?.seriesId,
+                      episodeId: shotMuseScope?.episodeId,
+                      shotId: d.shotId,
+                      shotIndex: d.index,
+                      roleName: speakerName,
+                      prompt: d.polishedVideoPrompt || d.sceneAction || d.dialogue,
+                      imageUrl: branch.imageUrl,
+                      audioUrl: branch.audioUrl,
+                      workId: branch.videoTaskId,
+                    });
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                  title="携带当前工程、隔离作用域、镜头号与首帧图跳转到视频工坊"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>去视频工坊</span>
+                </button>
+              </div>
+            </>
+          );
+        })()}
       </div>
     );
   }

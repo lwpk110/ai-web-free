@@ -14,6 +14,7 @@ import (
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/drama"
 	"ai-web-free/internal/mcp"
+	"ai-web-free/internal/provider"
 	"ai-web-free/internal/storage"
 
 	"github.com/gin-gonic/gin"
@@ -710,11 +711,20 @@ func (h *MCPHandler) handleStudioAssetVaultTool(ctx context.Context, args json.R
 			EntityID  string `json:"entity_id"`
 			Lock      bool   `json:"lock"`
 		} `json:"bind_to_drama"`
-		Query    string `json:"query"`
-		Pinned   *bool  `json:"pinned"`
-		Favorite *bool  `json:"favorite"`
-		Limit    int    `json:"limit"`
-		Confirm  bool   `json:"confirm"`
+		ScopeKey        string   `json:"scope_key"`
+		SeriesID        string   `json:"series_id"`
+		ProjectID       string   `json:"project_id"`
+		EpisodeID       string   `json:"episode_id"`
+		EpisodeNumber   int      `json:"episode_number"`
+		BatchID         string   `json:"batch_id"`
+		AccountID       string   `json:"account_id"`
+		VaultAssetIDs   []string `json:"vault_asset_ids"`
+		IncludeManifest *bool    `json:"include_manifest"`
+		Query           string   `json:"query"`
+		Pinned          *bool    `json:"pinned"`
+		Favorite        *bool    `json:"favorite"`
+		Limit           int      `json:"limit"`
+		Confirm         bool     `json:"confirm"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
@@ -748,7 +758,18 @@ func (h *MCPHandler) handleStudioAssetVaultTool(ctx context.Context, args json.R
 		if strings.TrimSpace(p.ID) == "" {
 			return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required")
 		}
-		return invokeGinJSON(ctx, assets.GetAsset, http.MethodGet, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
+		res, gErr := invokeGinJSON(ctx, assets.GetAsset, http.MethodGet, "/admin/api/v1/assets/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
+		if gErr != nil {
+			return nil, gErr
+		}
+		if resMap, ok := res.(map[string]interface{}); ok {
+			if store := db.NewMuseStore(assets.db); store != nil {
+				if cnt, cErr := store.CountSyncedAccountsByVaultAssetID(p.ID); cErr == nil {
+					resMap["muse_synced_accounts_count"] = cnt
+				}
+			}
+		}
+		return res, nil
 	case "create":
 		res, dup, err := assets.UpsertAssetWithSubImages(ctx, h.deps.Gallery, AssetVaultUpsertInput{
 			Type:           p.Type,
@@ -853,7 +874,200 @@ func (h *MCPHandler) handleStudioAssetVaultTool(ctx context.Context, args json.R
 			"name":        firstNonEmptyString(p.Name, p.Title),
 			"description": p.Description,
 		})
+	case "sync_to_muse_workspace":
+		muse := h.resolveMetaMuseProvider()
+		if muse == nil {
+			return nil, mcp.ErrorWithCode(mcp.CodeToolError, "meta_muse provider not initialized")
+		}
+		acctID := strings.TrimSpace(p.AccountID)
+		if acctID == "" {
+			snaps := muse.ListAccounts("", "active", "")
+			if len(snaps) > 0 {
+				acctID = snaps[0].ID
+			}
+		}
+		if acctID == "" {
+			return nil, mcp.ErrorWithCode(mcp.CodeToolError, "no active meta_muse account available")
+		}
+		assetIDs := append([]string(nil), p.VaultAssetIDs...)
+		if strings.TrimSpace(p.ID) != "" {
+			assetIDs = append(assetIDs, strings.TrimSpace(p.ID))
+		}
+		projTitle, hSeriesID, hEpisodeID, hEpNum := hydrateScopeFromDramaProject(p.ProjectID, p.SeriesID, p.EpisodeID, p.EpisodeNumber)
+		syncRes, sErr := muse.SyncMuseWorkspaceAssets(ctx, acctID, provider.MuseSyncRequest{
+			ScopeKey:        p.ScopeKey,
+			SeriesID:        hSeriesID,
+			ProjectID:       p.ProjectID,
+			ProjectTitle:    projTitle,
+			EpisodeID:       hEpisodeID,
+			EpisodeNumber:   hEpNum,
+			BatchID:         p.BatchID,
+			CollectionID:    p.CollectionID,
+			VaultAssetIDs:   assetIDs,
+			IncludeManifest: p.IncludeManifest,
+		})
+		if sErr != nil {
+			return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", sErr)
+		}
+		return syncRes, nil
 	default:
 		return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "unknown action: %s", p.Action)
 	}
+}
+
+func (h *MCPHandler) resolveMetaMuseProvider() *provider.MetaMuseProvider {
+	if h == nil {
+		return nil
+	}
+	if h.deps.Video != nil {
+		if mp := h.deps.Video.getMetaMuseProvider(); mp != nil {
+			return mp
+		}
+	}
+	if h.deps.Admin != nil && h.deps.Admin.registry != nil {
+		if raw, ok := h.deps.Admin.registry.Get("meta_muse"); ok {
+			if mp, ok := raw.(*provider.MetaMuseProvider); ok {
+				return mp
+			}
+		}
+	}
+	return nil
+}
+
+func (h *MCPHandler) handleStudioVideoMuseSession(
+	ctx context.Context,
+	video *VideoHandler,
+	accountID, preferredAccountID, scopeKey, seriesID, projectID, episodeID string,
+	episodeNumber int,
+	shotID, batchID, rootTaskID, workspaceDir string,
+	workspaceRefs, requiredVaultAssetIDs []string,
+	createSideChat, forceNew, refreshRemote bool,
+) (interface{}, error) {
+	projTitle, hSeriesID, hEpisodeID, hEpNum := hydrateScopeFromDramaProject(projectID, seriesID, episodeID, episodeNumber)
+	scope := provider.ResolveMuseScope(provider.MuseScopeInput{
+		ScopeKey:      scopeKey,
+		SeriesID:      hSeriesID,
+		ProjectID:     projectID,
+		ProjectTitle:  projTitle,
+		EpisodeID:     hEpisodeID,
+		EpisodeNumber: hEpNum,
+		ShotID:        shotID,
+		BatchID:       batchID,
+		RootTaskID:    rootTaskID,
+		WorkspaceDir:  workspaceDir,
+	})
+	store := db.NewMuseStore(db.GetDB())
+	var bindingsRes *provider.MuseBindingsQueryResult
+	var manifestRec *db.MuseWorkspaceManifestRecord
+	var wsFiles *provider.MuseWorkspaceListResult
+	var createdSideChat *provider.MuseCreateSideChatResult
+
+	muse := h.resolveMetaMuseProvider()
+	targetAcct := firstNonEmptyString(strings.TrimSpace(accountID), strings.TrimSpace(preferredAccountID))
+	if targetAcct == "" && store != nil {
+		if m, mErr := store.FindLatestActiveMasterByScope(scope.ScopeKey); mErr == nil && m != nil {
+			targetAcct = m.AccountID
+		}
+	}
+	if targetAcct == "" && muse != nil {
+		if snaps := muse.ListAccounts("", "active", ""); len(snaps) > 0 {
+			targetAcct = snaps[0].ID
+		}
+	}
+
+	if muse != nil && targetAcct != "" {
+		if createSideChat {
+			scRes, err := muse.CreateMuseSideChat(ctx, targetAcct, provider.MuseCreateSideChatRequest{
+				ScopeType:             scope.ScopeType,
+				ScopeKey:              scope.ScopeKey,
+				SeriesID:              scope.SeriesID,
+				ProjectID:             scope.ProjectID,
+				EpisodeID:             scope.EpisodeID,
+				EpisodeNumber:         episodeNumber,
+				ShotID:                shotID,
+				BatchID:               scope.BatchID,
+				RootTaskID:            scope.RootTaskID,
+				WorkspaceDir:          scope.WorkspaceDir,
+				WorkspaceRefs:         workspaceRefs,
+				RequiredVaultAssetIDs: requiredVaultAssetIDs,
+				ForceNew:              forceNew,
+			})
+			if err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+			}
+			createdSideChat = scRes
+		}
+		if bRes, err := muse.ListMuseBindings(ctx, targetAcct, db.MuseBindingFilter{
+			ScopeKey:        scope.ScopeKey,
+			ShotID:          strings.TrimSpace(shotID),
+			IncludeArchived: true,
+		}); err == nil {
+			bindingsRes = bRes
+		}
+		if refreshRemote {
+			if fRes, err := muse.ListMuseWorkspaceFiles(ctx, targetAcct, scope.ScopeKey, scope.WorkspaceDir); err == nil {
+				wsFiles = fRes
+			}
+		}
+	} else if store != nil {
+		all, _ := store.ListBindings(db.MuseBindingFilter{
+			ScopeKey:        scope.ScopeKey,
+			IncludeArchived: true,
+		})
+		bindingsRes = &provider.MuseBindingsQueryResult{
+			ScopeKey:     scope.ScopeKey,
+			WorkspaceDir: scope.WorkspaceDir,
+			SideChats:    all,
+		}
+	}
+
+	if store != nil {
+		manifestRec, _ = store.GetManifest(scope.ScopeKey)
+		if wsFiles == nil {
+			cached, _ := store.ListSyncCacheByWorkspaceDir(targetAcct, scope.WorkspaceDir)
+			files := make([]provider.MuseWorkspaceFile, 0, len(cached)+1)
+			if manifestRec != nil {
+				files = append(files, provider.MuseWorkspaceFile{
+					Path:       manifestRec.ManifestPath,
+					SandboxURI: provider.ToSandboxWorkspaceURI(manifestRec.ManifestPath),
+					Name:       "manifest.md",
+					Group:      "manifest",
+					Size:       int64(len(manifestRec.ContentMD)),
+					Source:     "manifest_db",
+				})
+			}
+			for _, c := range cached {
+				files = append(files, provider.MuseWorkspaceFile{
+					Path:         c.WorkspacePath,
+					SandboxURI:   provider.ToSandboxWorkspaceURI(c.WorkspacePath),
+					Name:         filepath.Base(c.WorkspacePath),
+					Group:        provider.ClassifyMuseWorkspaceGroup(scope.WorkspaceDir, c.WorkspacePath),
+					Size:         c.FileSize,
+					Synced:       c.Status == "synced",
+					VaultAssetID: c.VaultAssetID,
+					Source:       "sync_cache",
+				})
+			}
+			mVer := 0
+			if manifestRec != nil {
+				mVer = manifestRec.Version
+			}
+			wsFiles = &provider.MuseWorkspaceListResult{
+				WorkspaceDir:    scope.WorkspaceDir,
+				SandboxDir:      scope.SandboxWorkspaceDir(),
+				Source:          provider.MuseWorkspaceSourceVirtualCache,
+				ManifestVersion: mVer,
+				Files:           files,
+			}
+		}
+	}
+
+	return map[string]interface{}{
+		"scope":            scope,
+		"account_id":       targetAcct,
+		"bindings":         bindingsRes,
+		"manifest":         manifestRec,
+		"workspace_files":  wsFiles,
+		"created_sidechat": createdSideChat,
+	}, nil
 }

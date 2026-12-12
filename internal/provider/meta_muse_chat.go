@@ -107,27 +107,34 @@ type MuseChatHistoryResult struct {
 
 // MuseChatSendRequest 表示在指定 Muse Chat 上下文中继续发送调整消息的请求。
 type MuseChatSendRequest struct {
-	SessionID          string   `json:"session_id,omitempty"`
-	BindingID          string   `json:"binding_id,omitempty"`
-	ScopeKey           string   `json:"scope_key,omitempty"`
-	WorkspaceDir       string   `json:"workspace_dir,omitempty"`
-	WorkspaceRefs      []string `json:"workspace_refs,omitempty"`
-	AutoCreateSideChat bool     `json:"auto_create_sidechat,omitempty"`
-	Prompt             string   `json:"prompt"`
-	Duration           int      `json:"duration,omitempty"`
-	AspectRatio        string   `json:"aspect_ratio,omitempty"`
-	Resolution         string   `json:"resolution,omitempty"`
-	ImageURL           string   `json:"image_url,omitempty"`
-	AudioURL           string   `json:"audio_url,omitempty"`
-	VideoURL           string   `json:"video_url,omitempty"`
-	AnchorVideoPath    string   `json:"anchor_video_path,omitempty"`
-	AnchorVideoLabel   string   `json:"anchor_video_label,omitempty"`
-	AnchorMessageID    string   `json:"anchor_message_id,omitempty"`
-	AnchorSeq          int64    `json:"anchor_seq,omitempty"`
-	AnchorPrompt       string   `json:"anchor_prompt,omitempty"`
-	AnchorVidID        string   `json:"anchor_vid_id,omitempty"`
-	ParentTaskID       string   `json:"parent_task_id,omitempty"`
-	CrossAccountRef    bool     `json:"cross_account_ref,omitempty"`
+	SessionID             string   `json:"session_id,omitempty"`
+	BindingID             string   `json:"binding_id,omitempty"`
+	ScopeKey              string   `json:"scope_key,omitempty"`
+	SeriesID              string   `json:"series_id,omitempty"`
+	ProjectID             string   `json:"project_id,omitempty"`
+	EpisodeID             string   `json:"episode_id,omitempty"`
+	ShotID                string   `json:"shot_id,omitempty"`
+	BatchID               string   `json:"batch_id,omitempty"`
+	WorkspaceDir          string   `json:"workspace_dir,omitempty"`
+	WorkspaceRefs         []string `json:"workspace_refs,omitempty"`
+	RequiredVaultAssetIDs []string `json:"required_vault_asset_ids,omitempty"`
+	AutoCreateSideChat    bool     `json:"auto_create_sidechat,omitempty"`
+	Prompt                string   `json:"prompt"`
+	Duration              int      `json:"duration,omitempty"`
+	AspectRatio           string   `json:"aspect_ratio,omitempty"`
+	Resolution            string   `json:"resolution,omitempty"`
+	ImageURL              string   `json:"image_url,omitempty"`
+	AudioURL              string   `json:"audio_url,omitempty"`
+	VideoURL              string   `json:"video_url,omitempty"`
+	AnchorVideoPath       string   `json:"anchor_video_path,omitempty"`
+	AnchorVideoLabel      string   `json:"anchor_video_label,omitempty"`
+	AnchorMessageID       string   `json:"anchor_message_id,omitempty"`
+	AnchorSeq             int64    `json:"anchor_seq,omitempty"`
+	AnchorPrompt          string   `json:"anchor_prompt,omitempty"`
+	AnchorVidID           string   `json:"anchor_vid_id,omitempty"`
+	ParentTaskID          string   `json:"parent_task_id,omitempty"`
+	CrossAccountRef       bool     `json:"cross_account_ref,omitempty"`
+	ExtraUploadLocalPaths []string `json:"-"`
 }
 
 // MuseAnchorContextQuery 描述按视频任务锚点拉取 Muse Chat 双段聚焦上下文的查询参数。
@@ -220,6 +227,7 @@ type MuseChatConfirmRequest struct {
 	CloseSession    *bool  `json:"close_session,omitempty"`
 	WriteBackFinal  *bool  `json:"write_back_final,omitempty"`
 	ArchiveSideChat *bool  `json:"archive_sidechat,omitempty"`
+	SyncToDrama     bool   `json:"sync_to_drama,omitempty"`
 }
 
 // MuseChatConfirmResult 表示确认最终结果并收敛会话的响应。
@@ -2062,17 +2070,27 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 	activeProtocolMode := ""
 
 	// ADR-0028: 若指定了 BindingID 或请求自动创建干净旁聊，解析目标会话与标准 Workspace 目录
-	if activeBindingID == "" && req.AutoCreateSideChat && strings.TrimSpace(req.ScopeKey) != "" {
+	syncScopeKey := strings.TrimSpace(req.ScopeKey)
+	if activeBindingID == "" && req.AutoCreateSideChat && (syncScopeKey != "" || strings.TrimSpace(req.SeriesID) != "" || strings.TrimSpace(req.ProjectID) != "" || strings.TrimSpace(req.BatchID) != "") {
 		if scRes, scErr := p.GetLifecycleManager().CreateCleanSideChat(ctx, sess, MuseCreateSideChatRequest{
-			ScopeKey:      req.ScopeKey,
-			WorkspaceDir:  req.WorkspaceDir,
-			WorkspaceRefs: req.WorkspaceRefs,
-			SeedVideoPath: req.AnchorVideoPath,
-			ParentTaskID:  req.ParentTaskID,
-			ForceNew:      true,
+			ScopeKey:              syncScopeKey,
+			SeriesID:              req.SeriesID,
+			ProjectID:             req.ProjectID,
+			EpisodeID:             req.EpisodeID,
+			ShotID:                req.ShotID,
+			BatchID:               req.BatchID,
+			WorkspaceDir:          req.WorkspaceDir,
+			WorkspaceRefs:         req.WorkspaceRefs,
+			RequiredVaultAssetIDs: req.RequiredVaultAssetIDs,
+			SeedVideoPath:         req.AnchorVideoPath,
+			ParentTaskID:          req.ParentTaskID,
+			ForceNew:              true,
 		}); scErr == nil && scRes != nil && scRes.Binding != nil {
 			activeBindingID = scRes.Binding.ID
 			activeProtocolMode = scRes.Binding.ProtocolMode
+			if syncScopeKey == "" {
+				syncScopeKey = scRes.Binding.ScopeKey
+			}
 			if strings.TrimSpace(req.SessionID) == "" && scRes.Binding.UpstreamSessionID != "" {
 				req.SessionID = scRes.Binding.UpstreamSessionID
 			}
@@ -2080,7 +2098,7 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 				req.WorkspaceDir = scRes.Binding.WorkspaceDir
 			}
 			if len(scRes.SeedWorkspaceRefs) > 0 {
-				req.WorkspaceRefs = append(append([]string(nil), scRes.SeedWorkspaceRefs...), req.WorkspaceRefs...)
+				req.WorkspaceRefs = buildSideChatSeedRefs(scRes.ManifestPath, "", append(append([]string(nil), scRes.SeedWorkspaceRefs...), req.WorkspaceRefs...))
 			}
 			p.updateMuseChatTask(taskID, func(t *MuseChatSendTask) {
 				t.BindingID = activeBindingID
@@ -2103,11 +2121,53 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 					return
 				}
 				activeProtocolMode = b.ProtocolMode
+				if syncScopeKey == "" {
+					syncScopeKey = b.ScopeKey
+				}
 				if strings.TrimSpace(req.SessionID) == "" && b.UpstreamSessionID != "" {
 					req.SessionID = b.UpstreamSessionID
 				}
 				if strings.TrimSpace(req.WorkspaceDir) == "" && b.WorkspaceDir != "" {
 					req.WorkspaceDir = b.WorkspaceDir
+				}
+			}
+		}
+	}
+
+	// ADR-0028 §9.1: 发送前自动完成缺失 workspace_refs / required_vault_asset_ids 按需懒同步
+	var sendFallbackUploads []MuseFallbackUpload
+	defer func() {
+		CleanupMuseFallbackUploads(sendFallbackUploads)
+	}()
+	if len(req.WorkspaceRefs) > 0 || len(req.RequiredVaultAssetIDs) > 0 {
+		if syncer := p.GetSyncer(); syncer != nil {
+			if syncRes, sErr := syncer.SyncAssetsToAccount(ctx, sess, MuseSyncRequest{
+				ScopeKey:      syncScopeKey,
+				SeriesID:      req.SeriesID,
+				ProjectID:     req.ProjectID,
+				EpisodeID:     req.EpisodeID,
+				BatchID:       req.BatchID,
+				RootTaskID:    req.ParentTaskID,
+				WorkspaceDir:  req.WorkspaceDir,
+				VaultAssetIDs: req.RequiredVaultAssetIDs,
+				WorkspaceRefs: req.WorkspaceRefs,
+			}); sErr == nil && syncRes != nil {
+				if strings.TrimSpace(req.WorkspaceDir) == "" && syncRes.WorkspaceDir != "" {
+					req.WorkspaceDir = syncRes.WorkspaceDir
+				}
+				if syncScopeKey == "" && syncRes.ScopeKey != "" {
+					syncScopeKey = syncRes.ScopeKey
+				}
+				if len(syncRes.ResolvedRefs) > 0 {
+					req.WorkspaceRefs = syncRes.ResolvedRefs
+				}
+				if len(syncRes.FallbackUploads) > 0 {
+					sendFallbackUploads = append(sendFallbackUploads, syncRes.FallbackUploads...)
+					for _, fb := range syncRes.FallbackUploads {
+						if strings.TrimSpace(fb.LocalTempPath) != "" {
+							req.ExtraUploadLocalPaths = append(req.ExtraUploadLocalPaths, fb.LocalTempPath)
+						}
+					}
 				}
 			}
 		}
@@ -2151,6 +2211,9 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 	}
 
 	p.reportStatus(sessIdx, true, false, "")
+	if len(sendFallbackUploads) > 0 {
+		p.GetSyncer().MarkFallbackUploadsSynced(sess.SessionID, syncScopeKey, sendFallbackUploads)
+	}
 	suggestFresh := false
 	if activeBindingID != "" {
 		var maxSeq int64
@@ -2886,6 +2949,12 @@ func buildMuseChatRoutePath(sessionID string, isPrimary bool) string {
 }
 
 func (t *cdpMuseChatTransport) ensureReadyPage(ctx context.Context, bs *museChatBrowserSession, sess *metaMuseSession, targetPath string) (context.Context, error) {
+	if t != nil && t.provider != nil {
+		api := strings.TrimSpace(t.provider.apiURL)
+		if strings.Contains(api, "127.0.0.1") || strings.Contains(api, "localhost") || strings.Contains(api, ".test") {
+			return nil, fmt.Errorf("%w: local mock api mode skips headless Chrome", ErrMuseMethodUnsupported)
+		}
+	}
 	if targetPath == "" {
 		targetPath = "/"
 	}
@@ -3316,6 +3385,23 @@ func (t *cdpMuseChatTransport) SendAndWait(
 	}
 	if err := uploadMedia(req.AudioURL, ".mp3", "参考音频"); err != nil {
 		return nil, err
+	}
+	for _, localPath := range req.ExtraUploadLocalPaths {
+		if strings.TrimSpace(localPath) == "" {
+			continue
+		}
+		hasInput, _ := chromedp.Run(bCtx, chromedp.Evaluate[bool](`document.querySelector('input[type="file"]') !== null`))
+		if !hasInput {
+			_, _ = chromedp.Run(bCtx, chromedp.Evaluate[bool](`(() => {
+				const btn = document.querySelector('button[aria-label*="上传"], button[aria-label*="图片"], button[aria-label*="附件"], button[aria-label*="Upload"], button[aria-label*="Attach"], button[aria-label*="Image"]');
+				if (btn) { btn.click(); return true; }
+				return false;
+			})()`))
+			time.Sleep(600 * time.Millisecond)
+		}
+		if upErr := chromedp.Do(bCtx, chromedp.SetUploadFiles(`input[type="file"]`, []string{localPath})); upErr == nil {
+			time.Sleep(1200 * time.Millisecond)
+		}
 	}
 
 	// 4. 在当前 Muse Chat 输入并发送提示词

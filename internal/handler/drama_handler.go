@@ -1318,7 +1318,10 @@ func (h *DramaHandler) SetNodeLockedInternal(ctx context.Context, projectID, nod
 				_ = h.saveProjectAndLayout(projectID, loadedProj, layout, rec)
 				proj = loadedProj
 			}
+			refreshDramaProjectMuseManifest(ctx, h.registry, loadedProj)
 		}
+	} else if locked {
+		refreshDramaProjectMuseManifest(ctx, h.registry, proj)
 	}
 	return proj, nil
 }
@@ -1664,7 +1667,46 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 	if err := h.saveProjectAndLayout(id, proj, layout, rec); err != nil {
 		return nil, nil, err
 	}
+	refreshDramaProjectMuseManifest(ctx, h.registry, proj)
 	return proj, layout, nil
+}
+
+// BindConfirmedVideoToShotInternal 将 Muse Chat 定稿视频直接回写到指定短剧工程的分镜 video.clip:<shotID> 节点。
+func (h *DramaHandler) BindConfirmedVideoToShotInternal(
+	ctx context.Context,
+	projectID, shotID, videoURL, model, prompt string,
+	autoLock bool,
+) (*drama.DramaProject, error) {
+	if h == nil || h.engine == nil {
+		return nil, errors.New("drama engine not initialized")
+	}
+	pid := strings.TrimSpace(projectID)
+	sid := strings.TrimSpace(shotID)
+	vurl := strings.TrimSpace(videoURL)
+	if pid == "" || sid == "" || vurl == "" {
+		return nil, fmt.Errorf("project_id, shot_id and video_url are required")
+	}
+	proj, layout, rec, err := h.loadProjectAndLayout(pid)
+	if err != nil {
+		return nil, err
+	}
+	if proj.Assets == nil {
+		proj.Assets = make(map[string]drama.AssetSpec)
+	}
+	assetID := "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	proj.Assets[assetID] = drama.AssetSpec{
+		ID:        assetID,
+		Kind:      "video",
+		URL:       vurl,
+		Model:     firstNonEmptyString(model, "muse-video"),
+		Prompt:    prompt,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := h.saveProjectAndLayout(pid, proj, layout, rec); err != nil {
+		return nil, err
+	}
+	updated, _, err := h.SelectProjectAssetInternal(ctx, pid, drama.VideoNodeKey(sid), assetID, "", "", autoLock)
+	return updated, err
 }
 
 // SelectProjectAsset POST /admin/api/v1/drama/projects/:id/assets/select
