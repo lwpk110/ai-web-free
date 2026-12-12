@@ -76,16 +76,16 @@ export const NAV_ITEMS: NavItemConfig[] = [
   {
     id: "gateway",
     group: "ops",
-    label: "网关与密钥分组",
+    label: "网关与模型目录",
     hash: "#/gateway",
-    description: "分发客户端 API Key (sk-gw-*)、Sub2API 路由分组与 RPM 限额",
+    description: "客户端 API Key (sk-gw-*)、Sub2API 路由分组、限额与 /v1/models 模型目录",
   },
   {
     id: "network",
     group: "ops",
-    label: "代理与模型目录",
+    label: "代理中心",
     hash: "#/network",
-    description: "粘性代理矩阵、测活校准与 /v1 多语言模型目录",
+    description: "Profile 代理节点池、Clash 多端代理开关与熔断路由策略",
   },
   {
     id: "deals",

@@ -122,6 +122,17 @@ func Catalog() []SettingSpec {
 
 		// ─── 2. Clash 订阅与出站代理 (proxy) ────────────────────────────
 		{
+			Key:                "CLASH_MULTIPORT_ENABLED",
+			Label:              "启用多端代理池 (Clash / Mihomo)",
+			Description:        "开启后才将当前 Profile 下由 Clash 订阅映射的多端口节点暴露给号池调度与账号编辑选择器；关闭时保留节点数据但不参与分配。",
+			GroupTitle:         "Clash 订阅转 Mihomo 多端口池",
+			Category:           "proxy",
+			Type:               "bool",
+			DefaultValue:       "false",
+			IsFeatured:         true,
+			ProfileOverridable: true,
+		},
+		{
 			Key:                "CLASH_SUB_URL",
 			Label:              "Clash Verge 机场订阅链接",
 			Description:        "支持 Clash YAML 与 Base64 节点订阅。配置后网关可一键/定时生成多端口代理池（建议在 vps Profile 下设置或全局共享）。",
@@ -242,6 +253,77 @@ func Catalog() []SettingSpec {
 			Category:           "proxy",
 			Type:               "string",
 			IsSecret:           true,
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_BREAKER_FAIL_THRESHOLD",
+			Label:              "代理熔断连续失败阈值",
+			Description:        "单个出口代理连续传输失败达到该次数后触发熔断冷却（默认 3 次，范围 1~20）。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "int",
+			DefaultValue:       "3",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_BREAKER_COOLDOWN_SEC",
+			Label:              "代理熔断基础冷却时长 (秒)",
+			Description:        "节点触发熔断后的默认冷却时长（默认 60 秒，推荐 30~120 秒；支持随时一键立即解除熔断）。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "int",
+			DefaultValue:       "60",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_BREAKER_BACKOFF_ENABLED",
+			Label:              "启用熔断指数退避",
+			Description:        "开启后若节点恢复后再次连续失败，冷却时长按 2 倍递进直至上限；成功请求后自动归零。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "bool",
+			DefaultValue:       "true",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_BREAKER_MAX_COOLDOWN_SEC",
+			Label:              "代理熔断最大退避上限 (秒)",
+			Description:        "开启指数退避时的单次冷却时间封顶值（默认 300 秒）。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "int",
+			DefaultValue:       "300",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_SINGLE_NODE_PROTECT",
+			Label:              "单节点保护模式",
+			Description:        "当前代理池仅剩 1 个启用节点时，触发异常仅施加 15 秒软冷却告警且不锁死管理台登录与编辑操作。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "bool",
+			DefaultValue:       "true",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_PROBE_URL",
+			Label:              "代理探活目标地址",
+			Description:        "并发/单节点测活使用的轻量 HTTPS 端点（支持解析 Cloudflare cdn-cgi/trace 的 ip 与 loc 字段自动识别出口地区）。",
+			GroupTitle:         "熔断与探活策略",
+			Placeholder:        "https://chatgpt.com/cdn-cgi/trace",
+			Category:           "proxy",
+			Type:               "string",
+			DefaultValue:       "https://chatgpt.com/cdn-cgi/trace",
+			ProfileOverridable: true,
+		},
+		{
+			Key:                "PROXY_PROBE_TIMEOUT_SEC",
+			Label:              "代理探活超时时间 (秒)",
+			Description:        "单次节点测活的出站请求超时上限（默认 6 秒）。",
+			GroupTitle:         "熔断与探活策略",
+			Category:           "proxy",
+			Type:               "int",
+			DefaultValue:       "6",
 			ProfileOverridable: true,
 		},
 
@@ -714,6 +796,8 @@ func ExtractCurrentValue(cfg *Config, key string) string {
 		return cfg.QiniuDomain
 	case "QINIU_REGION":
 		return cfg.QiniuRegion
+	case "CLASH_MULTIPORT_ENABLED":
+		return strconv.FormatBool(cfg.ClashMultiportEnabled)
 	case "CLASH_SUB_URL":
 		return cfg.ClashSubURL
 	case "CLASH_SUB_PROFILE":
@@ -736,6 +820,20 @@ func ExtractCurrentValue(cfg *Config, key string) string {
 		return cfg.MihomoAPISecret
 	case "CLASH_SYNC_INTERVAL_HOURS":
 		return strconv.Itoa(cfg.ClashSyncIntervalHours)
+	case "PROXY_BREAKER_FAIL_THRESHOLD":
+		return strconv.Itoa(cfg.ProxyBreakerFailThreshold)
+	case "PROXY_BREAKER_COOLDOWN_SEC":
+		return strconv.Itoa(cfg.ProxyBreakerCooldownSec)
+	case "PROXY_BREAKER_BACKOFF_ENABLED":
+		return strconv.FormatBool(cfg.ProxyBreakerBackoffEnabled)
+	case "PROXY_BREAKER_MAX_COOLDOWN_SEC":
+		return strconv.Itoa(cfg.ProxyBreakerMaxCooldownSec)
+	case "PROXY_SINGLE_NODE_PROTECT":
+		return strconv.FormatBool(cfg.ProxySingleNodeProtect)
+	case "PROXY_PROBE_URL":
+		return cfg.ProxyProbeURL
+	case "PROXY_PROBE_TIMEOUT_SEC":
+		return strconv.Itoa(cfg.ProxyProbeTimeoutSec)
 	default:
 		return os.Getenv(key)
 	}
@@ -847,6 +945,8 @@ func ApplyEffectiveMap(cfg *Config, effective map[string]string) {
 			cfg.QiniuDomain = strings.TrimSpace(val)
 		case "QINIU_REGION":
 			cfg.QiniuRegion = strings.TrimSpace(val)
+		case "CLASH_MULTIPORT_ENABLED":
+			cfg.ClashMultiportEnabled = parseBool(val, cfg.ClashMultiportEnabled)
 		case "CLASH_SUB_URL":
 			cfg.ClashSubURL = strings.TrimSpace(val)
 		case "CLASH_SUB_PROFILE":
@@ -879,6 +979,30 @@ func ApplyEffectiveMap(cfg *Config, effective map[string]string) {
 			cfg.MihomoAPISecret = strings.TrimSpace(val)
 		case "CLASH_SYNC_INTERVAL_HOURS":
 			cfg.ClashSyncIntervalHours = parseInt(val, cfg.ClashSyncIntervalHours)
+		case "PROXY_BREAKER_FAIL_THRESHOLD":
+			if n := parseInt(val, 0); n >= 1 && n <= 20 {
+				cfg.ProxyBreakerFailThreshold = n
+			}
+		case "PROXY_BREAKER_COOLDOWN_SEC":
+			if n := parseInt(val, 0); n >= 5 && n <= 3600 {
+				cfg.ProxyBreakerCooldownSec = n
+			}
+		case "PROXY_BREAKER_BACKOFF_ENABLED":
+			cfg.ProxyBreakerBackoffEnabled = parseBool(val, cfg.ProxyBreakerBackoffEnabled)
+		case "PROXY_BREAKER_MAX_COOLDOWN_SEC":
+			if n := parseInt(val, 0); n >= 10 && n <= 7200 {
+				cfg.ProxyBreakerMaxCooldownSec = n
+			}
+		case "PROXY_SINGLE_NODE_PROTECT":
+			cfg.ProxySingleNodeProtect = parseBool(val, cfg.ProxySingleNodeProtect)
+		case "PROXY_PROBE_URL":
+			if strings.TrimSpace(val) != "" {
+				cfg.ProxyProbeURL = strings.TrimSpace(val)
+			}
+		case "PROXY_PROBE_TIMEOUT_SEC":
+			if n := parseInt(val, 0); n >= 1 && n <= 30 {
+				cfg.ProxyProbeTimeoutSec = n
+			}
 		}
 	}
 	_ = time.Second

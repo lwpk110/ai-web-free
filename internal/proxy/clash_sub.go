@@ -915,3 +915,72 @@ func reloadMihomoDaemon(ctx context.Context, apiURL, secret, configPath string, 
 
 	return "", fmt.Errorf("Mihomo External Controller (%s) 未响应（配置已生成落盘，若在本地调试请确认 Mihomo 已启动）", cleanAPI)
 }
+
+// MihomoStatus 描述本机 Mihomo External Controller 的实时连通性与配置文件状态。
+type MihomoStatus struct {
+	Reachable       bool   `json:"reachable"`
+	APIURL          string `json:"api_url"`
+	Version         string `json:"version,omitempty"`
+	Meta            bool   `json:"meta,omitempty"`
+	ConfigPath      string `json:"config_path,omitempty"`
+	ConfigExists    bool   `json:"config_exists"`
+	ConfigUpdatedAt string `json:"config_updated_at,omitempty"`
+	CheckedAt       string `json:"checked_at"`
+	Error           string `json:"error,omitempty"`
+}
+
+// CheckMihomoStatus 探测 Mihomo External Controller (/version) 存活状态与本地配置文件落盘状态。
+func CheckMihomoStatus(ctx context.Context, apiURL, secret, configPath string, client *http.Client) MihomoStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanAPI := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	if cleanAPI == "" {
+		cleanAPI = "http://127.0.0.1:9090"
+	}
+	status := MihomoStatus{
+		APIURL:     cleanAPI,
+		ConfigPath: strings.TrimSpace(configPath),
+		CheckedAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	if status.ConfigPath != "" {
+		if fi, err := os.Stat(status.ConfigPath); err == nil && !fi.IsDir() {
+			status.ConfigExists = true
+			status.ConfigUpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
+		}
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cleanAPI+"/version", nil)
+	if err != nil {
+		status.Error = fmt.Sprintf("无效的 Mihomo API 地址: %v", err)
+		return status
+	}
+	if strings.TrimSpace(secret) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(secret))
+	}
+	resp, doErr := client.Do(req)
+	if doErr != nil {
+		status.Error = fmt.Sprintf("无法连接 Mihomo Controller (%s): %v", cleanAPI, doErr)
+		return status
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		status.Error = fmt.Sprintf("Mihomo Controller 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return status
+	}
+	var verResp struct {
+		Version string `json:"version"`
+		Meta    bool   `json:"meta"`
+	}
+	if err := json.Unmarshal(body, &verResp); err == nil {
+		status.Version = verResp.Version
+		status.Meta = verResp.Meta
+	}
+	status.Reachable = true
+	return status
+}

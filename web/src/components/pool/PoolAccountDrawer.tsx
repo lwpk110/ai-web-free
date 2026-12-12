@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Check,
   Clock,
   Copy,
@@ -36,22 +37,22 @@ import {
   StatusBadge,
 } from "../ui";
 import { getAccountPrimaryIdentity, getAvatarInitial } from "./PoolAccountTable";
-
-function proxyOptionLabel(node: ProxyNodeStatus, index: number): string {
-  let endpoint = `代理节点 ${index + 1}`;
-  try {
-    endpoint = new URL(node.url).host || endpoint;
-  } catch {
-    // ignore malformed
-  }
-  return `${endpoint} · ${node.status === "active" ? "可用" : "冷却"} · ${node.bound_accounts} 绑定`;
-}
+import { getChannelConfig } from "./poolChannelConfig";
+import { ProxyNodePicker } from "../proxy/ProxyNodePicker";
+import {
+  dispatchProxyUpdated,
+  formatAccountProxyDisplay,
+} from "../../lib/proxyDisplay";
 
 export interface PoolAccountDrawerProps {
   account: AccountView | null;
   providerId: string;
   providerName: string;
   proxyNodes: ProxyNodeStatus[];
+  allProxyNodes?: ProxyNodeStatus[];
+  multiportEnabled?: boolean;
+  multiportNodeCount?: number;
+  singleNodeProtected?: boolean;
   nowMs: number;
   actionLoadingKey: string | null;
   onClose: () => void;
@@ -62,6 +63,7 @@ export interface PoolAccountDrawerProps {
   onOpenMuseChat: (acc: AccountView) => void;
   onRequestDelete: (acc: AccountView) => void;
   onAccountUpdated: () => Promise<void>;
+  onRefreshProxies?: () => Promise<void>;
   onNotice: (notice: { type: "info" | "success" | "error"; text: string }) => void;
 }
 
@@ -70,6 +72,10 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
   providerId,
   providerName,
   proxyNodes,
+  allProxyNodes,
+  multiportEnabled = false,
+  multiportNodeCount = 0,
+  singleNodeProtected = false,
   nowMs,
   actionLoadingKey,
   onClose,
@@ -80,6 +86,7 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
   onOpenMuseChat,
   onRequestDelete,
   onAccountUpdated,
+  onRefreshProxies,
   onNotice,
 }) => {
   const [remarkDraft, setRemarkDraft] = useState("");
@@ -114,8 +121,28 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [account, onClose]);
 
+  const activeProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of proxyNodes) m.set(n.url, n);
+    return m;
+  }, [proxyNodes]);
+
+  const allProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of allProxyNodes || proxyNodes) m.set(n.url, n);
+    return m;
+  }, [allProxyNodes, proxyNodes]);
+
   if (!account) return null;
 
+  const channelCfg = getChannelConfig(providerId);
+  const supportsProxyBinding = Boolean(channelCfg.supportsProxyBinding);
+  const currentProxyDisplay = formatAccountProxyDisplay(
+    account.proxy,
+    activeProxyMap,
+    allProxyMap,
+    multiportEnabled
+  );
   const primaryIdentity = getAccountPrimaryIdentity(account, providerId);
   const isGemini = providerId === "gemini";
   const isMuse = providerId === "meta_muse";
@@ -513,47 +540,73 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
             </div>
           </div>
 
-          {/* Sticky Proxy Binding Editor */}
-          <div
-            className="rounded-xl p-3 space-y-2"
-            style={{
-              background: "var(--bg-input)",
-              border: "1px solid var(--hairline)",
-            }}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium z-text-muted flex items-center gap-1">
-                <Globe size={11} />
-                <span>粘性出口代理绑定</span>
-              </span>
-              <span className="font-mono-num text-[10.5px] z-text-muted truncate max-w-[180px]">
-                当前：{account.proxy || "直连出口"}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <select
+          {/* Sticky Proxy Binding Editor (仅对支持代理绑定的渠道展示) */}
+          {supportsProxyBinding && (
+            <div
+              className="rounded-xl p-3 space-y-2.5"
+              style={{
+                background: "var(--bg-input)",
+                border: "1px solid var(--hairline)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium z-text-muted flex items-center gap-1">
+                  <Globe size={11} />
+                  <span>粘性出口代理绑定</span>
+                </span>
+                <span
+                  className="font-mono-num text-[10.5px] z-text-sec truncate max-w-[240px]"
+                  title={currentProxyDisplay.fullTitle}
+                >
+                  当前：{currentProxyDisplay.shortLabel}
+                  {currentProxyDisplay.nodeName && !currentProxyDisplay.shortLabel.includes(currentProxyDisplay.nodeName)
+                    ? ` (${currentProxyDisplay.nodeName.slice(0, 14)})`
+                    : ""}
+                </span>
+              </div>
+
+              {currentProxyDisplay.warningText && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span>
+                    {currentProxyDisplay.warningText}，建议切换至下方健康节点或前往代理中心恢复。
+                  </span>
+                </div>
+              )}
+
+              <ProxyNodePicker
+                nodes={proxyNodes}
                 value={proxyDraft}
-                onChange={(e) => setProxyDraft(e.target.value)}
+                onChange={setProxyDraft}
                 disabled={savingProxy}
-                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg p-input text-xs"
-              >
-                <option value="">直连出口（不走代理）</option>
-                {proxyNodes.map((node, i) => (
-                  <option key={node.url} value={node.url}>
-                    {proxyOptionLabel(node, i)}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={savingProxy || proxyDraft === (account.proxy || "")}
-                onClick={() => void handleSaveProxy()}
-                className="px-3 py-1.5 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-45 shrink-0"
-              >
-                {savingProxy ? "切换中..." : "应用代理"}
-              </button>
+                nowMs={nowMs}
+                multiportEnabled={multiportEnabled}
+                multiportNodeCount={multiportNodeCount}
+                singleNodeProtected={singleNodeProtected}
+                compact
+                onAfterReset={async () => {
+                  if (onRefreshProxies) await onRefreshProxies();
+                }}
+              />
+
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={
+                    savingProxy ||
+                    proxyDraft === (account.proxy || "") ||
+                    (proxyDraft === "" && proxyNodes.length > 0)
+                  }
+                  onClick={() => {
+                    void handleSaveProxy().then(() => dispatchProxyUpdated());
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-45 shrink-0"
+                >
+                  {savingProxy ? "切换中..." : "应用代理"}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Channel-Specific Diagnostics (Gemini / Muse / Recent Errors) */}
           {isGemini && geminiMeta && (

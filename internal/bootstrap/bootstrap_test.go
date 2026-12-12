@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/config"
+	"ai-web-free/internal/db"
 )
 
 // chdirTemp 把工作目录切到临时目录，persistRotatedSessionToken 用的是相对路径。
@@ -146,4 +148,83 @@ func TestBenchmarkInitTiming(t *testing.T) {
 	}
 	defer app.Cleanup()
 	t.Log("Init completed successfully!")
+}
+
+func TestLoadProxyListPreservesClashMetadataAndMultiportPolicy(t *testing.T) {
+	database, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	// 1. 预先写入带有完整元数据的 Clash 多端口节点与手动节点
+	if err := db.ReplaceClashProxiesByProfile(database, "vps", []db.ProxyNodeRecord{
+		{
+			Profile:        "vps",
+			URL:            "http://127.0.0.1:20001",
+			NodeName:       "🇺🇸 美国专线 01",
+			Region:         "US",
+			Source:         "clash_sub",
+			Port:           20001,
+			ExitIP:         "198.51.100.20",
+			DetectedRegion: "US",
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceClashProxiesByProfile failed: %v", err)
+	}
+	if _, err := db.CreateProxyNode(database, db.ProxyNodeRecord{
+		Profile:  "vps",
+		URL:      "http://127.0.0.1:10809",
+		NodeName: "手动节点",
+		Region:   "JP",
+		Source:   "manual",
+	}); err != nil {
+		t.Fatalf("CreateProxyNode failed: %v", err)
+	}
+
+	// 写入冲突的 proxies.txt 与 PROXY_URL，验证重启加载绝不覆写既有 Clash 元数据
+	dir := chdirTemp(t)
+	if err := os.WriteFile(filepath.Join(dir, "proxies.txt"), []byte("http://127.0.0.1:20001\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROXY_URL", "http://127.0.0.1:20001")
+
+	// 2. 向后兼容：存量 vps 已有 clash_sub 节点且未显式配置开关时默认启用
+	cfg := config.Config{}
+	if !resolveMultiportEnabledForProfile(database, &cfg, "vps") {
+		t.Fatal("expected legacy vps profile with clash_sub nodes to enable multiport by default")
+	}
+
+	// 3. 启用状态下加载：DB 中 Clash 节点元数据完整保留
+	proxies, metas := loadProxyListForProfileWithPolicy(database, "vps", true)
+	if len(proxies) != 2 {
+		t.Fatalf("expected 2 proxies when multiport enabled, got %v", proxies)
+	}
+	clashMeta := metas["http://127.0.0.1:20001"]
+	if clashMeta.Source != "clash_sub" || clashMeta.NodeName != "🇺🇸 美国专线 01" || clashMeta.Port != 20001 || clashMeta.ExitIP != "198.51.100.20" {
+		t.Fatalf("clash metadata was overwritten or lost: %+v", clashMeta)
+	}
+	recsAfter, _ := db.LoadAllProxyRecordsByProfile(database, "vps")
+	var foundClash db.ProxyNodeRecord
+	for _, r := range recsAfter {
+		if r.URL == "http://127.0.0.1:20001" {
+			foundClash = r
+		}
+	}
+	if foundClash.Source != "clash_sub" || foundClash.NodeName != "🇺🇸 美国专线 01" || foundClash.Port != 20001 {
+		t.Fatalf("db clash record overwritten on restart: %+v", foundClash)
+	}
+
+	// 4. 显式关闭多端代理开关：resolve 返回 false，运行时池仅保留手动节点，DB 仍保留 clash_sub
+	if err := db.UpsertSystemSettings(database, "vps", []db.SystemSettingUpsertItem{
+		{Key: "CLASH_MULTIPORT_ENABLED", Category: "proxy", Value: "false"},
+	}, config.ResolveSettingsSecret(&cfg), "test"); err != nil {
+		t.Fatalf("UpsertSystemSettings failed: %v", err)
+	}
+	if resolveMultiportEnabledForProfile(database, &cfg, "vps") {
+		t.Fatal("expected explicit CLASH_MULTIPORT_ENABLED=false to override legacy compat")
+	}
+	proxiesOff, _ := loadProxyListForProfileWithPolicy(database, "vps", false)
+	if len(proxiesOff) != 1 || proxiesOff[0] != "http://127.0.0.1:10809" {
+		t.Fatalf("expected only manual proxy when multiport disabled, got %v", proxiesOff)
+	}
 }

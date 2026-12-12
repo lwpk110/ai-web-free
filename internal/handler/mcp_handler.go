@@ -360,7 +360,7 @@ func (h *MCPHandler) registerOpsTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "ops_manage_proxies",
-		Description: "管理代理池：list（查看节点）、probe（探测连通性）、update（全量更新代理列表，需 confirm=true）",
+		Description: "管理代理池：list / probe / probe_node / reset_node / reset_cooling / mihomo_status / add_node / update_node / delete_node / toggle_multiport / update（变更类操作需 confirm=true）",
 		Scope:       mcp.ScopeOps,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Manage Proxies", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},
@@ -368,9 +368,21 @@ func (h *MCPHandler) registerOpsTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action":  map[string]interface{}{"type": "string", "enum": []string{"list", "probe", "update"}},
-				"proxies": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-				"confirm": map[string]interface{}{"type": "boolean"},
+				"action": map[string]interface{}{
+					"type": "string",
+					"enum": []string{"list", "probe", "probe_node", "reset_node", "reset_cooling", "mihomo_status", "add_node", "update_node", "delete_node", "toggle_multiport", "update"},
+				},
+				"profile":          map[string]interface{}{"type": "string"},
+				"include_all":      map[string]interface{}{"type": "boolean"},
+				"id":               map[string]interface{}{"type": "string"},
+				"url":              map[string]interface{}{"type": "string"},
+				"node_name":        map[string]interface{}{"type": "string"},
+				"region":           map[string]interface{}{"type": "string"},
+				"remark":           map[string]interface{}{"type": "string"},
+				"enabled":          map[string]interface{}{"type": "boolean"},
+				"migrate_strategy": map[string]interface{}{"type": "string", "enum": []string{"fallback_manual", "keep_warning"}},
+				"proxies":          map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"confirm":          map[string]interface{}{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -378,23 +390,110 @@ func (h *MCPHandler) registerOpsTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "admin handler not initialized")
 			}
 			var p struct {
-				Action  string   `json:"action"`
-				Proxies []string `json:"proxies"`
-				Confirm bool     `json:"confirm"`
+				Action          string   `json:"action"`
+				Profile         string   `json:"profile"`
+				IncludeAll      bool     `json:"include_all"`
+				ID              string   `json:"id"`
+				URL             string   `json:"url"`
+				NodeName        string   `json:"node_name"`
+				Region          string   `json:"region"`
+				Remark          string   `json:"remark"`
+				Enabled         *bool    `json:"enabled"`
+				MigrateStrategy string   `json:"migrate_strategy"`
+				Proxies         []string `json:"proxies"`
+				Confirm         bool     `json:"confirm"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
 			switch p.Action {
 			case "list":
-				return invokeGinJSON(ctx, admin.ListProxies, http.MethodGet, "/admin/api/v1/proxies", nil, nil, nil)
+				q := url.Values{}
+				if p.Profile != "" {
+					q.Set("profile", p.Profile)
+				}
+				if p.IncludeAll {
+					q.Set("include_all", "true")
+				}
+				return invokeGinJSON(ctx, admin.ListProxies, http.MethodGet, "/admin/api/v1/proxies", nil, q, nil)
 			case "probe":
 				return invokeGinJSON(ctx, admin.ProbeProxies, http.MethodPost, "/admin/api/v1/proxies/probe", nil, nil, map[string]interface{}{})
+			case "probe_node":
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required for probe_node")
+				}
+				return invokeGinJSON(ctx, admin.ProbeSingleProxyNode, http.MethodPost, "/admin/api/v1/proxies/nodes/"+p.ID+"/probe", gin.Params{{Key: "id", Value: p.ID}}, nil, map[string]interface{}{})
+			case "reset_node":
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required for reset_node")
+				}
+				return invokeGinJSON(ctx, admin.ResetSingleProxyNode, http.MethodPost, "/admin/api/v1/proxies/nodes/"+p.ID+"/reset", gin.Params{{Key: "id", Value: p.ID}}, nil, map[string]interface{}{})
+			case "reset_cooling":
+				return invokeGinJSON(ctx, admin.ResetAllCoolingProxies, http.MethodPost, "/admin/api/v1/proxies/reset-cooling", nil, nil, map[string]interface{}{})
+			case "mihomo_status":
+				return invokeGinJSON(ctx, admin.GetMihomoStatus, http.MethodGet, "/admin/api/v1/proxies/mihomo/status", nil, nil, nil)
+			case "add_node":
+				if err := mcp.RequireConfirm(p.Confirm, "ops_manage_proxies:add_node"); err != nil {
+					return nil, err
+				}
+				return invokeGinJSON(ctx, admin.CreateProxyNode, http.MethodPost, "/admin/api/v1/proxies/nodes", nil, nil, map[string]interface{}{
+					"profile":   p.Profile,
+					"url":       p.URL,
+					"node_name": p.NodeName,
+					"region":    p.Region,
+					"remark":    p.Remark,
+					"enabled":   p.Enabled,
+				})
+			case "update_node":
+				if err := mcp.RequireConfirm(p.Confirm, "ops_manage_proxies:update_node"); err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required for update_node")
+				}
+				payload := map[string]interface{}{}
+				if p.URL != "" {
+					payload["url"] = p.URL
+				}
+				if p.NodeName != "" {
+					payload["node_name"] = p.NodeName
+				}
+				if p.Region != "" {
+					payload["region"] = p.Region
+				}
+				if p.Remark != "" {
+					payload["remark"] = p.Remark
+				}
+				if p.Enabled != nil {
+					payload["enabled"] = *p.Enabled
+				}
+				return invokeGinJSON(ctx, admin.UpdateProxyNode, http.MethodPut, "/admin/api/v1/proxies/nodes/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, payload)
+			case "delete_node":
+				if err := mcp.RequireConfirm(p.Confirm, "ops_manage_proxies:delete_node"); err != nil {
+					return nil, err
+				}
+				if strings.TrimSpace(p.ID) == "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "id is required for delete_node")
+				}
+				return invokeGinJSON(ctx, admin.DeleteProxyNode, http.MethodDelete, "/admin/api/v1/proxies/nodes/"+p.ID, gin.Params{{Key: "id", Value: p.ID}}, nil, nil)
+			case "toggle_multiport":
+				if err := mcp.RequireConfirm(p.Confirm, "ops_manage_proxies:toggle_multiport"); err != nil {
+					return nil, err
+				}
+				enabled := false
+				if p.Enabled != nil {
+					enabled = *p.Enabled
+				}
+				return invokeGinJSON(ctx, admin.ToggleMultiportProxies, http.MethodPost, "/admin/api/v1/proxies/multiport/toggle", nil, nil, map[string]interface{}{
+					"profile":          p.Profile,
+					"enabled":          enabled,
+					"migrate_strategy": p.MigrateStrategy,
+				})
 			case "update":
 				if err := mcp.RequireConfirm(p.Confirm, "ops_manage_proxies:update"); err != nil {
 					return nil, err
 				}
-				return invokeGinJSON(ctx, admin.UpdateProxies, http.MethodPost, "/admin/api/v1/proxies", nil, nil, map[string]interface{}{"proxies": p.Proxies})
+				return invokeGinJSON(ctx, admin.UpdateProxies, http.MethodPost, "/admin/api/v1/proxies", nil, nil, map[string]interface{}{"proxies": p.Proxies, "profile": p.Profile, "persist": true})
 			default:
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "unknown action: %s", p.Action)
 			}

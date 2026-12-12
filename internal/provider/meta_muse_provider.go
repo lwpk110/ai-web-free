@@ -713,7 +713,7 @@ func (p *MetaMuseProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL 
 	var updatedIDs []string
 	for _, s := range p.sessions {
 		if targetSet[s.SessionID] || targetSet[s.Email] {
-			s.Proxy = proxyURL
+			s.Proxy = strings.TrimSpace(proxyURL)
 			p.saveSessionToDB(s)
 			updatedIDs = append(updatedIDs, s.SessionID)
 			updated++
@@ -724,6 +724,101 @@ func (p *MetaMuseProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL 
 		_ = p.CloseMuseChatSession(id)
 	}
 	return updated, nil
+}
+
+// BoundProxyCounts 实现 ProxyAwareProvider，返回 Meta Muse 号池每个代理 URL 当前绑定账号数。
+func (p *MetaMuseProvider) BoundProxyCounts() map[string]int {
+	counts := make(map[string]int)
+	if p == nil {
+		return counts
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.sessions {
+		if s != nil && strings.TrimSpace(s.Proxy) != "" {
+			counts[strings.TrimSpace(s.Proxy)]++
+		}
+	}
+	return counts
+}
+
+// BoundAccountsByProxy 实现 ProxyAwareProvider，返回绑定到指定代理 URL 的 Meta Muse 账号摘要列表。
+func (p *MetaMuseProvider) BoundAccountsByProxy(proxyURL string) []BoundAccountBrief {
+	target := strings.TrimSpace(proxyURL)
+	if p == nil || target == "" {
+		return nil
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []BoundAccountBrief
+	for _, s := range p.sessions {
+		if s != nil && strings.TrimSpace(s.Proxy) == target {
+			out = append(out, BoundAccountBrief{
+				ID:       s.SessionID,
+				Email:    s.Email,
+				Provider: "meta_muse",
+				Status:   s.Status,
+			})
+		}
+	}
+	return out
+}
+
+// RebindProxyURL 实现 ProxyAwareProvider，当代理 URL 原地修改时同步更新 Meta Muse 绑定账号并关闭旧会话。
+func (p *MetaMuseProvider) RebindProxyURL(oldURL, newURL string) (int, error) {
+	oldClean := strings.TrimSpace(oldURL)
+	newClean := strings.TrimSpace(newURL)
+	if p == nil || oldClean == "" || oldClean == newClean {
+		return 0, nil
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	var updatedIDs []string
+	for _, s := range p.sessions {
+		if s != nil && strings.TrimSpace(s.Proxy) == oldClean {
+			s.Proxy = newClean
+			p.saveSessionToDB(s)
+			updatedIDs = append(updatedIDs, s.SessionID)
+		}
+	}
+	p.mu.Unlock()
+	for _, id := range updatedIDs {
+		_ = p.CloseMuseChatSession(id)
+	}
+	return len(updatedIDs), nil
+}
+
+// ReconcileProxies 实现 ProxyAwareProvider，将失效代理上的 Meta Muse 账号迁移至健康替代节点。
+func (p *MetaMuseProvider) ReconcileProxies(shouldRebind func(string) bool, pickHealthy func(map[string]bool) string) int {
+	if p == nil || shouldRebind == nil || pickHealthy == nil {
+		return 0
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	var updatedIDs []string
+	for _, s := range p.sessions {
+		if s == nil || strings.TrimSpace(s.Proxy) == "" {
+			continue
+		}
+		oldProxy := strings.TrimSpace(s.Proxy)
+		if !shouldRebind(oldProxy) {
+			continue
+		}
+		next := pickHealthy(map[string]bool{oldProxy: true})
+		if next == "" || next == oldProxy {
+			continue
+		}
+		s.Proxy = next
+		p.saveSessionToDB(s)
+		updatedIDs = append(updatedIDs, s.SessionID)
+	}
+	p.mu.Unlock()
+	for _, id := range updatedIDs {
+		_ = p.CloseMuseChatSession(id)
+	}
+	return len(updatedIDs)
 }
 
 func (p *MetaMuseProvider) UpdateAccountCookie(id, cookie string) (map[string]interface{}, error) {

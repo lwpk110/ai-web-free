@@ -579,17 +579,28 @@ func (c *RuntimeController) startClashSync(snap config.Config, sig string) {
 			_ = db.ReplaceClashProxiesByProfile(database, targetProf, clashRecords)
 		}
 		if proxyPool != nil && proxyPool.ActiveProfile() == targetProf {
+			mpEnabled := ResolveMultiportEnabled(database, &snap, targetProf)
 			records, _ := db.LoadProxyRecordsByProfile(database, targetProf)
 			urls := make([]string, 0, len(records))
 			metas := make(map[string]proxy.NodeMeta, len(records))
 			for _, r := range records {
+				if r.Source == "clash_sub" && !mpEnabled {
+					continue
+				}
+				en := r.IsEnabled()
 				urls = append(urls, r.URL)
 				metas[r.URL] = proxy.NodeMeta{
-					Profile:  r.Profile,
-					NodeName: r.NodeName,
-					Region:   r.Region,
-					Source:   r.Source,
-					Port:     r.Port,
+					ID:             r.ID,
+					Profile:        r.Profile,
+					NodeName:       r.NodeName,
+					Region:         r.Region,
+					Source:         r.Source,
+					Port:           r.Port,
+					Protocol:       r.Protocol,
+					Remark:         r.Remark,
+					Enabled:        &en,
+					ExitIP:         r.ExitIP,
+					DetectedRegion: r.DetectedRegion,
 				}
 			}
 			proxyPool.Replace(urls)
@@ -742,8 +753,98 @@ func ApplyNonSchedulerRuntimeSettings(deps RuntimeApplyDeps) {
 		ReconcileFreeAccounts(deps.AccountPool, deps.ProxyPool, deps.DB, cfg)
 	}
 
-	if deps.ProxyPool != nil && cfg != nil && cfg.ProxyURL != "" && !deps.ProxyPool.Contains(cfg.ProxyURL) {
-		deps.ProxyPool.Replace(append(deps.ProxyPool.List(), cfg.ProxyURL))
+	if deps.ProxyPool != nil && cfg != nil {
+		deps.ProxyPool.SetBreakerPolicy(proxy.BreakerPolicy{
+			FailThreshold:     cfg.ProxyBreakerFailThreshold,
+			Cooldown:          time.Duration(cfg.ProxyBreakerCooldownSec) * time.Second,
+			BackoffEnabled:    cfg.ProxyBreakerBackoffEnabled,
+			MaxCooldown:       time.Duration(cfg.ProxyBreakerMaxCooldownSec) * time.Second,
+			SingleNodeProtect: cfg.ProxySingleNodeProtect,
+			ProbeURL:          cfg.ProxyProbeURL,
+			ProbeTimeout:      time.Duration(cfg.ProxyProbeTimeoutSec) * time.Second,
+		})
+		// 热同步当前激活 Profile 的运行时代理节点：
+		// 1) 严格按多端代理开关过滤 clash_sub 节点；
+		// 2) 对 PROXY_URL (source="env_seed") 做替换/清除对齐，彻底修复旧版只追加不删除的 Bug。
+		activeProf := deps.ProxyPool.ActiveProfile()
+		nextGlobalProxy := strings.TrimSpace(cfg.ProxyURL)
+		urls := make([]string, 0)
+		seen := make(map[string]bool)
+		metas := make(map[string]proxy.NodeMeta)
+
+		if deps.DB != nil {
+			mpEnabled := ResolveMultiportEnabled(deps.DB, cfg, activeProf)
+			if records, err := db.LoadProxyRecordsByProfile(deps.DB, activeProf); err == nil {
+				for _, r := range records {
+					if r.Source == "clash_sub" && !mpEnabled {
+						continue
+					}
+					u := strings.TrimSpace(r.URL)
+					if u == "" || seen[u] {
+						continue
+					}
+					// 旧的 env_seed 节点若已不再等于当前 PROXY_URL，自动剔除
+					if r.Source == "env_seed" && u != nextGlobalProxy {
+						continue
+					}
+					en := r.IsEnabled()
+					seen[u] = true
+					urls = append(urls, u)
+					metas[u] = proxy.NodeMeta{
+						ID:             r.ID,
+						Profile:        r.Profile,
+						NodeName:       r.NodeName,
+						Region:         r.Region,
+						Source:         r.Source,
+						Port:           r.Port,
+						Protocol:       r.Protocol,
+						Remark:         r.Remark,
+						Enabled:        &en,
+						ExitIP:         r.ExitIP,
+						DetectedRegion: r.DetectedRegion,
+					}
+				}
+			}
+		} else {
+			for _, snap := range deps.ProxyPool.Snapshots(nil) {
+				if snap.Source == "env_seed" && snap.URL != nextGlobalProxy {
+					continue
+				}
+				if seen[snap.URL] {
+					continue
+				}
+				seen[snap.URL] = true
+				urls = append(urls, snap.URL)
+				en := snap.Enabled
+				metas[snap.URL] = proxy.NodeMeta{
+					ID:             snap.ID,
+					Profile:        snap.Profile,
+					NodeName:       snap.NodeName,
+					Region:         snap.Region,
+					Source:         snap.Source,
+					Port:           snap.Port,
+					Protocol:       snap.Protocol,
+					Remark:         snap.Remark,
+					Enabled:        &en,
+					ExitIP:         snap.ExitIP,
+					DetectedRegion: snap.DetectedRegion,
+				}
+			}
+		}
+
+		if nextGlobalProxy != "" && !seen[nextGlobalProxy] {
+			en := true
+			seen[nextGlobalProxy] = true
+			urls = append(urls, nextGlobalProxy)
+			metas[nextGlobalProxy] = proxy.NodeMeta{
+				Profile:  activeProf,
+				NodeName: "默认全局代理 (PROXY_URL)",
+				Source:   "env_seed",
+				Enabled:  &en,
+			}
+		}
+		deps.ProxyPool.Replace(urls)
+		deps.ProxyPool.SetNodeMetas(metas)
 	}
 
 	if deps.AuditLog != nil && cfg != nil {

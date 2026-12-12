@@ -215,13 +215,54 @@ export interface ProxySummary {
   total: number;
   active: number;
   cooling: number;
+  disabled?: number;
 }
 
 export interface ProxyProfileSummary {
   profile: string;
   label: string;
   total: number;
+  enabled_total?: number;
+  manual_count?: number;
   clash_count: number;
+  builtin?: boolean;
+}
+
+export interface ProxyBreakerPolicy {
+  fail_threshold: number;
+  cooldown_sec: number;
+  backoff_enabled: boolean;
+  max_cooldown_sec: number;
+  single_node_protect: boolean;
+  probe_url: string;
+  probe_timeout_sec: number;
+}
+
+export interface ProxyProbeDetail {
+  latency_ms: number;
+  status_code?: number;
+  exit_ip?: string;
+  detected_region?: string;
+  waf_blocked?: boolean;
+}
+
+export interface MihomoStatus {
+  reachable: boolean;
+  api_url: string;
+  version?: string;
+  meta?: boolean;
+  config_path?: string;
+  config_exists: boolean;
+  config_updated_at?: string;
+  checked_at: string;
+  error?: string;
+}
+
+export interface BoundAccountBrief {
+  id: string;
+  email: string;
+  provider: string;
+  status: string;
 }
 
 export interface ClashMappedPort {
@@ -261,24 +302,35 @@ export interface ClashConfigSummary {
   priority_regions: string;
   config_path: string;
   mihomo_api_url: string;
+  mihomo_secret_configured?: boolean;
+  sync_interval_hours?: number;
   last_sync?: ClashSyncResult | null;
 }
 
 export interface ProxyNodeStatus {
+  id?: string;
   url: string;
   profile?: string;
   node_name?: string;
   region?: string;
   source?: string;
   port?: number;
-  status: "active" | "cooling" | "unknown" | string;
+  protocol?: string;
+  remark?: string;
+  enabled?: boolean;
+  exit_ip?: string;
+  detected_region?: string;
+  status: "active" | "cooling" | "disabled" | "unknown" | string;
+  waf_blocked?: boolean;
   latency_ms: number;
   consecutive_errors: number;
   total_failures: number;
   last_checked?: string;
   last_error?: string;
   cooldown_until?: string;
+  cooldown_remaining_sec?: number;
   bound_accounts: number;
+  bound_by_provider?: Record<string, number>;
 }
 
 export interface KamiWorkerStats {
@@ -666,22 +718,43 @@ export async function fetchAccounts(
 export async function bulkUpdateAccountProxy(
   provider: string,
   accountIds: string[],
-  proxyUrl: string
+  proxyUrl: string,
+  options?: {
+    mode?: "fixed" | "distribute";
+    regions?: string[];
+    proxyUrls?: string[];
+  }
 ): Promise<{
   provider: string;
+  mode?: string;
   result: {
     total: number;
     updated: number;
     failed: number;
-    results: { id: string; email: string; ok: boolean; error?: string }[];
+    results: {
+      id: string;
+      email: string;
+      proxy_url?: string;
+      node_name?: string;
+      region?: string;
+      ok: boolean;
+      error?: string;
+    }[];
   };
 }> {
+  const payload: Record<string, unknown> = {
+    account_ids: accountIds,
+    proxy_url: proxyUrl,
+  };
+  if (options?.mode) payload.mode = options.mode;
+  if (options?.regions?.length) payload.regions = options.regions;
+  if (options?.proxyUrls?.length) payload.proxy_urls = options.proxyUrls;
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/bulk-proxy`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ account_ids: accountIds, proxy_url: proxyUrl }),
+      body: JSON.stringify(payload),
     }
   );
   const data = await res.json();
@@ -1340,22 +1413,36 @@ export async function extractFromChromeCDP(
   return data;
 }
 
-export async function fetchProxies(profile?: string): Promise<{
+export interface ProxiesResponse {
   active_profile?: string;
   env_profile?: string;
   view_profile?: string;
+  multiport_enabled?: boolean;
+  multiport_node_count?: number;
+  single_node_protected?: boolean;
+  breaker_policy?: ProxyBreakerPolicy;
+  global_fallback_proxy?: string;
   profiles?: ProxyProfileSummary[];
   clash_config?: ClashConfigSummary;
   summary: ProxySummary;
   nodes: ProxyNodeStatus[];
-}> {
-  const qs = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  const res = await adminFetch(`/admin/api/v1/proxies${qs}`);
+}
+
+export async function fetchProxies(
+  profile?: string,
+  options?: { includeAll?: boolean }
+): Promise<ProxiesResponse> {
+  const qs = new URLSearchParams();
+  if (profile) qs.set("profile", profile);
+  if (options?.includeAll) qs.set("include_all", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await adminFetch(`/admin/api/v1/proxies${suffix}`);
   if (!res.ok) throw new Error(`Fetch proxies failed: HTTP ${res.status}`);
   return res.json();
 }
 
 export async function probeProxies(): Promise<{
+  migrated?: number;
   summary: ProxySummary;
   nodes: ProxyNodeStatus[];
 }> {
@@ -1369,10 +1456,214 @@ export async function probeProxies(): Promise<{
   return data;
 }
 
+export async function resetAllCoolingProxies(): Promise<{
+  recovered: number;
+  summary: ProxySummary;
+  nodes: ProxyNodeStatus[];
+}> {
+  const res = await adminFetch("/admin/api/v1/proxies/reset-cooling", {
+    method: "POST",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Reset cooling proxies failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createProxyNode(params: {
+  profile?: string;
+  url: string;
+  node_name?: string;
+  region?: string;
+  remark?: string;
+  enabled?: boolean;
+  probe_now?: boolean;
+}): Promise<{
+  node: ProxyNodeStatus;
+  probe?: ProxyProbeDetail | null;
+  probe_error?: string;
+  profiles?: ProxyProfileSummary[];
+}> {
+  const res = await adminFetch("/admin/api/v1/proxies/nodes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Create proxy node failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function updateProxyNode(
+  id: string,
+  params: {
+    url?: string;
+    node_name?: string;
+    region?: string;
+    remark?: string;
+    enabled?: boolean;
+    migrate_bound?: boolean;
+    probe_now?: boolean;
+  }
+): Promise<{
+  node: ProxyNodeStatus;
+  migrated: number;
+  bound_accounts: number;
+  probe?: ProxyProbeDetail | null;
+  probe_error?: string;
+  profiles?: ProxyProfileSummary[];
+}> {
+  const res = await adminFetch(`/admin/api/v1/proxies/nodes/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Update proxy node failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteProxyNode(
+  id: string,
+  migrateOnDelete = true
+): Promise<{
+  deleted: ProxyNodeStatus;
+  migrated: number;
+  profiles?: ProxyProfileSummary[];
+}> {
+  const res = await adminFetch(
+    `/admin/api/v1/proxies/nodes/${encodeURIComponent(id)}?migrate_on_delete=${migrateOnDelete ? "true" : "false"}`,
+    { method: "DELETE" }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Delete proxy node failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function probeSingleProxyNode(
+  id: string,
+  tripOnFailure = false
+): Promise<{
+  ok: boolean;
+  url: string;
+  profile: string;
+  detail: ProxyProbeDetail;
+  error?: string;
+  node?: ProxyNodeStatus | null;
+}> {
+  const res = await adminFetch(`/admin/api/v1/proxies/nodes/${encodeURIComponent(id)}/probe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ trip_on_failure: tripOnFailure }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Probe node failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function resetSingleProxyNode(
+  id: string,
+  probeFirst = false
+): Promise<{
+  ok: boolean;
+  reset: boolean;
+  url: string;
+  node?: ProxyNodeStatus | null;
+  probe?: ProxyProbeDetail | null;
+  probe_error?: string;
+}> {
+  const res = await adminFetch(`/admin/api/v1/proxies/nodes/${encodeURIComponent(id)}/reset`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ probe_first: probeFirst }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Reset proxy node failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function fetchMihomoStatus(): Promise<{ mihomo: MihomoStatus }> {
+  const res = await adminFetch("/admin/api/v1/proxies/mihomo/status");
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Fetch Mihomo status failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function toggleMultiportProxies(params: {
+  profile?: string;
+  enabled: boolean;
+  migrate_strategy?: "fallback_manual" | "keep_warning";
+  force?: boolean;
+}): Promise<{
+  profile: string;
+  multiport_enabled: boolean;
+  affected_count: number;
+  affected_accounts?: BoundAccountBrief[];
+  migrated: number;
+  restored: number;
+  mihomo_status?: MihomoStatus | null;
+  remaining_pool_cnt: number;
+}> {
+  const res = await adminFetch("/admin/api/v1/proxies/multiport/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Toggle multiport failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function createCustomProxyProfile(profile: string): Promise<{
+  profile: string;
+  profiles: ProxyProfileSummary[];
+}> {
+  const res = await adminFetch("/admin/api/v1/proxies/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Create profile failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function deleteCustomProxyProfile(profile: string): Promise<{
+  deleted: string;
+  profiles: ProxyProfileSummary[];
+}> {
+  const res = await adminFetch(`/admin/api/v1/proxies/profiles/${encodeURIComponent(profile)}`, {
+    method: "DELETE",
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Delete profile failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
 export async function updateProxies(
   proxies: string[],
   persist = true,
-  profile?: string
+  profile?: string,
+  mode: "replace" | "append" = "replace"
 ): Promise<{
   profile?: string;
   active_profile?: string;
@@ -1384,7 +1675,7 @@ export async function updateProxies(
   const res = await adminFetch("/admin/api/v1/proxies", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ proxies, persist, profile }),
+    body: JSON.stringify({ proxies, persist, profile, mode }),
   });
   const data = await res.json();
   if (!res.ok) {
@@ -1396,6 +1687,7 @@ export async function updateProxies(
 export async function switchProxyProfile(profile: string): Promise<{
   active_profile: string;
   env_profile: string;
+  multiport_enabled?: boolean;
   migrated: number;
   summary: ProxySummary;
   nodes: ProxyNodeStatus[];
@@ -1423,12 +1715,18 @@ export async function syncClashProxies(params: {
   exclude_regex?: string;
   priority_regions?: string;
   config_path?: string;
+  mihomo_api_url?: string;
+  mihomo_api_secret?: string;
+  sync_interval_hours?: number;
   write_config?: boolean;
   reload_mihomo?: boolean;
   activate_profile?: boolean;
+  enable_multiport?: boolean;
+  save_settings?: boolean;
 }): Promise<{
   result: ClashSyncResult;
   active_profile: string;
+  multiport_enabled?: boolean;
   migrated: number;
   profiles: ProxyProfileSummary[];
 }> {
