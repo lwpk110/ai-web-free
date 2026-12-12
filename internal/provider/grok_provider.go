@@ -120,6 +120,13 @@ type GrokProvider struct {
 	grokLoginFn        func(context.Context, GrokCardAccount, GrokLoginOptions) (string, error)
 	grokLoginCooldown  time.Duration
 
+	extractCDPFn         func(ctx context.Context, debugURL string) (string, error)
+	extractProfileCDPFn  func(ctx context.Context, browser, userDataDir, profileDir string) (string, error)
+	listChromeProfilesFn func() []LocalChromeProfile
+	probeDebugPortFn     func(ctx context.Context, debugURL string) bool
+	findBrowserExeFn     func(browser string) (string, error)
+	startDebugBrowserFn  func(ctx context.Context, exePath string, args []string, port int) error
+
 	grokCredentialLLMFn grokCredentialLLMFn
 
 	grokCredentialPatternMu sync.RWMutex
@@ -1713,11 +1720,52 @@ func (p *GrokProvider) executeGrokProbe(id string) (map[string]interface{}, erro
 	}, nil
 }
 
+// GetLoginHelper 返回指定 Grok 卡密账号的一次性手动登录辅助信息（邮箱、密码与实时 6 位 TOTP），
+// 仅限受 AdminAuthorization 保护的显式管理端点按需读取，绝不随 ListAccounts 下发。
+func (p *GrokProvider) GetLoginHelper(id string) (map[string]interface{}, error) {
+	p.mu.RLock()
+	target := p.findGrokAccountLocked(strings.TrimSpace(id))
+	if target == nil {
+		p.mu.RUnlock()
+		return nil, errors.New("账号不存在")
+	}
+	acctID := target.ID
+	email := target.Email
+	password := target.Password
+	totpSecret := target.TOTPSecret
+	proxyURL := target.Proxy
+	p.mu.RUnlock()
+
+	res := map[string]interface{}{
+		"id":           acctID,
+		"email":        email,
+		"password":     password,
+		"has_password": password != "",
+		"has_totp":     totpSecret != "",
+		"proxy":        proxyURL,
+	}
+	if totpSecret != "" {
+		code, remaining, err := accounts.GenerateTOTP(totpSecret, time.Now())
+		if err != nil {
+			res["totp_error"] = err.Error()
+		} else {
+			res["totp_code"] = code
+			res["totp_remaining_seconds"] = remaining
+		}
+	}
+	return res, nil
+}
+
 // ExecuteAccountActionWithOpts 执行单账号运维操作（带选项）。
 func (p *GrokProvider) ExecuteAccountActionWithOpts(id, action string, headless bool) (map[string]interface{}, error) {
+	return p.ExecuteAccountActionWithLoginOpts(id, action, headless, nil, "")
+}
+
+// ExecuteAccountActionWithLoginOpts 执行单账号运维操作，并允许透传代理模式与浏览器配置目录。
+func (p *GrokProvider) ExecuteAccountActionWithLoginOpts(id, action string, headless bool, useProxy *bool, userDataDir string) (map[string]interface{}, error) {
 	action = strings.ToLower(strings.TrimSpace(action))
 
-	if action == "login" || action == "refresh" {
+	if action == "login" || action == "relogin" || action == "refresh" {
 		p.mu.RLock()
 		target := p.findGrokAccountLocked(id)
 		if target == nil {
@@ -1736,13 +1784,19 @@ func (p *GrokProvider) ExecuteAccountActionWithOpts(id, action string, headless 
 		}
 		p.mu.RUnlock()
 
-		task, err := p.StartKamiLoginBatch([]string{id}, headless)
+		task, err := p.StartKamiLoginBatchWithOptions([]string{id}, GrokLoginTaskOptions{
+			Headless:    headless,
+			UseProxy:    useProxy,
+			UserDataDir: userDataDir,
+		})
 		if err != nil {
 			return nil, err
 		}
-		modeHint := "有头可见模式，遇到人机验证请在弹出的 Chrome 窗口中完成"
+		modeHint := "原生 Chrome 有头模式（使用代理），请在弹出的窗口中完成登录与验证"
 		if headless {
 			modeHint = "无头模式"
+		} else if useProxy != nil && !*useProxy {
+			modeHint = "原生 Chrome 有头模式（跟随本机网络直连），请在弹出的窗口中完成登录与验证"
 		}
 		message := fmt.Sprintf("账号 %s 已加入 Grok 重登任务（%s）", email, modeHint)
 		if task.CurrentAccountID != "" && task.CurrentAccountID != id {

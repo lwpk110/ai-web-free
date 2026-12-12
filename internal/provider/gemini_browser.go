@@ -771,13 +771,15 @@ func syncGeminiProfileViaCDP(ctx context.Context, acct *geminiAccount) (geminiPr
 	return info, nil
 }
 
-// GeminiCDPExtractRequest 描述从本机已登录 Chrome 调试端口或指定 Profile 目录提取 Gemini 认证信息的请求参数。
+// GeminiCDPExtractRequest 描述从本机已登录 Chrome 调试端口或指定 Profile 目录提取浏览器认证信息的请求参数。
 type GeminiCDPExtractRequest struct {
 	DebugURL    string `json:"debug_url,omitempty"`
 	Browser     string `json:"browser,omitempty"`
 	UserDataDir string `json:"user_data_dir,omitempty"`
 	ProfileDir  string `json:"profile_dir,omitempty"`
 	TargetID    string `json:"target_id,omitempty"`
+	AccountID   string `json:"account_id,omitempty"`
+	Email       string `json:"email,omitempty"`
 	Remark      string `json:"remark,omitempty"`
 }
 
@@ -1267,46 +1269,9 @@ func isDigitsOnly(s string) bool {
 }
 
 func fetchChromeDebugTargets(ctx context.Context, httpBase string) (wsURL string, geminiTabID string, err error) {
-	client := &http.Client{Timeout: 3 * time.Second}
-
-	verReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/version", nil)
-	if err != nil {
-		return "", "", err
-	}
-	verResp, err := client.Do(verReq)
-	if err != nil {
-		return "", "", fmt.Errorf("无法连接 Chrome 调试端口 %s（请确认 Chrome 已带 --remote-debugging-port 启动）: %w", httpBase, err)
-	}
-	var ver struct {
-		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-	}
-	_ = json.NewDecoder(verResp.Body).Decode(&ver)
-	_ = verResp.Body.Close()
-	wsURL = strings.TrimSpace(ver.WebSocketDebuggerURL)
-	if wsURL == "" {
-		return "", "", fmt.Errorf("Chrome 调试端口 %s 未返回 webSocketDebuggerUrl", httpBase)
-	}
-
-	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/list", nil)
-	if err == nil {
-		if listResp, lErr := client.Do(listReq); lErr == nil {
-			var tabs []struct {
-				ID   string `json:"id"`
-				Type string `json:"type"`
-				URL  string `json:"url"`
-			}
-			if json.NewDecoder(listResp.Body).Decode(&tabs) == nil {
-				for _, t := range tabs {
-					if t.Type == "page" && strings.Contains(strings.ToLower(t.URL), "gemini.google.com") {
-						geminiTabID = strings.TrimSpace(t.ID)
-						break
-					}
-				}
-			}
-			_ = listResp.Body.Close()
-		}
-	}
-	return wsURL, geminiTabID, nil
+	return fetchChromeDebugTargetsForURLMatch(ctx, httpBase, func(u string) bool {
+		return strings.Contains(strings.ToLower(u), "gemini.google.com")
+	})
 }
 
 func extractFromChromeDebugPort(ctx context.Context, debugURL string) (geminiBrowserLoginResult, error) {
