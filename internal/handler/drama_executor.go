@@ -1575,9 +1575,10 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 					playURL = "/v1/videos/files/" + task.TaskID
 				}
 				if task.Provider == "meta_muse" &&
+					!drama.IsShotMediaCandidate(ctx) &&
 					!strings.EqualFold(drama.MuseSessionPolicyFromContext(ctx), "legacy_primary") &&
 					(task.MuseBindingID != "" || task.MuseWorkspaceDir != "") {
-					e.confirmDramaShotToMuseWorkspace(ctx, proj, shot, task)
+					confirmDramaShotToMuseWorkspace(ctx, e.registry, proj, shot, task)
 				}
 				return drama.AssetSpec{
 					ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -1585,6 +1586,7 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 					URL:       playURL,
 					Model:     task.Model,
 					Prompt:    task.Prompt,
+					TaskID:    task.TaskID,
 					CreatedAt: time.Now().UTC().Format(time.RFC3339),
 				}, task.Model, false, fmt.Sprintf("%s (%s) 出片完成", task.Provider, task.Model), nil
 			case "FAILED":
@@ -1973,11 +1975,11 @@ func refreshDramaAnchorInManifest(ctx context.Context, reg *provider.Registry, p
 	_, _ = muse.RefreshScopeManifest(ctx, scopeIn, "", snap)
 }
 
-func (e *GatewayDramaExecutor) confirmDramaShotToMuseWorkspace(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, task *VideoTask) {
-	if e == nil || e.registry == nil || task == nil {
+func confirmDramaShotToMuseWorkspace(ctx context.Context, registry *provider.Registry, proj *drama.DramaProject, shot drama.ShotSpec, task *VideoTask) {
+	if registry == nil || task == nil {
 		return
 	}
-	p, ok := e.registry.Get("meta_muse")
+	p, ok := registry.Get("meta_muse")
 	if !ok || p == nil {
 		return
 	}

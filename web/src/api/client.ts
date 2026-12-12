@@ -3494,6 +3494,7 @@ export interface DramaNodeStateSchema {
 export interface DramaAssetSchema {
   id: string;
   kind: "image" | "audio" | "video";
+  shot_node_key?: string;
   url: string;
   sha256?: string;
   model?: string;
@@ -3662,7 +3663,9 @@ export interface DramaProjectSchema {
     reference_asset_ids?: string[];
     candidate_keyframes?: string[];
     audio?: string;
+    candidate_audio?: string[];
     video?: string;
+    candidate_videos?: string[];
   }>;
   assets: Record<string, DramaAssetSchema>;
   nodes: Record<string, DramaNodeStateSchema>;
@@ -3782,10 +3785,14 @@ export async function fetchDramaProject(id: string): Promise<DramaProjectRecord>
 
 export async function saveDramaProject(
   payload: Partial<DramaProjectRecord> & { id: string; title: string },
+  expectedRevision?: number,
 ): Promise<DramaProjectRecord> {
   const res = await adminFetch(`/admin/api/v1/drama/projects/${encodeURIComponent(payload.id)}`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(expectedRevision === undefined ? {} : { "If-Match": `"${expectedRevision}"` }),
+    },
     body: JSON.stringify(payload),
   });
   const data = await res.json();

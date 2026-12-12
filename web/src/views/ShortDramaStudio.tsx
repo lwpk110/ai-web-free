@@ -172,6 +172,7 @@ export const ShortDramaStudio: React.FC = () => {
     projects,
     isSaving,
     syncStatus,
+    hydrating,
     initFromPersistence,
     refreshCapabilities,
     loadProject,
@@ -193,7 +194,6 @@ export const ShortDramaStudio: React.FC = () => {
     syncFromBackendProject,
     addNode,
     removeNode,
-    addShotVersionBranch,
     switchShotVersionBranch,
     importCrossStudioAsset,
     persistNow,
@@ -243,30 +243,48 @@ export const ShortDramaStudio: React.FC = () => {
   }, [isCanvasMaximized]);
 
   useEffect(() => {
-    const syncFromHash = () => {
-      const hash = window.location.hash || "";
-      const lower = hash.toLowerCase();
-      const qIdx = hash.indexOf("?");
-      const params = qIdx >= 0 ? new URLSearchParams(hash.slice(qIdx + 1)) : null;
-      const requestedProjectId = (params?.get("project") || "").trim();
-      if (requestedProjectId) {
-        const st = useDramaCanvasStore.getState();
-        if (st.initialized && st.projectId !== requestedProjectId) {
-          void st.loadProject(requestedProjectId);
-        }
-      }
-      if (lower.startsWith("#/drama") && params?.get("view") === "project") {
-        setViewMode("project");
-      } else if (lower === "#/drama" || lower === "#/drama/" || (lower.startsWith("#/drama") && params?.has("project") && params?.get("view") !== "project")) {
-        if (useDramaCanvasStore.getState().viewMode === "project") {
-          setViewMode("canvas");
-        }
-      }
+    if (hydrating) return;
+    const syncFromHash = async () => {
+      const hash = window.location.hash;
+      const [route, query] = hash.split("?", 2);
+      if (!/^#\/(drama|prototype)\/?$/i.test(route)) return;
+      const params = new URLSearchParams(query);
+      const id = params.get("project")?.trim();
+      const store = useDramaCanvasStore.getState();
+      if (id && store.projectId !== id) await store.loadProject(id);
+      if (hash !== window.location.hash) return;
+      const requestedView = params.get("view");
+      const { syncStatus } = useDramaCanvasStore.getState();
+      setViewMode(requestedView === "wizard" ? "wizard" : requestedView === "project" ? "project"
+        : requestedView === "canvas" || id || syncStatus === "unknown" ? "canvas" : "project");
     };
-    syncFromHash();
+    void syncFromHash();
     window.addEventListener("hashchange", syncFromHash);
     return () => window.removeEventListener("hashchange", syncFromHash);
+  }, [hydrating, setViewMode]);
+
+  const [shotAssetsTarget, setShotAssetsTarget] = useState<string>();
+  const [hubOverviewVersion, setHubOverviewVersion] = useState(0);
+  const canvasFocusRequest = useRef<string | null>(null);
+  const changeView = useCallback((mode: "canvas" | "wizard" | "project") => {
+    const { projectId } = useDramaCanvasStore.getState();
+    const params = new URLSearchParams({ project: projectId, view: mode });
+    window.history.replaceState(null, "", `#/drama?${params}`);
+    setViewMode(mode);
   }, [setViewMode]);
+
+  const openProject = async (id: string) => {
+    await loadProject(id);
+    if (useDramaCanvasStore.getState().projectId === id) {
+      setShotAssetsTarget(undefined);
+      changeView("project");
+    }
+  };
+
+  const openShotAssets = useCallback((shotId: string) => {
+    setShotAssetsTarget(shotId);
+    changeView("project");
+  }, [changeView]);
 
   const applyUserAssetToDrama = useCallback(
     async (asset: UserAsset) => {
@@ -484,25 +502,27 @@ export const ShortDramaStudio: React.FC = () => {
       });
   }, [backendProject?.script.audio_route_default, nodes]);
 
-  const handleRunBreakdown = useCallback(() => {
-    void useDramaCanvasStore
-      .getState()
-      .runBackendPipeline({
+  const hasShots = nodes.some((node) => node.type === "shot");
+  const handleRunBreakdown = useCallback(async () => {
+    const store = useDramaCanvasStore.getState();
+    if (store.hydrating || store.activeRunId || store.pipelineState === "running") return;
+    if (store.nodes.some((node) => node.type === "shot") &&
+      !window.confirm("重新拆解可能替换当前工程的角色、场景和分镜。确认重新拆解？")) return;
+    try {
+      await store.runBackendPipeline({
         targets: ["script.*", "bible.*", "storyboard.*"],
         force: ["script.*", "bible.*", "storyboard.*"],
-      })
-      .catch((err) => {
-        useDramaCanvasStore
-          .getState()
-          .setPipelineState("error", err instanceof Error ? err.message : String(err));
       });
+    } catch {
+      // The store surfaces the failed request in the pipeline status.
+    }
   }, []);
 
   const handleRunPipeline = useCallback((
     resumeFrom: "start" | "after_cast" | "after_keyframes" = "start",
-    breakScript = resumeFrom === "start",
   ) => {
     const storeState = useDramaCanvasStore.getState();
+    const breakScript = resumeFrom === "start" && !storeState.nodes.some((node) => node.type === "shot");
     let until: string | undefined;
     if (resumeFrom === "start") {
       if (storeState.checkpointAfterCast) {
@@ -692,8 +712,12 @@ export const ShortDramaStudio: React.FC = () => {
     }
   }, [nodes, setSelectedNodeId]);
 
-  const isRunning = pipelineState === "running" || Boolean(activeRunId) || canvasStats.running > 0;
+  const isRunning = hydrating || pipelineState === "running" || Boolean(activeRunId) || canvasStats.running > 0;
   const isPaused = pipelineState === "paused_cast" || pipelineState === "paused_keyframes";
+  const continuePipeline = useCallback(() => {
+    const state = useDramaCanvasStore.getState().pipelineState;
+    handleRunPipeline(state === "paused_cast" ? "after_cast" : state === "paused_keyframes" ? "after_keyframes" : "start");
+  }, [handleRunPipeline]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -901,7 +925,8 @@ export const ShortDramaStudio: React.FC = () => {
     () => ({
       isPipelineRunning: isRunning,
       onRunBreakdown: handleRunBreakdown,
-      onRunPipeline: () => handleRunPipeline("start"),
+      onRunPipeline: continuePipeline,
+      hasShots,
       onGenerateCharacter: (id: string) => {
         const node = useDramaCanvasStore.getState().nodes.find((n) => n.id === id && n.type === "character");
         if (node?.type === "character") {
@@ -938,9 +963,7 @@ export const ShortDramaStudio: React.FC = () => {
           void useDramaCanvasStore.getState().retrySingleNode(`video.clip:${node.data.shotId}`).catch(() => {});
         }
       },
-      onAddShotBranch: (id: string) => {
-        addShotVersionBranch(id);
-      },
+      onOpenShotAssets: openShotAssets,
       onSwitchShotBranch: (id: string, verId: string) => {
         switchShotVersionBranch(id, verId);
       },
@@ -950,12 +973,13 @@ export const ShortDramaStudio: React.FC = () => {
       onExportZip: () => void handleExportZip(),
     }),
     [
-      addShotVersionBranch,
       handleExportSingleVideo,
       handleExportZip,
       handleRunBreakdown,
-      handleRunPipeline,
+      continuePipeline,
+      hasShots,
       isRunning,
+      openShotAssets,
       switchShotVersionBranch,
     ],
   );
@@ -972,12 +996,13 @@ export const ShortDramaStudio: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1.5 rounded-lg bg-indigo-600/10 px-2.5 py-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
               <Workflow className="h-4 w-4" />
-              短剧无限画布
+              短剧工坊
             </div>
 
             <select
               value={projectId}
-              onChange={(e) => void loadProject(e.target.value)}
+              disabled={hydrating}
+              onChange={(e) => void openProject(e.target.value)}
               className="max-w-[180px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1 text-xs"
             >
               {!projects.some((p) => p.id === projectId) && (
@@ -993,7 +1018,8 @@ export const ShortDramaStudio: React.FC = () => {
             <button
               type="button"
               title="新建模板工程"
-              onClick={() => void createNewProject("悬疑反转")}
+              disabled={hydrating}
+              onClick={() => void createNewProject("悬疑反转").then(() => changeView("canvas"))}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-default)] px-2 py-1 text-xs hover:bg-[var(--bg-surface-hover)]"
             >
               <FolderPlus className="h-3.5 w-3.5" />
@@ -1002,7 +1028,7 @@ export const ShortDramaStudio: React.FC = () => {
             <button
               type="button"
               title="删除当前工程"
-              onClick={() => void removeProject(projectId)}
+              onClick={() => void removeProject(projectId).then(() => changeView(useDramaCanvasStore.getState().viewMode))}
               className="inline-flex items-center rounded-lg border border-[var(--border-default)] p-1.5 text-rose-500 hover:bg-rose-500/10"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -1018,7 +1044,7 @@ export const ShortDramaStudio: React.FC = () => {
             <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => { setViewMode("canvas"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
+                onClick={() => changeView("canvas")}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "canvas" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
@@ -1028,7 +1054,7 @@ export const ShortDramaStudio: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => { setViewMode("wizard"); if (window.location.hash.includes("view=project")) window.location.hash = "#/drama"; }}
+                onClick={() => changeView("wizard")}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "wizard" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
@@ -1039,15 +1065,16 @@ export const ShortDramaStudio: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setViewMode("project");
-                  window.location.hash = "#/drama?view=project";
+                  setShotAssetsTarget(undefined);
+                  setHubOverviewVersion((version) => version + 1);
+                  changeView("project");
                 }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
                   viewMode === "project" ? "bg-[var(--bg-surface)] shadow-sm text-indigo-600 dark:text-indigo-400" : ""
                 }`}
               >
                 <FolderKanban className="h-3.5 w-3.5" />
-                工程资产
+                工程总览
               </button>
             </div>
 
@@ -1300,10 +1327,10 @@ export const ShortDramaStudio: React.FC = () => {
                 <Play className="h-3.5 w-3.5" />
                 检查点已确认 · 继续运行
               </button>
-            ) : (
+            ) : viewMode !== "project" || !hasShots ? (
               <button
                 type="button"
-                onClick={() => handleRunPipeline("start", !nodes.some((node) => node.type === "shot"))}
+                onClick={continuePipeline}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
               >
                 <Sparkles className="h-3.5 w-3.5" />
@@ -1313,9 +1340,9 @@ export const ShortDramaStudio: React.FC = () => {
                     ? `补跑失败节点 (${canvasStats.failed})`
                     : canvasStats.stale > 0
                       ? `更新失效节点 (${canvasStats.stale})`
-                      : "一键生成连贯短片"}
+                      : hasShots ? "继续制作" : "一键生成连贯短片"}
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -1483,7 +1510,7 @@ export const ShortDramaStudio: React.FC = () => {
               <button
                 type="button"
                 onClick={() =>
-                  handleRunPipeline(pipelineState === "paused_cast" ? "after_cast" : "after_keyframes", false)
+                  handleRunPipeline(pipelineState === "paused_cast" ? "after_cast" : "after_keyframes")
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-500 cursor-pointer"
               >
@@ -1495,37 +1522,37 @@ export const ShortDramaStudio: React.FC = () => {
         )}
 
         {/* 主体区：无限画布三栏 vs 5步分镜列表视图 */}
-        {viewMode === "project" ? (
+        {hydrating ? (
+          <div role="status" className="p-4 text-sm text-[var(--text-muted)]">正在加载短剧工程…</div>
+        ) : viewMode === "project" ? (
           <DramaProjectHubView
+            key={`${projectId}:${shotAssetsTarget || ""}:${hubOverviewVersion}`}
             projectId={projectId}
+            initialShotId={shotAssetsTarget}
             projects={projects}
             backendProject={backendProject}
             nodes={nodes}
             voices={voices}
-            isRunning={pipelineState === "running" || Boolean(activeRunId)}
+            isRunning={isRunning}
             isSaving={isSaving}
-            onLoadProject={async (id) => {
-              await loadProject(id);
-            }}
+            onLoadProject={openProject}
             onDeleteProject={async (id) => {
               await removeProject(id);
             }}
             onUpdateScriptNode={updateScriptNode}
             onUpdateNodeData={updateNodeData}
             onPersistNow={() => persistNow()}
-            onRunBreakdown={async () => {
-              await Promise.resolve(handleRunBreakdown());
-            }}
-            onRetryNode={(nodeKey) => retrySingleNode(nodeKey)}
+            onRunBreakdown={handleRunBreakdown}
+            onContinue={continuePipeline}
+            onRetryNode={(nodeKey) => retrySingleNode(nodeKey).catch(() => {})}
             onToggleLock={(nodeKey, locked) => toggleNodeLock(nodeKey, locked)}
             onSelectAssetVersion={(nodeKey, assetId) => selectAssetVersion(nodeKey, assetId)}
             onPruneUnusedAssets={(deleteStorageFiles) => pruneUnusedAssets(deleteStorageFiles)}
             onReplaceNodeMedia={(nodeKey, file) => replaceNodeMediaFromFile(nodeKey, file)}
             onFocusNodeInCanvas={(nodeId) => {
+              canvasFocusRequest.current = nodeId;
               focusNodeInCanvas(nodeId);
-              if (window.location.hash.includes("view=project")) {
-                window.location.hash = "#/drama";
-              }
+              changeView("canvas");
             }}
             onOpenPlayer={() => setPlayerOpen(true)}
             onExportZip={() => handleExportZip()}
@@ -1533,16 +1560,17 @@ export const ShortDramaStudio: React.FC = () => {
         ) : viewMode === "wizard" ? (
           <DramaWizardView
             nodes={nodes}
+            hasShots={hasShots}
             updateNodeData={updateNodeData}
             updateScriptNode={updateScriptNode}
             addNode={(kind) => addNode(kind)}
             removeNode={removeNode}
             onSelectShot={(nodeId) => {
               setSelectedNodeId(nodeId);
-              setViewMode("canvas");
+              changeView("canvas");
             }}
             onRunBreakdown={handleRunBreakdown}
-            onRunPipeline={() => handleRunPipeline("start", false)}
+            onRunPipeline={continuePipeline}
             onGenerateCharacter={nodeActionCallbacks.onGenerateCharacter}
             onGenerateScene={nodeActionCallbacks.onGenerateScene}
             onGenerateShotAudio={nodeActionCallbacks.onGenerateShotAudio}
@@ -1673,13 +1701,18 @@ export const ShortDramaStudio: React.FC = () => {
                   edgeTypes={DRAMA_EDGE_TYPES}
                   onInit={(instance) => {
                     reactFlowInstanceRef.current = instance;
+                    const target = nodes.find((node) => node.id === canvasFocusRequest.current);
+                    canvasFocusRequest.current = null;
+                    if (target) {
+                      void instance.setCenter(target.position.x + 160, target.position.y + 100, { zoom: 0.9 });
+                    }
                   }}
                   onNodesChange={onNodesChange}
                   onEdgesChange={onEdgesChange}
                   onConnect={onConnect}
                   onNodeClick={(_, n) => setSelectedNodeId(n.id)}
                   colorMode={themeMode}
-                  fitView
+                  fitView={!canvasFocusRequest.current}
                   minZoom={0.25}
                   maxZoom={1.6}
                 >
@@ -1699,6 +1732,8 @@ export const ShortDramaStudio: React.FC = () => {
                   voices={voices}
                   museAvailable={museVideoChannelAvailable}
                   onRunBreakdown={handleRunBreakdown}
+                  hasShots={hasShots}
+                  onOpenShotAssets={openShotAssets}
                   onGenerateCharacter={nodeActionCallbacks.onGenerateCharacter}
                   onGenerateScene={nodeActionCallbacks.onGenerateScene}
                   onGenerateShotAudio={nodeActionCallbacks.onGenerateShotAudio}

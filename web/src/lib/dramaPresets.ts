@@ -912,6 +912,7 @@ export function flowGraphToSchemaProject(
       const kfKey = `image.keyframe:${d.shotId}`;
       const prevKf = nodeStates[kfKey];
       nodeStates[kfKey] = {
+        ...prevKf,
         status: prevKf?.status || (br.imageUrl ? "ready" : "pending"),
         input_hash: prevKf?.input_hash || "",
         output: kfId || prevKf?.output,
@@ -922,6 +923,7 @@ export function flowGraphToSchemaProject(
       const ttsKey = `tts.line:${d.shotId}`;
       const prevTts = nodeStates[ttsKey];
       nodeStates[ttsKey] = {
+        ...prevTts,
         status: prevTts?.status || (br.audioUrl ? "ready" : "pending"),
         input_hash: prevTts?.input_hash || "",
         output: audId || prevTts?.output,
@@ -942,6 +944,7 @@ export function flowGraphToSchemaProject(
       };
 
       shots.push({
+        ...prevShot,
         id: d.shotId,
         index: d.index,
         scene_id: d.sceneId,
@@ -1213,7 +1216,7 @@ export function applyBackendProjectToFlow(
         imageUrl: kfUrl,
         audioUrl: audUrl,
         videoUrl: vidUrl,
-        videoTaskId: vidSt?.task_id || baseBranch.videoTaskId,
+        videoTaskId: vidSt ? vidSt.task_id : baseBranch.videoTaskId,
         modelUsed: vidSt?.model_used || kfSt?.model_used || baseBranch.modelUsed,
         keyframeStatus: mapBackendNodeStatus(kfSt),
         audioStatus: mapBackendNodeStatus(ttsSt),
