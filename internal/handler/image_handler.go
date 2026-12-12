@@ -393,24 +393,63 @@ func (h *ImageHandler) Generations(c *gin.Context) {
 		}
 
 		if err != nil {
-			// 若显式允许降级，尝试回退至 SiliconFlow FLUX
-			if strings.EqualFold(c.GetHeader("X-Allow-Fallback"), "true") {
+			// 仅在调用方显式携带 X-Allow-Fallback 时降级至 SiliconFlow FLUX，并透传实际供应商与模型标识
+			if isAllowFallbackFlag(c.GetHeader("X-Allow-Fallback")) {
 				if sf := h.getSiliconFlowProvider(); sf != nil {
 					fallbackURL, sfErr := sf.GenerateImage(c.Request.Context(), imageRequest.Prompt, imageRequest.Model, imageRequest.Size)
 					if sfErr == nil && fallbackURL != "" {
+						actualModel := defaultSiliconFlowImageModel
+						reason := sanitizeFallbackHeader(err.Error())
 						c.Header("X-Image-Provider", "siliconflow")
 						c.Header("X-Fallback-Provider", "siliconflow")
+						c.Header("X-Image-Fallback", "true")
+						c.Header("X-Image-Model", actualModel)
+						if reason != "" {
+							c.Header("X-Fallback-Reason", reason)
+						}
+
+						fallbackRes := failoverRes
+						if strings.TrimSpace(fallbackRes.Trace) != "" {
+							fallbackRes.Trace += " -> "
+						}
+						fallbackRes.Trace += "siliconflow(fallback:200)"
+						rt.RecordAudit(c, imageRequest.Model, fallbackRes, 200, fmt.Errorf("fallback to siliconflow (%s): %w", actualModel, err))
+
+						item := materializeFallbackImageURL(c.Request.Context(), fallbackURL, imageRequest.Prompt, imageRequest.ResponseFormat)
+						data := []officialtypes.ImageGenerationData{item}
+						if stream {
+							writeImageStreamHeader(c)
+							writeImageStreamEvent(c, "image.generation.result", imageStreamResult{
+								Object:  "image.generation.result",
+								Index:   0,
+								Total:   1,
+								Created: time.Now().Unix(),
+								Model:   actualModel,
+								Data:    data,
+							})
+							writeImageStreamEvent(c, "image.generation.completed", imageStreamCompleted{
+								Object:  "image.generation.completed",
+								Created: time.Now().Unix(),
+								Model:   actualModel,
+								Data:    data,
+							})
+							writeImageStreamDone(c)
+							return
+						}
+
 						c.JSON(200, gin.H{
-							"created": time.Now().Unix(),
-							"data": []gin.H{
-								{
-									"url":            fallbackURL,
-									"revised_prompt": imageRequest.Prompt,
-								},
-							},
+							"created":         time.Now().Unix(),
+							"data":            data,
+							"fallback":        true,
+							"actual_provider": "siliconflow",
+							"actual_model":    actualModel,
+							"fallback_from":   imageRequest.Model,
+							"fallback_reason": err.Error(),
 						})
-						rt.RecordAudit(c, imageRequest.Model, failoverRes, 200, nil)
 						return
+					}
+					if sfErr != nil {
+						err = fmt.Errorf("grok failed (%v); siliconflow fallback failed (%v)", err, sfErr)
 					}
 				}
 			}
@@ -422,6 +461,7 @@ func (h *ImageHandler) Generations(c *gin.Context) {
 
 		rt.RecordAudit(c, imageRequest.Model, failoverRes, 200, nil)
 		c.Header("X-Image-Provider", "grok")
+		c.Header("X-Image-Model", imageRequest.Model)
 
 		data := make([]officialtypes.ImageGenerationData, 0, len(res.Images))
 		for _, img := range res.Images {
@@ -836,6 +876,48 @@ func (h *ImageHandler) executeImagePipeline(c *gin.Context, spec imagePipelineSp
 		return
 	}
 	c.JSON(200, officialtypes.NewImageGenerationResponse(data))
+}
+
+const defaultSiliconFlowImageModel = "black-forest-labs/FLUX.1-schnell"
+
+func isAllowFallbackFlag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeFallbackHeader(raw string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(raw))
+	if len(cleaned) > 200 {
+		cleaned = cleaned[:197] + "..."
+	}
+	return cleaned
+}
+
+func materializeFallbackImageURL(ctx context.Context, imgURL, revisedPrompt, responseFormat string) officialtypes.ImageGenerationData {
+	item := officialtypes.ImageGenerationData{
+		RevisedPrompt: revisedPrompt,
+	}
+	if strings.EqualFold(strings.TrimSpace(responseFormat), "b64_json") && imgURL != "" {
+		dlCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, imgURL, nil); err == nil {
+			if resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req); err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					if data, rErr := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024)); rErr == nil && len(data) > 0 {
+						item.B64JSON = base64.StdEncoding.EncodeToString(data)
+						return item
+					}
+				}
+			}
+		}
+	}
+	item.URL = imgURL
+	return item
 }
 
 func (h *ImageHandler) writeImageFailure(c *gin.Context, stream bool, idx, total int, errType string, err error) {
@@ -1519,14 +1601,23 @@ func (h *ImageHandler) GenerateImageData(ctx context.Context, prompt, model, siz
 				if err == nil && len(res.Images) > 0 {
 					return res.Images[0].URL, res.Images[0].B64JSON, model, nil
 				}
-				genErr = err
+				if err == nil {
+					genErr = fmt.Errorf("Grok returned no images")
+				} else {
+					genErr = err
+				}
 			}
 		}
-		if imgURL == "" && (strings.Contains(modelLower, "flux") || genErr != nil) {
+		// Grok 失败时禁止在内部调用路径静默降级至 SiliconFlow，避免错误图片被误标为 Grok 产物。
+		if imgURL == "" && (strings.Contains(modelLower, "flux") || (!isGrok && genErr != nil)) {
 			if sf := h.getSiliconFlowProvider(); sf != nil {
 				fallbackURL, sfErr := sf.GenerateImage(ctx, prompt, model, size)
 				if sfErr == nil && fallbackURL != "" {
-					return fallbackURL, "", model, nil
+					actualModel := model
+					if !strings.Contains(modelLower, "flux") {
+						actualModel = defaultSiliconFlowImageModel
+					}
+					return fallbackURL, "", actualModel, nil
 				}
 				if genErr == nil {
 					genErr = sfErr

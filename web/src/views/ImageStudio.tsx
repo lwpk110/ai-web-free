@@ -735,6 +735,7 @@ export const ImageStudio: React.FC = () => {
   );
   const [size, setSize] = useState("1024x1024");
   const [quality, setQuality] = useState("hd");
+  const [allowFallback, setAllowFallback] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [filePreviews, setFilePreviews] = useState<string[]>([]);
   const [apiKey, setApiKey] = useState("");
@@ -1424,6 +1425,7 @@ export const ImageStudio: React.FC = () => {
       roleName?: string;
       shotIndex?: number;
       derivedFrom?: string[];
+      extraTags?: string[];
     }
   ): Promise<HydratedImageItem | null> => {
     let blob: Blob | undefined;
@@ -1471,7 +1473,11 @@ export const ImageStudio: React.FC = () => {
         lineageMeta.derivedFrom && lineageMeta.derivedFrom.length > 0
           ? lineageMeta.derivedFrom
           : undefined,
-      tags: ["图像工坊", usedMode === "edits" ? "参考图编辑" : "文生图"],
+      tags: [
+        "图像工坊",
+        usedMode === "edits" ? "参考图编辑" : "文生图",
+        ...(lineageMeta.extraTags || []),
+      ],
       latencyMs,
       createdAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
       timestamp: Date.now() - idx,
@@ -1523,6 +1529,7 @@ export const ImageStudio: React.FC = () => {
     setSelectedEntryId(GENERATING_STAGE_ID);
     setSelectedImageIdx(0);
     setError(null);
+    setNotice(null);
     const started = performance.now();
 
     try {
@@ -1541,9 +1548,14 @@ export const ImageStudio: React.FC = () => {
               size: targetSize,
               quality,
               apiKey: apiKey.trim() || undefined,
+              allowFallback,
             });
 
       const latencyMs = Math.round(performance.now() - started);
+      const actualUsedModel = res.actual_model || targetModel;
+      const fallbackTag = res.fallback
+        ? `已降级:${res.fallback_provider || res.actual_provider || "fallback"}`
+        : "";
       const lineageMeta = {
         batchId,
         projectId: selectedProjectId || undefined,
@@ -1551,6 +1563,7 @@ export const ImageStudio: React.FC = () => {
         roleName: selectedRoleName.trim() || undefined,
         shotIndex: selectedShotIndex > 0 ? selectedShotIndex : undefined,
         derivedFrom,
+        extraTags: fallbackTag ? [fallbackTag] : undefined,
       };
 
       const saved = (
@@ -1561,7 +1574,7 @@ export const ImageStudio: React.FC = () => {
               idx,
               latencyMs,
               targetPrompt,
-              targetModel,
+              actualUsedModel,
               targetSize,
               targetMode,
               lineageMeta
@@ -1581,6 +1594,14 @@ export const ImageStudio: React.FC = () => {
         setPinnedStageBatchId(null);
         setSelectedEntryId(finalBatchId);
         setSelectedImageIdx(0);
+        if (res.fallback) {
+          const providerLabel = res.fallback_provider || res.actual_provider || "fallback";
+          const reasonSuffix = res.fallback_reason ? `（${res.fallback_reason}）` : "";
+          setNotice({
+            type: "info",
+            text: `主模型 ${targetModel} 生成失败，已按显式降级策略切换至 ${providerLabel}（${actualUsedModel}）${reasonSuffix}`,
+          });
+        }
       }
     } catch (err: any) {
       setError(err?.message || "图像生成失败");
@@ -3298,6 +3319,20 @@ export const ImageStudio: React.FC = () => {
                 </div>
               )}
             </div>
+          )}
+
+          {mode === "generations" && (
+            <label className="flex items-start gap-2 rounded-xl border z-border px-2.5 py-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allowFallback}
+                onChange={(e) => setAllowFallback(e.target.checked)}
+                className="mt-0.5 rounded"
+              />
+              <span className="leading-snug z-text-sec">
+                允许主模型失败时降级至 SiliconFlow FLUX 兜底（默认关闭，降级结果将标注实际模型）
+              </span>
+            </label>
           )}
 
           <details className="z-text-muted">
