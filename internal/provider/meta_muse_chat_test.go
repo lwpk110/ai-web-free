@@ -768,3 +768,61 @@ func TestMuseChatVideoThreeTierPriority(t *testing.T) {
 		t.Fatalf("expected TieredStorageEngine Priority 2 hit without Muse call, res=%+v err=%v museCalls=%d", resTiered, err, museCalls)
 	}
 }
+
+func TestFetchMuseChatAnchorContext_PoisonedSavedMetaOverriddenByVidID(t *testing.T) {
+	tmpHome := t.TempDir()
+	prevPaths := config.ActiveRuntimePaths()
+	config.SetRuntimePaths(config.RuntimePaths{WorkDir: tmpHome, DataRoot: tmpHome, Source: "test"})
+	defer config.SetRuntimePaths(prevPaths)
+
+	const (
+		sessMain   = "9f26ec22-7ff2-400d-9b11-05035d5b3e8b"
+		teacupMsg  = "01a2547b-7881-7ea7-8231-138483d398e0"
+		teacupPath = "sandbox://workspace/muse video/teacup-glance-lock-v2-5s-with-voice.mp4"
+		dancePath  = "sandbox://workspace/muse video/modern-suit-dance-10s.mp4"
+	)
+
+	p := NewMetaMuseProvider(nil, "")
+	p.skipDB = true
+	p.sessions = []*metaMuseSession{
+		{
+			SessionID: "muse_acct_1",
+			Email:     "fusions-carbons-2d@icloud.com",
+			Cookie:    "hatch_sess=sess_ok",
+			Status:    "active",
+		},
+	}
+
+	msgs := []MuseChatMessage{
+		{MessageID: "u-teacup", Seq: 683, SessionID: sessMain, Role: "user", Text: "生成5秒抿茶眼神杀视频（VID-OLD55555）"},
+		{MessageID: teacupMsg, Seq: 684, SessionID: sessMain, Role: "assistant", Text: "抿茶眼神杀锁定版v2 5秒带配音版", Videos: []MuseChatVideo{{Label: "抿茶眼神杀锁定版v2 5秒带配音版", Path: teacupPath}}},
+		{MessageID: "u-dance", Seq: 685, SessionID: sessMain, Role: "user", Text: "以参考图片作为首帧生成10秒舞蹈视频（VID-BC4AC0E1）"},
+		{MessageID: "a-dance", Seq: 687, SessionID: sessMain, Role: "assistant", ReplyToMessageID: "u-dance", Text: "已生成舞蹈视频 VID-BC4AC0E1", Videos: []MuseChatVideo{{Label: "现代舞蹈 10秒", Path: dancePath}}},
+	}
+
+	p.chatTransport = &mockMuseChatTransport{
+		sessions: []MuseChatSession{{SessionID: sessMain, Title: "主对话", IsPrimary: true, CanSendMessages: true}},
+		pagesByCursor: map[int64][]MuseChatMessage{
+			0: msgs,
+		},
+	}
+
+	res, err := p.FetchMuseChatAnchorContext(context.Background(), "muse_acct_1", MuseAnchorContextQuery{
+		SessionID:         sessMain,
+		VideoTaskID:       "vtask_2dcdb40b-33e",
+		VidID:             "VID-BC4AC0E1",
+		UpstreamMsgID:     teacupMsg,
+		UpstreamSeq:       684,
+		UpstreamAssetPath: teacupPath,
+		Prompt:            "以参考图片作为首帧生成10秒舞蹈视频",
+	})
+	if err != nil {
+		t.Fatalf("FetchMuseChatAnchorContext failed: %v", err)
+	}
+	if !res.AnchorFound || res.MatchMethod != "vid_id" || res.AnchorMessageID != "a-dance" || res.AnchorSeq != 687 {
+		t.Fatalf("expected VID-BC4AC0E1 to override poisoned seq=684 teacup anchor, got %+v", res)
+	}
+	if res.AnchorVideo == nil || res.AnchorVideo.Path != dancePath {
+		t.Fatalf("expected anchor video %q, got %+v", dancePath, res.AnchorVideo)
+	}
+}

@@ -915,9 +915,9 @@ func buildMuseFollowupPromptWithAnchor(prompt string, duration int, aspectRatio,
 }
 
 var (
-	museVidRegex     = regexp.MustCompile(`\bVID-[A-Z0-9]{6,}\b`)
-	museWsPathRegex  = regexp.MustCompile(`(?i)(?:sandbox://)?/?workspace/[^\s"'）)]+\.mp4`)
-	museSeqTagRegex  = regexp.MustCompile(`消息序号\s*#(\d+)`)
+	museVidRegex    = regexp.MustCompile(`\bVID-[A-Z0-9]{6,}\b`)
+	museWsPathRegex = regexp.MustCompile(`(?i)(?:sandbox://)?/?workspace/[^\s"'）)]+\.mp4`)
+	museSeqTagRegex = regexp.MustCompile(`消息序号\s*#(\d+)`)
 )
 
 func stripMusePromptWrapper(raw string) string {
@@ -975,13 +975,78 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 		return idx
 	}
 
+	targetVid := strings.ToUpper(strings.TrimSpace(q.VidID))
+	vidIdx := -1
+	if targetVid != "" {
+		for i, m := range msgs {
+			if len(m.Videos) > 0 && strings.Contains(strings.ToUpper(m.Text), targetVid) && !hasForeignVidInText(m.Text, targetVid) {
+				vidIdx = i
+				break
+			}
+		}
+		if vidIdx < 0 {
+			for i, m := range msgs {
+				if strings.Contains(strings.ToUpper(m.Text), targetVid) && !hasForeignVidInText(m.Text, targetVid) {
+					vidIdx = resolveForwardVideoIdx(i)
+					break
+				}
+			}
+		}
+	}
+
+	// 检查候选锚点索引是否与 targetVid 所属轮次一致，防止旧版本污染的 asset_path/seq/msg_id 把锚点拉歪到无关历史视频
+	isConsistentWithTargetVid := func(idx int) bool {
+		if targetVid == "" || idx < 0 || idx >= len(msgs) {
+			return true
+		}
+		cand := msgs[idx]
+		if hasForeignVidInText(cand.Text, targetVid) {
+			return false
+		}
+		// 检查候选消息紧邻前置用户消息
+		prevUserIdx := -1
+		for i := idx - 1; i >= 0; i-- {
+			if strings.EqualFold(strings.TrimSpace(msgs[i].Role), "user") {
+				prevUserIdx = i
+				break
+			}
+		}
+		if prevUserIdx >= 0 && hasForeignVidInText(msgs[prevUserIdx].Text, targetVid) {
+			return false
+		}
+		if vidIdx >= 0 {
+			if idx == vidIdx {
+				return true
+			}
+			// 必须在同一用户轮次内（两者之间不得间隔新的 user 消息，且同会话）
+			if !sessionsCompatible(cand.SessionID, msgs[vidIdx].SessionID) {
+				return false
+			}
+			lo, hi := idx, vidIdx
+			if lo > hi {
+				lo, hi = hi, lo
+			}
+			for k := lo + 1; k <= hi; k++ {
+				if strings.EqualFold(strings.TrimSpace(msgs[k].Role), "user") {
+					return false
+				}
+			}
+			return true
+		}
+		// 若 msgs 中完全未出现 targetVid，但候选消息已有明确前置用户消息且该用户消息和候选本身都不含 targetVid，则拒绝盲信
+		if prevUserIdx >= 0 && !strings.Contains(strings.ToUpper(msgs[prevUserIdx].Text), targetVid) && !strings.Contains(strings.ToUpper(cand.Text), targetVid) {
+			return false
+		}
+		return true
+	}
+
 	targetNormPath := normalizeMuseWorkspacePath(q.UpstreamAssetPath, q.UpstreamAssetURL)
 	targetAssetURL := strings.TrimSpace(q.UpstreamAssetURL)
 	if targetNormPath != "" || targetAssetURL != "" {
 		// 优先同时匹配 message_id 或 seq 的视频消息
 		if q.UpstreamMsgID != "" {
 			for i, m := range msgs {
-				if m.MessageID == q.UpstreamMsgID {
+				if m.MessageID == q.UpstreamMsgID && isConsistentWithTargetVid(i) {
 					for _, v := range m.Videos {
 						if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
 							(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
@@ -993,7 +1058,7 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 		}
 		if q.UpstreamSeq > 0 {
 			for i, m := range msgs {
-				if m.Seq == q.UpstreamSeq {
+				if m.Seq == q.UpstreamSeq && isConsistentWithTargetVid(i) {
 					for _, v := range m.Videos {
 						if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
 							(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
@@ -1004,6 +1069,9 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 			}
 		}
 		for i, m := range msgs {
+			if !isConsistentWithTargetVid(i) {
+				continue
+			}
 			for _, v := range m.Videos {
 				if (targetNormPath != "" && normalizeMuseWorkspacePath(v.Path, v.OriginalURL) == targetNormPath) ||
 					(targetAssetURL != "" && strings.TrimSpace(v.OriginalURL) == targetAssetURL) {
@@ -1016,7 +1084,10 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 	if q.UpstreamSeq > 0 {
 		for i, m := range msgs {
 			if m.Seq == q.UpstreamSeq {
-				return resolveForwardVideoIdx(i), "seq"
+				cand := resolveForwardVideoIdx(i)
+				if isConsistentWithTargetVid(cand) {
+					return cand, "seq"
+				}
 			}
 		}
 	}
@@ -1025,23 +1096,16 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 		targetID := strings.TrimSpace(q.UpstreamMsgID)
 		for i, m := range msgs {
 			if m.MessageID == targetID {
-				return resolveForwardVideoIdx(i), "msg_id"
+				cand := resolveForwardVideoIdx(i)
+				if isConsistentWithTargetVid(cand) {
+					return cand, "msg_id"
+				}
 			}
 		}
 	}
 
-	if strings.TrimSpace(q.VidID) != "" {
-		vid := strings.ToUpper(strings.TrimSpace(q.VidID))
-		for i, m := range msgs {
-			if len(m.Videos) > 0 && strings.Contains(strings.ToUpper(m.Text), vid) {
-				return i, "vid_id"
-			}
-		}
-		for i, m := range msgs {
-			if strings.Contains(strings.ToUpper(m.Text), vid) {
-				return resolveForwardVideoIdx(i), "vid_id"
-			}
-		}
+	if vidIdx >= 0 {
+		return vidIdx, "vid_id"
 	}
 
 	// 情形 A 兜底：老记录缺少 upstream_seq / upstream_asset_path 时，按原 Prompt 与创建时间模糊匹配最相关视频消息
@@ -1067,6 +1131,11 @@ func findMuseAnchorIndex(msgs []MuseChatMessage, q MuseAnchorContextQuery) (int,
 		}
 		if len(m.Videos) == 0 {
 			continue
+		}
+		if targetVid != "" {
+			if hasForeignVidInText(m.Text, targetVid) || (lastUserIdx >= 0 && hasForeignVidInText(msgs[lastUserIdx].Text, targetVid)) {
+				continue
+			}
 		}
 		combined := strings.ToLower(stripMusePromptWrapper(m.Text))
 		if lastUserIdx >= 0 && i-lastUserIdx <= 4 && lastUserText != "" {

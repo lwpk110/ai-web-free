@@ -2770,8 +2770,27 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	// 等待历史对话气泡与视频水合完毕，避免刚打开页面后异步加载的历史视频被误判为新生成产物
 	time.Sleep(4 * time.Second)
 
+	// 3.5 锁定发送前协议基线（记录已有 maxSeq、sessionId、消息/资产/Blob 集合，严格杜绝匹配历史视频）
+	baseline := captureMuseProtoBaseline(ctx)
+	log.Printf("[MetaMuse CDP %s] 已锁定发送前基线 (session=%s, maxSeq=%d, msgs=%d, pres=%d, blobs=%d)",
+		taskID, baseline.SessionID, baseline.MaxSeq, len(baseline.MsgIDs), len(baseline.PresMsgIDs), len(baseline.BlobURLs))
+	if baseline.SessionID != "" {
+		p.setTaskUpstreamMeta(taskID, MuseUpstreamMeta{
+			VidID:             vidID,
+			AccountEmail:      sess.Email,
+			UpstreamSessionID: baseline.SessionID,
+		})
+	}
+	baselineSizes := make([]int64, 0, len(baseline.BlobSizes))
+	for sz := range baseline.BlobSizes {
+		if sz > 0 {
+			baselineSizes = append(baselineSizes, sz)
+		}
+	}
+	baselineSizesJSON, _ := json.Marshal(baselineSizes)
+
 	// 4. 注入 URL.createObjectURL 拦截器并记录初始视频 Blob 集合
-	_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](`(() => {
+	_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
 		window.__muse_intercepted_blobs = window.__muse_intercepted_blobs || [];
 		if (!window.__muse_hook_installed) {
 			window.__muse_hook_installed = true;
@@ -2792,6 +2811,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 		// 重置本次发送的新 blob 收集池并对现存所有历史视频打上永久旧标记
 		window.__muse_intercepted_blobs = [];
 		window.__muse_send_ts = Date.now();
+		window.__muse_baseline_blob_sizes = %s;
 		window.__muse_initial_blobs = Array.from(document.querySelectorAll('video'))
 			.map(v => {
 				v.setAttribute('data-muse-old', 'true');
@@ -2799,7 +2819,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			})
 			.filter(s => s && s.startsWith('blob:'));
 		return 'ok';
-	})()`))
+	})()`, string(baselineSizesJSON))))
 
 	p.updateCDPTask(taskID, "RUNNING", 50, "", "")
 
@@ -2931,6 +2951,8 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	// 6. 轮询监听新成片 (最长等待 300 秒，高频每 2 秒一次探测)
 	startTime := time.Now()
 	var newVideoBase64 string
+	var lastVerifiedMeta *MuseUpstreamMeta
+	ignoredAssetKeys := make(map[string]bool)
 	progress := 60
 
 	for i := 0; i < 150; i++ {
@@ -2950,6 +2972,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			const vid = %s;
 			const initial = window.__muse_initial_blobs || [];
 			const ignored = window.__muse_ignored_urls || [];
+			const baselineSizes = window.__muse_baseline_blob_sizes || [];
 			const sendTs = window.__muse_send_ts || 0;
 			const vidRe = /\bVID-[A-Z0-9]{6,}\b/g;
 
@@ -3033,44 +3056,53 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 				return boundedVideos[0].src || boundedVideos[0].currentSrc || '';
 			}
 
-			// 策略 B: 已确认本任务 replyVidNode 出现后，才读取 >1MB 的新拦截 Blob（排除已忽略 URL）
+			// 策略 B: 已确认本任务 replyVidNode 出现后，才读取 >1MB 的新拦截 Blob（排除历史基线大小、已忽略 URL 与归属旧节点的视频）
+			const allPageVideos = Array.from(document.querySelectorAll('video'));
 			const intercepted = window.__muse_intercepted_blobs || [];
 			for (let idx = intercepted.length - 1; idx >= 0; idx--) {
 				const item = intercepted[idx];
-				if (item && item.size > 1000000 && item.url && item.ts >= sendTs && !initial.includes(item.url) && !ignored.includes(item.url)) {
-					return item.url;
+				if (!item || item.size <= 1000000 || !item.url || item.ts < sendTs) continue;
+				if (initial.includes(item.url) || ignored.includes(item.url) || baselineSizes.includes(item.size)) continue;
+				const attached = allPageVideos.find(v => (v.src || v.currentSrc) === item.url);
+				if (attached) {
+					if (!isCandidateVideo(attached)) continue;
+					if (nextOtherVidNode && (attached.compareDocumentPosition(nextOtherVidNode) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) continue;
 				}
+				return item.url;
 			}
 
 			return '';
 		})()`, string(vidBytes))
 
-		var targetBlobURL string
-		var matchedMeta MuseUpstreamMeta
-		var protoFound bool
-		if protoRes, pErr := resolveMuseProtoVideo(ctx, MuseUpstreamMeta{
-			VidID:        vidID,
-			AccountEmail: sess.Email,
-		}, ""); pErr == nil && protoRes != nil && protoRes.Found {
-			protoFound = true
-			matchedMeta = toMuseUpstreamMeta(protoRes, vidID, sess.Email)
-			p.setTaskUpstreamMeta(taskID, matchedMeta)
-			if protoRes.BlobURL != "" {
-				targetBlobURL = protoRes.BlobURL
-				log.Printf("[MetaMuse CDP %s] 协议层精准命中成片 (%s, seq=%d, bytes=%d): %s",
-					taskID, protoRes.Tier, protoRes.Asset.Seq, protoRes.Asset.ByteLen, targetBlobURL)
-			} else {
-				log.Printf("[MetaMuse CDP %s] 协议层命中成片元数据 (%s, seq=%d, bytes=%d, path=%q)，尝试获取完整视频流...",
-					taskID, protoRes.Tier, matchedMeta.UpstreamSeq, matchedMeta.ExpectedBytes, matchedMeta.UpstreamAssetPath)
-			}
-		}
-		if targetBlobURL == "" {
-			targetBlobURL, _ = chromedp.Run(ctx, chromedp.Evaluate[string](checkExpr))
+		var liveHist []MuseChatMessage
+		if i%2 == 1 {
+			liveHist = fetchMuseProtoHistoryAfterSeq(ctx, baseline.SessionID, baseline.MaxSeq, true)
 		}
 
-		if targetBlobURL != "" || (protoFound && (matchedMeta.UpstreamAssetURL != "" || matchedMeta.UpstreamAssetPath != "")) {
-			log.Printf("[MetaMuse CDP %s] 命中新生成视频来源 (blob=%q, assetURL=%q, 耗时 %s)，正在拉取并校验完整 MP4...",
-				taskID, targetBlobURL, matchedMeta.UpstreamAssetURL, elapsed)
+		protoRes, pErr := resolveMuseProtoVideoWithOpts(ctx, MuseUpstreamMeta{
+			VidID:        vidID,
+			AccountEmail: sess.Email,
+		}, museProtoMatchOpts{
+			Mode:             "generate",
+			Prompt:           prompt,
+			ActiveSessionID:  baseline.SessionID,
+			Baseline:         baseline,
+			IgnoredAssetKeys: ignoredAssetKeys,
+		}, liveHist)
+
+		if pErr == nil && protoRes != nil && protoRes.Found && protoRes.Asset != nil {
+			matchedMeta := toMuseUpstreamMeta(protoRes, vidID, sess.Email)
+			if matchedMeta.UpstreamSessionID == "" && baseline.SessionID != "" {
+				matchedMeta.UpstreamSessionID = baseline.SessionID
+			}
+			targetBlobURL := protoRes.BlobURL
+			if targetBlobURL != "" {
+				log.Printf("[MetaMuse CDP %s] 协议层精准命中新成片 (%s, seq=%d, bytes=%d, path=%q): %s",
+					taskID, protoRes.Tier, protoRes.Asset.Seq, protoRes.Asset.ByteLen, matchedMeta.UpstreamAssetPath, targetBlobURL)
+			} else {
+				log.Printf("[MetaMuse CDP %s] 协议层命中新成片元数据 (%s, seq=%d, bytes=%d, path=%q)，尝试获取完整视频流...",
+					taskID, protoRes.Tier, matchedMeta.UpstreamSeq, matchedMeta.ExpectedBytes, matchedMeta.UpstreamAssetPath)
+			}
 			p.updateCDPTask(taskID, "RUNNING", 96, "", "")
 
 			dlCtx, dlCancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -3079,7 +3111,14 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 
 			if acqErr == nil && strings.HasPrefix(acquiredB64, "data:") {
 				if owner, ok := p.claimVideoHash(taskID, acquiredB64); !ok {
-					log.Printf("[MetaMuse CDP %s] 视频内容指纹已被任务 %s 认领（防串号拦截），忽略 %s 并继续等待属于 %s 的产物...", taskID, owner, targetBlobURL, vidID)
+					log.Printf("[MetaMuse CDP %s] 视频内容指纹已被任务 %s 认领（防串号拦截），拉黑该资产 path=%q seq=%d 并继续等待属于 %s 的产物...",
+						taskID, owner, matchedMeta.UpstreamAssetPath, matchedMeta.UpstreamSeq, vidID)
+					for _, k := range museAssetIgnoreKey(matchedMeta.UpstreamSessionID, matchedMeta.UpstreamMsgID, matchedMeta.UpstreamSeq, matchedMeta.UpstreamAssetPath, matchedMeta.UpstreamAssetURL) {
+						ignoredAssetKeys[k] = true
+					}
+					if lastVerifiedMeta != nil && lastVerifiedMeta.UpstreamAssetPath == matchedMeta.UpstreamAssetPath {
+						lastVerifiedMeta = nil
+					}
 					if targetBlobURL != "" {
 						_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
 							window.__muse_ignored_urls = window.__muse_ignored_urls || [];
@@ -3089,13 +3128,54 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 					}
 					continue
 				}
+				p.setTaskUpstreamMeta(taskID, matchedMeta)
 				newVideoBase64 = acquiredB64
-				log.Printf("[MetaMuse CDP %s] 成功无损提取并认领真实成片 Base64 视频流 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
+				log.Printf("[MetaMuse CDP %s] 成功无损提取并认领真实成片 Base64 视频流 [VID=%s, path=%q]，大小: %d 字符",
+					taskID, vidID, matchedMeta.UpstreamAssetPath, len(newVideoBase64))
 				break
 			} else if strings.HasPrefix(acqDetail, "too_small:") {
 				log.Printf("[MetaMuse CDP %s] 抓取到视频数据过小 (%s)，疑似吉祥物 Avatar 动作，继续等待真实成片...", taskID, acqDetail)
 			} else {
-				log.Printf("[MetaMuse CDP %s] 拉取完整视频尚未就绪 (err=%v, detail=%s)，继续重试...", taskID, acqErr, acqDetail)
+				cpMeta := matchedMeta
+				lastVerifiedMeta = &cpMeta
+				log.Printf("[MetaMuse CDP %s] 协议层已校验新资产但拉取完整视频尚未就绪 (err=%v, detail=%s)，继续重试...", taskID, acqErr, acqDetail)
+			}
+		} else {
+			// 协议层未命中时才走 DOM 严格隔离匹配，绝不混用未匹配的协议元数据
+			domBlobURL, _ := chromedp.Run(ctx, chromedp.Evaluate[string](checkExpr))
+			if domBlobURL != "" {
+				log.Printf("[MetaMuse CDP %s] DOM 严格隔离命中新生成视频来源 (blob=%q, 耗时 %s)，正在拉取并校验完整 MP4...",
+					taskID, domBlobURL, elapsed)
+				p.updateCDPTask(taskID, "RUNNING", 96, "", "")
+
+				domMeta := MuseUpstreamMeta{
+					VidID:             vidID,
+					AccountEmail:      sess.Email,
+					UpstreamSessionID: baseline.SessionID,
+				}
+				dlCtx, dlCancel := context.WithTimeout(context.Background(), 90*time.Second)
+				acquiredB64, acqDetail, acqErr := p.acquireCompleteMuseVideoDataURL(dlCtx, ctx, sess, domBlobURL, domMeta)
+				dlCancel()
+
+				if acqErr == nil && strings.HasPrefix(acquiredB64, "data:") {
+					if owner, ok := p.claimVideoHash(taskID, acquiredB64); !ok {
+						log.Printf("[MetaMuse CDP %s] DOM 视频内容指纹已被任务 %s 认领（防串号拦截），忽略 %s 并继续等待属于 %s 的产物...", taskID, owner, domBlobURL, vidID)
+						_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
+							window.__muse_ignored_urls = window.__muse_ignored_urls || [];
+							window.__muse_ignored_urls.push(%q);
+							return 'ok';
+						})()`, domBlobURL)))
+						continue
+					}
+					p.setTaskUpstreamMeta(taskID, domMeta)
+					newVideoBase64 = acquiredB64
+					log.Printf("[MetaMuse CDP %s] 通过 DOM 隔离模式成功无损提取并认领真实成片 Base64 视频流 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
+					break
+				} else if strings.HasPrefix(acqDetail, "too_small:") {
+					log.Printf("[MetaMuse CDP %s] 抓取到视频数据过小 (%s)，疑似吉祥物 Avatar 动作，继续等待真实成片...", taskID, acqDetail)
+				} else {
+					log.Printf("[MetaMuse CDP %s] 拉取 DOM 视频尚未就绪 (err=%v, detail=%s)，继续重试...", taskID, acqErr, acqDetail)
+				}
 			}
 		}
 
@@ -3105,6 +3185,9 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	}
 
 	if newVideoBase64 == "" || !strings.HasPrefix(newVideoBase64, "data:") {
+		if lastVerifiedMeta != nil {
+			p.setTaskUpstreamMeta(taskID, *lastVerifiedMeta)
+		}
 		errMsg := fmt.Sprintf("等待出片超时 (耗时 %s)，未能捕获官方新视频流", time.Since(startTime).Round(time.Second))
 		p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 		p.reportStatus(sessIdx, false, false, errMsg)
@@ -3469,8 +3552,8 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	}
 
 	installMuseProtoHook(bCtx)
-	targetNavURL := "https://muse.ai" + buildMuseChatRoutePath(meta.UpstreamSessionID, strings.TrimSpace(meta.UpstreamSessionID) == "")
-	if _, err := chromedp.Run(bCtx, chromedp.Navigate(targetNavURL)); err != nil {
+	// 先加载主页面确保认证与 Noise-XX 网关就绪，避免将主会话 session_id 误拼为 /thread/<primary_id>
+	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/")); err != nil {
 		return "", meta, fmt.Errorf("载入 Muse 官方页面失败: %w", err)
 	}
 	ensureMuseProtoHook(bCtx)
@@ -3493,7 +3576,50 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	}
 
 	// 等待历史对话气泡与视频资源水合完成
-	time.Sleep(5 * time.Second)
+	time.Sleep(4 * time.Second)
+
+	// 探测目标会话是否属于非主对话子线程，并通过 Noise-XX RPC 拉取完整权威服务端历史消息（防初始视口截断）
+	resolvedSessionID := strings.TrimSpace(meta.UpstreamSessionID)
+	isPrimaryTarget := true
+	if resolvedSessionID != "" {
+		listCtx, listCancel := context.WithTimeout(ctx, 8*time.Second)
+		if rawSess, sErr := callMuseNoiseRPC(listCtx, bCtx, "sessions.list", map[string]any{"include_peer_sidechats": true}); sErr == nil {
+			if sessions, pErr := parseMuseChatSessionsJSON(rawSess); pErr == nil {
+				for _, item := range sessions {
+					if item.SessionID == resolvedSessionID {
+						isPrimaryTarget = item.IsPrimary
+						break
+					}
+				}
+			}
+		}
+		listCancel()
+	}
+	if !isPrimaryTarget && resolvedSessionID != "" {
+		threadURL := "https://muse.ai" + buildMuseChatRoutePath(resolvedSessionID, false)
+		if _, navErr := chromedp.Run(bCtx, chromedp.Navigate(threadURL)); navErr == nil {
+			ensureMuseProtoHook(bCtx)
+			time.Sleep(4 * time.Second)
+		}
+	}
+	rpcHistory := fetchMuseProtoRescueHistory(bCtx, resolvedSessionID, isPrimaryTarget, vidID, 4)
+	if !isPrimaryTarget && vidID != "" {
+		hasVidInThread := false
+		upperVid := strings.ToUpper(vidID)
+		for _, m := range rpcHistory {
+			if strings.Contains(strings.ToUpper(m.Text), upperVid) {
+				hasVidInThread = true
+				break
+			}
+		}
+		if !hasVidInThread {
+			// 若目标子线程中不含该 VID，补充查询主会话以防历史 upstream_session_id 已被污染
+			primaryHist := fetchMuseProtoRescueHistory(bCtx, "", true, vidID, 3)
+			if len(primaryHist) > 0 {
+				rpcHistory = append(rpcHistory, primaryHist...)
+			}
+		}
+	}
 
 	cleanPrefix := ""
 	if r := []rune(strings.TrimSpace(prompt)); len(r) > 0 {
@@ -3508,9 +3634,11 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 		const vidRe = /\bVID-[A-Z0-9]{6,}\b/g;
 
 		const hasOtherVid = (text) => {
-			if (!text || !vid) return false;
+			if (!text) return false;
 			const matches = text.match(vidRe);
-			return matches ? matches.some(m => m !== vid) : false;
+			if (!matches) return false;
+			if (!vid) return true;
+			return matches.some(m => m !== vid);
 		};
 
 		const getVideoSrc = (v) => {
@@ -3547,49 +3675,59 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 				return JSON.stringify({ url: '', reason: 'no_vid_nodes', totalVideos: rawVideos.length, candVideos: mainVideos.length, hasMain: !!mainEl });
 			}
 
-			const anchorNode = vidNodes[vidNodes.length - 1];
 			const userNode = vidNodes[0];
+			const anchorNode = vidNodes[vidNodes.length - 1];
 			try { anchorNode.scrollIntoView({ block: 'center' }); } catch (e) {}
 
-			// 1) 优先从 anchorNode 所属独立回复容器找视频
-			let turnBox = anchorNode.parentElement;
-			for (let hop = 0; hop < 8 && turnBox && turnBox.tagName !== 'MAIN' && turnBox.tagName !== 'BODY'; hop++) {
-				if (turnBox !== anchorNode && vidNodes.length > 1 && turnBox.contains(userNode)) {
-					break;
-				}
-				if (hasOtherVid(turnBox.innerText || '')) {
-					break;
-				}
-				const turnVideos = Array.from(turnBox.querySelectorAll('video')).filter(isCandidateVideo);
-				if (turnVideos.length > 0) {
-					return JSON.stringify({ url: getVideoSrc(turnVideos[0]), reason: 'turn_box', vidNodes: vidNodes.length, candVideos: mainVideos.length });
-				}
-				turnBox = turnBox.parentElement;
-			}
-
-			// 2) 限定在 anchorNode 之后、下一个不同 VID-* 节点之前
+			// 严格确定下界（userNode 之后）与上界（下一个不同 VID-* 节点之前）
 			const otherVidNodes = Array.from(document.querySelectorAll('p, span, div')).filter(el => {
 				if (el.closest('aside') || el.tagName === 'TEXTAREA' || el.closest('textarea')) return false;
-				if ((anchorNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+				if ((userNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
 				const t = (el.innerText || '').trim();
 				return t.length < 2000 && hasOtherVid(t);
 			});
 			const nextOther = otherVidNodes.length > 0 ? otherVidNodes[0] : null;
-			const bounded = mainVideos.filter(v => {
-				if ((anchorNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+
+			const isStrictlyInTurn = (v) => {
+				if ((userNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
 				if (nextOther && (v.compareDocumentPosition(nextOther) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+				return true;
+			};
+
+			// 1) 仅当助手回复也包含本任务 VID (vidNodes.length > 1) 时，才在回复独立容器 turnBox 内找视频，且强制位于 userNode 之后
+			if (vidNodes.length > 1) {
+				let turnBox = anchorNode.parentElement;
+				for (let hop = 0; hop < 8 && turnBox && turnBox.tagName !== 'MAIN' && turnBox.tagName !== 'BODY'; hop++) {
+					if (turnBox !== anchorNode && turnBox.contains(userNode)) {
+						break;
+					}
+					if (hasOtherVid(turnBox.innerText || '')) {
+						break;
+					}
+					const turnVideos = Array.from(turnBox.querySelectorAll('video')).filter(v => isCandidateVideo(v) && isStrictlyInTurn(v));
+					if (turnVideos.length > 0) {
+						return JSON.stringify({ url: getVideoSrc(turnVideos[0]), reason: 'turn_box', vidNodes: vidNodes.length, candVideos: mainVideos.length });
+					}
+					turnBox = turnBox.parentElement;
+				}
+			}
+
+			// 2) 限定在 anchorNode 之后、下一个不同 VID-* 节点之前
+			const bounded = mainVideos.filter(v => {
+				if (!isStrictlyInTurn(v)) return false;
+				if ((anchorNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
 				return true;
 			});
 			if (bounded.length > 0) {
 				return JSON.stringify({ url: getVideoSrc(bounded[0]), reason: 'bounded', vidNodes: vidNodes.length, candVideos: mainVideos.length });
 			}
 
-			// 3) 若 anchorNode 之后暂无视频但容器内存在延迟加载视频，尝试滚动并触发加载
+			// 3) 若 anchorNode 之后暂无已水合视频但容器内存在延迟加载视频，尝试滚动并触发加载
 			const allAfter = Array.from(document.querySelectorAll('video')).filter(v => {
 				const outer = v.outerHTML || '';
 				if (outer.includes('hatch-avatar') || outer.includes('avatar') || v.closest('[data-hatch-avatar]') || v.closest('aside')) return false;
+				if (!isStrictlyInTurn(v)) return false;
 				if ((anchorNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
-				if (nextOther && (v.compareDocumentPosition(nextOther) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
 				return true;
 			});
 			if (allAfter.length > 0) {
@@ -3603,18 +3741,29 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 			return JSON.stringify({ url: '', reason: 'vid_found_no_video', vidNodes: vidNodes.length, totalVideos: rawVideos.length, candVideos: mainVideos.length, hasMain: !!mainEl });
 		}
 
-		// 兼容无 vidID 的历史任务：按提示词前缀锚定最后一次出现的位置
+		// 兼容无 vidID 的历史任务：按提示词前缀锚定最后一次出现的位置（并严禁跨越后续带 VID-* 的新任务）
 		if (prefix) {
 			const promptNodes = Array.from(document.querySelectorAll('p, span, div')).filter(el => {
 				if (el.closest('aside') || el.tagName === 'TEXTAREA' || el.closest('textarea')) return false;
 				const t = (el.innerText || '').trim();
-				if (!t.includes(prefix) || t.length >= 2000) return false;
+				if (!t.includes(prefix) || t.length >= 2000 || hasOtherVid(t)) return false;
 				return !Array.from(el.children).some(c => (c.innerText || '').includes(prefix));
 			});
 			if (promptNodes.length > 0) {
 				const pNode = promptNodes[promptNodes.length - 1];
 				try { pNode.scrollIntoView({ block: 'center' }); } catch (e) {}
-				const after = mainVideos.filter(v => (pNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+				const nextVidNodes = Array.from(document.querySelectorAll('p, span, div')).filter(el => {
+					if (el.closest('aside') || el.tagName === 'TEXTAREA' || el.closest('textarea')) return false;
+					if ((pNode.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+					const t = (el.innerText || '').trim();
+					return t.length < 2000 && hasOtherVid(t);
+				});
+				const nextOther = nextVidNodes.length > 0 ? nextVidNodes[0] : null;
+				const after = mainVideos.filter(v => {
+					if ((pNode.compareDocumentPosition(v) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+					if (nextOther && (v.compareDocumentPosition(nextOther) & Node.DOCUMENT_POSITION_FOLLOWING) === 0) return false;
+					return true;
+				});
 				if (after.length > 0) {
 					return JSON.stringify({ url: getVideoSrc(after[0]), reason: 'prefix_after' });
 				}
@@ -3627,33 +3776,62 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	var targetURL string
 	var lastDiag string
 	var protoFound bool
+	cleanBaseMeta := MuseUpstreamMeta{
+		VidID:             vidID,
+		AccountEmail:      sess.Email,
+		UpstreamSessionID: resolvedSessionID,
+	}
+	verifiedMeta := cleanBaseMeta
 
-	// 1) 协议层优先抢救：直接按持久化元数据 / chat_events 匹配资产，若离屏未水合 Blob 则滚动触发加载
-	if protoRes, pErr := resolveMuseProtoVideo(bCtx, meta, cleanPrefix); pErr == nil && protoRes != nil && protoRes.Found {
+	// 1) 协议层严格抢救：优先按 VID 定位精确轮次，绝不盲信可能被旧版本污染的 saved_meta
+	rescueMatchOpts := museProtoMatchOpts{
+		Mode:            "rescue",
+		Prompt:          prompt,
+		PromptPrefix:    cleanPrefix,
+		ActiveSessionID: resolvedSessionID,
+	}
+	protoRes, pErr := resolveMuseProtoVideoWithOpts(bCtx, meta, rescueMatchOpts, rpcHistory)
+	if pErr == nil && protoRes != nil && protoRes.Found && protoRes.Asset != nil {
 		protoFound = true
-		meta = toMuseUpstreamMeta(protoRes, vidID, sess.Email)
-		log.Printf("[MetaMuse Rescue %s] 协议层命中历史资产 (%s, path=%q, expectedBytes=%d, blob=%q)",
-			saveTaskID, protoRes.Tier, meta.UpstreamAssetPath, meta.ExpectedBytes, protoRes.BlobURL)
+		verifiedMeta = toMuseUpstreamMeta(protoRes, vidID, sess.Email)
+		if verifiedMeta.UpstreamSessionID == "" && resolvedSessionID != "" {
+			verifiedMeta.UpstreamSessionID = resolvedSessionID
+		}
+		log.Printf("[MetaMuse Rescue %s] 协议层精准命中历史资产 (%s, seq=%d, path=%q, expectedBytes=%d, blob=%q)",
+			saveTaskID, protoRes.Tier, verifiedMeta.UpstreamSeq, verifiedMeta.UpstreamAssetPath, verifiedMeta.ExpectedBytes, protoRes.BlobURL)
 		if protoRes.BlobURL != "" {
 			targetURL = protoRes.BlobURL
 		} else {
-			scrollToMuseProtoHint(bCtx, meta, cleanPrefix)
-			for waitBlob := 0; waitBlob < 8; waitBlob++ {
-				time.Sleep(2 * time.Second)
-				if retryRes, rErr := resolveMuseProtoVideo(bCtx, meta, cleanPrefix); rErr == nil && retryRes != nil && retryRes.BlobURL != "" {
+			scrollToMuseProtoHint(bCtx, verifiedMeta, cleanPrefix)
+			for waitBlob := 0; waitBlob < 4; waitBlob++ {
+				time.Sleep(1500 * time.Millisecond)
+				if retryRes, rErr := resolveMuseProtoVideoWithOpts(bCtx, verifiedMeta, rescueMatchOpts, rpcHistory); rErr == nil && retryRes != nil && retryRes.BlobURL != "" {
 					targetURL = retryRes.BlobURL
 					log.Printf("[MetaMuse Rescue %s] 滚动触发水合成功，命中 Blob: %s", saveTaskID, targetURL)
 					break
 				}
-				if waitBlob == 2 {
-					scrollToMuseProtoHint(bCtx, meta, cleanPrefix)
+				if waitBlob == 1 {
+					scrollToMuseProtoHint(bCtx, verifiedMeta, cleanPrefix)
 				}
 			}
 		}
+	} else if pErr == nil && protoRes != nil && protoRes.VIDTurnFound {
+		// 已在权威对话流中精确定位到本任务 VID 所属轮次，但该轮次下没有视频产物：
+		// 严禁继续回退到历史 saved_meta 或 DOM 兜底抓其他视频，并清理已污染的资产元数据！
+		if protoRes.VIDSessionID != "" {
+			cleanBaseMeta.UpstreamSessionID = protoRes.VIDSessionID
+		}
+		log.Printf("[MetaMuse Rescue %s] 已定位到 %s 对话轮次 (seq=%d, session=%s)，但该轮次下无视频产物，已拒绝拉取其他历史视频",
+			saveTaskID, vidID, protoRes.VIDUserSeq, cleanBaseMeta.UpstreamSessionID)
+		return "", cleanBaseMeta, fmt.Errorf("未匹配到本轮视频：已在账号 %s 的 Muse 对话中定位到 %s（seq=%d），但该轮次下暂无视频产物，已拒绝拉取其他轮次历史视频（可在 Muse 对话中手动选定）",
+			sess.Email, vidID, protoRes.VIDUserSeq)
+	} else if pErr == nil && protoRes != nil && protoRes.SavedMetaRejected {
+		log.Printf("[MetaMuse Rescue %s] 检测到历史持久化元数据与当前任务不一致 (vid=%s, saved_path=%q, saved_seq=%d)，已拒绝盲信并清除脏元数据",
+			saveTaskID, vidID, meta.UpstreamAssetPath, meta.UpstreamSeq)
 	}
 
-	// 2) DOM 匹配兜底（仅当协议层未获取到 Blob URL 且暂无可用直链/沙箱路径时启用）
-	for retry := 0; retry < 10 && targetURL == "" && !(protoFound && (meta.UpstreamAssetURL != "" || meta.UpstreamAssetPath != "")); retry++ {
+	// 2) DOM 严格边界匹配兜底（仅当协议层未命中且未确认该 VID 轮次无视频时启用）
+	for retry := 0; retry < 8 && targetURL == "" && !(protoFound && (verifiedMeta.UpstreamAssetURL != "" || verifiedMeta.UpstreamAssetPath != "")); retry++ {
 		rawRes, _ := chromedp.Run(bCtx, chromedp.Evaluate[string](rescueExpr))
 		if rawRes != "" {
 			var parsed struct {
@@ -3667,7 +3845,11 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 				lastDiag = rawRes
 				if parsed.URL != "" {
 					targetURL = parsed.URL
-					log.Printf("[MetaMuse Rescue %s] 命中目标视频 (%s): %s", saveTaskID, parsed.Reason, targetURL)
+					log.Printf("[MetaMuse Rescue %s] DOM 严格边界命中目标视频 (%s): %s", saveTaskID, parsed.Reason, targetURL)
+					break
+				}
+				if parsed.Reason == "vid_found_no_video" && retry >= 2 {
+					// 已明确在 DOM 中找到 VID 节点但该轮次无视频，提前结束避免无效重试
 					break
 				}
 				// 若尚未找到 vid 节点，尝试向上滚动历史对话流或切换至 "muse video" 工作空间
@@ -3696,21 +3878,27 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if targetURL == "" && !(protoFound && (meta.UpstreamAssetURL != "" || meta.UpstreamAssetPath != "")) {
-		log.Printf("[MetaMuse Rescue %s] 抢救未命中: account=%s vid=%s diag=%s", saveTaskID, sess.Email, vidID, lastDiag)
-		return "", meta, fmt.Errorf("未在账号 %s 的 Muse 对话流中找到匹配视频 (vid=%s, diag=%s)", sess.Email, vidID, lastDiag)
+	if targetURL == "" && !(protoFound && (verifiedMeta.UpstreamAssetURL != "" || verifiedMeta.UpstreamAssetPath != "")) {
+		log.Printf("[MetaMuse Rescue %s] 抢救未命中: account=%s vid=%s savedMetaRejected=%t diag=%s",
+			saveTaskID, sess.Email, vidID, protoRes != nil && protoRes.SavedMetaRejected, lastDiag)
+		if protoRes != nil && protoRes.SavedMetaRejected {
+			return "", cleanBaseMeta, fmt.Errorf("未匹配到本轮视频（历史元数据与任务 %s 校验不一致，已拒绝拉取无关历史视频；可在 Muse 对话中手动选定, diag=%s）", vidID, lastDiag)
+		}
+		return "", cleanBaseMeta, fmt.Errorf("未匹配到本轮视频（可在 Muse 对话中手动选定；account=%s, vid=%s, diag=%s）", sess.Email, vidID, lastDiag)
 	}
 
-	extractedB64, detail, acqErr := p.acquireCompleteMuseVideoDataURL(ctx, bCtx, sess, targetURL, meta)
+	// 注意：此处仅传递经校验的 verifiedMeta（绝不把未通过校验的原始 meta.UpstreamAssetPath/URL 透传给下载器）
+	extractedB64, detail, acqErr := p.acquireCompleteMuseVideoDataURL(ctx, bCtx, sess, targetURL, verifiedMeta)
 	if acqErr != nil || !strings.HasPrefix(extractedB64, "data:") {
-		return "", meta, fmt.Errorf("抢救提取视频流失败 (target=%s, err=%v, detail=%s)", targetURL, acqErr, detail)
+		return "", verifiedMeta, fmt.Errorf("抢救提取视频流失败 (target=%s, err=%v, detail=%s)", targetURL, acqErr, detail)
 	}
 
 	videoURL, saveErr := saveMuseBase64VideoFile(saveTaskID, extractedB64)
 	if saveErr != nil {
-		return "", meta, saveErr
+		return "", verifiedMeta, saveErr
 	}
-	log.Printf("[MetaMuse Rescue %s] 成功从账号 %s 抢救拉取视频 [VID=%s] -> %s", saveTaskID, sess.Email, vidID, videoURL)
+	log.Printf("[MetaMuse Rescue %s] 成功从账号 %s 抢救拉取视频 [VID=%s, path=%q] -> %s",
+		saveTaskID, sess.Email, vidID, verifiedMeta.UpstreamAssetPath, videoURL)
 	p.reportStatus(sessIdx, true, false, "")
-	return videoURL, meta, nil
+	return videoURL, verifiedMeta, nil
 }
