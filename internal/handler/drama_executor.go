@@ -143,7 +143,7 @@ func (e *GatewayDramaExecutor) imageProviderForModel(model string) string {
 		return "dashscope"
 	case strings.Contains(m, "jimeng"):
 		return "jimeng"
-	case strings.Contains(m, "grok"):
+	case isGrokModelWithRegistry(e.registry, model):
 		return "grok"
 	case strings.Contains(m, "imagen") || strings.Contains(m, "nano-banana") || strings.Contains(m, "gemini"):
 		return "gemini"

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	officialtypes "ai-web-free/typings/official"
 )
 
 func TestGrokLeaseAccountPrioritizesHealthyAndSkipsExpired(t *testing.T) {
@@ -636,5 +637,266 @@ func TestDecodeGrokCredentialLLMJSONStripsReasoning(t *testing.T) {
 	}
 	if len(parsed.Results) != 1 || parsed.Results[0].Kind != "unknown" {
 		t.Fatalf("unexpected parsed result: %+v", parsed.Results)
+	}
+}
+
+func TestGrokChatCompletionMultiAccountFailover(t *testing.T) {
+	var seenCookies []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/app-chat/conversations/new" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		cookie := r.Header.Get("Cookie")
+		seenCookies = append(seenCookies, cookie)
+		switch {
+		case strings.Contains(cookie, "tok-401"):
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":16,"message":"Invalid credentials"}}`))
+		case strings.Contains(cookie, "tok-429"):
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":8,"message":"Rate limited"}}`))
+		case strings.Contains(cookie, "tok-500"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"Upstream temporary error"}}`))
+		case strings.Contains(cookie, "tok-ok"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"result\":{\"response\":{\"token\":\"Hello\"}}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"result\":{\"response\":{\"token\":\" Grok\"}}}\n\n"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer ts.Close()
+
+	p := NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	added := p.AddAccounts([]string{
+		"a1@example.com----sso=tok-401; sso-rw=tok-401",
+		"a2@example.com----sso=tok-429; sso-rw=tok-429",
+		"a3@example.com----sso=tok-500; sso-rw=tok-500",
+		"a4@example.com----sso=tok-ok; sso-rw=tok-ok",
+	}, false)
+	if added != 4 {
+		t.Fatalf("expected 4 accounts added, got %d", added)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ch, closeFn, err := p.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model: "grok-3",
+		Messages: []officialtypes.APIMessage{
+			{Role: "user", Content: officialtypes.MessageContent{TextValue: "hi"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected ChatCompletion failover to succeed, got err: %v", err)
+	}
+	defer closeFn()
+
+	var sb strings.Builder
+	for tok := range ch {
+		sb.WriteString(tok)
+	}
+	if sb.String() != "Hello Grok" {
+		t.Fatalf("expected 'Hello Grok', got %q", sb.String())
+	}
+	if len(seenCookies) != 4 {
+		t.Fatalf("expected 4 account attempts, got %d (%v)", len(seenCookies), seenCookies)
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.findGrokAccountLocked("grok-a1").Status != accounts.StatusExpired {
+		t.Fatalf("expected a1 StatusExpired, got %s", p.findGrokAccountLocked("grok-a1").Status)
+	}
+	a2 := p.findGrokAccountLocked("grok-a2")
+	if a2.Status != accounts.StatusRateLimited || !a2.IsInCooldown(time.Now()) {
+		t.Fatalf("expected a2 StatusRateLimited in cooldown, got status=%s cooldown=%v", a2.Status, a2.CooldownUntil)
+	}
+	a3 := p.findGrokAccountLocked("grok-a3")
+	if a3.Status != accounts.StatusActive || a3.FailedCalls != 1 {
+		t.Fatalf("expected a3 to remain active with FailedCalls=1, got status=%s failed=%d", a3.Status, a3.FailedCalls)
+	}
+	a4 := p.findGrokAccountLocked("grok-a4")
+	if a4.Status != accounts.StatusActive || a4.LastError != "" {
+		t.Fatalf("expected a4 active with empty LastError, got status=%s err=%q", a4.Status, a4.LastError)
+	}
+}
+
+func TestGrokChatCompletionModelSpecificVsAccountRateLimit429(t *testing.T) {
+	var upstreamModels []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rest/app-chat/conversations/new" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload struct {
+			ModelName string `json:"modelName"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		upstreamModels = append(upstreamModels, payload.ModelName)
+		cookie := r.Header.Get("Cookie")
+
+		if strings.Contains(cookie, "tok-free") {
+			switch payload.ModelName {
+			case "grok-420":
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":8,"message":"You have reached your limit for grok-420. Upgrade to SuperGrok or try grok-3."}}`))
+				return
+			case "grok-4-1-thinking-1129":
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":8,"message":"Free tier quota exceeded for thinking mode"}}`))
+				return
+			case "grok-3":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"result\":{\"response\":{\"token\":\"grok-3 ok\"}}}\n\n"))
+				return
+			}
+		}
+
+		if strings.Contains(cookie, "tok-global429") {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":8,"message":"Rate limited"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer ts.Close()
+
+	// 1. Model-specific 429 on grok-420 and grok-4-1-thinking-1129 must NOT cool down the account for grok-3.
+	p := NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	p.AddAccounts([]string{"free1@example.com----sso=tok-free; sso-rw=tok-free"}, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, _, err := p.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model:    "grok-420",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "hi"}}},
+	}); err == nil {
+		t.Fatalf("expected error on grok-420 429")
+	}
+
+	p.mu.RLock()
+	acct := p.accounts[0]
+	statusAfter420 := acct.Status
+	globalCooldownAfter420 := acct.IsInCooldown(time.Now())
+	modelCooldown420 := acct.IsModelInCooldown("grok-420", time.Now())
+	modelCooldownGrok3 := acct.IsModelInCooldown("grok-3", time.Now())
+	p.mu.RUnlock()
+
+	if statusAfter420 != accounts.StatusActive || globalCooldownAfter420 {
+		t.Fatalf("model-specific 429 must not cool down whole account: status=%s globalCooldown=%v", statusAfter420, globalCooldownAfter420)
+	}
+	if !modelCooldown420 || modelCooldownGrok3 {
+		t.Fatalf("expected cooldown scoped to grok-420 only, got grok-420=%v grok-3=%v", modelCooldown420, modelCooldownGrok3)
+	}
+
+	if _, _, err := p.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model:    "grok-4-1-thinking-1129",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "think"}}},
+	}); err == nil {
+		t.Fatalf("expected error on grok-4-1-thinking-1129 429")
+	}
+
+	// grok-420 retry should be skipped in-memory without hitting upstream again
+	beforeSkipCount := len(upstreamModels)
+	if _, _, err := p.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model:    "grok-420",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "retry"}}},
+	}); !errors.Is(err, ErrNoGrokAccountAvailable) {
+		t.Fatalf("expected ErrNoGrokAccountAvailable while grok-420 is in model cooldown, got %v", err)
+	}
+	if len(upstreamModels) != beforeSkipCount {
+		t.Fatalf("expected cooled-down model request not to hit upstream")
+	}
+
+	// grok-3 must still work on the exact same account!
+	ch, closeFn, err := p.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model:    "grok-3",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "hello"}}},
+	})
+	if err != nil {
+		t.Fatalf("expected grok-3 to work despite grok-420 cooldown, got %v", err)
+	}
+	defer closeFn()
+	var out strings.Builder
+	for tok := range ch {
+		out.WriteString(tok)
+	}
+	if out.String() != "grok-3 ok" {
+		t.Fatalf("expected 'grok-3 ok', got %q", out.String())
+	}
+
+	// 2. True account-level 429 must still mark StatusRateLimited + global CooldownUntil
+	p2 := NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	p2.AddAccounts([]string{"global@example.com----sso=tok-global429; sso-rw=tok-global429"}, false)
+	if _, _, err := p2.ChatCompletion(ctx, officialtypes.APIRequest{
+		Model:    "grok-3",
+		Messages: []officialtypes.APIMessage{{Role: "user", Content: officialtypes.MessageContent{TextValue: "hi"}}},
+	}); err == nil {
+		t.Fatalf("expected error on global 429")
+	}
+	p2.mu.RLock()
+	acct2 := p2.accounts[0]
+	p2.mu.RUnlock()
+	if acct2.Status != accounts.StatusRateLimited || !acct2.IsInCooldown(time.Now()) {
+		t.Fatalf("expected global 429 to set StatusRateLimited + cooldown, got status=%s cooldown=%v", acct2.Status, acct2.CooldownUntil)
+	}
+}
+
+func TestGrokOwnsModelAndResolveUpstreamModel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"models": [
+				{"modelId": "grok-3", "modelMode": "MODEL_MODE_FAST"},
+				{"modelId": "imagine-agent-mode"},
+				{"modelId": "imagine-video-prompt-enhance"},
+				{"modelId": "build"},
+				{"modelId": "custom-xai-canvas"}
+			],
+			"defaultFreeModel": "grok-3"
+		}`)
+	}))
+	defer server.Close()
+
+	p := NewGrokProvider(nil, server.URL, "", accounts.PoolPolicy{})
+	for _, known := range []string{"grok-3", "grok-420", "imagine-agent-mode", "imagine-agent-mode-v2", "imagine-video-prompt-enhance", "build", "aurora"} {
+		if !p.OwnsModel(known) {
+			t.Fatalf("expected OwnsModel(%q) == true before RefreshModels", known)
+		}
+	}
+	for _, nonGrok := range []string{"", "auto", "gpt-4o", "gpt-image-1", "gemini-2.5-pro"} {
+		if p.OwnsModel(nonGrok) {
+			t.Fatalf("expected OwnsModel(%q) == false", nonGrok)
+		}
+	}
+
+	// Without explicit modelMode, imagine-agent-mode* resolves to executable grok-3 + MODEL_MODE_FAST
+	mImg, modeImg := p.resolveUpstreamModel(context.Background(), "imagine-agent-mode", true)
+	if mImg != "grok-3" || modeImg != "MODEL_MODE_FAST" {
+		t.Fatalf("expected imagine-agent-mode (image) -> (grok-3, MODEL_MODE_FAST), got (%q, %q)", mImg, modeImg)
+	}
+	mChat, modeChat := p.resolveUpstreamModel(context.Background(), "imagine-agent-mode-beta", false)
+	if mChat != "grok-3" || modeChat != "MODEL_MODE_FAST" {
+		t.Fatalf("expected imagine-agent-mode-beta (chat) -> (grok-3, MODEL_MODE_FAST), got (%q, %q)", mChat, modeChat)
+	}
+
+	if _, err := p.RefreshModels(context.Background()); err != nil {
+		t.Fatalf("RefreshModels failed: %v", err)
+	}
+	if !p.OwnsModel("custom-xai-canvas") {
+		t.Fatalf("expected OwnsModel to recognize refreshed catalog model custom-xai-canvas")
+	}
+	mBuild, modeBuild := p.resolveUpstreamModel(context.Background(), "build", false)
+	if mBuild != "build" || modeBuild != "MODEL_MODE_FAST" {
+		t.Fatalf("expected build -> (build, MODEL_MODE_FAST), got (%q, %q)", mBuild, modeBuild)
 	}
 }
