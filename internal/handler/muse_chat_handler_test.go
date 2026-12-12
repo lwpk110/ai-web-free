@@ -45,6 +45,8 @@ type stubMuseChatPlugin struct {
 	wsFilesRes         *provider.MuseWorkspaceListResult
 	lastWSScopeKey     string
 	lastWSDir          string
+	wsSyncRes          *provider.MuseSyncResult
+	lastWSSyncReq      provider.MuseSyncRequest
 }
 
 func (s *stubMuseChatPlugin) ListMuseChatSessions(_ context.Context, _ string) ([]provider.MuseChatSession, error) {
@@ -179,6 +181,14 @@ func (s *stubMuseChatPlugin) ListMuseWorkspaceFiles(ctx context.Context, account
 		return s.wsFilesRes, nil
 	}
 	return s.MetaMuseProvider.ListMuseWorkspaceFiles(ctx, accountID, scopeKey, workspaceDir)
+}
+
+func (s *stubMuseChatPlugin) SyncMuseWorkspaceAssets(ctx context.Context, accountID string, req provider.MuseSyncRequest) (*provider.MuseSyncResult, error) {
+	s.lastWSSyncReq = req
+	if s.wsSyncRes != nil {
+		return s.wsSyncRes, nil
+	}
+	return s.MetaMuseProvider.SyncMuseWorkspaceAssets(ctx, accountID, req)
 }
 
 func TestAdminMuseChatEndpoints(t *testing.T) {
@@ -857,5 +867,31 @@ func TestAdminMuseChatADR0028BindingsAndWorkspaceEndpoints(t *testing.T) {
 		confResp.RegisteredTask.SeriesID != "s1" ||
 		confResp.RegisteredTask.ShotID != "shot-1" {
 		t.Fatalf("expected ADR-0028 binding metadata on confirmed VideoTask, got %+v", confResp.RegisteredTask)
+	}
+
+	// 7. POST .../workspace/sync 显式按需懒同步端点
+	stub.wsSyncRes = &provider.MuseSyncResult{
+		AccountID:       "acct_1",
+		ScopeKey:        "drama:s1:ep01",
+		WorkspaceDir:    "/workspace/drama/s1/ep01",
+		ManifestPath:    "sandbox://workspace/drama/s1/ep01/manifest.md",
+		ManifestVersion: 4,
+		Synced: []provider.MuseWorkspaceFile{
+			{Path: "/workspace/drama/s1/ep01/refs/char_c1_a1b2c3d4.png", SandboxURI: "sandbox://workspace/drama/s1/ep01/refs/char_c1_a1b2c3d4.png", Synced: true, VaultAssetID: "va_c1"},
+		},
+		Skipped:         []provider.MuseWorkspaceFile{},
+		FallbackUploads: []provider.MuseFallbackUpload{},
+		ResolvedRefs:    []string{"sandbox://workspace/drama/s1/ep01/refs/char_c1_a1b2c3d4.png"},
+	}
+	syncBody, _ := json.Marshal(map[string]any{
+		"scope_key":       "drama:s1:ep01",
+		"vault_asset_ids": []string{"va_c1"},
+	})
+	reqSync := httptest.NewRequest(http.MethodPost, "/admin/api/v1/providers/meta_muse/accounts/acct_1/muse-chat/workspace/sync", bytes.NewReader(syncBody))
+	reqSync.Header.Set("Content-Type", "application/json")
+	wSync := httptest.NewRecorder()
+	router.ServeHTTP(wSync, reqSync)
+	if wSync.Code != http.StatusOK || !strings.Contains(wSync.Body.String(), `"va_c1"`) || stub.lastWSSyncReq.ScopeKey != "drama:s1:ep01" {
+		t.Fatalf("unexpected workspace/sync response: code=%d body=%s req=%+v", wSync.Code, wSync.Body.String(), stub.lastWSSyncReq)
 	}
 }

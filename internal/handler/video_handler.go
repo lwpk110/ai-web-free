@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -237,6 +238,7 @@ type VideoTask struct {
 	MuseWorkspaceDir  string    `json:"muse_workspace_dir,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	CompletedAt       time.Time `json:"completed_at,omitempty"`
+	museRoute         *provider.MuseRouteOptions
 }
 
 // LocalVideoArtifact 表示已落地本地磁盘的视频文件及其纯 Go 解析元数据。
@@ -314,39 +316,62 @@ func NewVideoHandler(reg *provider.Registry, auditLog *audit.RingBuffer) *VideoH
 
 // VideoGenerationRequest 视频生成请求体
 type VideoGenerationRequest struct {
-	Model          string   `json:"model"`
-	Prompt         string   `json:"prompt"`
-	ImageURL       string   `json:"image_url,omitempty"`
-	AudioURL       string   `json:"audio_url,omitempty"`
-	Duration       int      `json:"duration,omitempty"`
-	AspectRatio    string   `json:"aspect_ratio,omitempty"`
-	Resolution     string   `json:"resolution,omitempty"`
-	Wait           bool     `json:"wait,omitempty"`
-	NoMockFallback bool     `json:"no_mock_fallback,omitempty"`
-	ProjectID      string   `json:"project_id,omitempty"`
-	ProjectTitle   string   `json:"project_title,omitempty"`
-	RoleName       string   `json:"role_name,omitempty"`
-	ShotIndex      int      `json:"shot_index,omitempty"`
-	Source         string   `json:"source,omitempty"`
-	BatchID        string   `json:"batch_id,omitempty"`
-	DerivedFrom    []string `json:"derived_from,omitempty"`
-	ParentTaskID   string   `json:"parent_task_id,omitempty"`
-	RootTaskID     string   `json:"root_task_id,omitempty"`
+	Model                 string   `json:"model"`
+	Prompt                string   `json:"prompt"`
+	ImageURL              string   `json:"image_url,omitempty"`
+	AudioURL              string   `json:"audio_url,omitempty"`
+	Duration              int      `json:"duration,omitempty"`
+	AspectRatio           string   `json:"aspect_ratio,omitempty"`
+	Resolution            string   `json:"resolution,omitempty"`
+	Wait                  bool     `json:"wait,omitempty"`
+	NoMockFallback        bool     `json:"no_mock_fallback,omitempty"`
+	ProjectID             string   `json:"project_id,omitempty"`
+	ProjectTitle          string   `json:"project_title,omitempty"`
+	RoleName              string   `json:"role_name,omitempty"`
+	ShotIndex             int      `json:"shot_index,omitempty"`
+	Source                string   `json:"source,omitempty"`
+	BatchID               string   `json:"batch_id,omitempty"`
+	DerivedFrom           []string `json:"derived_from,omitempty"`
+	ParentTaskID          string   `json:"parent_task_id,omitempty"`
+	RootTaskID            string   `json:"root_task_id,omitempty"`
+	SeriesID              string   `json:"series_id,omitempty"`
+	EpisodeID             string   `json:"episode_id,omitempty"`
+	EpisodeNumber         int      `json:"episode_number,omitempty"`
+	ShotID                string   `json:"shot_id,omitempty"`
+	ScopeKey              string   `json:"scope_key,omitempty"`
+	MuseSessionMode       string   `json:"muse_session_mode,omitempty"`
+	WorkspaceDir          string   `json:"workspace_dir,omitempty"`
+	WorkspaceRefs         []string `json:"workspace_refs,omitempty"`
+	RequiredVaultAssetIDs []string `json:"required_vault_asset_ids,omitempty"`
+	MuseBindingID         string   `json:"muse_binding_id,omitempty"`
+	PreferredAccountID    string   `json:"preferred_account_id,omitempty"`
 }
 
 type resolvedVideoLineage struct {
-	ProjectID    string
-	ProjectTitle string
-	RoleName     string
-	ShotIndex    int
-	Source       string
-	BatchID      string
-	DerivedFrom  []string
-	ParentTaskID string
-	RootTaskID   string
+	ProjectID             string
+	ProjectTitle          string
+	RoleName              string
+	ShotIndex             int
+	Source                string
+	BatchID               string
+	DerivedFrom           []string
+	ParentTaskID          string
+	RootTaskID            string
+	SeriesID              string
+	EpisodeID             string
+	EpisodeNumber         int
+	ShotID                string
+	ScopeKey              string
+	MuseSessionMode       string
+	MuseBindingID         string
+	MuseSessionRole       string
+	MuseWorkspaceDir      string
+	WorkspaceRefs         []string
+	RequiredVaultAssetIDs []string
+	PreferredAccountID    string
 }
 
-func resolveVideoLineage(req VideoGenerationRequest) resolvedVideoLineage {
+func resolveVideoLineage(req VideoGenerationRequest, providerName, taskID string) resolvedVideoLineage {
 	gormDB := db.GetDB()
 	projectID := strings.TrimSpace(req.ProjectID)
 	projectTitle := strings.TrimSpace(req.ProjectTitle)
@@ -360,23 +385,187 @@ func resolveVideoLineage(req VideoGenerationRequest) resolvedVideoLineage {
 		source = "video_studio"
 	}
 	batchID := strings.TrimSpace(req.BatchID)
+	seriesID := strings.TrimSpace(req.SeriesID)
+	episodeID := strings.TrimSpace(req.EpisodeID)
+	episodeNumber := req.EpisodeNumber
+	shotID := strings.TrimSpace(req.ShotID)
+	parentTaskID := strings.TrimSpace(req.ParentTaskID)
+	rootTaskID := strings.TrimSpace(req.RootTaskID)
+	scopeKey := strings.TrimSpace(req.ScopeKey)
+	sessionMode := strings.TrimSpace(req.MuseSessionMode)
+	bindingID := strings.TrimSpace(req.MuseBindingID)
+	workspaceDir := strings.TrimSpace(req.WorkspaceDir)
+	preferredAccount := strings.TrimSpace(req.PreferredAccountID)
+
+	if parentTaskID != "" && gormDB != nil {
+		var pt db.VideoTaskRecord
+		if err := gormDB.Where("task_id = ? OR id = ?", parentTaskID, parentTaskID).Limit(1).Take(&pt).Error; err == nil {
+			if rootTaskID == "" {
+				rootTaskID = firstNonEmptyString(pt.RootTaskID, pt.TaskID)
+			}
+			if projectID == "" {
+				projectID = pt.ProjectID
+			}
+			if projectTitle == "" {
+				projectTitle = pt.ProjectTitle
+			}
+			if batchID == "" {
+				batchID = pt.BatchID
+			}
+			if seriesID == "" {
+				seriesID = pt.SeriesID
+			}
+			if episodeID == "" {
+				episodeID = pt.EpisodeID
+			}
+			if shotID == "" {
+				shotID = pt.ShotID
+			}
+			if workspaceDir == "" {
+				workspaceDir = pt.MuseWorkspaceDir
+			}
+			if preferredAccount == "" {
+				preferredAccount = pt.AccountEmail
+			}
+		}
+	}
+
 	derivedFrom := db.NormalizeDerivedFrom(req.DerivedFrom)
 	if len(derivedFrom) == 0 && (strings.TrimSpace(req.ImageURL) != "" || strings.TrimSpace(req.AudioURL) != "") && gormDB != nil {
 		derivedFrom = db.ResolveMediaDerivedFrom(gormDB, req.ImageURL, req.AudioURL)
 	}
-	if projectID != "" && projectTitle == "" && gormDB != nil {
-		projectTitle = db.LookupProjectTitle(gormDB, projectID)
+	if projectID != "" && gormDB != nil {
+		var hTitle string
+		hTitle, seriesID, episodeID, episodeNumber = hydrateScopeFromDramaProject(projectID, seriesID, episodeID, episodeNumber)
+		if projectTitle == "" {
+			projectTitle = hTitle
+		}
 	}
+	if episodeID == "" && episodeNumber > 0 {
+		episodeID = fmt.Sprintf("ep%02d", episodeNumber)
+	}
+
+	museSessionRole := ""
+	if providerName == "meta_muse" {
+		if strings.EqualFold(sessionMode, "legacy") {
+			museSessionRole = "legacy"
+		} else {
+			if sessionMode == "" {
+				sessionMode = "auto"
+			}
+			if strings.EqualFold(sessionMode, provider.MuseRoleMaster) {
+				museSessionRole = provider.MuseRoleMaster
+			} else {
+				museSessionRole = provider.MuseRoleSideChat
+			}
+			sc := provider.ResolveMuseScope(provider.MuseScopeInput{
+				ScopeKey:      scopeKey,
+				SeriesID:      seriesID,
+				ProjectID:     projectID,
+				ProjectTitle:  projectTitle,
+				EpisodeID:     episodeID,
+				EpisodeNumber: episodeNumber,
+				ShotID:        shotID,
+				BatchID:       batchID,
+				RootTaskID:    firstNonEmptyString(rootTaskID, taskID),
+				TaskID:        taskID,
+				WorkspaceDir:  workspaceDir,
+			})
+			scopeKey = sc.ScopeKey
+			workspaceDir = sc.WorkspaceDir
+			if sc.SeriesID != "" && seriesID == "" {
+				seriesID = sc.SeriesID
+			}
+			if sc.EpisodeID != "" && episodeID == "" {
+				episodeID = sc.EpisodeID
+			}
+		}
+	}
+
 	return resolvedVideoLineage{
-		ProjectID:    projectID,
-		ProjectTitle: projectTitle,
-		RoleName:     roleName,
-		ShotIndex:    shotIndex,
-		Source:       source,
-		BatchID:      batchID,
-		DerivedFrom:  derivedFrom,
-		ParentTaskID: strings.TrimSpace(req.ParentTaskID),
-		RootTaskID:   strings.TrimSpace(req.RootTaskID),
+		ProjectID:             projectID,
+		ProjectTitle:          projectTitle,
+		RoleName:              roleName,
+		ShotIndex:             shotIndex,
+		Source:                source,
+		BatchID:               batchID,
+		DerivedFrom:           derivedFrom,
+		ParentTaskID:          parentTaskID,
+		RootTaskID:            rootTaskID,
+		SeriesID:              seriesID,
+		EpisodeID:             episodeID,
+		EpisodeNumber:         episodeNumber,
+		ShotID:                shotID,
+		ScopeKey:              scopeKey,
+		MuseSessionMode:       sessionMode,
+		MuseBindingID:         bindingID,
+		MuseSessionRole:       museSessionRole,
+		MuseWorkspaceDir:      workspaceDir,
+		WorkspaceRefs:         append([]string(nil), req.WorkspaceRefs...),
+		RequiredVaultAssetIDs: append([]string(nil), req.RequiredVaultAssetIDs...),
+		PreferredAccountID:    preferredAccount,
+	}
+}
+
+func hydrateScopeFromDramaProject(projectID, seriesID, episodeID string, episodeNumber int) (projectTitle, outSeriesID, outEpisodeID string, outEpisodeNumber int) {
+	outSeriesID = strings.TrimSpace(seriesID)
+	outEpisodeID = strings.TrimSpace(episodeID)
+	outEpisodeNumber = episodeNumber
+	pid := strings.TrimSpace(projectID)
+	gormDB := db.GetDB()
+	if pid == "" || gormDB == nil {
+		return "", outSeriesID, outEpisodeID, outEpisodeNumber
+	}
+	projectTitle = db.LookupProjectTitle(gormDB, pid)
+	if outSeriesID == "" || (outEpisodeID == "" && outEpisodeNumber <= 0) {
+		var pRec db.DramaProjectRecord
+		if err := gormDB.Select("project_json,title").Where("id = ?", pid).Limit(1).Take(&pRec).Error; err == nil {
+			if projectTitle == "" {
+				projectTitle = pRec.Title
+			}
+			if strings.TrimSpace(pRec.ProjectJSON) != "" {
+				var meta struct {
+					SeriesID      string `json:"series_id"`
+					EpisodeNumber int    `json:"episode_number"`
+				}
+				if json.Unmarshal([]byte(pRec.ProjectJSON), &meta) == nil {
+					if outSeriesID == "" {
+						outSeriesID = strings.TrimSpace(meta.SeriesID)
+					}
+					if outEpisodeNumber <= 0 && meta.EpisodeNumber > 0 {
+						outEpisodeNumber = meta.EpisodeNumber
+					}
+				}
+			}
+		}
+	}
+	if outEpisodeID == "" && outEpisodeNumber > 0 {
+		outEpisodeID = fmt.Sprintf("ep%02d", outEpisodeNumber)
+	}
+	return projectTitle, outSeriesID, outEpisodeID, outEpisodeNumber
+}
+
+func buildMuseRouteFromLineage(l resolvedVideoLineage, taskID string) *provider.MuseRouteOptions {
+	if strings.EqualFold(strings.TrimSpace(l.MuseSessionMode), "legacy") {
+		return &provider.MuseRouteOptions{SessionMode: "legacy"}
+	}
+	return &provider.MuseRouteOptions{
+		ScopeKey:              l.ScopeKey,
+		SeriesID:              l.SeriesID,
+		ProjectID:             l.ProjectID,
+		ProjectTitle:          l.ProjectTitle,
+		EpisodeID:             l.EpisodeID,
+		EpisodeNumber:         l.EpisodeNumber,
+		ShotID:                l.ShotID,
+		ShotIndex:             l.ShotIndex,
+		BatchID:               l.BatchID,
+		RootTaskID:            firstNonEmptyString(l.RootTaskID, taskID),
+		SessionMode:           l.MuseSessionMode,
+		WorkspaceDir:          l.MuseWorkspaceDir,
+		WorkspaceRefs:         append([]string(nil), l.WorkspaceRefs...),
+		RequiredVaultAssetIDs: append([]string(nil), l.RequiredVaultAssetIDs...),
+		BindingID:             l.MuseBindingID,
+		PreferredAccountID:    l.PreferredAccountID,
 	}
 }
 
@@ -509,71 +698,8 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 		return
 	}
 
-	lineage := resolveVideoLineage(req)
 	taskID := "vtask_" + uuid.New().String()[:12]
-	task := &VideoTask{
-		TaskID:       taskID,
-		Provider:     providerName,
-		Model:        req.Model,
-		Prompt:       req.Prompt,
-		ImageURL:     req.ImageURL,
-		AudioURL:     req.AudioURL,
-		Duration:     req.Duration,
-		AspectRatio:  req.AspectRatio,
-		Resolution:   req.Resolution,
-		Status:       "PENDING",
-		Progress:     10,
-		ParentTaskID: lineage.ParentTaskID,
-		RootTaskID:   lineage.RootTaskID,
-		ProjectID:    lineage.ProjectID,
-		ProjectTitle: lineage.ProjectTitle,
-		RoleName:     lineage.RoleName,
-		ShotIndex:    lineage.ShotIndex,
-		Source:       lineage.Source,
-		BatchID:      lineage.BatchID,
-		DerivedFrom:  lineage.DerivedFrom,
-		CreatedAt:    time.Now(),
-	}
-
-	h.mu.Lock()
-	if len(h.order) >= 1000 {
-		oldest := h.order[0]
-		h.order = h.order[1:]
-		delete(h.tasks, oldest)
-	}
-	h.tasks[taskID] = task
-	h.order = append(h.order, taskID)
-	h.mu.Unlock()
-
-	// 持久化到 DB
-	gormDB := db.GetDB()
-	if gormDB != nil {
-		rec := db.VideoTaskRecord{
-			ID:           taskID,
-			TaskID:       taskID,
-			Provider:     providerName,
-			Model:        req.Model,
-			Prompt:       req.Prompt,
-			ImageURL:     req.ImageURL,
-			AudioURL:     req.AudioURL,
-			Duration:     req.Duration,
-			AspectRatio:  req.AspectRatio,
-			Resolution:   req.Resolution,
-			Status:       "PENDING",
-			Progress:     10,
-			ParentTaskID: lineage.ParentTaskID,
-			RootTaskID:   lineage.RootTaskID,
-			ProjectID:    lineage.ProjectID,
-			ProjectTitle: lineage.ProjectTitle,
-			RoleName:     lineage.RoleName,
-			ShotIndex:    lineage.ShotIndex,
-			Source:       lineage.Source,
-			BatchID:      lineage.BatchID,
-			DerivedFrom:  lineage.DerivedFrom,
-			CreatedAt:    task.CreatedAt,
-		}
-		_ = gormDB.Create(&rec).Error
-	}
+	task := h.createAndPersistVideoTask(taskID, providerName, req)
 
 	// 异步执行生成
 	go h.executeVideoTask(task)
@@ -669,6 +795,24 @@ func (h *VideoHandler) Generations(c *gin.Context) {
 	if task.BatchID != "" {
 		respPayload["batch_id"] = task.BatchID
 	}
+	if task.SeriesID != "" {
+		respPayload["series_id"] = task.SeriesID
+	}
+	if task.EpisodeID != "" {
+		respPayload["episode_id"] = task.EpisodeID
+	}
+	if task.ShotID != "" {
+		respPayload["shot_id"] = task.ShotID
+	}
+	if task.MuseBindingID != "" {
+		respPayload["muse_binding_id"] = task.MuseBindingID
+	}
+	if task.MuseSessionRole != "" {
+		respPayload["muse_session_role"] = task.MuseSessionRole
+	}
+	if task.MuseWorkspaceDir != "" {
+		respPayload["muse_workspace_dir"] = task.MuseWorkspaceDir
+	}
 	if len(task.DerivedFrom) > 0 {
 		respPayload["derived_from"] = task.DerivedFrom
 	}
@@ -692,6 +836,9 @@ func (h *VideoHandler) GetTask(c *gin.Context) {
 // ListTasks 管理端列表: GET /admin/api/v1/multimodal/video-tasks
 func (h *VideoHandler) ListTasks(c *gin.Context) {
 	projectID := strings.TrimSpace(c.Query("project_id"))
+	seriesID := strings.TrimSpace(c.Query("series_id"))
+	episodeID := strings.TrimSpace(c.Query("episode_id"))
+	shotID := strings.TrimSpace(c.Query("shot_id"))
 	source := strings.TrimSpace(c.Query("source"))
 	batchID := strings.TrimSpace(c.Query("batch_id"))
 
@@ -703,6 +850,15 @@ func (h *VideoHandler) ListTasks(c *gin.Context) {
 		id := h.order[i]
 		if t, ok := h.tasks[id]; ok {
 			if projectID != "" && t.ProjectID != projectID {
+				continue
+			}
+			if seriesID != "" && t.SeriesID != seriesID {
+				continue
+			}
+			if episodeID != "" && t.EpisodeID != episodeID {
+				continue
+			}
+			if shotID != "" && t.ShotID != shotID {
 				continue
 			}
 			if source != "" && source != "all" && t.Source != source {
@@ -884,6 +1040,7 @@ func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	submitOpts := provider.VideoSubmitOptions{
 		AspectRatio: task.AspectRatio,
 		Resolution:  task.Resolution,
+		MuseRoute:   task.museRoute,
 	}
 
 	// 1. 尝试通过硅基流动 CogVideoX
@@ -1988,12 +2145,30 @@ func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfi
 	return task
 }
 
-// ListTasksSnapshot 线程安全地按时间倒序返回系统中的视频任务/缓存视频列表。
-func (h *VideoHandler) ListTasksSnapshot(query string, limit int) []*VideoTask {
+// VideoTaskFilter 描述按隔离作用域过滤视频任务列表的查询条件。
+type VideoTaskFilter struct {
+	Query     string
+	ProjectID string
+	SeriesID  string
+	EpisodeID string
+	ShotID    string
+	BatchID   string
+	Limit     int
+}
+
+// ListTasksFiltered 线程安全地按时间倒序与作用域条件过滤视频任务列表。
+func (h *VideoHandler) ListTasksFiltered(f VideoTaskFilter) []*VideoTask {
+	limit := f.Limit
 	if limit <= 0 {
 		limit = 30
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
+	q := strings.ToLower(strings.TrimSpace(f.Query))
+	pid := strings.TrimSpace(f.ProjectID)
+	sid := strings.TrimSpace(f.SeriesID)
+	eid := strings.TrimSpace(f.EpisodeID)
+	shid := strings.TrimSpace(f.ShotID)
+	bid := strings.TrimSpace(f.BatchID)
+
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -2003,7 +2178,22 @@ func (h *VideoHandler) ListTasksSnapshot(query string, limit int) []*VideoTask {
 		if !ok || t == nil {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(t.Prompt+" "+t.Model+" "+t.Provider), q) {
+		if pid != "" && t.ProjectID != pid {
+			continue
+		}
+		if sid != "" && t.SeriesID != sid {
+			continue
+		}
+		if eid != "" && t.EpisodeID != eid {
+			continue
+		}
+		if shid != "" && t.ShotID != shid {
+			continue
+		}
+		if bid != "" && t.BatchID != bid {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(t.Prompt+" "+t.Model+" "+t.Provider+" "+t.SeriesID+" "+t.ShotID+" "+t.BatchID), q) {
 			continue
 		}
 		out = append(out, t)
@@ -2012,6 +2202,11 @@ func (h *VideoHandler) ListTasksSnapshot(query string, limit int) []*VideoTask {
 		}
 	}
 	return out
+}
+
+// ListTasksSnapshot 线程安全地按时间倒序返回系统中的视频任务/缓存视频列表。
+func (h *VideoHandler) ListTasksSnapshot(query string, limit int) []*VideoTask {
+	return h.ListTasksFiltered(VideoTaskFilter{Query: query, Limit: limit})
 }
 
 // ErrNoVideoProvider 表示当前无可用视频算力凭据，需由调用方诚实降级。
@@ -2033,40 +2228,41 @@ func resolveVideoProviderName(model string) string {
 	}
 }
 
-// SubmitVideoTaskInternal 供短剧 DAG 引擎及 MCP 工具直接提交异步视频生成任务。
-func (h *VideoHandler) SubmitVideoTaskInternal(req VideoGenerationRequest) (*VideoTask, error) {
-	providerName, _, valErr := validateAndNormalizeVideoRequest(&req)
-	if valErr != nil {
-		return nil, valErr
+func (h *VideoHandler) createAndPersistVideoTask(taskID, providerName string, req VideoGenerationRequest) *VideoTask {
+	lineage := resolveVideoLineage(req, providerName, taskID)
+	var museRoute *provider.MuseRouteOptions
+	if providerName == "meta_muse" {
+		museRoute = buildMuseRouteFromLineage(lineage, taskID)
 	}
-	if req.NoMockFallback && !h.hasActiveCredentials(providerName) {
-		return nil, ErrNoVideoProvider
-	}
-
-	lineage := resolveVideoLineage(req)
-	taskID := "vtask_" + uuid.New().String()[:12]
 	task := &VideoTask{
-		TaskID:       taskID,
-		Provider:     providerName,
-		Model:        req.Model,
-		Prompt:       req.Prompt,
-		ImageURL:     req.ImageURL,
-		AudioURL:     req.AudioURL,
-		Duration:     req.Duration,
-		AspectRatio:  req.AspectRatio,
-		Resolution:   req.Resolution,
-		Status:       "PENDING",
-		Progress:     10,
-		ParentTaskID: lineage.ParentTaskID,
-		RootTaskID:   lineage.RootTaskID,
-		ProjectID:    lineage.ProjectID,
-		ProjectTitle: lineage.ProjectTitle,
-		RoleName:     lineage.RoleName,
-		ShotIndex:    lineage.ShotIndex,
-		Source:       lineage.Source,
-		BatchID:      lineage.BatchID,
-		DerivedFrom:  lineage.DerivedFrom,
-		CreatedAt:    time.Now(),
+		TaskID:           taskID,
+		Provider:         providerName,
+		Model:            req.Model,
+		Prompt:           req.Prompt,
+		ImageURL:         req.ImageURL,
+		AudioURL:         req.AudioURL,
+		Duration:         req.Duration,
+		AspectRatio:      req.AspectRatio,
+		Resolution:       req.Resolution,
+		Status:           "PENDING",
+		Progress:         10,
+		ParentTaskID:     lineage.ParentTaskID,
+		RootTaskID:       lineage.RootTaskID,
+		ProjectID:        lineage.ProjectID,
+		ProjectTitle:     lineage.ProjectTitle,
+		RoleName:         lineage.RoleName,
+		ShotIndex:        lineage.ShotIndex,
+		Source:           lineage.Source,
+		BatchID:          lineage.BatchID,
+		DerivedFrom:      lineage.DerivedFrom,
+		SeriesID:         lineage.SeriesID,
+		EpisodeID:        lineage.EpisodeID,
+		ShotID:           lineage.ShotID,
+		MuseBindingID:    lineage.MuseBindingID,
+		MuseSessionRole:  lineage.MuseSessionRole,
+		MuseWorkspaceDir: lineage.MuseWorkspaceDir,
+		CreatedAt:        time.Now(),
+		museRoute:        museRoute,
 	}
 
 	h.mu.Lock()
@@ -2081,30 +2277,51 @@ func (h *VideoHandler) SubmitVideoTaskInternal(req VideoGenerationRequest) (*Vid
 
 	if gormDB := db.GetDB(); gormDB != nil {
 		_ = gormDB.Create(&db.VideoTaskRecord{
-			ID:           taskID,
-			TaskID:       taskID,
-			Provider:     providerName,
-			Model:        req.Model,
-			Prompt:       req.Prompt,
-			ImageURL:     req.ImageURL,
-			AudioURL:     req.AudioURL,
-			Duration:     req.Duration,
-			AspectRatio:  req.AspectRatio,
-			Resolution:   req.Resolution,
-			Status:       "PENDING",
-			Progress:     10,
-			ParentTaskID: lineage.ParentTaskID,
-			RootTaskID:   lineage.RootTaskID,
-			ProjectID:    lineage.ProjectID,
-			ProjectTitle: lineage.ProjectTitle,
-			RoleName:     lineage.RoleName,
-			ShotIndex:    lineage.ShotIndex,
-			Source:       lineage.Source,
-			BatchID:      lineage.BatchID,
-			DerivedFrom:  lineage.DerivedFrom,
-			CreatedAt:    task.CreatedAt,
+			ID:               taskID,
+			TaskID:           taskID,
+			Provider:         providerName,
+			Model:            req.Model,
+			Prompt:           req.Prompt,
+			ImageURL:         req.ImageURL,
+			AudioURL:         req.AudioURL,
+			Duration:         req.Duration,
+			AspectRatio:      req.AspectRatio,
+			Resolution:       req.Resolution,
+			Status:           "PENDING",
+			Progress:         10,
+			ParentTaskID:     lineage.ParentTaskID,
+			RootTaskID:       lineage.RootTaskID,
+			ProjectID:        lineage.ProjectID,
+			ProjectTitle:     lineage.ProjectTitle,
+			RoleName:         lineage.RoleName,
+			ShotIndex:        lineage.ShotIndex,
+			Source:           lineage.Source,
+			BatchID:          lineage.BatchID,
+			DerivedFrom:      lineage.DerivedFrom,
+			SeriesID:         lineage.SeriesID,
+			EpisodeID:        lineage.EpisodeID,
+			ShotID:           lineage.ShotID,
+			MuseBindingID:    lineage.MuseBindingID,
+			MuseSessionRole:  lineage.MuseSessionRole,
+			MuseWorkspaceDir: lineage.MuseWorkspaceDir,
+			CreatedAt:        task.CreatedAt,
 		}).Error
 	}
+	return task
+}
+
+// SubmitVideoTaskInternal 供短剧 DAG 引擎及 MCP 工具直接提交异步视频生成任务。
+func (h *VideoHandler) SubmitVideoTaskInternal(req VideoGenerationRequest) (*VideoTask, error) {
+	providerName, _, valErr := validateAndNormalizeVideoRequest(&req)
+	if valErr != nil {
+		return nil, valErr
+	}
+	if req.NoMockFallback && !h.hasActiveCredentials(providerName) {
+		return nil, ErrNoVideoProvider
+	}
+
+	taskID := "vtask_" + uuid.New().String()[:12]
+	task := h.createAndPersistVideoTask(taskID, providerName, req)
 
 	go h.executeVideoTask(task)
 	snap := *task
@@ -2466,6 +2683,31 @@ func (h *VideoHandler) finalizeSucceededVideoTask(taskID, vURL string) {
 		}
 	}
 	h.updateTaskStatus(taskID, "SUCCEEDED", 100, vURL, "")
+	if latestTask, ok := h.GetVideoTaskInternal(taskID); ok && latestTask != nil &&
+		latestTask.Provider == "meta_muse" &&
+		latestTask.MuseSessionRole != "legacy" &&
+		latestTask.Source != "drama_canvas" &&
+		(latestTask.MuseWorkspaceDir != "" || latestTask.MuseBindingID != "") {
+		if muse := h.getMetaMuseProvider(); muse != nil {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = muse.ConfirmMuseWorkspaceFinal(bgCtx, latestTask.AccountEmail, provider.MuseConfirmBindingRequest{
+				BindingID:       latestTask.MuseBindingID,
+				SeriesID:        latestTask.SeriesID,
+				ProjectID:       latestTask.ProjectID,
+				EpisodeID:       latestTask.EpisodeID,
+				ShotID:          latestTask.ShotID,
+				BatchID:         latestTask.BatchID,
+				RootTaskID:      firstNonEmptyString(latestTask.RootTaskID, latestTask.TaskID),
+				ConfirmedTaskID: latestTask.TaskID,
+				SourceVideoPath: latestTask.UpstreamAssetPath,
+				DurationSec:     int(latestTask.DurationSec),
+				Note:            latestTask.Prompt,
+				WriteBackFinal:  true,
+				ArchiveSideChat: false,
+			})
+		}
+	}
 }
 
 func (h *VideoHandler) populateExistingLocalMetadata(taskID string) {

@@ -628,3 +628,41 @@ func (s *MuseStore) MarkSyncCacheStale(accountID, workspacePath, errMsg string) 
 			"updated_at": time.Now().UTC(),
 		}).Error
 }
+
+// FindLatestSyncCacheByPath 查询任意账号在指定 Workspace 路径下的最新同步记录（用于跨账号切号时反查 VaultAssetID）。
+func (s *MuseStore) FindLatestSyncCacheByPath(workspacePath string) (*MuseWorkspaceSyncCacheRecord, error) {
+	conn, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	cleanPath := strings.TrimSpace(workspacePath)
+	if cleanPath == "" {
+		return nil, nil
+	}
+	var rec MuseWorkspaceSyncCacheRecord
+	if err := conn.Where("workspace_path = ?", cleanPath).Order("updated_at DESC").Limit(1).Take(&rec).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// CountSyncedAccountsByVaultAssetID 统计某统一资产库资产已同步到多少个 Muse 账号 Workspace。
+func (s *MuseStore) CountSyncedAccountsByVaultAssetID(vaultAssetID string) (int64, error) {
+	conn, err := s.conn()
+	if err != nil {
+		return 0, err
+	}
+	cleanID := strings.TrimSpace(vaultAssetID)
+	if cleanID == "" {
+		return 0, nil
+	}
+	var cnt int64
+	err = conn.Model(&MuseWorkspaceSyncCacheRecord{}).
+		Where("(vault_asset_id = ? OR source_ref_id = ?) AND status = ?", cleanID, cleanID, "synced").
+		Distinct("account_id").
+		Count(&cnt).Error
+	return cnt, err
+}

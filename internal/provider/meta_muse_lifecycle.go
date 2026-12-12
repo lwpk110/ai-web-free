@@ -92,22 +92,23 @@ func ShouldSuggestFreshSideChat(binding *db.MuseSessionBindingRecord, cfg MuseRo
 
 // MuseCreateSideChatRequest 描述一键创建干净旁聊的请求参数（供 Admin API / PR 2 / PR 3 调用）。
 type MuseCreateSideChatRequest struct {
-	ScopeType     string   `json:"scope_type,omitempty"`
-	ScopeKey      string   `json:"scope_key,omitempty"`
-	SeriesID      string   `json:"series_id,omitempty"`
-	ProjectID     string   `json:"project_id,omitempty"`
-	ProjectTitle  string   `json:"project_title,omitempty"`
-	EpisodeID     string   `json:"episode_id,omitempty"`
-	EpisodeNumber int      `json:"episode_number,omitempty"`
-	ShotID        string   `json:"shot_id,omitempty"`
-	BatchID       string   `json:"batch_id,omitempty"`
-	RootTaskID    string   `json:"root_task_id,omitempty"`
-	ParentTaskID  string   `json:"parent_task_id,omitempty"`
-	Title         string   `json:"title,omitempty"`
-	WorkspaceDir  string   `json:"workspace_dir,omitempty"`
-	WorkspaceRefs []string `json:"workspace_refs,omitempty"`
-	SeedVideoPath string   `json:"seed_video_path,omitempty"`
-	ForceNew      bool     `json:"force_new,omitempty"`
+	ScopeType             string   `json:"scope_type,omitempty"`
+	ScopeKey              string   `json:"scope_key,omitempty"`
+	SeriesID              string   `json:"series_id,omitempty"`
+	ProjectID             string   `json:"project_id,omitempty"`
+	ProjectTitle          string   `json:"project_title,omitempty"`
+	EpisodeID             string   `json:"episode_id,omitempty"`
+	EpisodeNumber         int      `json:"episode_number,omitempty"`
+	ShotID                string   `json:"shot_id,omitempty"`
+	BatchID               string   `json:"batch_id,omitempty"`
+	RootTaskID            string   `json:"root_task_id,omitempty"`
+	ParentTaskID          string   `json:"parent_task_id,omitempty"`
+	Title                 string   `json:"title,omitempty"`
+	WorkspaceDir          string   `json:"workspace_dir,omitempty"`
+	WorkspaceRefs         []string `json:"workspace_refs,omitempty"`
+	RequiredVaultAssetIDs []string `json:"required_vault_asset_ids,omitempty"`
+	SeedVideoPath         string   `json:"seed_video_path,omitempty"`
+	ForceNew              bool     `json:"force_new,omitempty"`
 }
 
 // MuseCreateSideChatResult 描述创建/获取旁聊后的完整结果。
@@ -324,16 +325,33 @@ func (m *MuseSessionManager) EnsureManifestPersistedAndSynced(
 	if data.Title == "" && scope.Title != "" {
 		data.Title = scope.Title
 	}
-	data.UpdatedAt = m.now()
+
+	semanticDigest := func(d MuseManifestData) string {
+		d.Version = 0
+		d.UpdatedAt = time.Time{}
+		b, _ := json.Marshal(d)
+		return string(b)
+	}
+	prevSemantic := semanticDigest(data)
+	if existing == nil || data.UpdatedAt.IsZero() {
+		data.UpdatedAt = m.now()
+	}
 
 	if mutate != nil {
 		mutate(&data)
-		if existing != nil {
+		if existing != nil && semanticDigest(data) != prevSemantic {
 			nextVersion = existing.Version + 1
+			data.UpdatedAt = m.now()
 		}
 	}
 	data.Version = nextVersion
-	renderedMD, contentHash := RenderMuseManifestMD(data)
+	var renderedMD, contentHash string
+	if existing != nil && semanticDigest(data) == prevSemantic && existing.ContentMD != "" && existing.ContentHash != "" {
+		renderedMD = existing.ContentMD
+		contentHash = existing.ContentHash
+	} else {
+		renderedMD, contentHash = RenderMuseManifestMD(data)
+	}
 	structBytes, _ := json.Marshal(data)
 
 	saved, changed, upErr := store.UpsertManifest(&db.MuseWorkspaceManifestRecord{
@@ -372,10 +390,17 @@ func (m *MuseSessionManager) EnsureManifestPersistedAndSynced(
 			}
 		}
 		if needWrite {
-			writeRes, _ = m.provider.WriteWorkspaceFileWithFallback(
-				ctx, acct, scope.ManifestPath, []byte(saved.ContentMD), "text/markdown",
-				scope.ScopeKey, "manifest", scope.ScopeKey,
-			)
+			if syncer := m.provider.GetSyncer(); syncer != nil {
+				writeRes, _ = syncer.WriteBytesWithSingleflight(
+					ctx, acct, scope.ManifestPath, []byte(saved.ContentMD), "text/markdown",
+					scope.ScopeKey, "manifest", scope.ScopeKey, saved.ContentHash,
+				)
+			} else {
+				writeRes, _ = m.provider.WriteWorkspaceFileWithFallback(
+					ctx, acct, scope.ManifestPath, []byte(saved.ContentMD), "text/markdown",
+					scope.ScopeKey, "manifest", scope.ScopeKey,
+				)
+			}
 		}
 	}
 	return saved, writeRes, nil
@@ -647,6 +672,37 @@ func (m *MuseSessionManager) CreateCleanSideChat(
 		return nil, err
 	}
 
+	var syncedFiles []string
+	resolvedRefs := append([]string(nil), req.WorkspaceRefs...)
+	if (len(req.RequiredVaultAssetIDs) > 0 || len(req.WorkspaceRefs) > 0) && m.provider != nil {
+		if syncer := m.provider.GetSyncer(); syncer != nil {
+			if syncRes, sErr := syncer.SyncAssetsToAccount(ctx, acct, MuseSyncRequest{
+				ScopeType:     scope.ScopeType,
+				ScopeKey:      scope.ScopeKey,
+				SeriesID:      scope.SeriesID,
+				ProjectID:     scope.ProjectID,
+				ProjectTitle:  scope.Title,
+				EpisodeID:     scope.EpisodeID,
+				EpisodeNumber: req.EpisodeNumber,
+				BatchID:       scope.BatchID,
+				RootTaskID:    scope.RootTaskID,
+				WorkspaceDir:  scope.WorkspaceDir,
+				VaultAssetIDs: req.RequiredVaultAssetIDs,
+				WorkspaceRefs: req.WorkspaceRefs,
+			}); sErr == nil && syncRes != nil {
+				if len(syncRes.ResolvedRefs) > 0 {
+					resolvedRefs = syncRes.ResolvedRefs
+				}
+				for _, sf := range syncRes.Synced {
+					if sf.SandboxURI != "" {
+						syncedFiles = append(syncedFiles, sf.SandboxURI)
+					}
+				}
+				CleanupMuseFallbackUploads(syncRes.FallbackUploads)
+			}
+		}
+	}
+
 	manifest, writeRes, err := m.EnsureManifestPersistedAndSynced(ctx, scope, acct, nil)
 	if err != nil {
 		return nil, err
@@ -655,7 +711,7 @@ func (m *MuseSessionManager) CreateCleanSideChat(
 	// 检查同镜头/同根任务的历史旁聊
 	prevSideChat, _ := store.FindLatestSideChat(scope.ScopeKey, acct.SessionID, scope.ShotID, scope.RootTaskID, false)
 	if !req.ForceNew && prevSideChat != nil && prevSideChat.Status == "active" {
-		seedRefs := buildSideChatSeedRefs(scope.ManifestPath, req.SeedVideoPath, req.WorkspaceRefs)
+		seedRefs := buildSideChatSeedRefs(scope.ManifestPath, req.SeedVideoPath, resolvedRefs)
 		return &MuseCreateSideChatResult{
 			Binding:              prevSideChat,
 			Master:               master,
@@ -665,6 +721,7 @@ func (m *MuseSessionManager) CreateCleanSideChat(
 			ManifestPath:         scope.ManifestPath,
 			ManifestVersion:      manifest.Version,
 			SeedWorkspaceRefs:    seedRefs,
+			SyncedFiles:          syncedFiles,
 			SuggestFreshSideChat: ShouldSuggestFreshSideChat(prevSideChat, m.RolloverConfig()),
 			ReusedExisting:       true,
 		}, nil
@@ -702,7 +759,7 @@ func (m *MuseSessionManager) CreateCleanSideChat(
 	}
 
 	// 构造干净冷启动上下文引用清单：仅含 manifest.md + 定稿路径 + 显式引用
-	seedRefs := buildSideChatSeedRefs(scope.ManifestPath, seedVideo, req.WorkspaceRefs)
+	seedRefs := buildSideChatSeedRefs(scope.ManifestPath, seedVideo, resolvedRefs)
 	metaPayload, _ := json.Marshal(map[string]any{
 		"seed_workspace_refs": seedRefs,
 		"seed_video_path":     ToSandboxWorkspaceURI(seedVideo),
@@ -746,9 +803,17 @@ func (m *MuseSessionManager) CreateCleanSideChat(
 		return nil, err
 	}
 
-	var syncedFiles []string
-	if writeRes != nil && !writeRes.NeedsDOMUpload {
-		syncedFiles = append(syncedFiles, writeRes.SandboxURI)
+	if writeRes != nil && !writeRes.NeedsDOMUpload && writeRes.SandboxURI != "" {
+		already := false
+		for _, sf := range syncedFiles {
+			if strings.EqualFold(sf, writeRes.SandboxURI) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			syncedFiles = append(syncedFiles, writeRes.SandboxURI)
+		}
 	}
 
 	return &MuseCreateSideChatResult{

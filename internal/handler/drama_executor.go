@@ -672,6 +672,7 @@ func (e *GatewayDramaExecutor) GeneratePortrait(ctx context.Context, proj *drama
 			[]string{"短剧角色", proj.Script.Title, "project:" + proj.ID},
 		); vErr == nil && va != nil {
 			asset.VaultAssetID = va.ID
+			refreshDramaAnchorInManifest(ctx, e.registry, proj, "char", char.ID, char.Name, char.AppearanceBible, va)
 		}
 	}
 	return asset, usedModel, err
@@ -721,6 +722,7 @@ func (e *GatewayDramaExecutor) GenerateSceneAnchor(ctx context.Context, proj *dr
 			[]string{"短剧场景", proj.Script.Title, "project:" + proj.ID},
 		); vErr == nil && va != nil {
 			asset.VaultAssetID = va.ID
+			refreshDramaAnchorInManifest(ctx, e.registry, proj, "scene", scene.ID, scene.Name, scene.Environment, va)
 		}
 	}
 	return asset, usedModel, err
@@ -768,6 +770,7 @@ func (e *GatewayDramaExecutor) GeneratePropAnchor(ctx context.Context, proj *dra
 			[]string{"短剧道具", proj.Script.Title, "project:" + proj.ID},
 		); vErr == nil && va != nil {
 			asset.VaultAssetID = va.ID
+			refreshDramaAnchorInManifest(ctx, e.registry, proj, "prop", prop.ID, prop.Name, prop.VisualPrompt, va)
 		}
 	}
 	return asset, usedModel, err
@@ -1499,25 +1502,44 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 				}
 			}
 		}
-		var projID, projTitle string
+		var projID, projTitle, seriesID, epID string
+		var epNum int
 		if proj != nil {
 			projID = proj.ID
 			projTitle = proj.Script.Title
+			seriesID = proj.SeriesID
+			epNum = proj.EpisodeNumber
+			if epNum > 0 {
+				epID = fmt.Sprintf("ep%02d", epNum)
+			} else {
+				epID = proj.ID
+			}
 		}
+		museMode := "auto"
+		if strings.EqualFold(drama.MuseSessionPolicyFromContext(ctx), "legacy_primary") {
+			museMode = "legacy"
+		}
+		requiredVaultIDs := collectShotRequiredVaultAssetIDs(proj, shot)
 		prompt := buildVideoPromptWithLockExemption(proj, shot, imageURL != "")
 		sub, err := e.videoHandler.SubmitVideoTaskInternal(VideoGenerationRequest{
-			Model:          model,
-			Prompt:         prompt,
-			ImageURL:       imageURL,
-			AudioURL:       audioURL,
-			Duration:       dur,
-			AspectRatio:    aspectRatio,
-			NoMockFallback: true,
-			ProjectID:      projID,
-			ProjectTitle:   projTitle,
-			RoleName:       roleName,
-			ShotIndex:      shot.Index,
-			Source:         "drama_canvas",
+			Model:                 model,
+			Prompt:                prompt,
+			ImageURL:              imageURL,
+			AudioURL:              audioURL,
+			Duration:              dur,
+			AspectRatio:           aspectRatio,
+			NoMockFallback:        true,
+			ProjectID:             projID,
+			ProjectTitle:          projTitle,
+			SeriesID:              seriesID,
+			EpisodeID:             epID,
+			EpisodeNumber:         epNum,
+			ShotID:                shot.ID,
+			MuseSessionMode:       museMode,
+			RequiredVaultAssetIDs: requiredVaultIDs,
+			RoleName:              roleName,
+			ShotIndex:             shot.Index,
+			Source:                "drama_canvas",
 		})
 		if err != nil {
 			if errors.Is(err, ErrNoVideoProvider) {
@@ -1551,6 +1573,11 @@ func (e *GatewayDramaExecutor) GenerateOrPollVideo(
 				playURL := task.LocalURL
 				if playURL == "" {
 					playURL = "/v1/videos/files/" + task.TaskID
+				}
+				if task.Provider == "meta_muse" &&
+					!strings.EqualFold(drama.MuseSessionPolicyFromContext(ctx), "legacy_primary") &&
+					(task.MuseBindingID != "" || task.MuseWorkspaceDir != "") {
+					e.confirmDramaShotToMuseWorkspace(ctx, proj, shot, task)
 				}
 				return drama.AssetSpec{
 					ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -1694,4 +1721,299 @@ func (e *GatewayDramaExecutor) RenderMP4(ctx context.Context, proj *drama.DramaP
 		Model:     "ffmpeg-render-service",
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}, false, "外部 FFmpeg 服务端渲染完成", nil
+}
+
+// ─── ADR-0028 PR 2: 短剧作用域推导、按需资产收集与 manifest.md 自动刷新 ──────────
+
+func buildDramaMuseScopeInput(proj *drama.DramaProject, shotID string) provider.MuseScopeInput {
+	if proj == nil {
+		return provider.MuseScopeInput{
+			ScopeType: provider.MuseScopeTypeDramaEpisode,
+			ShotID:    strings.TrimSpace(shotID),
+		}
+	}
+	epID := ""
+	if proj.EpisodeNumber > 0 {
+		epID = fmt.Sprintf("ep%02d", proj.EpisodeNumber)
+	} else {
+		epID = proj.ID
+	}
+	return provider.MuseScopeInput{
+		ScopeType:     provider.MuseScopeTypeDramaEpisode,
+		SeriesID:      proj.SeriesID,
+		ProjectID:     proj.ID,
+		ProjectTitle:  proj.Script.Title,
+		EpisodeID:     epID,
+		EpisodeNumber: proj.EpisodeNumber,
+		ShotID:        strings.TrimSpace(shotID),
+	}
+}
+
+func collectShotRequiredVaultAssetIDs(proj *drama.DramaProject, shot drama.ShotSpec) []string {
+	if proj == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	add := func(id string) {
+		clean := strings.TrimSpace(id)
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+
+	charIDs := make(map[string]bool)
+	if strings.TrimSpace(shot.SpeakerID) != "" {
+		charIDs[strings.TrimSpace(shot.SpeakerID)] = true
+	}
+	for _, cid := range shot.CharacterIDs {
+		if strings.TrimSpace(cid) != "" {
+			charIDs[strings.TrimSpace(cid)] = true
+		}
+	}
+	for _, cid := range shot.OnScreenCharacterIDs {
+		if strings.TrimSpace(cid) != "" {
+			charIDs[strings.TrimSpace(cid)] = true
+		}
+	}
+	for i := range proj.Characters {
+		ch := &proj.Characters[i]
+		if charIDs[ch.ID] && ch.VaultAssetID != "" {
+			add(ch.VaultAssetID)
+		}
+	}
+	if strings.TrimSpace(shot.SceneID) != "" {
+		for i := range proj.Scenes {
+			if proj.Scenes[i].ID == shot.SceneID && proj.Scenes[i].VaultAssetID != "" {
+				add(proj.Scenes[i].VaultAssetID)
+			}
+		}
+	}
+	if len(shot.PropIDs) > 0 {
+		propSet := make(map[string]bool, len(shot.PropIDs))
+		for _, pid := range shot.PropIDs {
+			propSet[strings.TrimSpace(pid)] = true
+		}
+		for i := range proj.Props {
+			if propSet[proj.Props[i].ID] && proj.Props[i].VaultAssetID != "" {
+				add(proj.Props[i].VaultAssetID)
+			}
+		}
+	}
+	for _, aid := range append([]string{shot.Keyframe, shot.Audio}, shot.ReferenceAssetIDs...) {
+		clean := strings.TrimSpace(aid)
+		if clean == "" {
+			continue
+		}
+		if a, ok := proj.Assets[clean]; ok && a.VaultAssetID != "" {
+			add(a.VaultAssetID)
+		} else if gormDB := db.GetDB(); gormDB != nil {
+			var cnt int64
+			if gormDB.Model(&db.UserAsset{}).Where("id = ?", clean).Count(&cnt).Error == nil && cnt > 0 {
+				add(clean)
+			}
+		}
+	}
+	return out
+}
+
+func resolveVaultRefHashAndExt(vaultAssetID string) (string, string) {
+	if strings.TrimSpace(vaultAssetID) == "" {
+		return "00000000", ".png"
+	}
+	if gormDB := db.GetDB(); gormDB != nil {
+		var ua db.UserAsset
+		if err := gormDB.Select("content_hash,mime_type,type").Where("id = ?", strings.TrimSpace(vaultAssetID)).Limit(1).Take(&ua).Error; err == nil {
+			hash := ua.ContentHash
+			if hash == "" {
+				hash = "00000000"
+			}
+			ext := ".png"
+			mt := strings.ToLower(ua.MimeType)
+			switch {
+			case strings.Contains(mt, "jpeg"), strings.Contains(mt, "jpg"):
+				ext = ".jpg"
+			case strings.Contains(mt, "webp"):
+				ext = ".webp"
+			case strings.Contains(mt, "mpeg"), strings.Contains(mt, "mp3"):
+				ext = ".mp3"
+			case strings.Contains(mt, "wav"):
+				ext = ".wav"
+			case strings.Contains(mt, "mp4"), ua.Type == "video":
+				ext = ".mp4"
+			case ua.Type == "audio":
+				ext = ".mp3"
+			}
+			return hash, ext
+		}
+	}
+	return "00000000", ".png"
+}
+
+func buildDramaMuseManifestSnapshot(proj *drama.DramaProject, scope provider.MuseScope) provider.MuseManifestData {
+	if proj == nil {
+		return provider.MuseManifestData{
+			ScopeKey:  scope.ScopeKey,
+			ScopeType: scope.ScopeType,
+		}
+	}
+	var lockPhrases []string
+	var refs []provider.MuseManifestRef
+	for i := range proj.Characters {
+		ch := &proj.Characters[i]
+		for _, lk := range ch.ContinuityLocks {
+			if p := strings.TrimSpace(lk.Phrase); p != "" {
+				lockPhrases = append(lockPhrases, ch.Name+":"+p)
+			}
+		}
+		if ch.VaultAssetID != "" {
+			h, ext := resolveVaultRefHashAndExt(ch.VaultAssetID)
+			refs = append(refs, provider.MuseManifestRef{
+				Kind:         "char",
+				Name:         ch.Name,
+				ID:           ch.ID,
+				WorkspaceURI: provider.ToSandboxWorkspaceURI(provider.MuseWorkspaceRefPath(scope, "char", ch.ID, h, ext)),
+				VaultAssetID: ch.VaultAssetID,
+				Note:         ch.AppearanceBible,
+			})
+		}
+	}
+	for i := range proj.Scenes {
+		sc := &proj.Scenes[i]
+		if sc.VaultAssetID != "" {
+			h, ext := resolveVaultRefHashAndExt(sc.VaultAssetID)
+			refs = append(refs, provider.MuseManifestRef{
+				Kind:         "scene",
+				Name:         sc.Name,
+				ID:           sc.ID,
+				WorkspaceURI: provider.ToSandboxWorkspaceURI(provider.MuseWorkspaceRefPath(scope, "scene", sc.ID, h, ext)),
+				VaultAssetID: sc.VaultAssetID,
+				Note:         sc.Environment,
+			})
+		}
+	}
+	for i := range proj.Props {
+		pr := &proj.Props[i]
+		if pr.VaultAssetID != "" {
+			h, ext := resolveVaultRefHashAndExt(pr.VaultAssetID)
+			refs = append(refs, provider.MuseManifestRef{
+				Kind:         "prop",
+				Name:         pr.Name,
+				ID:           pr.ID,
+				WorkspaceURI: provider.ToSandboxWorkspaceURI(provider.MuseWorkspaceRefPath(scope, "prop", pr.ID, h, ext)),
+				VaultAssetID: pr.VaultAssetID,
+				Note:         pr.VisualPrompt,
+			})
+		}
+	}
+	return provider.MuseManifestData{
+		ScopeKey:        scope.ScopeKey,
+		ScopeType:       scope.ScopeType,
+		Title:           proj.Script.Title,
+		AspectRatio:     proj.Script.AspectRatio,
+		StyleSnapshot:   effectiveStyleText(proj),
+		ContinuityLocks: strings.Join(lockPhrases, "; "),
+		Refs:            refs,
+	}
+}
+
+func refreshDramaProjectMuseManifest(ctx context.Context, reg *provider.Registry, proj *drama.DramaProject) {
+	if reg == nil || proj == nil {
+		return
+	}
+	p, ok := reg.Get("meta_muse")
+	if !ok || p == nil {
+		return
+	}
+	muse, ok := p.(*provider.MetaMuseProvider)
+	if !ok || muse == nil {
+		return
+	}
+	scopeIn := buildDramaMuseScopeInput(proj, "")
+	scope := provider.ResolveMuseScope(scopeIn)
+	snap := buildDramaMuseManifestSnapshot(proj, scope)
+	_, _ = muse.RefreshScopeManifest(ctx, scopeIn, "", snap)
+}
+
+func refreshDramaAnchorInManifest(ctx context.Context, reg *provider.Registry, proj *drama.DramaProject, kind, entityID, name, note string, va *db.UserAsset) {
+	if reg == nil || proj == nil || va == nil {
+		return
+	}
+	p, ok := reg.Get("meta_muse")
+	if !ok || p == nil {
+		return
+	}
+	muse, ok := p.(*provider.MetaMuseProvider)
+	if !ok || muse == nil {
+		return
+	}
+	scopeIn := buildDramaMuseScopeInput(proj, "")
+	scope := provider.ResolveMuseScope(scopeIn)
+	snap := buildDramaMuseManifestSnapshot(proj, scope)
+	hash := va.ContentHash
+	if hash == "" {
+		hash = "00000000"
+	}
+	ext := ".png"
+	if strings.Contains(strings.ToLower(va.MimeType), "jpeg") || strings.Contains(strings.ToLower(va.MimeType), "jpg") {
+		ext = ".jpg"
+	} else if strings.Contains(strings.ToLower(va.MimeType), "webp") {
+		ext = ".webp"
+	}
+	provider.UpsertManifestRef(&snap, provider.MuseManifestRef{
+		Kind:         kind,
+		Name:         name,
+		ID:           entityID,
+		WorkspaceURI: provider.ToSandboxWorkspaceURI(provider.MuseWorkspaceRefPath(scope, kind, entityID, hash, ext)),
+		VaultAssetID: va.ID,
+		Note:         note,
+	})
+	_, _ = muse.RefreshScopeManifest(ctx, scopeIn, "", snap)
+}
+
+func (e *GatewayDramaExecutor) confirmDramaShotToMuseWorkspace(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, task *VideoTask) {
+	if e == nil || e.registry == nil || task == nil {
+		return
+	}
+	p, ok := e.registry.Get("meta_muse")
+	if !ok || p == nil {
+		return
+	}
+	muse, ok := p.(*provider.MetaMuseProvider)
+	if !ok || muse == nil {
+		return
+	}
+	var projID, seriesID, epID string
+	if proj != nil {
+		projID = proj.ID
+		seriesID = proj.SeriesID
+		if proj.EpisodeNumber > 0 {
+			epID = fmt.Sprintf("ep%02d", proj.EpisodeNumber)
+		} else {
+			epID = proj.ID
+		}
+	}
+	dur := int(math.Round(shot.DurationSec))
+	if task.DurationSec > 0 {
+		dur = int(math.Round(task.DurationSec))
+	}
+	if dur <= 0 {
+		dur = task.Duration
+	}
+	_, _ = muse.ConfirmMuseWorkspaceFinal(ctx, task.AccountEmail, provider.MuseConfirmBindingRequest{
+		BindingID:       task.MuseBindingID,
+		SeriesID:        firstNonEmptyString(task.SeriesID, seriesID),
+		ProjectID:       firstNonEmptyString(task.ProjectID, projID),
+		EpisodeID:       firstNonEmptyString(task.EpisodeID, epID),
+		ShotID:          firstNonEmptyString(task.ShotID, shot.ID),
+		RootTaskID:      firstNonEmptyString(task.RootTaskID, task.TaskID),
+		ConfirmedTaskID: task.TaskID,
+		SourceVideoPath: task.UpstreamAssetPath,
+		DurationSec:     dur,
+		Note:            firstNonEmptyString(shot.Action, task.Prompt),
+		WriteBackFinal:  true,
+		ArchiveSideChat: true,
+	})
 }

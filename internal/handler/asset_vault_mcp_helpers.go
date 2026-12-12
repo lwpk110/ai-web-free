@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"ai-web-free/internal/db"
+	"ai-web-free/internal/provider"
+	"ai-web-free/internal/storage"
 
 	"github.com/google/uuid"
 )
@@ -642,4 +644,89 @@ func (h *AssetVaultHandler) SyncDramaAnchorToVault(
 	}
 	saved, _, err := h.saveAssetRecord(ctx, asset, binData, true)
 	return saved, err
+}
+
+// ReadAssetPayloadForMuse 从统一资产库 v2 读取指定资产的二进制内容与元数据，供 Muse 跨账号按需懒同步使用。
+func (h *AssetVaultHandler) ReadAssetPayloadForMuse(ctx context.Context, assetID string) (*provider.MuseVaultAssetPayload, error) {
+	if h == nil {
+		return nil, fmt.Errorf("asset vault handler unavailable")
+	}
+	cleanID := strings.TrimSpace(assetID)
+	if cleanID == "" {
+		return nil, fmt.Errorf("empty asset id")
+	}
+	var asset *db.UserAsset
+	if h.db == nil {
+		h.mu.RLock()
+		if a, ok := h.memAssets[cleanID]; ok {
+			cp := a
+			asset = &cp
+		}
+		h.mu.RUnlock()
+	} else {
+		var row db.UserAsset
+		if err := h.db.First(&row, "id = ?", cleanID).Error; err == nil {
+			asset = &row
+		}
+	}
+	if asset == nil {
+		return nil, fmt.Errorf("vault asset %q not found", cleanID)
+	}
+
+	var data []byte
+	mimeType := strings.TrimSpace(asset.MimeType)
+	if len(asset.BlobData) > 0 {
+		data = asset.BlobData
+	}
+	if len(data) == 0 && strings.TrimSpace(asset.FilePath) != "" {
+		if lpr, ok := h.storageEngine.(storage.LocalPathResolver); ok && lpr != nil {
+			if fp, exists := lpr.LocalFilePath(asset.FilePath); exists {
+				if b, err := os.ReadFile(fp); err == nil && len(b) > 0 {
+					data = b
+				}
+			}
+		}
+		if len(data) == 0 {
+			if mse, ok := h.storageEngine.(storage.MediaStorageEngine); ok && mse != nil {
+				if b, err := mse.Read(ctx, asset.FilePath); err == nil && len(b) > 0 {
+					data = b
+				}
+			}
+		}
+	}
+	if len(data) == 0 {
+		for _, candURL := range []string{asset.URL, asset.CoverURL} {
+			if strings.HasPrefix(strings.TrimSpace(candURL), "/storage/") {
+				if b, mt, _, ok := LoadLocalImageAsset(candURL, h.storageEngine, h.db); ok && len(b) > 0 {
+					data = b
+					if mimeType == "" {
+						mimeType = mt
+					}
+					break
+				}
+			}
+		}
+	}
+	if len(data) == 0 && strings.TrimSpace(asset.Content) != "" {
+		data = []byte(asset.Content)
+		if mimeType == "" {
+			mimeType = "text/plain; charset=utf-8"
+		}
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("vault asset %q has no readable payload", cleanID)
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	return &provider.MuseVaultAssetPayload{
+		VaultAssetID: asset.ID,
+		Kind:         asset.Type,
+		Name:         asset.Title,
+		Note:         firstNonEmptyString(asset.Description, asset.Content),
+		ContentHash:  asset.ContentHash,
+		MimeType:     mimeType,
+		Data:         data,
+		SourceURL:    firstNonEmptyString(asset.URL, asset.CoverURL),
+	}, nil
 }
