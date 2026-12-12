@@ -363,6 +363,17 @@ export const PoolConsole: React.FC<{
         const targetSummary = (ov.providers || []).find(
           (p) => p.descriptor.id === activeProvider
         );
+        const isChatGPT = activeProvider === "chatgpt";
+        const scopedBulkTask = (
+          nextTask?: BulkActionTask | null
+        ): BulkActionTask | null => {
+          if (!nextTask) return null;
+          if (nextTask.provider && nextTask.provider !== activeProvider) {
+            return null;
+          }
+          return nextTask;
+        };
+
         if (targetSummary?.descriptor.status === "enabled") {
           const backendStatus =
             statusFilter === "image_limited" || statusFilter === "renewing"
@@ -377,15 +388,25 @@ export const PoolConsole: React.FC<{
           setStats(accRes.stats);
           setAccounts(accRes.accounts || []);
           applySyncedTasks(
-            accRes.login_task ?? ov.login_task,
-            accRes.probe_task ?? ov.probe_task,
-            accRes.kami_worker ?? ov.kami_worker,
-            accRes.bulk_task ?? ov.bulk_task
+            isChatGPT
+              ? accRes.login_task === undefined
+                ? ov.login_task
+                : accRes.login_task
+              : accRes.login_task ?? null,
+            isChatGPT
+              ? accRes.probe_task === undefined
+                ? ov.probe_task
+                : accRes.probe_task
+              : accRes.probe_task ?? null,
+            isChatGPT ? accRes.kami_worker ?? ov.kami_worker ?? null : null,
+            scopedBulkTask(
+              accRes.bulk_task === undefined ? ov.bulk_task : accRes.bulk_task
+            )
           );
         } else {
           setStats(targetSummary?.stats || null);
           setAccounts([]);
-          applySyncedTasks(ov.login_task, ov.probe_task, ov.kami_worker, ov.bulk_task);
+          applySyncedTasks(null, null, null, null);
         }
         window.dispatchEvent(new Event("pool-updated"));
       } catch (e: any) {
@@ -411,6 +432,19 @@ export const PoolConsole: React.FC<{
   useEffect(() => {
     setSelectedAccountIds(new Set());
   }, [activeProvider, statusFilter, typeFilter]);
+
+  useEffect(() => {
+    trackedLoginIdRef.current = null;
+    trackedProbeIdRef.current = null;
+    trackedBulkIdRef.current = null;
+    setLoginTask(null);
+    setProbeTask(null);
+    setWorkerStats(null);
+    setBulkTask(null);
+    setExpandLoginDetails(false);
+    setExpandProbeDetails(false);
+    setExpandBulkDetails(false);
+  }, [activeProvider]);
 
   useEffect(() => {
     setTypeFilter("");

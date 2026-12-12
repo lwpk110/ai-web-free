@@ -1675,3 +1675,265 @@ func TestProbeAllProviderAccountsIncludesGrokKamiAndSSOCookie(t *testing.T) {
 		t.Fatalf("expected only free & kami probed, got probed=%d passed=%d failed=%d ids=%v", sProbed, sPassed, sFailed, stub.probed)
 	}
 }
+
+func TestAdminGrokCancelKamiLoginQueueAndProviderIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	pool := accounts.NewPool(nil)
+	cgAcct1 := accounts.CreateAccount("tok-cg-1", accounts.TypeFree, accounts.DefaultProfiles)
+	cgAcct1.ID = "cg-1"
+	cgAcct1.Email = "cg1@example.com"
+	cgAcct1.Password = "pw"
+	cgAcct1.TOTPSecret = "JBSWY3DPEHPK3PXP"
+	cgAcct1.Status = accounts.StatusExpired
+	cgAcct2 := accounts.CreateAccount("tok-cg-2", accounts.TypeFree, accounts.DefaultProfiles)
+	cgAcct2.ID = "cg-2"
+	cgAcct2.Email = "cg2@example.com"
+	cgAcct2.Password = "pw"
+	cgAcct2.TOTPSecret = "JBSWY3DPEHPK3PXP"
+	cgAcct2.Status = accounts.StatusExpired
+	pool.AddAccount(cgAcct1)
+	pool.AddAccount(cgAcct2)
+
+	cfg := &config.Config{}
+	auditLog := audit.NewRingBuffer(100, "", 0)
+	cg := provider.NewChatGPTProvider(pool, nil, cfg, nil)
+	cgStarted := make(chan struct{}, 1)
+	cgRelease := make(chan struct{})
+	cg.SetKamiLoginExecutor(func(targets []*accounts.Account, _ string, _ bool, _ provider.KamiPhaseReporter) (map[string]provider.KamiLoginOutcome, error) {
+		select {
+		case cgStarted <- struct{}{}:
+		default:
+		}
+		<-cgRelease
+		out := make(map[string]provider.KamiLoginOutcome, len(targets))
+		for _, a := range targets {
+			out[strings.ToLower(a.Email)] = provider.KamiLoginOutcome{Email: a.Email, OK: true, AccessToken: "tok"}
+		}
+		return out, nil
+	})
+	worker := provider.NewKamiRenewWorker(pool, "", true, nil, auditLog)
+	worker.SetLoginExecutor(func(acct *accounts.Account, _ string, _ bool) provider.KamiLoginOutcome {
+		<-cgRelease
+		return provider.KamiLoginOutcome{Email: acct.Email, OK: true, AccessToken: "tok"}
+	})
+	worker.Start()
+	defer worker.Stop()
+	cg.SetKamiWorker(worker)
+	cg.SetAuditLog(auditLog)
+
+	grokProv := provider.NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
+	if added := grokProv.AddAccounts([]string{
+		"g1@example.com|pass123|JBSWY3DPEHPK3PXP",
+		"g2@example.com|pass123|JBSWY3DPEHPK3PXP",
+		"g3@example.com|pass123|JBSWY3DPEHPK3PXP",
+		"g4@example.com|pass123|JBSWY3DPEHPK3PXP",
+	}, false); added != 4 {
+		t.Fatalf("expected 4 grok accounts added, got %d", added)
+	}
+	grokStarted := make(chan string, 4)
+	grokRelease := make(chan struct{})
+	grokProv.SetGrokLoginExecutor(func(_ context.Context, card provider.GrokCardAccount, _ provider.GrokLoginOptions) (string, error) {
+		grokStarted <- card.Email
+		<-grokRelease
+		return "sso=" + card.Email + "; sso-rw=rw", nil
+	}, 0)
+
+	reg := provider.NewRegistry()
+	provider.RegisterDefaultProviders(reg, cg)
+	reg.Register(grokProv)
+
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: pool,
+		Registry:    reg,
+		Config:      cfg,
+		KamiWorker:  worker,
+		AuditLog:    auditLog,
+	})
+
+	// Start ChatGPT login task + renew worker queue + bulk task to verify Grok /accounts isolation
+	if _, err := cg.StartKamiLoginBatch([]string{cgAcct1.ID}, true); err != nil {
+		t.Fatalf("start chatgpt login failed: %v", err)
+	}
+	<-cgStarted
+	worker.Enqueue(cgAcct2, "test")
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/chatgpt/accounts/bulk-action",
+		strings.NewReader(`{"account_ids":["cg-1"],"action":"enable","async":true}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on chatgpt bulk-action, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/admin/api/v1/providers/grok/accounts", nil)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET grok accounts, got %d body=%s", w.Code, w.Body.String())
+	}
+	var grokListResp struct {
+		Accounts []accounts.AccountSnapshot `json:"accounts"`
+		LoginTask *provider.KamiLoginTask   `json:"login_task"`
+		ProbeTask *provider.ProbeTask       `json:"probe_task"`
+		KamiWorker *provider.KamiWorkerStats `json:"kami_worker"`
+		BulkTask *BulkActionTask            `json:"bulk_task"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &grokListResp); err != nil {
+		t.Fatalf("unmarshal grok accounts: %v", err)
+	}
+	if grokListResp.LoginTask != nil {
+		t.Fatalf("expected nil grok login_task, got %+v", grokListResp.LoginTask)
+	}
+	if grokListResp.ProbeTask != nil {
+		t.Fatalf("expected nil grok probe_task, got %+v", grokListResp.ProbeTask)
+	}
+	if grokListResp.KamiWorker != nil {
+		t.Fatalf("expected nil grok kami_worker, got %+v", grokListResp.KamiWorker)
+	}
+	if grokListResp.BulkTask != nil {
+		t.Fatalf("expected nil grok bulk_task when chatgpt bulk_task is active, got %+v", grokListResp.BulkTask)
+	}
+
+	// Start Grok login queue via HTTP API
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/grok/accounts/kami-login",
+		strings.NewReader(`{"headless":true,"account_ids":["grok-g1","grok-g2","grok-g3","grok-g4"]}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 starting grok kami-login, got %d body=%s", w.Code, w.Body.String())
+	}
+	var startResp struct {
+		Task provider.KamiLoginTask `json:"task"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("unmarshal startResp: %v", err)
+	}
+	select {
+	case firstEmail := <-grokStarted:
+		if firstEmail != "g1@example.com" {
+			t.Fatalf("expected g1 to start first, got %s", firstEmail)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for grok-g1 to start")
+	}
+
+	// 1. Renew queue cancellation is rejected cleanly on Grok without touching login queue
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/grok/accounts/kami-login/cancel",
+		strings.NewReader(`{"cancel_all":true,"queue":"renew"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for grok renew queue cancel, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 2. Single account cancel (grok-g2)
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/grok/accounts/kami-login/cancel",
+		strings.NewReader(`{"task_id":"`+startResp.Task.ID+`","account_id":"grok-g2"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on grok single cancel, got %d body=%s", w.Code, w.Body.String())
+	}
+	var cancelResp struct {
+		Provider  string                  `json:"provider"`
+		Cancelled int                     `json:"cancelled"`
+		Task      *provider.KamiLoginTask `json:"task"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("unmarshal single cancel resp: %v", err)
+	}
+	if cancelResp.Provider != "grok" || cancelResp.Cancelled != 1 || cancelResp.Task == nil || len(cancelResp.Task.QueuedAccountIDs) != 2 {
+		t.Fatalf("unexpected single cancel resp: %+v", cancelResp)
+	}
+
+	// 3. Batch cancel selected queued account (grok-g3)
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/grok/accounts/kami-login/cancel",
+		strings.NewReader(`{"task_id":"`+startResp.Task.ID+`","account_ids":["grok-g3"]}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on grok batch cancel, got %d body=%s", w.Code, w.Body.String())
+	}
+	cancelResp = struct {
+		Provider  string                  `json:"provider"`
+		Cancelled int                     `json:"cancelled"`
+		Task      *provider.KamiLoginTask `json:"task"`
+	}{}
+	if err := json.Unmarshal(w.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("unmarshal batch cancel resp: %v", err)
+	}
+	if cancelResp.Provider != "grok" || cancelResp.Cancelled != 1 || cancelResp.Task == nil || len(cancelResp.Task.QueuedAccountIDs) != 1 || cancelResp.Task.QueuedAccountIDs[0] != "grok-g4" {
+		t.Fatalf("unexpected batch cancel resp: %+v", cancelResp)
+	}
+
+	// 4. Cancel remaining queued accounts (cancel_all=true, matching NoticeBanner error path)
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/grok/accounts/kami-login/cancel",
+		strings.NewReader(`{"task_id":"`+startResp.Task.ID+`","cancel_all":true}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on grok cancel_all, got %d body=%s", w.Code, w.Body.String())
+	}
+	cancelResp = struct {
+		Provider  string                  `json:"provider"`
+		Cancelled int                     `json:"cancelled"`
+		Task      *provider.KamiLoginTask `json:"task"`
+	}{}
+	if err := json.Unmarshal(w.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("unmarshal cancel_all resp: %v", err)
+	}
+	if cancelResp.Provider != "grok" || cancelResp.Cancelled != 1 || cancelResp.Task == nil || cancelResp.Task.Cancelled != 3 || len(cancelResp.Task.QueuedAccountIDs) != 0 {
+		t.Fatalf("unexpected cancel_all resp: %+v", cancelResp)
+	}
+
+	// 5. Providers without queue cancellation still return 400
+	req = httptest.NewRequest(
+		http.MethodPost,
+		"/admin/api/v1/providers/gemini/accounts/kami-login/cancel",
+		strings.NewReader(`{"cancel_all":true}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for gemini queue cancel, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	close(grokRelease)
+	close(cgRelease)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := grokProv.KamiLoginTaskSnapshot(startResp.Task.ID); ok && snap.Status == "completed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap, ok := grokProv.KamiLoginTaskSnapshot(startResp.Task.ID); !ok || snap.Status != "completed" || snap.Success != 1 || snap.Cancelled != 3 {
+		t.Fatalf("expected completed grok task with 1 success and 3 cancelled, got ok=%v snap=%+v", ok, snap)
+	}
+}

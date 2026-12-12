@@ -275,12 +275,17 @@ func (h *AdminHandler) ListAccounts(c *gin.Context) {
 	statusFilter := c.Query("status")
 	search := c.Query("q")
 
+	var bulkTask *BulkActionTask
+	if bt := h.ActiveBulkActionTask(); bt != nil && (bt.Provider == "" || strings.EqualFold(bt.Provider, providerID)) {
+		bulkTask = bt
+	}
+
 	list := p.ListAccounts(typeFilter, statusFilter, search)
 	resp := gin.H{
 		"provider":  providerID,
 		"stats":     p.Stats(),
 		"accounts":  list,
-		"bulk_task": h.ActiveBulkActionTask(),
+		"bulk_task": bulkTask,
 	}
 	if cg := h.providerAsChatGPT(providerID); cg != nil {
 		resp["login_task"] = cg.ActiveKamiLoginTask()
@@ -939,10 +944,6 @@ func (h *AdminHandler) CancelKamiLogin(c *gin.Context) {
 		return
 	}
 	cg := h.providerAsChatGPT(providerID)
-	if cg == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "该供应商插件不支持队列取消"}})
-		return
-	}
 	var body struct {
 		TaskID     string   `json:"task_id"`
 		AccountID  string   `json:"account_id"`
@@ -969,6 +970,10 @@ func (h *AdminHandler) CancelKamiLogin(c *gin.Context) {
 		}
 	}
 	if cg == nil {
+		if queueKind == "renew" || queueKind == "worker" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "该供应商插件不支持自动续期队列取消"}})
+			return
+		}
 		runner, ok := p.(interface {
 			CancelKamiLogin(taskID, accountID string, cancelAll bool) (*provider.KamiLoginTask, int, error)
 			CancelKamiLoginBatch(taskID string, accountIDs []string) (*provider.KamiLoginTask, int, error)
@@ -980,14 +985,17 @@ func (h *AdminHandler) CancelKamiLogin(c *gin.Context) {
 		var task *provider.KamiLoginTask
 		var count int
 		var err error
-		if !body.CancelAll && len(body.AccountIDs) > 0 {
-			task, count, err = runner.CancelKamiLoginBatch(body.TaskID, body.AccountIDs)
+		if !body.CancelAll && len(targetIDs) > 0 && (len(body.AccountIDs) > 0 || len(targetIDs) > 1) {
+			task, count, err = runner.CancelKamiLoginBatch(body.TaskID, targetIDs)
 		} else {
 			task, count, err = runner.CancelKamiLogin(body.TaskID, accountID, body.CancelAll)
 		}
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 			return
+		}
+		if al := h.auditLog(); al != nil && count > 0 {
+			al.RecordEvent("/admin/api/v1/providers/"+providerID+"/accounts/kami-login/cancel", accountID, "", "kami_login_cancelled", fmt.Sprintf("已取消 %d 个登录排队", count))
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"provider":  providerID,
