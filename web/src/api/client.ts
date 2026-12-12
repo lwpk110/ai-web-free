@@ -1858,23 +1858,12 @@ export async function fetchModelsCatalog(
   return res.data;
 }
 
-export interface ImageEndpointResponse {
-  created?: number;
-  data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }>;
-  actual_provider?: string;
-  actual_model?: string;
-  fallback?: boolean;
-  fallback_provider?: string;
-  fallback_from?: string;
-  fallback_reason?: string;
-}
-
-async function postImageEndpoint(
+async function postImageEndpoint<T>(
   adminPath: string,
   gatewayPath: string,
   init: RequestInit,
   apiKey?: string
-): Promise<ImageEndpointResponse> {
+): Promise<T> {
   const customKey = apiKey?.trim();
   let res: Response;
   if (customKey) {
@@ -1887,21 +1876,7 @@ async function postImageEndpoint(
   if (!res.ok) {
     throw new Error(await parseGatewayApiError(res, Boolean(customKey)));
   }
-  const body = (await res.json()) as ImageEndpointResponse;
-  const headerProvider = res.headers.get("X-Image-Provider") || undefined;
-  const headerFallbackProvider = res.headers.get("X-Fallback-Provider") || undefined;
-  const headerFallbackFlag = res.headers.get("X-Image-Fallback") === "true";
-  const headerModel = res.headers.get("X-Image-Model") || undefined;
-  const headerReason = res.headers.get("X-Fallback-Reason") || undefined;
-
-  return {
-    ...body,
-    actual_provider: body.actual_provider || headerProvider,
-    actual_model: body.actual_model || headerModel,
-    fallback_provider: body.fallback_provider || headerFallbackProvider,
-    fallback_reason: body.fallback_reason || headerReason,
-    fallback: Boolean(body.fallback || headerFallbackFlag || headerFallbackProvider),
-  };
+  return res.json();
 }
 
 export async function generateImage(params: {
@@ -1911,20 +1886,13 @@ export async function generateImage(params: {
   quality: string;
   n?: number;
   apiKey?: string;
-  allowFallback?: boolean;
-}): Promise<ImageEndpointResponse> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (params.allowFallback) {
-    headers["X-Allow-Fallback"] = "true";
-  }
+}): Promise<{ data: Array<{ url?: string; b64_json?: string; revised_prompt?: string }> }> {
   return postImageEndpoint(
     "/admin/api/v1/images/generations",
     "/v1/images/generations",
     {
       method: "POST",
-      headers,
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         prompt: params.prompt,
         model: params.model,
@@ -1943,7 +1911,7 @@ export async function editImageWithReferences(params: {
   size: string;
   files: File[];
   apiKey?: string;
-}): Promise<ImageEndpointResponse> {
+}): Promise<{ data: Array<{ url?: string; b64_json?: string }> }> {
   const form = new FormData();
   form.append("prompt", params.prompt);
   form.append("model", params.model);

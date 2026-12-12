@@ -400,7 +400,7 @@ func TestGrokNonGrokPrefixedModelsRoutingImageAndChat(t *testing.T) {
 	}
 }
 
-func TestGrokImageHandlerRejectsSearchCardAndRequiresExplicitFallback(t *testing.T) {
+func TestGrokImageHandlerRejectsSearchCardAndNeverFallsBack(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	grokTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -410,11 +410,9 @@ func TestGrokImageHandlerRejectsSearchCardAndRequiresExplicitFallback(t *testing
 	}))
 	defer grokTS.Close()
 
+	sfCalls := 0
 	sfTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/images/generations" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
+		sfCalls++
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"images":[{"url":"https://sf.example.com/flux-fallback.png"}]}`))
 	}))
@@ -445,51 +443,49 @@ func TestGrokImageHandlerRejectsSearchCardAndRequiresExplicitFallback(t *testing
 	r := gin.New()
 	r.POST("/v1/images/generations", h.Generations)
 
-	// 1. Without X-Allow-Fallback, search-card Grok failure MUST return error (no silent fallback)
+	// 1. Standard JSON request when Grok returns search card MUST return error and never fall back
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"prompt":"cyberpunk cat","model":"grok-2-image"}`))
 	req1.Header.Set("Content-Type", "application/json")
 	w1 := httptest.NewRecorder()
 	r.ServeHTTP(w1, req1)
 	if w1.Code == http.StatusOK {
-		t.Fatalf("expected non-200 when Grok returns search card and X-Allow-Fallback is absent, got 200: %s", w1.Body.String())
+		t.Fatalf("expected non-200 when Grok returns search card, got 200: %s", w1.Body.String())
+	}
+	if sfCalls != 0 {
+		t.Fatalf("expected SiliconFlow never called on Grok failure, got sfCalls=%d", sfCalls)
 	}
 
-	// 2. GenerateImageData (internal MCP / drama executor) MUST NOT silently fall back to SiliconFlow
-	if _, _, usedModel, gdErr := h.GenerateImageData(context.Background(), "cyberpunk cat", "grok-2-image", "1024x1024"); gdErr == nil {
-		t.Fatalf("expected GenerateImageData to fail on Grok search card without silent SiliconFlow fallback (got usedModel=%q)", usedModel)
-	}
-
-	// 3. With X-Allow-Fallback: true (JSON response), fallback occurs with explicit headers & actual_model
+	// 2. Even if caller sets X-Allow-Fallback: true (JSON mode), Grok failure MUST NOT fall back to SiliconFlow
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"prompt":"cyberpunk cat","model":"grok-2-image"}`))
 	req2.Header.Set("Content-Type", "application/json")
 	req2.Header.Set("X-Allow-Fallback", "true")
 	w2 := httptest.NewRecorder()
 	r.ServeHTTP(w2, req2)
-	if w2.Code != http.StatusOK {
-		t.Fatalf("expected 200 on explicit fallback, got %d: %s", w2.Code, w2.Body.String())
+	if w2.Code == http.StatusOK || w2.Header().Get("X-Fallback-Provider") != "" {
+		t.Fatalf("expected direct error with no fallback even when X-Allow-Fallback=true, got code=%d headers=%v body=%s", w2.Code, w2.Header(), w2.Body.String())
 	}
-	if w2.Header().Get("X-Image-Provider") != "siliconflow" ||
-		w2.Header().Get("X-Fallback-Provider") != "siliconflow" ||
-		w2.Header().Get("X-Image-Fallback") != "true" ||
-		w2.Header().Get("X-Image-Model") != "black-forest-labs/FLUX.1-schnell" ||
-		w2.Header().Get("X-Fallback-Reason") == "" {
-		t.Fatalf("missing fallback headers: %v", w2.Header())
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(w2.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode fallback json: %v", err)
-	}
-	if payload["fallback"] != true || payload["actual_provider"] != "siliconflow" || payload["actual_model"] != "black-forest-labs/FLUX.1-schnell" {
-		t.Fatalf("unexpected fallback metadata in body: %v", payload)
+	if sfCalls != 0 {
+		t.Fatalf("expected SiliconFlow never called even with X-Allow-Fallback=true, got sfCalls=%d", sfCalls)
 	}
 
-	// 4. With X-Allow-Fallback: true and stream: true, emits SSE events with actual model
+	// 3. Stream mode with X-Allow-Fallback: true also emits image.generation.error without fallback
 	req3 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"prompt":"cyberpunk cat","model":"grok-2-image","stream":true}`))
 	req3.Header.Set("Content-Type", "application/json")
 	req3.Header.Set("X-Allow-Fallback", "true")
 	w3 := httptest.NewRecorder()
 	r.ServeHTTP(w3, req3)
-	if w3.Code != http.StatusOK || !strings.Contains(w3.Body.String(), "image.generation.completed") || !strings.Contains(w3.Body.String(), "black-forest-labs/FLUX.1-schnell") {
-		t.Fatalf("expected SSE fallback stream with actual model, got code=%d body=%s", w3.Code, w3.Body.String())
+	if !strings.Contains(w3.Body.String(), "image.generation.error") || strings.Contains(w3.Body.String(), "image.generation.completed") {
+		t.Fatalf("expected SSE image.generation.error without fallback, got body=%s", w3.Body.String())
+	}
+	if sfCalls != 0 {
+		t.Fatalf("expected SiliconFlow never called in stream mode, got sfCalls=%d", sfCalls)
+	}
+
+	// 4. GenerateImageData (internal MCP / drama executor) MUST fail directly and never call SiliconFlow
+	if _, _, usedModel, gdErr := h.GenerateImageData(context.Background(), "cyberpunk cat", "grok-2-image", "1024x1024"); gdErr == nil {
+		t.Fatalf("expected GenerateImageData to fail on Grok search card without fallback (got usedModel=%q)", usedModel)
+	}
+	if sfCalls != 0 {
+		t.Fatalf("expected SiliconFlow never called from GenerateImageData, got sfCalls=%d", sfCalls)
 	}
 }
