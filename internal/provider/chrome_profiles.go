@@ -343,9 +343,10 @@ func BuildChromeDebugLaunchCommand(browser, profileDir string) string {
 
 // chromeDebugTarget 表示 Chrome 远程调试端点 /json/list 返回的单个标签页目标。
 type chromeDebugTarget struct {
-	ID   string `json:"id"`
-	Type string `json:"type"`
-	URL  string `json:"url"`
+	ID                   string `json:"id"`
+	Type                 string `json:"type"`
+	URL                  string `json:"url"`
+	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl,omitempty"`
 }
 
 // allocateLoopbackPort 在 127.0.0.1 上申请一个临时空闲端口用于 Chrome 远程调试。
