@@ -875,7 +875,14 @@ export async function executeAccountAction(
   provider: string,
   accountId: string,
   action: AccountActionType,
-  options?: { headless?: boolean; cookie?: string; remark?: string }
+  options?: {
+    headless?: boolean;
+    useProxy?: boolean;
+    skipProxy?: boolean;
+    userDataDir?: string;
+    cookie?: string;
+    remark?: string;
+  }
 ): Promise<{
   provider: string;
   stats: PoolStats;
@@ -924,6 +931,15 @@ export async function executeAccountAction(
   const payload: Record<string, unknown> = { action };
   if (typeof options?.headless === "boolean") {
     payload.headless = options.headless;
+  }
+  if (typeof options?.useProxy === "boolean") {
+    payload.use_proxy = options.useProxy;
+  }
+  if (typeof options?.skipProxy === "boolean") {
+    payload.skip_proxy = options.skipProxy;
+  }
+  if (typeof options?.userDataDir === "string" && options.userDataDir.trim()) {
+    payload.user_data_dir = options.userDataDir.trim();
   }
   if (typeof options?.cookie === "string") {
     payload.cookie = options.cookie;
@@ -1026,21 +1042,63 @@ export async function dismissAdminTask(
   return data;
 }
 
+export interface AccountLoginHelperResponse {
+  provider: string;
+  id: string;
+  email: string;
+  password?: string;
+  has_password?: boolean;
+  has_totp?: boolean;
+  totp_code?: string;
+  totp_remaining_seconds?: number;
+  totp_error?: string;
+  proxy?: string;
+}
+
+export async function fetchAccountLoginHelper(
+  provider: string,
+  accountId: string
+): Promise<AccountLoginHelperResponse> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/login-helper`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Fetch login helper failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
 export async function loginKamiAccounts(
   provider = "chatgpt",
   headless = false,
   force = false,
-  accountIds: string[] = []
+  accountIds: string[] = [],
+  options?: { useProxy?: boolean; skipProxy?: boolean; userDataDir?: string }
 ): Promise<{
   provider: string;
   task: KamiLoginTask;
 }> {
+  const payload: Record<string, unknown> = {
+    headless,
+    force,
+    account_ids: accountIds,
+  };
+  if (typeof options?.useProxy === "boolean") {
+    payload.use_proxy = options.useProxy;
+  }
+  if (typeof options?.skipProxy === "boolean") {
+    payload.skip_proxy = options.skipProxy;
+  }
+  if (typeof options?.userDataDir === "string" && options.userDataDir.trim()) {
+    payload.user_data_dir = options.userDataDir.trim();
+  }
   const res = await adminFetch(
     `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/kami-login`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ headless, force, account_ids: accountIds }),
+      body: JSON.stringify(payload),
     }
   );
   const data = await res.json();
@@ -1235,6 +1293,8 @@ export async function extractFromChromeCDP(
     user_data_dir?: string;
     profile_dir?: string;
     target_id?: string;
+    account_id?: string;
+    email?: string;
     remark?: string;
   }
 ): Promise<{
@@ -1244,6 +1304,7 @@ export async function extractFromChromeCDP(
     ok?: boolean;
     id?: string;
     target_id?: string;
+    account_id?: string;
     created?: boolean;
     email?: string;
     account_name?: string;
@@ -1263,14 +1324,15 @@ export async function extractFromChromeCDP(
     hint?: string;
   };
 }> {
-  const res = await adminFetch(
-    `/admin/api/v1/providers/${encodeURIComponent(provider)}/extract-cdp`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
-  );
+  const endpoint =
+    provider === "grok"
+      ? `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/extract-chrome`
+      : `/admin/api/v1/providers/${encodeURIComponent(provider)}/extract-cdp`;
+  const res = await adminFetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Chrome CDP extract failed: HTTP ${res.status}`);

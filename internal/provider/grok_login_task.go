@@ -11,9 +11,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// GrokLoginTaskOptions 描述 Grok 浏览器登录队列任务的运行选项。
+type GrokLoginTaskOptions struct {
+	Headless    bool
+	UseProxy    *bool
+	UserDataDir string
+}
+
 type grokLoginQueueItem struct {
-	accountID string
-	headless  bool
+	accountID   string
+	headless    bool
+	useProxy    bool
+	userDataDir string
 }
 
 func (p *GrokProvider) findGrokAccountLocked(id string) *grokAccount {
@@ -95,9 +104,20 @@ func (p *GrokProvider) rebuildGrokLoginQueueSnapshotLocked(task *KamiLoginTask) 
 
 // StartKamiLoginBatch queues Grok card accounts into one serialized browser-login task.
 func (p *GrokProvider) StartKamiLoginBatch(ids []string, headless bool) (KamiLoginTask, error) {
+	return p.StartKamiLoginBatchWithOptions(ids, GrokLoginTaskOptions{Headless: headless})
+}
+
+// StartKamiLoginBatchWithOptions queues Grok card accounts with explicit proxy and profile options.
+func (p *GrokProvider) StartKamiLoginBatchWithOptions(ids []string, opts GrokLoginTaskOptions) (KamiLoginTask, error) {
 	if len(ids) == 0 || len(ids) > 10000 {
 		return KamiLoginTask{}, errors.New("请选择 1 到 10000 个账号")
 	}
+
+	useProxy := true
+	if opts.UseProxy != nil {
+		useProxy = *opts.UseProxy
+	}
+	userDataDir := strings.TrimSpace(opts.UserDataDir)
 
 	normalized := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
@@ -140,7 +160,12 @@ func (p *GrokProvider) StartKamiLoginBatch(ids []string, headless bool) (KamiLog
 				}
 				alreadyQueued[id] = struct{}{}
 				existing.Total++
-				p.grokLoginQueue = append(p.grokLoginQueue, grokLoginQueueItem{accountID: id, headless: headless})
+				p.grokLoginQueue = append(p.grokLoginQueue, grokLoginQueueItem{
+					accountID:   id,
+					headless:    opts.Headless,
+					useProxy:    useProxy,
+					userDataDir: userDataDir,
+				})
 			}
 			p.rebuildGrokLoginQueueSnapshotLocked(existing)
 			snapshot := cloneKamiLoginTask(existing)
@@ -166,7 +191,12 @@ func (p *GrokProvider) StartKamiLoginBatch(ids []string, headless bool) (KamiLog
 			task.Results = append(task.Results, *failure)
 			continue
 		}
-		targets = append(targets, grokLoginQueueItem{accountID: id, headless: headless})
+		targets = append(targets, grokLoginQueueItem{
+			accountID:   id,
+			headless:    opts.Headless,
+			useProxy:    useProxy,
+			userDataDir: userDataDir,
+		})
 	}
 	if len(targets) == 0 {
 		task.Status = "completed"
@@ -197,6 +227,11 @@ func (p *GrokProvider) StartKamiLoginBatch(ids []string, headless bool) (KamiLog
 
 // StartKamiPendingLogin starts a login task for pending or expired Grok card accounts.
 func (p *GrokProvider) StartKamiPendingLogin(force, headless bool) (KamiLoginTask, error) {
+	return p.StartKamiPendingLoginWithOptions(force, GrokLoginTaskOptions{Headless: headless})
+}
+
+// StartKamiPendingLoginWithOptions starts a login task for pending or expired Grok card accounts with explicit options.
+func (p *GrokProvider) StartKamiPendingLoginWithOptions(force bool, opts GrokLoginTaskOptions) (KamiLoginTask, error) {
 	p.mu.RLock()
 	ids := make([]string, 0, len(p.accounts))
 	for _, account := range p.accounts {
@@ -212,7 +247,7 @@ func (p *GrokProvider) StartKamiPendingLogin(force, headless bool) (KamiLoginTas
 	if len(ids) == 0 {
 		return KamiLoginTask{}, errors.New("没有需要登录的 Grok 卡密账号")
 	}
-	return p.StartKamiLoginBatch(ids, headless)
+	return p.StartKamiLoginBatchWithOptions(ids, opts)
 }
 
 // KamiLoginTaskSnapshot returns a copied Grok login-task state for polling.
@@ -530,14 +565,20 @@ func (p *GrokProvider) runGrokLoginTask(taskID string) {
 			p.recordGrokLoginResult(taskID, *failure, "")
 			continue
 		}
-		if proxyURL == "" && p.proxyPool != nil {
-			proxyURL = p.proxyPool.AllocateHealthy(nil)
-			if proxyURL == "" {
-				proxyURL = p.proxyPool.Allocate()
+		skipProxy := !item.useProxy
+		if skipProxy {
+			proxyURL = ""
+			card.Proxy = ""
+		} else {
+			if proxyURL == "" && p.proxyPool != nil {
+				proxyURL = p.proxyPool.AllocateHealthy(nil)
+				if proxyURL == "" {
+					proxyURL = p.proxyPool.Allocate()
+				}
 			}
-		}
-		if proxyURL == "" {
-			proxyURL = AutoDetectProxy()
+			if proxyURL == "" {
+				proxyURL = AutoDetectProxy()
+			}
 		}
 		task.CurrentEmail = card.Email
 		p.updateGrokLoginTask(taskID, func(current *KamiLoginTask) {
@@ -555,9 +596,12 @@ func (p *GrokProvider) runGrokLoginTask(taskID string) {
 		loginCtx, cancel := context.WithTimeout(context.Background(), loginTimeout)
 		p.updateGrokLoginPhase(taskID, item.accountID, "open_login")
 		cookie, err := loginFn(loginCtx, card, GrokLoginOptions{
-			ProxyURL: proxyURL,
-			Headless: item.headless,
-			Timeout:  loginTimeout,
+			AccountID:   item.accountID,
+			ProxyURL:    proxyURL,
+			SkipProxy:   skipProxy,
+			UserDataDir: item.userDataDir,
+			Headless:    item.headless,
+			Timeout:     loginTimeout,
 			OnPhase: func(_ string, phase, _ string) {
 				p.updateGrokLoginPhase(taskID, item.accountID, phase)
 			},

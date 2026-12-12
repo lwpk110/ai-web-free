@@ -748,7 +748,42 @@ func (h *AdminHandler) ImportAccounts(c *gin.Context) {
 	})
 }
 
-// AccountAction 对单个账号执行操作（probe / refresh / login / enable / disable / delete）
+// AccountLoginHelper 按显式管理请求返回单个账号的手动登录辅助凭据（邮箱、密码、实时 6 位 TOTP 码）。
+func (h *AdminHandler) AccountLoginHelper(c *gin.Context) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	accountID := strings.TrimSpace(c.Param("id"))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return
+	}
+	type loginHelperProvider interface {
+		GetLoginHelper(id string) (map[string]interface{}, error)
+	}
+	helperProvider, ok := p.(loginHelperProvider)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": fmt.Sprintf("供应商 %s 暂不支持登录辅助凭据读取", providerID)}})
+		return
+	}
+	res, err := helperProvider.GetLoginHelper(accountID)
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "不存在") {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	res["provider"] = providerID
+	if al := h.auditLog(); al != nil {
+		email, _ := res["email"].(string)
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+"/accounts/"+accountID+"/login-helper", email, "", "login_helper_accessed", "")
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, res)
+}
+
+// AccountAction 对单个账号执行操作（probe / refresh / login / relogin / enable / disable / delete）
 func (h *AdminHandler) AccountAction(c *gin.Context) {
 	providerID := c.Param("provider")
 	accountID := c.Param("id")
@@ -758,10 +793,13 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Action   string `json:"action"`
-		Headless *bool  `json:"headless"`
-		Cookie   string `json:"cookie"`
-		Remark   string `json:"remark"`
+		Action      string `json:"action"`
+		Headless    *bool  `json:"headless"`
+		UseProxy    *bool  `json:"use_proxy"`
+		SkipProxy   bool   `json:"skip_proxy"`
+		UserDataDir string `json:"user_data_dir"`
+		Cookie      string `json:"cookie"`
+		Remark      string `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Action == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "缺少 action 参数"}})
@@ -770,6 +808,16 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 	headless := false
 	if body.Headless != nil {
 		headless = *body.Headless
+	}
+	var useProxy *bool
+	if body.UseProxy != nil {
+		useProxy = body.UseProxy
+	} else if body.SkipProxy {
+		v := false
+		useProxy = &v
+	}
+	type actionWithLoginOpts interface {
+		ExecuteAccountActionWithLoginOpts(id, action string, headless bool, useProxy *bool, userDataDir string) (map[string]interface{}, error)
 	}
 	type actionWithOpts interface {
 		ExecuteAccountActionWithOpts(id, action string, headless bool) (map[string]interface{}, error)
@@ -791,6 +839,8 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 		} else {
 			err = fmt.Errorf("供应商 %s 不支持编辑账号备注", providerID)
 		}
+	} else if runner, ok := p.(actionWithLoginOpts); ok {
+		result, err = runner.ExecuteAccountActionWithLoginOpts(accountID, body.Action, headless, useProxy, body.UserDataDir)
 	} else if runner, ok := p.(actionWithOpts); ok {
 		result, err = runner.ExecuteAccountActionWithOpts(accountID, body.Action, headless)
 	} else {
@@ -826,9 +876,12 @@ func (h *AdminHandler) LoginKamiAccounts(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Headless   *bool    `json:"headless"`
-		Force      bool     `json:"force"`
-		AccountIDs []string `json:"account_ids"`
+		Headless    *bool    `json:"headless"`
+		Force       bool     `json:"force"`
+		AccountIDs  []string `json:"account_ids"`
+		UseProxy    *bool    `json:"use_proxy"`
+		SkipProxy   bool     `json:"skip_proxy"`
+		UserDataDir string   `json:"user_data_dir"`
 	}
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&body); err != nil {
@@ -840,9 +893,31 @@ func (h *AdminHandler) LoginKamiAccounts(c *gin.Context) {
 	if body.Headless != nil {
 		headless = *body.Headless
 	}
+	var useProxy *bool
+	if body.UseProxy != nil {
+		useProxy = body.UseProxy
+	} else if body.SkipProxy {
+		v := false
+		useProxy = &v
+	}
+	type grokOptsLoginRunner interface {
+		StartKamiLoginBatchWithOptions(ids []string, opts provider.GrokLoginTaskOptions) (provider.KamiLoginTask, error)
+		StartKamiPendingLoginWithOptions(force bool, opts provider.GrokLoginTaskOptions) (provider.KamiLoginTask, error)
+	}
 	var task provider.KamiLoginTask
 	var err error
-	if len(body.AccountIDs) > 0 {
+	if optsRunner, ok := p.(grokOptsLoginRunner); ok {
+		taskOpts := provider.GrokLoginTaskOptions{
+			Headless:    headless,
+			UseProxy:    useProxy,
+			UserDataDir: body.UserDataDir,
+		}
+		if len(body.AccountIDs) > 0 {
+			task, err = optsRunner.StartKamiLoginBatchWithOptions(body.AccountIDs, taskOpts)
+		} else {
+			task, err = optsRunner.StartKamiPendingLoginWithOptions(body.Force, taskOpts)
+		}
+	} else if len(body.AccountIDs) > 0 {
 		task, err = runner.StartKamiLoginBatch(body.AccountIDs, headless)
 	} else {
 		task, err = runner.StartKamiPendingLogin(body.Force, headless)
@@ -1857,7 +1932,11 @@ func (h *AdminHandler) ListChromeProfiles(c *gin.Context) {
 		return
 	}
 	profiles := lister.ListChromeProfiles()
-	cmds := provider.BuildChromeDebugLaunchCommands("chrome", "")
+	targetURL := "https://gemini.google.com/app"
+	if providerID == "grok" {
+		targetURL = "https://grok.com/"
+	}
+	cmds := provider.BuildChromeDebugLaunchCommandsForURL("chrome", "", targetURL)
 	c.JSON(http.StatusOK, gin.H{
 		"provider":                  providerID,
 		"profiles":                  profiles,

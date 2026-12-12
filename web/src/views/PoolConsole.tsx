@@ -39,6 +39,7 @@ import {
   extractFromChromeCDP,
   bulkUpdateAccountProxy,
   bulkAccountAction,
+  fetchAccountLoginHelper,
   fetchAccounts,
   fetchChromeProfiles,
   fetchOverview,
@@ -50,6 +51,7 @@ import {
   probeAllAccounts,
   updateAccountRemark,
   type AccountActionType,
+  type AccountLoginHelperResponse,
   type AccountView,
   type BulkActionTask,
   type GeminiProfileMeta,
@@ -173,6 +175,14 @@ export const PoolConsole: React.FC<{
   const trackedBulkIdRef = useRef<string | null>(null);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const [headlessLogin, setHeadlessLogin] = useState(false);
+  const [grokUseProxy, setGrokUseProxy] = useState(false);
+  const [showGrokChromeExtract, setShowGrokChromeExtract] = useState(false);
+  const [grokExtractTargetId, setGrokExtractTargetId] = useState("");
+  const [grokLoginHelper, setGrokLoginHelper] = useState<
+    (AccountLoginHelperResponse & { fetchedAtMs: number }) | null
+  >(null);
+  const [loadingGrokLoginHelper, setLoadingGrokLoginHelper] = useState(false);
+  const [grokLoginHelperError, setGrokLoginHelperError] = useState<string | null>(null);
   const [proxyNodes, setProxyNodes] = useState<ProxyNodeStatus[]>([]);
   const [bulkProxyUrl, setBulkProxyUrl] = useState("");
   const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(
@@ -458,10 +468,10 @@ export const PoolConsole: React.FC<{
   }, [activeProvider]);
 
   const loadLocalChromeProfiles = useCallback(async () => {
-    if (activeProvider !== "gemini") return;
+    if (activeProvider !== "gemini" && activeProvider !== "grok") return;
     setLoadingChromeProfiles(true);
     try {
-      const res = await fetchChromeProfiles("gemini");
+      const res = await fetchChromeProfiles(activeProvider);
       setChromeProfiles(res.profiles || []);
       if (res.launch_command) {
         setChromeLaunchCommand(res.launch_command);
@@ -477,13 +487,36 @@ export const PoolConsole: React.FC<{
   }, [activeProvider]);
 
   useEffect(() => {
-    if (showOAuthGuide && activeProvider === "gemini") {
+    if (
+      (showOAuthGuide && activeProvider === "gemini") ||
+      (showGrokChromeExtract && activeProvider === "grok")
+    ) {
       setCdpExtractError(null);
       setCdpDebugLaunchNote(null);
       setShowManualDebugCommands(false);
       void loadLocalChromeProfiles();
     }
-  }, [showOAuthGuide, activeProvider, loadLocalChromeProfiles]);
+  }, [showOAuthGuide, showGrokChromeExtract, activeProvider, loadLocalChromeProfiles]);
+
+  const loadGrokLoginHelper = useCallback(async (accountId: string) => {
+    const trimmed = accountId.trim();
+    if (!trimmed) {
+      setGrokLoginHelper(null);
+      setGrokLoginHelperError(null);
+      return;
+    }
+    setLoadingGrokLoginHelper(true);
+    setGrokLoginHelperError(null);
+    try {
+      const res = await fetchAccountLoginHelper("grok", trimmed);
+      setGrokLoginHelper({ ...res, fetchedAtMs: Date.now() });
+    } catch (e: any) {
+      setGrokLoginHelper(null);
+      setGrokLoginHelperError(e?.message || "读取登录辅助凭据失败");
+    } finally {
+      setLoadingGrokLoginHelper(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -618,7 +651,11 @@ export const PoolConsole: React.FC<{
         activeProvider,
         acc.id,
         action,
-        action === "login" ? { headless: headlessLogin } : undefined
+        action === "login"
+          ? activeProvider === "grok"
+            ? { headless: false, useProxy: grokUseProxy }
+            : { headless: headlessLogin }
+          : undefined
       );
       if (action === "totp" && res.result?.totp_code) {
         setTotpInfo({
@@ -717,7 +754,13 @@ export const PoolConsole: React.FC<{
       text: "正在创建待激活账号后台登录任务...",
     });
     try {
-      const res = await loginKamiAccounts(activeProvider, headlessLogin, false);
+      const res = await loginKamiAccounts(
+        activeProvider,
+        activeProvider === "grok" ? false : headlessLogin,
+        false,
+        [],
+        activeProvider === "grok" ? { useProxy: grokUseProxy } : undefined
+      );
       trackedLoginIdRef.current = res.task.id;
       setLoginTask(res.task);
       setNotice({
@@ -898,6 +941,49 @@ export const PoolConsole: React.FC<{
   const loginTaskActive = Boolean(
     loginTask && (loginTask.status === "queued" || loginTask.status === "running")
   );
+  const currentGrokLoginAccountId =
+    activeProvider === "grok" && loginTaskActive
+      ? (loginTask?.current_account_id || "").trim()
+      : "";
+
+  useEffect(() => {
+    if (!currentGrokLoginAccountId) {
+      setGrokLoginHelper(null);
+      setGrokLoginHelperError(null);
+      return;
+    }
+    void loadGrokLoginHelper(currentGrokLoginAccountId);
+  }, [currentGrokLoginAccountId, loadGrokLoginHelper]);
+
+  const grokHelperRemainingSeconds = useMemo(() => {
+    if (
+      !grokLoginHelper ||
+      typeof grokLoginHelper.totp_remaining_seconds !== "number"
+    ) {
+      return 0;
+    }
+    const elapsed = Math.floor((nowMs - grokLoginHelper.fetchedAtMs) / 1000);
+    return Math.max(0, grokLoginHelper.totp_remaining_seconds - elapsed);
+  }, [grokLoginHelper, nowMs]);
+
+  useEffect(() => {
+    if (
+      currentGrokLoginAccountId &&
+      grokLoginHelper &&
+      grokLoginHelper.id === currentGrokLoginAccountId &&
+      grokLoginHelper.has_totp &&
+      grokHelperRemainingSeconds <= 0 &&
+      !loadingGrokLoginHelper
+    ) {
+      void loadGrokLoginHelper(currentGrokLoginAccountId);
+    }
+  }, [
+    currentGrokLoginAccountId,
+    grokLoginHelper,
+    grokHelperRemainingSeconds,
+    loadingGrokLoginHelper,
+    loadGrokLoginHelper,
+  ]);
   const probeTaskActive = Boolean(probeTask && probeTask.status === "running");
   const bulkTaskActive = Boolean(bulkTask && bulkTask.status === "running");
   const proxyUnavailable =
@@ -957,7 +1043,13 @@ export const PoolConsole: React.FC<{
         : `正在为 ${ids.length} 个账号创建后台登录任务，账号间间隔 10 秒...`,
     });
     try {
-      const res = await loginKamiAccounts(activeProvider, headlessLogin, false, ids);
+      const res = await loginKamiAccounts(
+        activeProvider,
+        activeProvider === "grok" ? false : headlessLogin,
+        false,
+        ids,
+        activeProvider === "grok" ? { useProxy: grokUseProxy } : undefined
+      );
       trackedLoginIdRef.current = res.task.id;
       setLoginTask(res.task);
       setSelectedAccountIds(new Set());
@@ -1461,13 +1553,18 @@ export const PoolConsole: React.FC<{
     }
   };
 
-  const handleLaunchDebugChrome = async () => {
+  const handleLaunchDebugChrome = async (
+    targetProvider: "gemini" | "grok" = "gemini"
+  ) => {
     setLaunchingDebugChrome(true);
     setCdpExtractError(null);
     setCdpDebugLaunchNote(null);
     try {
-      const res = await launchDebugChrome("gemini", {
-        target_id: oauthTargetAccountId || undefined,
+      const res = await launchDebugChrome(targetProvider, {
+        target_id:
+          targetProvider === "grok"
+            ? grokExtractTargetId || undefined
+            : oauthTargetAccountId || undefined,
       });
       if (res.result?.ok) {
         if (res.result.debug_url) {
@@ -1475,7 +1572,9 @@ export const PoolConsole: React.FC<{
         }
         setCdpDebugLaunchNote(
           res.result.message ||
-            "已就绪独立调试浏览器窗口，请在该窗口登录 gemini.google.com 后点击「连接调试端口并入池」"
+            (targetProvider === "grok"
+              ? "已就绪独立调试浏览器窗口，请在该窗口登录 grok.com 后点击「连接调试端口并提取 SSO」"
+              : "已就绪独立调试浏览器窗口，请在该窗口登录 gemini.google.com 后点击「连接调试端口并入池」")
         );
       } else {
         setShowManualDebugCommands(true);
@@ -1591,6 +1690,51 @@ export const PoolConsole: React.FC<{
       } else {
         setCdpExtractError({
           error: res.result?.error || "提取 Chrome 认证信息失败",
+          hint: res.result?.hint,
+          launchCommand: res.result?.launch_command || chromeLaunchCommand,
+          launchCommandPowerShell:
+            res.result?.launch_command_powershell || chromeLaunchPowerShellCommand,
+        });
+      }
+    } catch (e: any) {
+      setCdpExtractError({
+        error: e?.message || "连接本机 Chrome 失败",
+        launchCommand: chromeLaunchCommand,
+        launchCommandPowerShell: chromeLaunchPowerShellCommand,
+      });
+    } finally {
+      setExtractingCdpKey(null);
+    }
+  };
+
+  const handleExtractGrokChrome = async (opts: {
+    key: string;
+    debugUrl?: string;
+    profile?: LocalChromeProfile;
+  }) => {
+    setExtractingCdpKey(opts.key);
+    setCdpExtractError(null);
+    try {
+      const res = await extractFromChromeCDP("grok", {
+        debug_url: opts.debugUrl,
+        browser: opts.profile?.browser,
+        user_data_dir: opts.profile?.user_data_dir,
+        profile_dir: opts.profile?.profile_dir,
+        account_id: grokExtractTargetId || undefined,
+      });
+      if (res.result?.ok) {
+        setShowGrokChromeExtract(false);
+        setGrokExtractTargetId("");
+        setNotice({
+          type: "success",
+          text:
+            res.result.message ||
+            `成功从本机 Chrome 提取 Grok SSO Cookie（${res.result.email || res.result.id || "Grok 账号"}）`,
+        });
+        await loadData(false);
+      } else {
+        setCdpExtractError({
+          error: res.result?.error || "提取 Grok Chrome SSO Cookie 失败",
           hint: res.result?.hint,
           launchCommand: res.result?.launch_command || chromeLaunchCommand,
           launchCommandPowerShell:
@@ -1769,7 +1913,11 @@ export const PoolConsole: React.FC<{
               <button
                 type="button"
                 onClick={handleLoginKami}
-                disabled={loggingInKami || proxyUnavailable || Boolean(isPlannedProvider)}
+                disabled={
+                  loggingInKami ||
+                  (proxyUnavailable && !(activeProvider === "grok" && !grokUseProxy)) ||
+                  Boolean(isPlannedProvider)
+                }
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
               >
                 <LogIn size={13} />
@@ -1781,15 +1929,47 @@ export const PoolConsole: React.FC<{
                       : "待激活批量登录"}
                 </span>
               </button>
-              <label className="inline-flex items-center gap-1.5 px-2 py-1.5 border z-border rounded-xl z-text-sec">
-                <input
-                  type="checkbox"
-                  checked={headlessLogin}
-                  onChange={(e) => setHeadlessLogin(e.target.checked)}
-                  disabled={loggingInKami || updatingProxy}
-                />
-                无头模式
-              </label>
+              {activeProvider === "grok" ? (
+                <>
+                  <label
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border z-border rounded-xl z-text-sec cursor-pointer select-none"
+                    title="勾选后使用号池/账号绑定代理启动原生 Chrome；取消勾选则跟随本机系统网络直连（代理触发 Cloudflare 403 时建议直连）"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={grokUseProxy}
+                      onChange={(e) => setGrokUseProxy(e.target.checked)}
+                      disabled={loggingInKami || updatingProxy}
+                    />
+                    <span>{grokUseProxy ? "使用号池代理" : "跟随本机网络直连"}</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGrokExtractTargetId("");
+                      setCdpExtractError(null);
+                      setCdpDebugLaunchNote(null);
+                      setShowManualDebugCommands(false);
+                      setShowGrokChromeExtract(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium cursor-pointer hover:bg-emerald-500/20 transition-colors"
+                    title="从本机已登录 grok.com 的 Chrome 调试端口或 Profile 提取 sso / sso-rw Cookie"
+                  >
+                    <Sparkles size={13} />
+                    <span>从本机 Chrome 提取</span>
+                  </button>
+                </>
+              ) : (
+                <label className="inline-flex items-center gap-1.5 px-2 py-1.5 border z-border rounded-xl z-text-sec">
+                  <input
+                    type="checkbox"
+                    checked={headlessLogin}
+                    onChange={(e) => setHeadlessLogin(e.target.checked)}
+                    disabled={loggingInKami || updatingProxy}
+                  />
+                  无头模式
+                </label>
+              )}
             </>
           )}
           <button
@@ -1872,7 +2052,7 @@ export const PoolConsole: React.FC<{
         </div>
       </div>
 
-      {proxyUnavailable && (
+      {proxyUnavailable && !(activeProvider === "grok" && !grokUseProxy) && (
         <div className="border-l-2 border-amber-500 px-3 py-2 text-xs text-amber-800" role="status">
           当前代理池没有健康节点，批量登录已暂停。请先测活代理或更新代理列表。
         </div>
@@ -2118,6 +2298,99 @@ export const PoolConsole: React.FC<{
             value={loginTask.completed}
             aria-label="批量登录进度"
           />
+
+          {activeProvider === "grok" && loginTaskActive && loginTask.current_account_id && (
+            <div className="rounded-lg border border-blue-500/25 bg-blue-500/8 px-3 py-2 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-blue-800 dark:text-blue-200 leading-relaxed">
+                  原生 Chrome 窗口已打开，请在浏览器中完成 <code className="px-1 py-0.5 rounded bg-background/60 font-mono">accounts.x.ai</code> 登录与验证；跳转进入 <code className="px-1 py-0.5 rounded bg-background/60 font-mono">grok.com</code> 后系统将自动提取 SSO Cookie。
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingGrokLoginHelper}
+                  onClick={() => void loadGrokLoginHelper(loginTask.current_account_id!)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-surface z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50 shrink-0"
+                  title="刷新当前账号的 6 位 TOTP 动态码"
+                >
+                  <RefreshCw size={11} className={loadingGrokLoginHelper ? "animate-spin" : ""} />
+                  <span>刷新辅助信息</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {loadingGrokLoginHelper && !grokLoginHelper ? (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] z-text-muted">
+                    <Loader2 size={11} className="animate-spin" />
+                    <span>正在加载当前账号快捷复制凭据...</span>
+                  </span>
+                ) : grokLoginHelperError ? (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {grokLoginHelperError}
+                  </span>
+                ) : grokLoginHelper ? (
+                  <>
+                    {grokLoginHelper.email && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText("grok_helper_email", grokLoginHelper.email)
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border z-border z-surface hover:bg-muted/60 text-[11px] font-medium cursor-pointer"
+                      >
+                        {copiedId === "grok_helper_email" ? (
+                          <Check size={11} className="text-emerald-600" />
+                        ) : (
+                          <Copy size={11} />
+                        )}
+                        <span>
+                          {copiedId === "grok_helper_email"
+                            ? "已复制邮箱"
+                            : `复制邮箱 (${grokLoginHelper.email})`}
+                        </span>
+                      </button>
+                    )}
+                    {grokLoginHelper.password && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText("grok_helper_password", grokLoginHelper.password || "")
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border z-border z-surface hover:bg-muted/60 text-[11px] font-medium cursor-pointer"
+                      >
+                        {copiedId === "grok_helper_password" ? (
+                          <Check size={11} className="text-emerald-600" />
+                        ) : (
+                          <KeyRound size={11} />
+                        )}
+                        <span>
+                          {copiedId === "grok_helper_password" ? "已复制密码" : "复制密码"}
+                        </span>
+                      </button>
+                    )}
+                    {grokLoginHelper.totp_code && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText("grok_helper_totp", grokLoginHelper.totp_code || "")
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 text-[11px] font-mono-num font-semibold cursor-pointer"
+                      >
+                        {copiedId === "grok_helper_totp" ? (
+                          <Check size={11} />
+                        ) : (
+                          <ShieldCheck size={11} />
+                        )}
+                        <span>
+                          {copiedId === "grok_helper_totp"
+                            ? `已复制 2FA (${grokLoginHelper.totp_code})`
+                            : `复制 2FA: ${grokLoginHelper.totp_code} (${grokHelperRemainingSeconds}s)`}
+                        </span>
+                      </button>
+                    )}
+                  </>
+                ) : null}
+              </div>
+            </div>
+          )}
 
           {expandLoginDetails && (loginTask.results?.length ?? 0) > 0 && (
             <div className="max-h-44 overflow-y-auto border-t z-border pt-2 space-y-1">
@@ -4976,6 +5249,235 @@ export const PoolConsole: React.FC<{
           </div>
         );
       })()}
+
+      {/* Grok 本机 Chrome SSO Cookie 提取弹窗 */}
+      {showGrokChromeExtract && activeProvider === "grok" && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !extractingCdpKey && setShowGrokChromeExtract(false)}
+        >
+          <div
+            className="w-full max-w-lg p-card rounded-2xl border z-border shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b z-border">
+              <div className="flex items-center gap-2">
+                <div className="p-2 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-lg">
+                  <Sparkles size={18} />
+                </div>
+                <div>
+                  <h3 className="font-semibold text-sm z-text">
+                    从本机 Chrome 提取 Grok SSO Cookie
+                  </h3>
+                  <p className="text-xs z-text-muted">
+                    连接已登录 grok.com 的原生 Chrome 调试端口或配置文件，直接提取 sso / sso-rw 并入池
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !extractingCdpKey && setShowGrokChromeExtract(false)}
+                className="p-1 rounded-lg border z-border z-ghost-btn cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block font-medium z-text">
+                绑定目标账号（可选）
+              </label>
+              <select
+                value={grokExtractTargetId}
+                onChange={(e) => setGrokExtractTargetId(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg p-code-box text-xs focus:outline-none"
+              >
+                <option value="">自动新建 / 按 Cookie 匹配入池</option>
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.email || acc.id} ({acc.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-500/5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                  <Terminal size={13} />
+                  <span>1) 连接本机 Chrome 调试端口提取</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={launchingDebugChrome || Boolean(extractingCdpKey)}
+                  onClick={() => void handleLaunchDebugChrome("grok")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-600/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/25 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {launchingDebugChrome ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Play size={12} />
+                  )}
+                  <span>
+                    {launchingDebugChrome ? "正在拉起窗口..." : "一键后台拉起调试浏览器"}
+                  </span>
+                </button>
+              </div>
+
+              <p className="text-[11px] z-text-muted leading-relaxed">
+                在独立调试 Chrome 窗口正常打开并登录 <code className="px-1 py-0.5 rounded bg-muted font-mono">grok.com</code>，完成后点击下方按钮一次性提取 <code className="px-1 py-0.5 rounded bg-muted font-mono">sso</code> / <code className="px-1 py-0.5 rounded bg-muted font-mono">sso-rw</code> Cookie，不会影响当前浏览器标签页。
+              </p>
+
+              {cdpDebugLaunchNote && (
+                <div className="px-2.5 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] leading-relaxed">
+                  {cdpDebugLaunchNote}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={chromeDebugUrl}
+                  onChange={(e) => setChromeDebugUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:9222"
+                  className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg p-code-box font-mono-num text-xs focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={Boolean(extractingCdpKey) || launchingDebugChrome}
+                  onClick={() =>
+                    void handleExtractGrokChrome({
+                      key: "grok_debug_port",
+                      debugUrl: chromeDebugUrl,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {extractingCdpKey === "grok_debug_port" ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  <span>
+                    {extractingCdpKey === "grok_debug_port"
+                      ? "正在提取..."
+                      : "连接调试端口并提取 SSO"}
+                  </span>
+                </button>
+              </div>
+
+              {(chromeLaunchCommand || chromeLaunchPowerShellCommand) && (
+                <div className="border-t z-border pt-2 space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowManualDebugCommands((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] z-text-sec hover:underline cursor-pointer font-medium"
+                  >
+                    {showManualDebugCommands ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    <span>
+                      {showManualDebugCommands
+                        ? "收起手动终端启动命令（PowerShell / CMD）"
+                        : "展开手动终端启动命令（如无法后台拉起时使用）"}
+                    </span>
+                  </button>
+                  {showManualDebugCommands &&
+                    renderChromeDebugCommandBox(
+                      "grok_chrome_manual",
+                      chromeLaunchCommand,
+                      chromeLaunchPowerShellCommand
+                    )}
+                </div>
+              )}
+            </div>
+
+            <div className="p-3 rounded-xl border z-border bg-background/70 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-medium z-text">
+                  2) 扫描本机 Chrome / Edge Profiles
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingChromeProfiles}
+                  onClick={() => void loadLocalChromeProfiles()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border z-border z-surface z-ghost-btn text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={loadingChromeProfiles ? "animate-spin" : ""} />
+                  <span>重新扫描</span>
+                </button>
+              </div>
+              {loadingChromeProfiles ? (
+                <div className="flex items-center gap-1.5 z-text-muted py-1">
+                  <Loader2 size={12} className="animate-spin" />
+                  <span>正在扫描本机 Local State 配置目录...</span>
+                </div>
+              ) : chromeProfiles.length === 0 ? (
+                <div className="z-text-muted text-[11px]">
+                  未在本机默认目录检测到 Chrome / Edge Profile，请使用上方「一键后台拉起调试浏览器」。
+                </div>
+              ) : (
+                <div className="max-h-40 overflow-y-auto divide-y z-border rounded-lg border z-border">
+                  {chromeProfiles.map((prof) => {
+                    const rowKey = `grok_prof:${prof.browser}:${prof.profile_dir}`;
+                    const busy = extractingCdpKey === rowKey;
+                    return (
+                      <div
+                        key={`${prof.user_data_dir}:${prof.profile_dir}`}
+                        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 font-medium z-text">
+                            <span className="truncate">
+                              {prof.display_name || prof.profile_dir}
+                            </span>
+                            <span className="px-1.5 py-0.25 rounded border z-border z-muted font-mono-num text-[10px]">
+                              {prof.browser_label} · {prof.profile_dir}
+                            </span>
+                          </div>
+                          <div className="z-text-muted font-mono-num truncate">
+                            {prof.email || "未记录登录邮箱"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(extractingCdpKey)}
+                          onClick={() =>
+                            void handleExtractGrokChrome({
+                              key: rowKey,
+                              profile: prof,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {busy ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <LogIn size={11} />
+                          )}
+                          <span>{busy ? "提取中..." : "从此 Profile 提取"}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {cdpExtractError && (
+              <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1.5 text-[11px]">
+                <div className="font-medium">{cdpExtractError.error}</div>
+                {cdpExtractError.hint && (
+                  <div className="opacity-90 leading-relaxed">{cdpExtractError.hint}</div>
+                )}
+                {renderChromeDebugCommandBox(
+                  "grok_cdp_err",
+                  cdpExtractError.launchCommand,
+                  cdpExtractError.launchCommandPowerShell
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Delete Confirmation Modal */}
       {deleteTarget && (

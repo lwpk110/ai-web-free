@@ -1,14 +1,18 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ChromeUserDataRoot 描述一个本机 Chromium 系浏览器的 User Data 根目录。
@@ -277,8 +281,8 @@ func escapePowerShellDoubleQuoted(v string) string {
 	return s
 }
 
-// BuildChromeDebugLaunchCommands 生成同时兼容 CMD / Win+R 与 PowerShell 的带远程调试端口浏览器启动命令。
-func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunchCommands {
+// BuildChromeDebugLaunchCommandsForURL 生成指定目标 URL 的带远程调试端口浏览器启动命令（CMD / Win+R 与 PowerShell）。
+func BuildChromeDebugLaunchCommandsForURL(browser, profileDir, targetURL string) ChromeDebugLaunchCommands {
 	exe, err := FindBrowserExecutable(browser)
 	if err != nil || strings.TrimSpace(exe) == "" {
 		if runtime.GOOS == "windows" {
@@ -294,6 +298,10 @@ func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunc
 
 	debugDir := resolveChromeDebugTempDir()
 	trimmedProf := strings.TrimSpace(profileDir)
+	trimmedURL := strings.TrimSpace(targetURL)
+	if trimmedURL == "" {
+		trimmedURL = "https://gemini.google.com/app"
+	}
 
 	cmdProfFlag := ""
 	psProfFlag := ""
@@ -303,16 +311,18 @@ func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunc
 	}
 
 	cmdStr := fmt.Sprintf(
-		`"%s" --remote-debugging-port=9222 --user-data-dir="%s"%s https://gemini.google.com/app`,
+		`"%s" --remote-debugging-port=9222 --user-data-dir="%s"%s %s`,
 		escapeCMDArgValue(exe),
 		escapeCMDArgValue(debugDir),
 		cmdProfFlag,
+		trimmedURL,
 	)
 	psStr := fmt.Sprintf(
-		`& "%s" --remote-debugging-port=9222 --user-data-dir="%s"%s https://gemini.google.com/app`,
+		`& "%s" --remote-debugging-port=9222 --user-data-dir="%s"%s %s`,
 		escapePowerShellDoubleQuoted(exe),
 		escapePowerShellDoubleQuoted(debugDir),
 		psProfFlag,
+		trimmedURL,
 	)
 
 	return ChromeDebugLaunchCommands{
@@ -321,7 +331,100 @@ func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunc
 	}
 }
 
+// BuildChromeDebugLaunchCommands 生成同时兼容 CMD / Win+R 与 PowerShell 的带远程调试端口浏览器启动命令。
+func BuildChromeDebugLaunchCommands(browser, profileDir string) ChromeDebugLaunchCommands {
+	return BuildChromeDebugLaunchCommandsForURL(browser, profileDir, "https://gemini.google.com/app")
+}
+
 // BuildChromeDebugLaunchCommand 生成用于启动带远程调试端口浏览器的可复制命令行提示（CMD / Win+R / Shell 格式）。
 func BuildChromeDebugLaunchCommand(browser, profileDir string) string {
 	return BuildChromeDebugLaunchCommands(browser, profileDir).CMD
+}
+
+// chromeDebugTarget 表示 Chrome 远程调试端点 /json/list 返回的单个标签页目标。
+type chromeDebugTarget struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+// allocateLoopbackPort 在 127.0.0.1 上申请一个临时空闲端口用于 Chrome 远程调试。
+func allocateLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("分配调试端口失败: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
+}
+
+// fetchChromeDebugVersionWS 通过纯 HTTP 查询 /json/version 获取浏览器的 webSocketDebuggerUrl（不建立 CDP WebSocket）。
+func fetchChromeDebugVersionWS(ctx context.Context, httpBase string) (string, error) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/version", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("无法连接 Chrome 调试端口 %s（请确认 Chrome 已带 --remote-debugging-port 启动）: %w", httpBase, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Chrome 调试端口 %s /json/version 返回 HTTP %d", httpBase, resp.StatusCode)
+	}
+	var ver struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ver); err != nil {
+		return "", fmt.Errorf("解析 Chrome /json/version 响应失败: %w", err)
+	}
+	wsURL := strings.TrimSpace(ver.WebSocketDebuggerURL)
+	if wsURL == "" {
+		return "", fmt.Errorf("Chrome 调试端口 %s 未返回 webSocketDebuggerUrl", httpBase)
+	}
+	return wsURL, nil
+}
+
+// fetchChromeDebugTargetList 通过纯 HTTP 查询 /json/list 获取当前打开的标签页列表（零 CDP WebSocket 连接）。
+func fetchChromeDebugTargetList(ctx context.Context, httpBase string) ([]chromeDebugTarget, error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(httpBase, "/")+"/json/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Chrome /json/list 返回 HTTP %d", resp.StatusCode)
+	}
+	var targets []chromeDebugTarget
+	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+		return nil, err
+	}
+	return targets, nil
+}
+
+// fetchChromeDebugTargetsForURLMatch 查询 /json/version 并可选在 /json/list 中匹配首个符合条件的 page 标签页。
+func fetchChromeDebugTargetsForURLMatch(ctx context.Context, httpBase string, match func(string) bool) (wsURL string, matchedTabID string, err error) {
+	wsURL, err = fetchChromeDebugVersionWS(ctx, httpBase)
+	if err != nil {
+		return "", "", err
+	}
+	if match == nil {
+		return wsURL, "", nil
+	}
+	if tabs, lErr := fetchChromeDebugTargetList(ctx, httpBase); lErr == nil {
+		for _, t := range tabs {
+			if t.Type == "page" && match(t.URL) {
+				matchedTabID = strings.TrimSpace(t.ID)
+				break
+			}
+		}
+	}
+	return wsURL, matchedTabID, nil
 }
