@@ -35,6 +35,7 @@ import {
   setStoredAdminToken,
   type OverviewResponse,
 } from "./api/client";
+import { SidebarPoolOverview } from "./components/SidebarPoolOverview";
 import {
   AdminLockOverlay,
   CommandPaletteModal,
@@ -289,7 +290,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const queueLen = overview?.kami_worker?.queue_length ?? 0;
   const proxySum = overview?.proxies_summary;
 
   const [chatKeepAlive, setChatKeepAlive] = useState(route === "chat");
@@ -447,88 +447,12 @@ export const App: React.FC = () => {
         </nav>
       </div>
 
-      {/* Multi-provider pool overview */}
-      <div className="p-2.5 shrink-0 border-t z-border">
-        <button
-          type="button"
-          onClick={() => navigate("pools")}
-          title="打开号池与供应商管理"
-          aria-label="号池概览，打开号池与供应商管理"
-          className={`w-full max-h-[34vh] overflow-y-auto rounded-xl p-surface cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
-            collapsed
-              ? "p-2 flex items-center justify-center"
-              : "p-2.5 text-left"
-          }`}
-        >
-          {collapsed ? (
-            <span className="flex items-center justify-center" aria-hidden="true">
-              <span className={overviewLoadState === "ready" ? "status-dot-green" : "status-dot-amber"} />
-            </span>
-          ) : (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2 pb-1">
-                <span className="text-xs font-medium">号池概览</span>
-                {overviewLoadState === "loading" ? (
-                  <span className="text-xs z-text-muted">读取中…</span>
-                ) : overviewLoadState === "error" ? (
-                  <span className="text-xs z-text-muted">读取失败</span>
-                ) : null}
-              </div>
-              {overviewLoadState === "loading" && (
-                <div className="text-xs z-text-muted">正在读取渠道汇总</div>
-              )}
-              {overviewLoadState === "error" && (
-                <div className="text-xs z-text-muted">暂时无法读取号池数据</div>
-              )}
-              {overviewLoadState === "ready" && overview?.providers.length === 0 && (
-                <div className="text-xs z-text-muted">暂无已注册渠道</div>
-              )}
-              {overviewLoadState === "ready" && overview?.providers.map((item) => {
-                const { descriptor, stats } = item;
-                const isPlanned = descriptor.status !== "enabled";
-                const hasCounts =
-                  item.stats_available !== false &&
-                  typeof stats?.active === "number" &&
-                  typeof stats?.total === "number";
-                const poolStatus = isPlanned
-                  ? "规划中"
-                  : !hasCounts
-                    ? "读取失败"
-                    : stats.total === 0
-                      ? "空池"
-                      : `${stats.active} / ${stats.total}`;
-                const showRenewal = descriptor.id === "chatgpt" && (
-                  queueLen > 0 || overview.kami_worker?.running
-                );
-
-                return (
-                  <div
-                    key={descriptor.id}
-                    className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 min-h-5 text-xs"
-                    aria-label={`${descriptor.name}号池 ${poolStatus}`}
-                  >
-                    <span className="truncate z-text-sec">{descriptor.name || descriptor.id}</span>
-                    <span className="flex items-center gap-1.5 justify-end">
-                      <span className={`font-mono-num tabular-nums ${
-                        hasCounts && stats?.total > 0 && stats.active === 0
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "z-text-muted"
-                      }`}>
-                        {poolStatus}
-                      </span>
-                      {showRenewal && (
-                        <span className="shrink-0 z-text-muted">
-                          {queueLen > 0 ? `续期 ${queueLen}` : "续期中"}
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </button>
-      </div>
+      <SidebarPoolOverview
+        collapsed={collapsed}
+        overview={adminLocked ? null : overview}
+        loadState={adminLocked ? "locked" : overviewLoadState}
+        onManage={() => setMobileMenuOpen(false)}
+      />
     </div>
   );
 
