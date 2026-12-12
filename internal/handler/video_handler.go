@@ -830,11 +830,18 @@ func (h *VideoHandler) RescueTask(c *gin.Context) {
 		defer cancel()
 
 		videoURL, updatedMeta, err := muse.RescueVideoTaskWithMeta(ctx, taskID, meta, prompt)
-		h.applyMuseUpstreamMeta(taskID, updatedMeta)
 		if err != nil {
+			// 若抢救校验发现旧元数据与当前任务不匹配并已将其置空，则同步清理本地脏元数据，防止后续重复误拉
+			if (meta.UpstreamAssetPath != "" || meta.UpstreamMsgID != "" || meta.UpstreamSeq > 0) &&
+				updatedMeta.UpstreamAssetPath == "" && updatedMeta.UpstreamMsgID == "" && updatedMeta.UpstreamSeq == 0 {
+				h.clearMuseUpstreamAssetMeta(taskID, updatedMeta)
+			} else {
+				h.applyMuseUpstreamMeta(taskID, updatedMeta)
+			}
 			h.updateTaskStatus(taskID, "FAILED", 0, "", "抢救拉取失败: "+err.Error())
 			return
 		}
+		h.applyMuseUpstreamMeta(taskID, updatedMeta)
 		h.mu.Lock()
 		if cur, ok := h.tasks[taskID]; ok && cur != nil {
 			cur.LocalURL = videoURL
@@ -1228,6 +1235,44 @@ func (h *VideoHandler) applyMuseUpstreamMeta(taskID string, meta provider.MuseUp
 	}
 }
 
+// clearMuseUpstreamAssetMeta 在校验发现已持久化的资产元数据被历史串台污染时清理脏资产字段，仅保留合法的 vid_id/account_email/session_id。
+func (h *VideoHandler) clearMuseUpstreamAssetMeta(taskID string, clean provider.MuseUpstreamMeta) {
+	updates := map[string]interface{}{
+		"upstream_msg_id":     "",
+		"upstream_seq":        int64(0),
+		"upstream_asset_path": "",
+		"upstream_asset_url":  "",
+		"expected_bytes":      int64(0),
+		"upstream_meta":       "",
+	}
+	h.mu.Lock()
+	if cur, ok := h.tasks[taskID]; ok && cur != nil {
+		if clean.VidID != "" {
+			cur.VidID = clean.VidID
+			updates["vid_id"] = clean.VidID
+		}
+		if clean.AccountEmail != "" {
+			cur.AccountEmail = clean.AccountEmail
+			updates["account_email"] = clean.AccountEmail
+		}
+		if clean.UpstreamSessionID != "" {
+			cur.UpstreamSessionID = clean.UpstreamSessionID
+			updates["upstream_session_id"] = clean.UpstreamSessionID
+		}
+		cur.UpstreamMsgID = ""
+		cur.UpstreamSeq = 0
+		cur.UpstreamAssetPath = ""
+		cur.UpstreamAssetURL = ""
+		cur.ExpectedBytes = 0
+		cur.UpstreamMeta = ""
+	}
+	h.mu.Unlock()
+
+	if gormDB := db.GetDB(); gormDB != nil {
+		_ = gormDB.Model(&db.VideoTaskRecord{}).Where("task_id = ? OR id = ?", taskID, taskID).Updates(updates).Error
+	}
+}
+
 func (h *VideoHandler) updateTaskStatus(taskID, status string, progress int, videoURL, errorMsg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1245,6 +1290,8 @@ func (h *VideoHandler) updateTaskStatus(taskID, status string, progress int, vid
 	}
 	if errorMsg != "" {
 		task.ErrorMsg = errorMsg
+	} else if status == "SUCCEEDED" {
+		task.ErrorMsg = ""
 	}
 	if status == "SUCCEEDED" || status == "FAILED" {
 		task.CompletedAt = time.Now()
@@ -1262,6 +1309,8 @@ func (h *VideoHandler) updateTaskStatus(taskID, status string, progress int, vid
 		}
 		if errorMsg != "" {
 			updates["error_msg"] = errorMsg
+		} else if status == "SUCCEEDED" {
+			updates["error_msg"] = ""
 		}
 		if status == "SUCCEEDED" || status == "FAILED" {
 			updates["completed_at"] = time.Now()

@@ -692,9 +692,350 @@ func TestMetaMuseProtoHookJS_TopLevelPresentationSeqAndSession(t *testing.T) {
 		"pr.seq ?? pr.chat_event_seq ?? p.seq ?? p.chat_event_seq",
 		"pr.session_id || p.session_id || pr.chat_context?.chat_id",
 		"m.session_id || p.session_id || m.chat_context?.chat_id",
+		"inferRole",
+		"addMessage(parsed.payload, parsed)",
+		"addPresentation(parsed.payload, parsed)",
 	} {
 		if !strings.Contains(museProtoHookJS, want) {
 			t.Fatalf("expected museProtoHookJS to contain %q", want)
 		}
+	}
+}
+
+func TestMatchMuseProtoState_GenerateRejectsHistoricalTeacupWhenNewUserMsgHasZeroSeq(t *testing.T) {
+	const (
+		sessMain   = "9f26ec22-7ff2-400d-9b11-05035d5b3e8b"
+		sessOther  = "other-thread-9999-400d-9b11-05035d5b3e8b"
+		teacupPath = "sandbox://workspace/muse video/teacup-glance-lock-v2-5s-with-voice.mp4"
+		teacupURL  = "https://0af422fc-baa6-4656-a879-21a44c7fb146.metaaivm.com/media/raw/workspace/muse%20video/teacup-glance-lock-v2-5s-with-voice.mp4"
+		teacupMsg  = "01a2547b-7881-7ea7-8231-138483d398e0"
+		dancePath  = "sandbox://workspace/muse video/modern-suit-dance-10s.mp4"
+		danceURL   = "https://0af422fc-baa6-4656-a879-21a44c7fb146.metaaivm.com/media/raw/workspace/muse%20video/modern-suit-dance-10s.mp4"
+		vidDance   = "VID-BC4AC0E1"
+	)
+
+	// 模拟发送新任务前页面上已存在的历史 5s 古装抿茶视频（注意历史 chat_events 中 role 可能为空仅带 event_name="message.user"）
+	preSnap := museProtoStateSnapshot{
+		Messages: []museProtoMessage{
+			{
+				MsgID:        "u-teacup-683",
+				Seq:          683,
+				SessionID:    sessMain,
+				Role:         "",
+				EventName:    "message.user",
+				Text:         "请在“muse video”工作空间中完成本次视频生成（视频时长严格生成为 5 秒）。画面要求：白衣古装女子抿茶抬眼眼神杀（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-OLD55555）",
+				Order:        10,
+				ObservedAtMs: 1700000001000,
+			},
+		},
+		Presentations: []museProtoPresentation{
+			{
+				MsgID:        teacupMsg,
+				Seq:          684,
+				SessionID:    sessMain,
+				FallbackText: "抿茶眼神杀锁定版v2 5秒带配音版",
+				Videos: []museProtoPresentationVideo{
+					{
+						Path:        teacupPath,
+						Label:       "抿茶眼神杀锁定版v2 5秒带配音版",
+						OriginalURL: teacupURL,
+						ByteLen:     2177834,
+					},
+				},
+				Order:        11,
+				ObservedAtMs: 1700000002000,
+			},
+		},
+		Blobs: []museProtoBlob{
+			{BlobURL: "blob:https://muse.ai/old-teacup-blob", Size: 2177834, Type: "video/mp4", Ts: 1700000002500},
+		},
+		NextOrder: 11,
+	}
+
+	sendTs := int64(1700000010000)
+	baseline := buildMuseProtoBaseline(preSnap, nil, sendTs)
+	if baseline.MaxSeq != 684 || baseline.SessionID != sessMain {
+		t.Fatalf("unexpected baseline: maxSeq=%d session=%q", baseline.MaxSeq, baseline.SessionID)
+	}
+
+	// 1. 刚提交新 10s 舞蹈任务 VID-BC4AC0E1：实时 delta.message_done 到达时 seq=0 且 sessionId=""
+	liveSnap := preSnap
+	liveSnap.Messages = append(append([]museProtoMessage(nil), preSnap.Messages...), museProtoMessage{
+		MsgID:        "u-dance-live",
+		Seq:          0,
+		SessionID:    "",
+		Role:         "user",
+		EventName:    "delta.message_done",
+		Text:         "请在“muse video”工作空间中完成本次视频生成（视频时长严格生成为 10 秒）。画面要求：以参考图片作为首帧，生成一段时长10秒的自然流畅舞蹈视频（注意：请在生成完成后的文字回复中必须原样包含视频ID：VID-BC4AC0E1）",
+		Order:        12,
+		ObservedAtMs: sendTs + 500,
+	})
+	liveSnap.NextOrder = 12
+
+	res1 := matchMuseProtoState(liveSnap, MuseUpstreamMeta{VidID: vidDance}, museProtoMatchOpts{
+		Mode:            "generate",
+		ActiveSessionID: baseline.SessionID,
+		Baseline:        baseline,
+	})
+	if res1.Found {
+		t.Fatalf("CRITICAL REGRESSION: matched historical video %+v when new VID-BC4AC0E1 had seq=0!", res1.Asset)
+	}
+
+	// 2. 其他会话并发推送了一个更大 seq=900 的视频：必须被 session_id 严格隔离拒绝
+	crossSessSnap := liveSnap
+	crossSessSnap.Presentations = append(append([]museProtoPresentation(nil), liveSnap.Presentations...), museProtoPresentation{
+		MsgID:     "p-other-sess-900",
+		Seq:       900,
+		SessionID: sessOther,
+		Videos: []museProtoPresentationVideo{
+			{Path: "sandbox://workspace/muse video/other-session.mp4", ByteLen: 3333333},
+		},
+		Order:        13,
+		ObservedAtMs: sendTs + 10000,
+	})
+	res2 := matchMuseProtoState(crossSessSnap, MuseUpstreamMeta{VidID: vidDance}, museProtoMatchOpts{
+		Mode:            "generate",
+		ActiveSessionID: baseline.SessionID,
+		Baseline:        baseline,
+	})
+	if res2.Found {
+		t.Fatalf("CRITICAL REGRESSION: matched cross-session video %+v!", res2.Asset)
+	}
+
+	// 3. 实时 delta.presentation (seq=0) 为本轮 10s 舞蹈视频到达（order 晚于用户消息且越过基线）：应精准命中舞蹈视频而非 teacup
+	livePresSnap := crossSessSnap
+	livePresSnap.Presentations = append(append([]museProtoPresentation(nil), crossSessSnap.Presentations...), museProtoPresentation{
+		MsgID:     "p-dance-live",
+		Seq:       0,
+		SessionID: sessMain,
+		Videos: []museProtoPresentationVideo{
+			{Path: dancePath, Label: "现代舞蹈 10秒", OriginalURL: danceURL, ByteLen: 4850000},
+		},
+		Order:        14,
+		ObservedAtMs: sendTs + 75000,
+	})
+	livePresSnap.Blobs = append(append([]museProtoBlob(nil), crossSessSnap.Blobs...), museProtoBlob{
+		BlobURL: "blob:https://muse.ai/new-dance-blob",
+		Size:    4850000,
+		Type:    "video/mp4",
+		Ts:      sendTs + 76000,
+	})
+	res3 := matchMuseProtoState(livePresSnap, MuseUpstreamMeta{VidID: vidDance}, museProtoMatchOpts{
+		Mode:            "generate",
+		ActiveSessionID: baseline.SessionID,
+		Baseline:        baseline,
+	})
+	if !res3.Found || res3.Asset == nil || res3.Asset.Path != dancePath || res3.BlobURL != "blob:https://muse.ai/new-dance-blob" {
+		t.Fatalf("expected live post-baseline dance video match, got %+v", res3)
+	}
+
+	// 4. Noise-XX chat.history 返回权威 seq=685 (user) 与 seq=687 (dance presentation) 并升级 seq=0 条目后，同样精准命中 seq=687
+	mergedSnap := liveSnap
+	mergeChatHistoryIntoProtoState(&mergedSnap, []MuseChatMessage{
+		{
+			MessageID: "u-dance-live",
+			Seq:       685,
+			SessionID: sessMain,
+			EventName: "message.user",
+			Role:      "user",
+			Text:      "请在“muse video”工作空间中完成本次视频生成。画面要求：生成一段时长10秒的自然流畅舞蹈视频（VID-BC4AC0E1）",
+		},
+		{
+			MessageID: "p-dance-687",
+			Seq:       687,
+			SessionID: sessMain,
+			EventName: "presentation",
+			Role:      "assistant",
+			Videos: []MuseChatVideo{
+				{Path: dancePath, Label: "现代舞蹈 10秒", OriginalURL: danceURL, ByteLen: 4850000},
+			},
+		},
+	})
+	res4 := matchMuseProtoState(mergedSnap, MuseUpstreamMeta{VidID: vidDance}, museProtoMatchOpts{
+		Mode:            "generate",
+		ActiveSessionID: baseline.SessionID,
+		Baseline:        baseline,
+	})
+	if !res4.Found || res4.Asset == nil || res4.Asset.Path != dancePath || res4.Asset.Seq != 687 {
+		t.Fatalf("expected authoritative seq=687 dance match, got %+v", res4)
+	}
+}
+
+func TestMatchMuseProtoState_RescueRejectsPoisonedSavedMetaForVIDBC4AC0E1(t *testing.T) {
+	const (
+		sessMain    = "9f26ec22-7ff2-400d-9b11-05035d5b3e8b"
+		teacupPath  = "sandbox://workspace/muse video/teacup-glance-lock-v2-5s-with-voice.mp4"
+		teacupURL   = "https://0af422fc-baa6-4656-a879-21a44c7fb146.metaaivm.com/media/raw/workspace/muse%20video/teacup-glance-lock-v2-5s-with-voice.mp4"
+		teacupMsg   = "01a2547b-7881-7ea7-8231-138483d398e0"
+		dancePath   = "sandbox://workspace/muse video/modern-suit-dance-10s.mp4"
+		danceURL    = "https://0af422fc-baa6-4656-a879-21a44c7fb146.metaaivm.com/media/raw/workspace/muse%20video/modern-suit-dance-10s.mp4"
+		dancePrompt = "以参考图片作为首帧，严格保持人物原有的面部特征、身份、发型、服装、身材比例及场景环境，生成一段时长10秒的自然流畅舞蹈视频"
+	)
+
+	// 模拟数据库中已被旧 bug 污染的 vtask_2dcdb40b-33e 元数据
+	poisonedMeta := MuseUpstreamMeta{
+		VidID:             "VID-BC4AC0E1",
+		AccountEmail:      "fusions-carbons-2d@icloud.com",
+		UpstreamSessionID: sessMain,
+		UpstreamMsgID:     teacupMsg,
+		UpstreamSeq:       684,
+		UpstreamAssetPath: teacupPath,
+		UpstreamAssetURL:  teacupURL,
+		ExpectedBytes:     2177834,
+	}
+
+	baseHistory := museProtoStateSnapshot{
+		Messages: []museProtoMessage{
+			{
+				MsgID:     "u-teacup-683",
+				Seq:       683,
+				SessionID: sessMain,
+				EventName: "message.user",
+				Text:      "请在“muse video”工作空间中完成本次视频生成。画面要求：白衣女子抿茶抬眼眼神杀 5秒（VID-OLD55555）",
+				Order:     1,
+			},
+		},
+		Presentations: []museProtoPresentation{
+			{
+				MsgID:        teacupMsg,
+				Seq:          684,
+				SessionID:    sessMain,
+				FallbackText: "抿茶眼神杀锁定版v2 5秒带配音版",
+				Videos: []museProtoPresentationVideo{
+					{Path: teacupPath, Label: "抿茶眼神杀锁定版v2 5秒带配音版", OriginalURL: teacupURL, ByteLen: 2177834},
+				},
+				Order: 2,
+			},
+		},
+		// 即使内存里已经缓存了与 poisonedMeta.ExpectedBytes 一模一样的旧视频 Blob，也绝不能触发盲配
+		Blobs: []museProtoBlob{
+			{BlobURL: "blob:https://muse.ai/teacup-2177834", Size: 2177834, Type: "video/mp4"},
+		},
+	}
+
+	// 场景 1: 对话流中存在 VID-BC4AC0E1 (seq=685) 且真正生成了舞蹈视频 (seq=687) -> 必须跳过污染的 tier0，命中 seq=687
+	snapWithDance := baseHistory
+	snapWithDance.Messages = append(append([]museProtoMessage(nil), baseHistory.Messages...), museProtoMessage{
+		MsgID:     "u-dance-685",
+		Seq:       685,
+		SessionID: sessMain,
+		Role:      "user",
+		Text:      "请在“muse video”工作空间中完成本次视频生成。" + dancePrompt + "（VID-BC4AC0E1）",
+		Order:     3,
+	})
+	snapWithDance.Presentations = append(append([]museProtoPresentation(nil), baseHistory.Presentations...), museProtoPresentation{
+		MsgID:     "p-dance-687",
+		Seq:       687,
+		SessionID: sessMain,
+		Videos: []museProtoPresentationVideo{
+			{Path: dancePath, Label: "现代舞蹈 10秒", OriginalURL: danceURL, ByteLen: 4850000},
+		},
+		Order: 4,
+	})
+
+	res1 := matchMuseProtoState(snapWithDance, poisonedMeta, museProtoMatchOpts{
+		Mode:            "rescue",
+		Prompt:          dancePrompt,
+		ActiveSessionID: sessMain,
+	})
+	if !res1.Found || res1.Asset == nil || res1.Asset.Path != dancePath || res1.Asset.Seq != 687 {
+		t.Fatalf("expected rescue to override poisoned saved_meta and pick dance video seq=687, got %+v", res1)
+	}
+
+	// 场景 2: 对话流中定位到 VID-BC4AC0E1 (seq=685) 但助手仅文本回复未产出视频 -> 必须报错未命中，绝不回退到 seq=684 teacup！
+	snapNoVideo := baseHistory
+	snapNoVideo.Messages = append(append([]museProtoMessage(nil), baseHistory.Messages...),
+		museProtoMessage{
+			MsgID:     "u-dance-685",
+			Seq:       685,
+			SessionID: sessMain,
+			Role:      "user",
+			Text:      "请在“muse video”工作空间中完成本次视频生成。" + dancePrompt + "（VID-BC4AC0E1）",
+			Order:     3,
+		},
+		museProtoMessage{
+			MsgID:     "a-dance-686",
+			Seq:       686,
+			SessionID: sessMain,
+			Role:      "assistant",
+			Text:      "抱歉，本次视频生成遇到上游限制未能完成（VID-BC4AC0E1）",
+			Order:     4,
+		},
+		// 紧随其后的下一轮无关任务（且刻意省略 role 仅留 event_name="message.user"）产出了其他视频，绝不能向后跨轮串台！
+		museProtoMessage{
+			MsgID:     "u-next-688",
+			Seq:       688,
+			SessionID: sessMain,
+			Role:      "",
+			EventName: "message.user",
+			Text:      "请在“muse video”工作空间中完成本次视频生成。画面要求：海浪礁石（VID-NEXT9999）",
+			Order:     5,
+		},
+	)
+	snapNoVideo.Presentations = append(append([]museProtoPresentation(nil), baseHistory.Presentations...), museProtoPresentation{
+		MsgID:     "p-next-689",
+		Seq:       689,
+		SessionID: sessMain,
+		Videos: []museProtoPresentationVideo{
+			{Path: "sandbox://workspace/muse video/ocean-next.mp4", ByteLen: 3100000},
+		},
+		Order: 6,
+	})
+
+	res2 := matchMuseProtoState(snapNoVideo, poisonedMeta, museProtoMatchOpts{
+		Mode:            "rescue",
+		Prompt:          dancePrompt,
+		ActiveSessionID: sessMain,
+	})
+	if res2.Found || !res2.VIDTurnFound || res2.Reason != "vid_turn_has_no_video" || res2.VIDUserSeq != 685 {
+		t.Fatalf("CRITICAL REGRESSION: expected vid_turn_has_no_video with Found=false, got %+v (asset=%+v)", res2, res2.Asset)
+	}
+
+	// 场景 3: 历史中完全未出现 VID-BC4AC0E1，仅有旧的 seq=683/684 teacup -> 必须校验并拒绝被污染的 tier0_saved_meta 与 expected_bytes
+	res3 := matchMuseProtoState(baseHistory, poisonedMeta, museProtoMatchOpts{
+		Mode:            "rescue",
+		Prompt:          dancePrompt,
+		ActiveSessionID: sessMain,
+	})
+	if res3.Found || !res3.SavedMetaRejected {
+		t.Fatalf("CRITICAL REGRESSION: expected poisoned tier0_saved_meta to be rejected when VID absent, got %+v (asset=%+v)", res3, res3.Asset)
+	}
+
+	// 场景 4: 历史无 VID 的老任务且 saved_meta 与前置提示词语义一致 -> 应允许正常通过 tier0_saved_meta 抢救
+	legacySnap := museProtoStateSnapshot{
+		Messages: []museProtoMessage{
+			{
+				MsgID:     "u-legacy-10",
+				Seq:       10,
+				SessionID: sessMain,
+				Role:      "user",
+				Text:      "生成一段古风雨夜竹林剑客慢镜头视频",
+				Order:     1,
+			},
+		},
+		Presentations: []museProtoPresentation{
+			{
+				MsgID:     "p-legacy-11",
+				Seq:       11,
+				SessionID: sessMain,
+				Videos: []museProtoPresentationVideo{
+					{Path: "sandbox://workspace/muse video/bamboo-legacy.mp4", Label: "竹林剑客", ByteLen: 3000000},
+				},
+				Order: 2,
+			},
+		},
+	}
+	res4 := matchMuseProtoState(legacySnap, MuseUpstreamMeta{
+		UpstreamSessionID: sessMain,
+		UpstreamMsgID:     "p-legacy-11",
+		UpstreamSeq:       11,
+		UpstreamAssetPath: "sandbox://workspace/muse video/bamboo-legacy.mp4",
+	}, museProtoMatchOpts{
+		Mode:            "rescue",
+		Prompt:          "古风雨夜竹林剑客慢镜头",
+		ActiveSessionID: sessMain,
+	})
+	if !res4.Found || res4.Tier != "tier0_saved_meta" || res4.Asset == nil || res4.Asset.Path != "sandbox://workspace/muse video/bamboo-legacy.mp4" {
+		t.Fatalf("expected consistent legacy saved_meta rescue to succeed, got %+v", res4)
 	}
 }

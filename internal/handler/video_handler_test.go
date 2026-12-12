@@ -190,3 +190,75 @@ func TestVideoMetaMuseGeneration(t *testing.T) {
 		t.Fatalf("expected provider meta_muse, got %s", submitResp.Provider)
 	}
 }
+
+func TestVideoHandler_ClearPoisonedMuseUpstreamAssetMeta(t *testing.T) {
+	prevDB := db.GetDB()
+	memDB, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("failed to init db: %v", err)
+	}
+	db.SetDB(memDB)
+	defer db.SetDB(prevDB)
+
+	taskID := "vtask_2dcdb40b-33e"
+	rec := db.VideoTaskRecord{
+		ID:                taskID,
+		TaskID:            taskID,
+		VidID:             "VID-BC4AC0E1",
+		AccountEmail:      "fusions-carbons-2d@icloud.com",
+		Provider:          "meta_muse",
+		Model:             "muse-video",
+		Prompt:            "10秒舞蹈视频",
+		Status:            "FAILED",
+		ErrorMsg:          "抢救拉取失败: 旧错误",
+		UpstreamSessionID: "9f26ec22-7ff2-400d-9b11-05035d5b3e8b",
+		UpstreamMsgID:     "01a2547b-7881-7ea7-8231-138483d398e0",
+		UpstreamSeq:       684,
+		UpstreamAssetPath: "sandbox://workspace/muse video/teacup-glance-lock-v2-5s-with-voice.mp4",
+		UpstreamAssetURL:  "https://example.metaaivm.com/media/raw/teacup.mp4",
+		ExpectedBytes:     2177834,
+		UpstreamMeta:      `{"match_tier":"tier0_saved_meta"}`,
+		CreatedAt:         time.Now(),
+	}
+	if err := memDB.Create(&rec).Error; err != nil {
+		t.Fatalf("create task record failed: %v", err)
+	}
+
+	h := NewVideoHandler(provider.NewRegistry(), nil)
+	h.clearMuseUpstreamAssetMeta(taskID, provider.MuseUpstreamMeta{
+		VidID:             "VID-BC4AC0E1",
+		AccountEmail:      "fusions-carbons-2d@icloud.com",
+		UpstreamSessionID: "9f26ec22-7ff2-400d-9b11-05035d5b3e8b",
+	})
+
+	task := h.tasks[taskID]
+	if task == nil {
+		t.Fatalf("expected task in memory")
+	}
+	if task.UpstreamAssetPath != "" || task.UpstreamAssetURL != "" || task.UpstreamMsgID != "" || task.UpstreamSeq != 0 || task.ExpectedBytes != 0 || task.UpstreamMeta != "" {
+		t.Fatalf("expected poisoned asset fields cleared in memory, got %+v", task)
+	}
+	if task.VidID != "VID-BC4AC0E1" || task.UpstreamSessionID != "9f26ec22-7ff2-400d-9b11-05035d5b3e8b" {
+		t.Fatalf("expected vid_id and session_id preserved, got %+v", task)
+	}
+
+	var reloaded db.VideoTaskRecord
+	if err := memDB.Where("task_id = ?", taskID).First(&reloaded).Error; err != nil {
+		t.Fatalf("reload task record failed: %v", err)
+	}
+	if reloaded.UpstreamAssetPath != "" || reloaded.UpstreamMsgID != "" || reloaded.UpstreamSeq != 0 || reloaded.ExpectedBytes != 0 {
+		t.Fatalf("expected poisoned asset fields cleared in DB, got %+v", reloaded)
+	}
+
+	// 验证 SUCCEEDED 时会同步清空历史残留的 ErrorMsg
+	h.updateTaskStatus(taskID, "SUCCEEDED", 100, "/v1/videos/files/"+taskID, "")
+	if h.tasks[taskID].ErrorMsg != "" {
+		t.Fatalf("expected stale ErrorMsg cleared on SUCCEEDED, got %q", h.tasks[taskID].ErrorMsg)
+	}
+	if err := memDB.Where("task_id = ?", taskID).First(&reloaded).Error; err != nil {
+		t.Fatalf("reload task record after success failed: %v", err)
+	}
+	if reloaded.ErrorMsg != "" {
+		t.Fatalf("expected stale ErrorMsg cleared in DB on SUCCEEDED, got %q", reloaded.ErrorMsg)
+	}
+}
