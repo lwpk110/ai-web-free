@@ -3054,7 +3054,7 @@ func (t *cdpMuseChatTransport) ensureReadyPage(ctx context.Context, bs *museChat
 		finishInit()
 		bCancel()
 		allocCancel()
-		return nil, fmt.Errorf("初始化 Muse 页面失败: %w", err)
+		return nil, formatMuseProxyActionError("初始化 Muse 页面失败", sess.Proxy, err)
 	}
 	injectMuseCookiesToCDP(bCtx, sess.Cookie)
 	installMuseProtoHook(bCtx)
@@ -3063,7 +3063,7 @@ func (t *cdpMuseChatTransport) ensureReadyPage(ctx context.Context, bs *museChat
 		finishInit()
 		bCancel()
 		allocCancel()
-		return nil, fmt.Errorf("加载 Muse Chat 页面失败: %w", err)
+		return nil, formatMuseProxyActionError("加载 Muse Chat 页面失败", sess.Proxy, err)
 	}
 	ensureMuseProtoHook(bCtx)
 

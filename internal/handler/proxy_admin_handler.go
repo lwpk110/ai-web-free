@@ -215,6 +215,27 @@ func (h *AdminHandler) reconcileProxiesAcrossProviders(shouldRebind func(string)
 	return migrated
 }
 
+// reconcileProxiesStrictlyHealthy 仅在存在真正健康的替代节点时跨渠道迁移受影响账号；
+// 若无健康替代节点则跳过迁移并保持原绑定不动，返回 (migrated, skippedNoHealthy)。
+func (h *AdminHandler) reconcileProxiesStrictlyHealthy(shouldRebind func(string) bool, persistProfile string) (int, int) {
+	if h.proxyPool == nil {
+		return 0, 0
+	}
+	skippedNoHealthy := 0
+	migrated := h.reconcileProxiesAcrossProviders(
+		shouldRebind,
+		func(excl map[string]bool) string {
+			next := h.proxyPool.AllocateStrictlyHealthy(excl)
+			if next == "" {
+				skippedNoHealthy++
+			}
+			return next
+		},
+		persistProfile,
+	)
+	return migrated, skippedNoHealthy
+}
+
 func recordToNodeMeta(r db.ProxyNodeRecord) proxy.NodeMeta {
 	en := r.IsEnabled()
 	return proxy.NodeMeta{
@@ -546,6 +567,7 @@ func (h *AdminHandler) UpdateProxyNode(c *gin.Context) {
 
 	activeProf := h.activeProfileName()
 	migrated := 0
+	skippedNoHealthy := 0
 
 	if oldRec.Profile == activeProf {
 		if oldRec.URL != nextRec.URL {
@@ -556,11 +578,12 @@ func (h *AdminHandler) UpdateProxyNode(c *gin.Context) {
 		}
 		h.syncActivePoolFromDB(activeProf)
 		if oldRec.IsEnabled() && !nextRec.IsEnabled() && body.MigrateBound && h.proxyPool != nil {
-			migrated += h.reconcileProxiesAcrossProviders(
+			m, skipped := h.reconcileProxiesStrictlyHealthy(
 				func(u string) bool { return strings.TrimSpace(u) == nextRec.URL },
-				func(excl map[string]bool) string { return h.proxyPool.AllocateHealthy(excl) },
 				activeProf,
 			)
+			migrated += m
+			skippedNoHealthy += skipped
 		}
 	} else if oldRec.URL != nextRec.URL {
 		_, _ = db.UpdateAccountProfileProxyURL(database, oldRec.Profile, oldRec.URL, nextRec.URL, nextRec.NodeName)
@@ -592,16 +615,31 @@ func (h *AdminHandler) UpdateProxyNode(c *gin.Context) {
 
 	boundAfter := h.boundAccountsForProxy(nextRec.URL)
 	if logBuf := h.auditLog(); logBuf != nil {
-		logBuf.RecordEvent("/admin/api/v1/proxies/nodes/"+nodeID, "", nextRec.URL, fmt.Sprintf("proxy_node_updated_migrated_%d", migrated), nextRec.NodeName)
+		action := fmt.Sprintf("proxy_node_updated_migrated_%d", migrated)
+		detail := nextRec.NodeName
+		if skippedNoHealthy > 0 {
+			action = fmt.Sprintf("proxy_node_updated_migrated_%d_skipped_no_healthy_%d", migrated, skippedNoHealthy)
+			if detail != "" {
+				detail += " | 无健康替代节点，已跳过迁移并保留原绑定"
+			} else {
+				detail = "无健康替代节点，已跳过迁移并保留原绑定"
+			}
+		}
+		logBuf.RecordEvent("/admin/api/v1/proxies/nodes/"+nodeID, "", nextRec.URL, action, detail)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"node":           nextRec,
-		"migrated":       migrated,
-		"bound_accounts": len(boundAfter),
-		"probe":          probeDetail,
-		"probe_error":    probeErrText,
-		"profiles":       db.ListProxyProfiles(database),
-	})
+	resp := gin.H{
+		"node":              nextRec,
+		"migrated":          migrated,
+		"migration_skipped": skippedNoHealthy,
+		"bound_accounts":    len(boundAfter),
+		"probe":             probeDetail,
+		"probe_error":       probeErrText,
+		"profiles":          db.ListProxyProfiles(database),
+	}
+	if skippedNoHealthy > 0 {
+		resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // DeleteProxyNode 删除单条代理节点，并按需将跨渠道绑定账号迁移至剩余健康节点。
@@ -625,25 +663,36 @@ func (h *AdminHandler) DeleteProxyNode(c *gin.Context) {
 
 	activeProf := h.activeProfileName()
 	migrated := 0
+	skippedNoHealthy := 0
 	if deletedRec.Profile == activeProf {
 		h.syncActivePoolFromDB(activeProf)
 		if migrateOnDelete && h.proxyPool != nil {
-			migrated = h.reconcileProxiesAcrossProviders(
+			migrated, skippedNoHealthy = h.reconcileProxiesStrictlyHealthy(
 				func(u string) bool { return strings.TrimSpace(u) == deletedRec.URL },
-				func(excl map[string]bool) string { return h.proxyPool.AllocateHealthy(excl) },
 				activeProf,
 			)
 		}
 	}
 
 	if logBuf := h.auditLog(); logBuf != nil {
-		logBuf.RecordEvent("/admin/api/v1/proxies/nodes/"+nodeID, "", deletedRec.URL, fmt.Sprintf("proxy_node_deleted_migrated_%d", migrated), "")
+		action := fmt.Sprintf("proxy_node_deleted_migrated_%d", migrated)
+		detail := ""
+		if skippedNoHealthy > 0 {
+			action = fmt.Sprintf("proxy_node_deleted_migrated_%d_skipped_no_healthy_%d", migrated, skippedNoHealthy)
+			detail = "无健康替代节点，已跳过迁移并保留原绑定"
+		}
+		logBuf.RecordEvent("/admin/api/v1/proxies/nodes/"+nodeID, "", deletedRec.URL, action, detail)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"deleted":  deletedRec,
-		"migrated": migrated,
-		"profiles": db.ListProxyProfiles(database),
-	})
+	resp := gin.H{
+		"deleted":           deletedRec,
+		"migrated":          migrated,
+		"migration_skipped": skippedNoHealthy,
+		"profiles":          db.ListProxyProfiles(database),
+	}
+	if skippedNoHealthy > 0 {
+		resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // ProbeSingleProxyNode 对单个代理节点执行实时连通性/延迟/出口 IP 与地区测活（默认不直接硬熔断）。
@@ -932,14 +981,14 @@ func (h *AdminHandler) ToggleMultiportProxies(c *gin.Context) {
 	h.ReloadSystemSettings()
 
 	migrated := 0
+	skippedNoHealthy := 0
 	restored := 0
 	if targetProf == activeProf && h.proxyPool != nil {
 		h.syncActivePoolFromDB(activeProf)
 		if !body.Enabled {
 			if strategy == "fallback_manual" && h.proxyPool.Count() > 0 {
-				migrated = h.reconcileProxiesAcrossProviders(
+				migrated, skippedNoHealthy = h.reconcileProxiesStrictlyHealthy(
 					func(u string) bool { return clashURLs[strings.TrimSpace(u)] },
-					func(excl map[string]bool) string { return h.proxyPool.AllocateHealthy(excl) },
 					activeProf,
 				)
 			}
@@ -961,19 +1010,30 @@ func (h *AdminHandler) ToggleMultiportProxies(c *gin.Context) {
 	}
 
 	if logBuf := h.auditLog(); logBuf != nil {
-		logBuf.RecordEvent("/admin/api/v1/proxies/multiport/toggle", "", "", fmt.Sprintf("profile_%s_enabled_%t_migrated_%d_restored_%d", targetProf, body.Enabled, migrated, restored), "")
+		action := fmt.Sprintf("profile_%s_enabled_%t_migrated_%d_restored_%d", targetProf, body.Enabled, migrated, restored)
+		detail := ""
+		if skippedNoHealthy > 0 {
+			action = fmt.Sprintf("profile_%s_enabled_%t_migrated_%d_skipped_no_healthy_%d_restored_%d", targetProf, body.Enabled, migrated, skippedNoHealthy, restored)
+			detail = "无健康替代节点，已跳过迁移并保留原绑定"
+		}
+		logBuf.RecordEvent("/admin/api/v1/proxies/multiport/toggle", "", "", action, detail)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"profile":            targetProf,
 		"multiport_enabled":  body.Enabled,
 		"affected_count":     len(affected),
 		"affected_accounts":  affected,
 		"migrated":           migrated,
+		"migration_skipped":  skippedNoHealthy,
 		"restored":           restored,
 		"mihomo_status":      mihomoStatus,
 		"remaining_pool_cnt": func() int { if h.proxyPool != nil { return h.proxyPool.Count() }; return 0 }(),
-	})
+	}
+	if skippedNoHealthy > 0 {
+		resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // CreateCustomProxyProfile 持久化创建一个自定义 Runtime Profile（空 Profile 刷新也不会丢失）。
