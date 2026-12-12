@@ -20,6 +20,7 @@ import {
   Languages,
   Link2,
   Loader2,
+  MessageSquare,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -222,6 +223,7 @@ export function VideoStudio(): React.JSX.Element {
   const [cloudKeyModalOpen, setCloudKeyModalOpen] = useState<boolean>(false);
   const [vaultPickerOpen, setVaultPickerOpen] = useState<boolean>(false);
   const [refineAnchorTask, setRefineAnchorTask] = useState<VideoTask | null>(null);
+  const [freeMuseAccount, setFreeMuseAccount] = useState<AccountView | null>(null);
   const [museAccounts, setMuseAccounts] = useState<AccountView[]>([]);
   const [comparePair, setComparePair] = useState<{ prev: VideoTask; curr: VideoTask } | null>(null);
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(false);
@@ -1636,7 +1638,7 @@ export function VideoStudio(): React.JSX.Element {
   // 舞台底栏主操作（严格 3 个常驻：精修 / 复用参数 / 下载；合集卡 2 个）
   const stagePrimaryActions: StudioStageAction[] = useMemo(() => {
     if (activeInProgressTask) {
-      return [
+      const actions: StudioStageAction[] = [
         {
           id: "reuse-running",
           label: "复用参数",
@@ -1644,6 +1646,17 @@ export function VideoStudio(): React.JSX.Element {
           onClick: () => handleReuseVideoTask(activeInProgressTask),
         },
       ];
+      if (isMuseVideoTask(activeInProgressTask) && activeInProgressTask.upstream_session_id) {
+        actions.push({
+          id: "view-muse-chat",
+          label: "查看 Muse 会话",
+          icon: <MessageSquare size={13} />,
+          variant: "primary",
+          title: "在 Muse Chat 中查看当前任务的实时对话与出片进度",
+          onClick: () => openMuseRefineModal(activeInProgressTask),
+        });
+      }
+      return actions;
     }
     if (activeCollectionEntry) {
       return [
@@ -1674,8 +1687,12 @@ export function VideoStudio(): React.JSX.Element {
     return [
       {
         id: "refine",
-        label: "精修",
-        icon: <Wand2 size={13} />,
+        label: isMuseVideoTask(activeStageVideo) ? "Muse 对话微调" : "精修",
+        icon: isMuseVideoTask(activeStageVideo) ? (
+          <MessageSquare size={13} />
+        ) : (
+          <Wand2 size={13} />
+        ),
         variant: "primary",
         title: isMuseVideoTask(activeStageVideo)
           ? "打开 Muse 锚定微调对话，保留原片生成新版本"
@@ -1706,12 +1723,32 @@ export function VideoStudio(): React.JSX.Element {
     handleReuseVideoTask,
     handleOpenProjectInDrawer,
     handleStartRefineVideo,
+    openMuseRefineModal,
     showToast,
   ]);
 
   // 舞台「更多 ⋯」菜单项
   const stageMoreItems: StudioMenuItem[] = useMemo(() => {
-    if (activeInProgressTask || activeCollectionEntry || !activeStageVideo || !activeStageChain) {
+    if (activeInProgressTask) {
+      return [
+        {
+          id: "copy-prompt-running",
+          label: "复制 Prompt",
+          icon: <Copy size={13} />,
+          onClick: () => void handleCopyText(activeInProgressTask.prompt || "", " Prompt"),
+        },
+        {
+          id: "delete-running",
+          label: "删除任务",
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          disabled: deletingId === activeInProgressTask.task_id,
+          onClick: () => void handleDeleteSingleTask(activeInProgressTask),
+        },
+      ];
+    }
+    if (activeCollectionEntry || !activeStageVideo || !activeStageChain) {
       return [];
     }
     const playableUrl = resolveVideoTaskPlayableUrl(activeStageVideo);
@@ -1855,8 +1892,39 @@ export function VideoStudio(): React.JSX.Element {
     if (activeStageVideo.account_email) {
       list.push({
         label: "账号",
-        value: maskAccountEmail(activeStageVideo.account_email),
+        value: activeStageVideo.account_email,
         mono: true,
+        title: activeStageVideo.account_email,
+      });
+    }
+    if (activeStageVideo.vid_id) {
+      list.push({
+        label: "VID 标识",
+        value: activeStageVideo.vid_id,
+        mono: true,
+      });
+    }
+    if (activeStageVideo.upstream_session_id) {
+      list.push({
+        label: "Muse 会话",
+        value: activeStageVideo.upstream_session_id,
+        mono: true,
+        title: activeStageVideo.upstream_session_id,
+      });
+    }
+    if (activeStageVideo.upstream_seq && activeStageVideo.upstream_seq > 0) {
+      list.push({
+        label: "消息序号",
+        value: `#${activeStageVideo.upstream_seq}`,
+        mono: true,
+      });
+    }
+    if (activeStageVideo.upstream_asset_path) {
+      list.push({
+        label: "上游路径",
+        value: activeStageVideo.upstream_asset_path,
+        mono: true,
+        title: activeStageVideo.upstream_asset_path,
       });
     }
     const bytes = activeStageVideo.file_size || activeStageVideo.expected_bytes || 0;
@@ -2051,9 +2119,10 @@ export function VideoStudio(): React.JSX.Element {
   };
 
   const currentModelMeta = modelsList.find((m) => m.id === model);
-  const readyMuseCount = museAccounts.filter(
+  const readyMuseAccounts = museAccounts.filter(
     (a) => a.status === "active" || a.status === "standby",
-  ).length;
+  );
+  const readyMuseCount = readyMuseAccounts.length;
   const filmstripKeyboardEnabled =
     !cameraDrawerOpen &&
     !failedDrawerOpen &&
@@ -2062,6 +2131,7 @@ export function VideoStudio(): React.JSX.Element {
     !cloudKeyModalOpen &&
     !vaultPickerOpen &&
     !refineAnchorTask &&
+    !freeMuseAccount &&
     !comparePair;
 
   const stageVideoAspectCss = useMemo(
@@ -2624,9 +2694,20 @@ export function VideoStudio(): React.JSX.Element {
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
               <span>
                 {modelsList.length > 0 ? `${modelsList.length} 个视频模型就绪` : "云端视频引擎就绪"}
-                {readyMuseCount > 0 ? ` · ${readyMuseCount} 个 Muse 账号` : ""}
               </span>
             </span>
+
+            {readyMuseCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setFreeMuseAccount(readyMuseAccounts[0])}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/15 text-[11px] font-medium cursor-pointer transition-colors"
+                title="打开 Muse Chat 自由会话模式进行多轮对话与视频创作"
+              >
+                <MessageSquare size={11} />
+                <span className="font-mono-num">{readyMuseCount} 个 Muse 账号</span>
+              </button>
+            )}
 
             {inProgressTasks.length > 0 && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border p-badge-indigo text-[11px] font-medium font-mono-num">
@@ -2747,11 +2828,23 @@ export function VideoStudio(): React.JSX.Element {
                 合集
               </span>
             ) : activeInProgressTask ? (
-              <span className="px-2 py-0.5 rounded-full border p-badge-indigo text-[10px] font-semibold">
-                {activeInProgressTask.status === "PENDING" ? "排队中" : "渲染中"}
-              </span>
+              <div className="flex items-center gap-1">
+                <span className="px-2 py-0.5 rounded-full border p-badge-indigo text-[10px] font-semibold">
+                  {activeInProgressTask.status === "PENDING" ? "排队中" : "渲染中"}
+                </span>
+                {isMuseVideoTask(activeInProgressTask) && (
+                  <span className="px-2 py-0.5 rounded-full border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-semibold">
+                    Muse
+                  </span>
+                )}
+              </div>
             ) : activeStageChain ? (
               <div className="flex items-center gap-1">
+                {activeStageVideo && isMuseVideoTask(activeStageVideo) && (
+                  <span className="px-2 py-0.5 rounded-full border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-semibold">
+                    Muse
+                  </span>
+                )}
                 {activeStageChain.versions.map((ver, idx) => {
                   const isCurrent = idx === activeVersionIndex;
                   const label = `v${ver.revision || idx + 1}`;
@@ -2782,6 +2875,26 @@ export function VideoStudio(): React.JSX.Element {
                   </span>
                 )}
               </div>
+            ) : undefined
+          }
+          headerRightExtra={
+            !activeInProgressTask &&
+            !activeCollectionEntry &&
+            activeStageVideo &&
+            activePreviousVersion ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setComparePair({ prev: activePreviousVersion, curr: activeStageVideo })
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border z-border z-surface z-ghost-btn text-[11px] font-medium z-text-sec hover:z-text cursor-pointer"
+                title={`对比上一版 v${activePreviousVersion.revision || Math.max(1, activeVersionIndex)}`}
+              >
+                <GitBranch size={11} />
+                <span>
+                  对比 v{activePreviousVersion.revision || Math.max(1, activeVersionIndex)}
+                </span>
+              </button>
             ) : undefined
           }
           isGenerating={Boolean(activeInProgressTask)}
@@ -3221,6 +3334,16 @@ export function VideoStudio(): React.JSX.Element {
                             <span>{t.model}</span>
                             <span>{t.duration}s</span>
                             {Number.isFinite(ts) && <span>{formatRelativeTime(ts)}</span>}
+                            {t.vid_id && (
+                              <span className="px-1.5 py-0.25 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400">
+                                {t.vid_id}
+                              </span>
+                            )}
+                            {t.account_email && (
+                              <span className="truncate max-w-[180px]" title={t.account_email}>
+                                账号：{t.account_email}
+                              </span>
+                            )}
                             {t.project_title && (
                               <span className="text-indigo-500">工程：{t.project_title}</span>
                             )}
@@ -3229,6 +3352,25 @@ export function VideoStudio(): React.JSX.Element {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-end gap-1.5 pt-2 border-t z-border">
+                        {isMuse &&
+                          (t.upstream_session_id ||
+                            t.upstream_asset_path ||
+                            t.upstream_asset_url ||
+                            t.video_url ||
+                            t.vid_id) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                openMuseRefineModal(t);
+                                setFailedDrawerOpen(false);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 text-[11px] font-medium cursor-pointer"
+                              title="打开 Muse 会话查看生成实况或人工介入继续微调"
+                            >
+                              <MessageSquare size={11} />
+                              <span>打开 Muse 对话</span>
+                            </button>
+                          )}
                         {isMuse && (
                           <button
                             type="button"
@@ -3299,6 +3441,31 @@ export function VideoStudio(): React.JSX.Element {
         onSelectedProjectIdChange={setAllWorksProjectId}
         renderTimeView={renderAllWorksTimeView}
         onOpenWorkInStudio={handleOpenLineageOrDrawerNode}
+        onOpenMuseRefine={(node) => {
+          const matched = tasks.find((t) => t.task_id === node.id);
+          const fallbackTask: VideoTask = matched || {
+            task_id: node.id,
+            provider: node.provider || "meta_muse",
+            model: node.model || "muse-video",
+            prompt: node.prompt || node.title || "",
+            duration: node.duration || 5,
+            status: "SUCCEEDED",
+            progress: 100,
+            video_url: node.url,
+            local_url: node.url,
+            project_id: node.project_id,
+            project_title: node.project_title,
+            role_name: node.role_name,
+            shot_index: node.shot_index,
+            source: node.source,
+            root_task_id: node.root_task_id,
+            parent_task_id: node.parent_task_id,
+            revision: node.revision,
+            created_at: node.created_at,
+          };
+          setAllWorksDrawerOpen(false);
+          openMuseRefineModal(fallbackTask);
+        }}
       />
 
       {/* ─── 本项目素材库选择弹窗（图片 / 语音 / 视频） ────────────────── */}
@@ -3570,9 +3737,34 @@ export function VideoStudio(): React.JSX.Element {
           onConfirmed={async (res) => {
             await loadTasks();
             if (res.registered_task) {
-              const chainKey =
-                res.registered_task.root_task_id || res.registered_task.task_id;
-              setPinnedChainKey(null);
+              const reg = res.registered_task;
+              const chainKey = reg.root_task_id || reg.task_id;
+              const isCrossSource = Boolean(reg.source && reg.source !== "video_studio");
+              setPinnedChainKey(isCrossSource ? chainKey : null);
+              setSelectedEntryId(chainKey);
+              setUncollapsedChainKey(chainKey);
+              setSelectedVersionByChain((m) => {
+                const next = { ...m };
+                delete next[chainKey];
+                return next;
+              });
+            }
+          }}
+        />
+      )}
+
+      {freeMuseAccount && !refineAnchorTask && (
+        <MuseChatModal
+          account={freeMuseAccount}
+          accounts={museAccounts}
+          onClose={() => setFreeMuseAccount(null)}
+          onConfirmed={async (res) => {
+            await loadTasks();
+            if (res.registered_task) {
+              const reg = res.registered_task;
+              const chainKey = reg.root_task_id || reg.task_id;
+              const isCrossSource = Boolean(reg.source && reg.source !== "video_studio");
+              setPinnedChainKey(isCrossSource ? chainKey : null);
               setSelectedEntryId(chainKey);
               setUncollapsedChainKey(chainKey);
               setSelectedVersionByChain((m) => {

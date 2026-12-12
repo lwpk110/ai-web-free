@@ -112,7 +112,7 @@ const museProtoHookJS = `(() => {
 			replyToMsgId: m.reply_to_message_id || p.reply_to_message_id || '',
 			rootExecId: p.metadata?.root_message_execution_id || m.metadata?.root_message_execution_id || '',
 			seq,
-			sessionId: p.session_id || m.chat_context?.chat_id || '',
+			sessionId: m.session_id || p.session_id || m.chat_context?.chat_id || p.chat_context?.chat_id || '',
 			role: m.role || p.role || '',
 			text: String(text || '').slice(0, 1500),
 			resources,
@@ -128,17 +128,17 @@ const museProtoHookJS = `(() => {
 		const data = p.data || {};
 		const videos = Array.isArray(data.videos) ? data.videos : [];
 		if (videos.length === 0 && p.kind !== 'video') return;
-		const msgId = p.message_id || p.id || '';
-		const seq = Number(p.seq ?? p.chat_event_seq ?? 0);
-		const key = msgId + ':' + seq + ':' + (p.id || '');
+		const msgId = pr.message_id || pr.id || p.message_id || p.id || '';
+		const seq = Number(pr.seq ?? pr.chat_event_seq ?? p.seq ?? p.chat_event_seq ?? 0);
+		const key = msgId + ':' + seq + ':' + (p.id || pr.id || '');
 		if (state.seenPresKeys.has(key)) return;
 		state.seenPresKeys.add(key);
 
 		state.presentations.push({
 			msgId,
 			seq,
-			sessionId: p.session_id || p.chat_context?.chat_id || '',
-			fallbackText: p.fallback_text || data.fallback_text || '',
+			sessionId: pr.session_id || p.session_id || pr.chat_context?.chat_id || p.chat_context?.chat_id || '',
+			fallbackText: pr.fallback_text || p.fallback_text || data.fallback_text || '',
 			videos: videos.map(v => ({
 				path: v.path || '',
 				label: v.label || '',
@@ -333,15 +333,16 @@ func resolveMuseProtoVideo(ctx context.Context, meta MuseUpstreamMeta, promptPre
 					break;
 				}
 			}
+			const sameSess = (a, b) => !a || !b || a === b;
 			const presCand = st.presentations
-				.filter(pr => pr.sessionId === hit.sessionId && pr.seq >= hit.seq && pr.seq < nextUserSeq && pr.videos.length > 0)
+				.filter(pr => sameSess(pr.sessionId, hit.sessionId) && pr.seq >= hit.seq && pr.seq < nextUserSeq && pr.videos.length > 0)
 				.sort((a, b) => b.seq - a.seq);
 			if (presCand.length > 0) {
 				return JSON.stringify(buildRes(true, 'tier2_turn_seq_presentation', 'presentation', presCand[0], presCand[0].videos[0]));
 			}
 			for (let i = msgs.length - 1; i >= hitIdx; i--) {
 				const m = msgs[i];
-				if (m.sessionId === hit.sessionId && m.seq >= hit.seq && m.seq < nextUserSeq && m.resources && m.resources.length > 0) {
+				if (sameSess(m.sessionId, hit.sessionId) && m.seq >= hit.seq && m.seq < nextUserSeq && m.resources && m.resources.length > 0) {
 					return JSON.stringify(buildRes(true, 'tier2_turn_seq_resource', 'resource', m, m.resources[0]));
 				}
 			}
@@ -445,6 +446,77 @@ func extractMuseVideoBase64(ctx context.Context, targetURL string, expectedBytes
 			});
 		}).catch(e => 'ERR:fetch_' + (e && e.message ? e.message : String(e)));
 	})()`, targetURL, expectedBytes)
+	return chromedp.Run(ctx, chromedp.Evaluate[string](js, chromedp.EvalAwaitPromise))
+}
+
+// extractMuseVideoViaNoiseFS 通过浏览器内 Noise-XX 网关 (fs.raw / /fs/read) 或同源凭证 fetch 从沙箱直接拉取完整视频 DataURL。
+func extractMuseVideoViaNoiseFS(ctx context.Context, assetPath, originalURL string, expectedBytes int64) (string, error) {
+	normPath := normalizeMuseWorkspacePath(assetPath, originalURL)
+	js := fmt.Sprintf(`(async () => {
+		const origUrl = %q;
+		const normPath = %q;
+		const expBytes = %d;
+
+		const blobToDataURL = (blob) => new Promise((resolve) => {
+			if (!blob || blob.size < 10000) return resolve('ERR:too_small:' + (blob ? blob.size : 0));
+			if (expBytes > 0 && blob.size < expBytes) {
+				return resolve('incomplete_blob:' + blob.size + ':' + expBytes);
+			}
+			const reader = new FileReader();
+			reader.onloadend = () => resolve(reader.result || 'ERR:empty_reader');
+			reader.onerror = () => resolve('ERR:reader_error');
+			reader.readAsDataURL(blob);
+		});
+
+		const rt = globalThis.__hatchEarlyGatewayRuntimeState && globalThis.__hatchEarlyGatewayRuntimeState.activeRuntime;
+		const snap = rt && typeof rt.getSnapshot === 'function' ? rt.getSnapshot() : null;
+		if (snap && typeof snap.sendRequest === 'function' && normPath) {
+			try {
+				if (!snap.isReady && typeof snap.ensureLiveConnection === 'function') {
+					await snap.ensureLiveConnection();
+				}
+				const blob = await snap.sendRequest('fs.raw', { path: normPath });
+				if (blob instanceof Blob && blob.size > 10000) {
+					const typed = blob.type && blob.type.startsWith('video/') ? blob : new Blob([blob], { type: 'video/mp4' });
+					const res = await blobToDataURL(typed);
+					if (typeof res === 'string' && res.startsWith('data:')) return res;
+				}
+			} catch (_) {}
+
+			try {
+				const chunks = [];
+				let offset = 0;
+				let eof = false;
+				while (!eof && offset < 128 * 1024 * 1024) {
+					const part = await snap.sendRequest('/fs/read', { path: normPath, offset, len: 1048576 });
+					if (!part || !part.data_base64) break;
+					const binStr = atob(part.data_base64);
+					const bytes = new Uint8Array(binStr.length);
+					for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+					chunks.push(bytes);
+					offset += bytes.length;
+					eof = Boolean(part.eof) || bytes.length === 0;
+				}
+				if (chunks.length > 0) {
+					const res = await blobToDataURL(new Blob(chunks, { type: 'video/mp4' }));
+					if (typeof res === 'string' && res.startsWith('data:')) return res;
+				}
+			} catch (_) {}
+		}
+
+		if (origUrl) {
+			try {
+				const r = await fetch(origUrl, { credentials: 'include' });
+				if (r.ok) {
+					return await blobToDataURL(await r.blob());
+				}
+				return 'ERR:http_' + r.status;
+			} catch (e) {
+				return 'ERR:fetch_' + (e && e.message ? e.message : String(e));
+			}
+		}
+		return 'ERR:no_source';
+	})()`, strings.TrimSpace(originalURL), normPath, expectedBytes)
 	return chromedp.Run(ctx, chromedp.Evaluate[string](js, chromedp.EvalAwaitPromise))
 }
 

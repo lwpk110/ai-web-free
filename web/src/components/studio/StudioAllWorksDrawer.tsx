@@ -9,6 +9,7 @@ import {
   FolderKanban,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
   Mic,
   RefreshCw,
   Search,
@@ -39,6 +40,7 @@ export interface StudioAllWorksDrawerProps {
   headerActions?: React.ReactNode;
   renderTimeView: () => React.ReactNode;
   onOpenWorkInStudio?: (node: WorkNode) => void;
+  onOpenMuseRefine?: (node: WorkNode) => void;
 }
 
 function defaultOpenWork(node: WorkNode) {
@@ -126,6 +128,7 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
   headerActions,
   renderTimeView,
   onOpenWorkInStudio,
+  onOpenMuseRefine,
 }) => {
   const [projectsRes, setProjectsRes] = useState<WorkProjectListResponse | null>(null);
   const [projectsLoading, setProjectsLoading] = useState(false);
@@ -712,6 +715,20 @@ export const StudioAllWorksDrawer: React.FC<StudioAllWorksDrawerProps> = ({
                             <ExternalLink size={11} />
                             <span>在工坊打开</span>
                           </button>
+                          {previewNode.kind === "video" &&
+                            (previewNode.provider === "meta_muse" ||
+                              (previewNode.model || "").toLowerCase().includes("muse")) &&
+                            onOpenMuseRefine && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenMuseRefine(previewNode)}
+                                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-medium cursor-pointer"
+                                title="打开 Muse Chat 对话微调"
+                              >
+                                <MessageSquare size={11} />
+                                <span>Muse 对话微调</span>
+                              </button>
+                            )}
                           {activePreviewMediaUrl && (
                             <a
                               href={activePreviewMediaUrl}

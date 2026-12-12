@@ -3046,86 +3046,56 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 		})()`, string(vidBytes))
 
 		var targetBlobURL string
-		var matchedExpectedBytes int64
+		var matchedMeta MuseUpstreamMeta
+		var protoFound bool
 		if protoRes, pErr := resolveMuseProtoVideo(ctx, MuseUpstreamMeta{
 			VidID:        vidID,
 			AccountEmail: sess.Email,
 		}, ""); pErr == nil && protoRes != nil && protoRes.Found {
-			p.setTaskUpstreamMeta(taskID, toMuseUpstreamMeta(protoRes, vidID, sess.Email))
-			if protoRes.Asset != nil {
-				matchedExpectedBytes = protoRes.Asset.ByteLen
-			}
+			protoFound = true
+			matchedMeta = toMuseUpstreamMeta(protoRes, vidID, sess.Email)
+			p.setTaskUpstreamMeta(taskID, matchedMeta)
 			if protoRes.BlobURL != "" {
 				targetBlobURL = protoRes.BlobURL
 				log.Printf("[MetaMuse CDP %s] 协议层精准命中成片 (%s, seq=%d, bytes=%d): %s",
 					taskID, protoRes.Tier, protoRes.Asset.Seq, protoRes.Asset.ByteLen, targetBlobURL)
+			} else {
+				log.Printf("[MetaMuse CDP %s] 协议层命中成片元数据 (%s, seq=%d, bytes=%d, path=%q)，尝试获取完整视频流...",
+					taskID, protoRes.Tier, matchedMeta.UpstreamSeq, matchedMeta.ExpectedBytes, matchedMeta.UpstreamAssetPath)
 			}
 		}
 		if targetBlobURL == "" {
 			targetBlobURL, _ = chromedp.Run(ctx, chromedp.Evaluate[string](checkExpr))
 		}
 
-		if targetBlobURL != "" {
-			log.Printf("[MetaMuse CDP %s] 命中新生成视频 Blob: %s (耗时 %s)，正在无损转储 Base64...", taskID, targetBlobURL, elapsed)
+		if targetBlobURL != "" || (protoFound && (matchedMeta.UpstreamAssetURL != "" || matchedMeta.UpstreamAssetPath != "")) {
+			log.Printf("[MetaMuse CDP %s] 命中新生成视频来源 (blob=%q, assetURL=%q, 耗时 %s)，正在拉取并校验完整 MP4...",
+				taskID, targetBlobURL, matchedMeta.UpstreamAssetURL, elapsed)
 			p.updateCDPTask(taskID, "RUNNING", 96, "", "")
 
-			extractedB64, err := extractMuseVideoBase64(ctx, targetBlobURL, matchedExpectedBytes)
+			dlCtx, dlCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			acquiredB64, acqDetail, acqErr := p.acquireCompleteMuseVideoDataURL(dlCtx, ctx, sess, targetBlobURL, matchedMeta)
+			dlCancel()
 
-			if err == nil && strings.HasPrefix(extractedB64, "data:") {
-				// 先校验解码后的字节流与 MP4 容器完整性，严禁把 1 MiB 截断坏片当成成功产物
-				b64Parts := strings.SplitN(extractedB64, ",", 2)
-				if len(b64Parts) != 2 {
-					continue
-				}
-				decodedBytes, decErr := base64.StdEncoding.DecodeString(b64Parts[1])
-				if decErr != nil {
-					log.Printf("[MetaMuse CDP %s] Base64 解码失败，继续重试: %v", taskID, decErr)
-					continue
-				}
-				if matchedExpectedBytes > 0 && int64(len(decodedBytes)) < matchedExpectedBytes {
-					log.Printf("[MetaMuse CDP %s] 拦截到截断视频 (%d < expected %d)，尝试从上游直链全量拉取...", taskID, len(decodedBytes), matchedExpectedBytes)
-					if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
-						extractedB64 = dlB64
-					} else {
-						log.Printf("[MetaMuse CDP %s] 上游直链全量拉取未就绪 (%v)，继续等待完整产物...", taskID, dlErr)
-						continue
-					}
-				} else if mp4Err := validateMuseMP4Bytes(decodedBytes); mp4Err != nil {
-					log.Printf("[MetaMuse CDP %s] 拦截到损坏/截断 MP4 (%v)，尝试上游直链或继续等待...", taskID, mp4Err)
-					if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
-						extractedB64 = dlB64
-					} else {
-						continue
-					}
-				}
-
-				if owner, ok := p.claimVideoHash(taskID, extractedB64); !ok {
+			if acqErr == nil && strings.HasPrefix(acquiredB64, "data:") {
+				if owner, ok := p.claimVideoHash(taskID, acquiredB64); !ok {
 					log.Printf("[MetaMuse CDP %s] 视频内容指纹已被任务 %s 认领（防串号拦截），忽略 %s 并继续等待属于 %s 的产物...", taskID, owner, targetBlobURL, vidID)
-					_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
-						window.__muse_ignored_urls = window.__muse_ignored_urls || [];
-						window.__muse_ignored_urls.push(%q);
-						return 'ok';
-					})()`, targetBlobURL)))
+					if targetBlobURL != "" {
+						_, _ = chromedp.Run(ctx, chromedp.Evaluate[string](fmt.Sprintf(`(() => {
+							window.__muse_ignored_urls = window.__muse_ignored_urls || [];
+							window.__muse_ignored_urls.push(%q);
+							return 'ok';
+						})()`, targetBlobURL)))
+					}
 					continue
 				}
-				newVideoBase64 = extractedB64
+				newVideoBase64 = acquiredB64
 				log.Printf("[MetaMuse CDP %s] 成功无损提取并认领真实成片 Base64 视频流 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
 				break
-			} else if strings.HasPrefix(extractedB64, "incomplete_blob:") {
-				log.Printf("[MetaMuse CDP %s] 浏览器 Blob 未完整加载 (%s)，尝试上游直链全量拉取...", taskID, extractedB64)
-				if dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURL(ctx, p.GetTaskFullMeta(taskID).UpstreamAssetURL, sess.Cookie, matchedExpectedBytes); dlErr == nil && strings.HasPrefix(dlB64, "data:") {
-					if owner, ok := p.claimVideoHash(taskID, dlB64); ok {
-						newVideoBase64 = dlB64
-						log.Printf("[MetaMuse CDP %s] 上游直链全量拉取成功并认领成片 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
-						break
-					} else {
-						log.Printf("[MetaMuse CDP %s] 上游直链产物指纹已被任务 %s 认领，继续等待...", taskID, owner)
-					}
-				}
-			} else if strings.HasPrefix(extractedB64, "too_small:") {
-				log.Printf("[MetaMuse CDP %s] 抓取到视频数据过小 (%s)，疑似吉祥物 Avatar 动作，继续等待真实成片...", taskID, extractedB64)
+			} else if strings.HasPrefix(acqDetail, "too_small:") {
+				log.Printf("[MetaMuse CDP %s] 抓取到视频数据过小 (%s)，疑似吉祥物 Avatar 动作，继续等待真实成片...", taskID, acqDetail)
 			} else {
-				log.Printf("[MetaMuse CDP %s] 提取 Base64 重试中: err=%v, prefix=%s", taskID, err, extractedB64[:min(30, len(extractedB64))])
+				log.Printf("[MetaMuse CDP %s] 拉取完整视频尚未就绪 (err=%v, detail=%s)，继续重试...", taskID, acqErr, acqDetail)
 			}
 		}
 
@@ -3177,47 +3147,197 @@ func saveMuseBase64VideoFile(saveTaskID, newVideoBase64 string) (string, error) 
 	return "/v1/videos/files/" + saveTaskID, nil
 }
 
+func (p *MetaMuseProvider) httpClientForMuseSession(sess *metaMuseSession, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	if p != nil && p.client != nil && (sess == nil || strings.TrimSpace(sess.Proxy) == "") {
+		return p.client
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if sess != nil && strings.TrimSpace(sess.Proxy) != "" {
+		if proxyURL, err := url.Parse(strings.TrimSpace(sess.Proxy)); err == nil && proxyURL.Scheme != "" {
+			transport.Proxy = http.ProxyURL(proxyURL)
+		}
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
+
+func validateMuseDataURL(dataURL string, expectedBytes int64) error {
+	if !strings.HasPrefix(dataURL, "data:") {
+		return fmt.Errorf("not a data url")
+	}
+	b64Parts := strings.SplitN(dataURL, ",", 2)
+	if len(b64Parts) != 2 {
+		return fmt.Errorf("invalid data url format")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(b64Parts[1])
+	if err != nil {
+		return fmt.Errorf("base64 decode failed: %w", err)
+	}
+	if expectedBytes > 0 && int64(len(decoded)) < expectedBytes {
+		return fmt.Errorf("incomplete video: got %d < expected %d", len(decoded), expectedBytes)
+	}
+	return validateMuseMP4Bytes(decoded)
+}
+
+func (p *MetaMuseProvider) acquireCompleteMuseVideoDataURL(
+	ctx context.Context,
+	bCtx context.Context,
+	sess *metaMuseSession,
+	targetURL string,
+	meta MuseUpstreamMeta,
+) (string, string, error) {
+	var lastDetail string
+	var lastErr error
+
+	// 1) 优先从浏览器内存 Blob / 目标 URL 提取并校验完整性
+	if strings.TrimSpace(targetURL) != "" && bCtx != nil {
+		extractedB64, err := extractMuseVideoBase64(bCtx, targetURL, meta.ExpectedBytes)
+		if err == nil && strings.HasPrefix(extractedB64, "data:") {
+			if valErr := validateMuseDataURL(extractedB64, meta.ExpectedBytes); valErr == nil {
+				return extractedB64, "browser_blob", nil
+			} else {
+				lastErr = valErr
+				lastDetail = valErr.Error()
+			}
+		} else {
+			lastErr = err
+			lastDetail = extractedB64[:min(80, len(extractedB64))]
+			if strings.HasPrefix(extractedB64, "too_small:") {
+				return "", extractedB64, fmt.Errorf("video too small: %s", extractedB64)
+			}
+		}
+	}
+
+	// 2) 回退使用绑定的会话 Proxy + Cookie 直连拉取完整上游 MP4（带重试）
+	assetURL := strings.TrimSpace(meta.UpstreamAssetURL)
+	if assetURL == "" && (strings.HasPrefix(targetURL, "http://") || strings.HasPrefix(targetURL, "https://")) {
+		assetURL = strings.TrimSpace(targetURL)
+	}
+	if assetURL != "" {
+		dlB64, dlErr := p.downloadFullUpstreamVideoAsDataURLWithSession(ctx, assetURL, sess, meta.ExpectedBytes)
+		if dlErr == nil && strings.HasPrefix(dlB64, "data:") {
+			return dlB64, "upstream_http", nil
+		}
+		if dlErr != nil {
+			lastErr = dlErr
+			if lastDetail == "" {
+				lastDetail = dlErr.Error()
+			}
+		}
+	}
+
+	// 3) 最终兜底：通过页面内 Noise-XX 网关 (fs.raw / /fs/read) 或同源凭证 fetch 从沙箱读取完整 MP4
+	if bCtx != nil && (strings.TrimSpace(meta.UpstreamAssetPath) != "" || assetURL != "") {
+		noiseB64, noiseErr := extractMuseVideoViaNoiseFS(bCtx, meta.UpstreamAssetPath, assetURL, meta.ExpectedBytes)
+		if noiseErr == nil && strings.HasPrefix(noiseB64, "data:") {
+			if valErr := validateMuseDataURL(noiseB64, meta.ExpectedBytes); valErr == nil {
+				return noiseB64, "noise_fs", nil
+			} else {
+				lastErr = valErr
+				lastDetail = valErr.Error()
+			}
+		} else if noiseErr != nil || noiseB64 != "" {
+			if noiseErr != nil {
+				lastErr = noiseErr
+			}
+			if noiseB64 != "" {
+				lastDetail = noiseB64[:min(80, len(noiseB64))]
+			}
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("failed to acquire complete muse video (%s)", lastDetail)
+	}
+	return "", lastDetail, lastErr
+}
+
 func (p *MetaMuseProvider) downloadFullUpstreamVideoAsDataURL(ctx context.Context, rawURL, cookie string, expectedBytes int64) (string, error) {
+	return p.downloadFullUpstreamVideoAsDataURLWithSession(ctx, rawURL, &metaMuseSession{Cookie: cookie}, expectedBytes)
+}
+
+func (p *MetaMuseProvider) downloadFullUpstreamVideoAsDataURLWithSession(ctx context.Context, rawURL string, sess *metaMuseSession, expectedBytes int64) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
 		return "", fmt.Errorf("missing upstream asset url")
 	}
-	dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, trimmed, nil)
-	if err != nil {
-		return "", err
+	client := p.httpClientForMuseSession(sess, 90*time.Second)
+	cookie := ""
+	if sess != nil {
+		cookie = strings.TrimSpace(sess.Cookie)
 	}
-	if strings.TrimSpace(cookie) != "" {
-		req.Header.Set("Cookie", cookie)
+
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 1500 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				if lastErr != nil {
+					return "", lastErr
+				}
+				return "", ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+
+		dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, trimmed, nil)
+		if err != nil {
+			cancel()
+			return "", err
+		}
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
+			lastErr = fmt.Errorf("incomplete HTTP body: got %d of %d bytes", len(data), resp.ContentLength)
+			continue
+		}
+		if expectedBytes > 0 && int64(len(data)) < expectedBytes {
+			lastErr = fmt.Errorf("downloaded video smaller than expected: %d < %d", len(data), expectedBytes)
+			continue
+		}
+		if mp4Err := validateMuseMP4Bytes(data); mp4Err != nil {
+			lastErr = mp4Err
+			continue
+		}
+		return "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(data), nil
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-	client := p.client
-	if client == nil {
-		client = &http.Client{Timeout: 90 * time.Second}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("download upstream video failed")
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
-		return "", fmt.Errorf("incomplete HTTP body: got %d of %d bytes", len(data), resp.ContentLength)
-	}
-	if expectedBytes > 0 && int64(len(data)) < expectedBytes {
-		return "", fmt.Errorf("downloaded video smaller than expected: %d < %d", len(data), expectedBytes)
-	}
-	if mp4Err := validateMuseMP4Bytes(data); mp4Err != nil {
-		return "", mp4Err
-	}
-	return "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(data), nil
+	return "", lastErr
 }
 
 func validateMuseMP4Bytes(data []byte) error {
@@ -3349,7 +3469,8 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	}
 
 	installMuseProtoHook(bCtx)
-	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/")); err != nil {
+	targetNavURL := "https://muse.ai" + buildMuseChatRoutePath(meta.UpstreamSessionID, strings.TrimSpace(meta.UpstreamSessionID) == "")
+	if _, err := chromedp.Run(bCtx, chromedp.Navigate(targetNavURL)); err != nil {
 		return "", meta, fmt.Errorf("载入 Muse 官方页面失败: %w", err)
 	}
 	ensureMuseProtoHook(bCtx)
@@ -3505,9 +3626,11 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 
 	var targetURL string
 	var lastDiag string
+	var protoFound bool
 
 	// 1) 协议层优先抢救：直接按持久化元数据 / chat_events 匹配资产，若离屏未水合 Blob 则滚动触发加载
 	if protoRes, pErr := resolveMuseProtoVideo(bCtx, meta, cleanPrefix); pErr == nil && protoRes != nil && protoRes.Found {
+		protoFound = true
 		meta = toMuseUpstreamMeta(protoRes, vidID, sess.Email)
 		log.Printf("[MetaMuse Rescue %s] 协议层命中历史资产 (%s, path=%q, expectedBytes=%d, blob=%q)",
 			saveTaskID, protoRes.Tier, meta.UpstreamAssetPath, meta.ExpectedBytes, protoRes.BlobURL)
@@ -3529,8 +3652,8 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 		}
 	}
 
-	// 2) DOM 匹配兜底（仅当协议层未获取到 Blob URL 时启用）
-	for retry := 0; retry < 10 && targetURL == ""; retry++ {
+	// 2) DOM 匹配兜底（仅当协议层未获取到 Blob URL 且暂无可用直链/沙箱路径时启用）
+	for retry := 0; retry < 10 && targetURL == "" && !(protoFound && (meta.UpstreamAssetURL != "" || meta.UpstreamAssetPath != "")); retry++ {
 		rawRes, _ := chromedp.Run(bCtx, chromedp.Evaluate[string](rescueExpr))
 		if rawRes != "" {
 			var parsed struct {
@@ -3573,14 +3696,14 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if targetURL == "" {
+	if targetURL == "" && !(protoFound && (meta.UpstreamAssetURL != "" || meta.UpstreamAssetPath != "")) {
 		log.Printf("[MetaMuse Rescue %s] 抢救未命中: account=%s vid=%s diag=%s", saveTaskID, sess.Email, vidID, lastDiag)
 		return "", meta, fmt.Errorf("未在账号 %s 的 Muse 对话流中找到匹配视频 (vid=%s, diag=%s)", sess.Email, vidID, lastDiag)
 	}
 
-	extractedB64, evalErr := extractMuseVideoBase64(bCtx, targetURL, meta.ExpectedBytes)
-	if evalErr != nil || !strings.HasPrefix(extractedB64, "data:") {
-		return "", meta, fmt.Errorf("抢救提取视频流失败 (target=%s, err=%v, detail=%s)", targetURL, evalErr, extractedB64[:min(80, len(extractedB64))])
+	extractedB64, detail, acqErr := p.acquireCompleteMuseVideoDataURL(ctx, bCtx, sess, targetURL, meta)
+	if acqErr != nil || !strings.HasPrefix(extractedB64, "data:") {
+		return "", meta, fmt.Errorf("抢救提取视频流失败 (target=%s, err=%v, detail=%s)", targetURL, acqErr, detail)
 	}
 
 	videoURL, saveErr := saveMuseBase64VideoFile(saveTaskID, extractedB64)
