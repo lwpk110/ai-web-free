@@ -584,7 +584,7 @@ func TestMetaMuseProvider_OpenAccountWeb(t *testing.T) {
 		t.Fatalf("open_web response must not expose raw cookie secret: %s", string(rawJSON))
 	}
 
-	// 4. 浏览器启动失败返回 ok=false 与错误摘要
+	// 4. 浏览器启动失败返回 ok=false 与错误摘要，且不重复包装「打开 Muse 网页失败: 」前缀
 	p.openBrowserFn = func(_ context.Context, _ *metaMuseSession, _ string) (string, error) {
 		return "", errors.New("chrome binary missing")
 	}
@@ -594,6 +594,102 @@ func TestMetaMuseProvider_OpenAccountWeb(t *testing.T) {
 	}
 	if failRes["ok"] != false || !strings.Contains(failRes["error"].(string), "chrome binary missing") {
 		t.Fatalf("expected ok=false with failure detail, got %+v", failRes)
+	}
+	if strings.Count(failRes["error"].(string), "打开 Muse 网页失败:") != 1 {
+		t.Fatalf("expected single prefix, got %q", failRes["error"].(string))
+	}
+
+	// 5. 内层错误已包含导航网络错误或重复前缀时，最终仅保留单层前缀、附带脱敏代理与关闭提示
+	p.openBrowserFn = func(_ context.Context, _ *metaMuseSession, _ string) (string, error) {
+		return "", formatMuseBrowserNavigateError("http://alice:supersecret@192.168.2.12:10809", errors.New("page load error net::ERR_EMPTY_RESPONSE"))
+	}
+	netFailRes, err := p.ExecuteAccountAction("muse_valid", "open_web")
+	if err != nil {
+		t.Fatalf("unexpected error when openBrowserFn returns network error: %v", err)
+	}
+	netErrMsg, _ := netFailRes["error"].(string)
+	if strings.Count(netErrMsg, "打开 Muse 网页失败:") != 1 {
+		t.Fatalf("expected single open-web prefix, got %q", netErrMsg)
+	}
+	if !strings.Contains(netErrMsg, "proxy=http://***@192.168.2.12:10809") {
+		t.Fatalf("expected sanitized proxy in error, got %q", netErrMsg)
+	}
+	if strings.Contains(netErrMsg, "alice") || strings.Contains(netErrMsg, "supersecret") {
+		t.Fatalf("proxy credentials leaked in error: %q", netErrMsg)
+	}
+	if !strings.Contains(netErrMsg, "浏览器窗口已关闭，请检查账号绑定代理连通性") {
+		t.Fatalf("expected window-closed proxy hint in error, got %q", netErrMsg)
+	}
+}
+
+func TestMetaMuseErrorFormattingAndProxySanitization(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: "direct"},
+		{raw: "   ", want: "direct"},
+		{raw: "http://192.168.2.12:10809", want: "http://192.168.2.12:10809"},
+		{raw: "socks5://127.0.0.1:7890", want: "socks5://127.0.0.1:7890"},
+		{raw: "http://alice:p@ssword@192.168.2.12:10809", want: "http://***@192.168.2.12:10809"},
+		{raw: "http://user:secret@192.168.2.12:10809", want: "http://***@192.168.2.12:10809"},
+		{raw: "socks5://tok_secret@10.0.0.5:1080", want: "socks5://***@10.0.0.5:1080"},
+		{raw: "127.0.0.1:8080", want: "127.0.0.1:8080"},
+		{raw: "user:pass@127.0.0.1:8080", want: "***@127.0.0.1:8080"},
+	}
+	for _, tc := range cases {
+		got := sanitizeMuseProxyURL(tc.raw)
+		if got != tc.want {
+			t.Errorf("sanitizeMuseProxyURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// 去重前缀校验：即使内层已经包含「打开 Muse 网页失败: 」，也不得重复包装
+	dedup := formatMuseOpenWebActionError(errors.New("打开 Muse 网页失败: 加载 Muse 页面失败 (proxy=http://192.168.2.12:10809): net::ERR_PROXY_CONNECTION_FAILED"))
+	if strings.Count(dedup, "打开 Muse 网页失败:") != 1 {
+		t.Fatalf("expected deduplicated prefix, got %q", dedup)
+	}
+
+	// 网络错误应包含「浏览器窗口已关闭，请检查账号绑定代理连通性」
+	for _, rawErr := range []string{
+		"page load error net::ERR_EMPTY_RESPONSE",
+		"page load error net::ERR_PROXY_CONNECTION_FAILED",
+		"page load error net::ERR_PROXY_AUTH_REQUIRED",
+	} {
+		formatted := formatMuseBrowserNavigateError("http://192.168.2.12:10809", errors.New(rawErr)).Error()
+		if !strings.Contains(formatted, "proxy=http://192.168.2.12:10809") {
+			t.Fatalf("expected proxy in %q", formatted)
+		}
+		if !strings.Contains(formatted, "浏览器窗口已关闭，请检查账号绑定代理连通性") {
+			t.Fatalf("expected network connectivity hint for %q, got %q", rawErr, formatted)
+		}
+	}
+
+	// 非网络错误包含「浏览器窗口已关闭」，不误报代理连通性问题
+	nonNet := formatMuseBrowserNavigateError("http://192.168.2.12:10809", errors.New("context canceled")).Error()
+	if !strings.Contains(nonNet, "浏览器窗口已关闭") || strings.Contains(nonNet, "请检查账号绑定代理连通性") {
+		t.Fatalf("unexpected non-network error formatting: %q", nonNet)
+	}
+
+	// 各 CDP/Chat 动作报错辅助函数应保留原始错误链并附带脱敏代理地址
+	baseErr := errors.New("net::ERR_EMPTY_RESPONSE")
+	for _, action := range []string{
+		"载入已认证页面失败",
+		"初始化浏览器域失败",
+		"初始化 Muse 页面失败",
+		"加载 Muse Chat 页面失败",
+	} {
+		wrapped := formatMuseProxyActionError(action, "http://u1:pw1@192.168.2.12:10809", baseErr)
+		if !errors.Is(wrapped, baseErr) {
+			t.Fatalf("expected %s error to wrap baseErr", action)
+		}
+		msg := wrapped.Error()
+		if !strings.Contains(msg, action) || !strings.Contains(msg, "proxy=http://***@192.168.2.12:10809") {
+			t.Fatalf("unexpected formatted action error: %q", msg)
+		}
+		if strings.Contains(msg, "u1") || strings.Contains(msg, "pw1") {
+			t.Fatalf("credentials leaked in action error: %q", msg)
+		}
 	}
 }
 
