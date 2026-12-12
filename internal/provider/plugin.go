@@ -109,6 +109,22 @@ type PoolExporter interface {
 	ExportPool(format string, includeSecrets bool) (filename string, contentType string, body []byte, redacted bool, err error)
 }
 
+// BoundAccountBrief 描述绑定到某个出口代理节点上的单条账号摘要（跨渠道聚合统计与安全迁移提示用）。
+type BoundAccountBrief struct {
+	ID       string `json:"id"`
+	Email    string `json:"email"`
+	Provider string `json:"provider"`
+	Status   string `json:"status"`
+}
+
+// ProxyAwareProvider 跨渠道统一的代理绑定统计、URL 原地热迁移与失效校准接口。
+type ProxyAwareProvider interface {
+	BoundProxyCounts() map[string]int
+	BoundAccountsByProxy(proxyURL string) []BoundAccountBrief
+	RebindProxyURL(oldURL, newURL string) (int, error)
+	ReconcileProxies(shouldRebind func(string) bool, pickHealthy func(map[string]bool) string) int
+}
+
 // Registry 供应商插件注册中心
 type Registry struct {
 	mu        sync.RWMutex

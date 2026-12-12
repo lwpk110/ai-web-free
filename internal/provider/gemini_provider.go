@@ -1246,6 +1246,97 @@ func (p *GeminiProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL st
 	return updated, nil
 }
 
+// BoundProxyCounts 实现 ProxyAwareProvider，返回 Gemini 号池每个代理 URL 当前绑定账号数。
+func (p *GeminiProvider) BoundProxyCounts() map[string]int {
+	counts := make(map[string]int)
+	if p == nil {
+		return counts
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) != "" {
+			counts[strings.TrimSpace(a.Proxy)]++
+		}
+	}
+	return counts
+}
+
+// BoundAccountsByProxy 实现 ProxyAwareProvider，返回绑定到指定代理 URL 的 Gemini 账号摘要列表。
+func (p *GeminiProvider) BoundAccountsByProxy(proxyURL string) []BoundAccountBrief {
+	target := strings.TrimSpace(proxyURL)
+	if p == nil || target == "" {
+		return nil
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []BoundAccountBrief
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) == target {
+			out = append(out, BoundAccountBrief{
+				ID:       a.ID,
+				Email:    a.Email,
+				Provider: "gemini",
+				Status:   a.Status,
+			})
+		}
+	}
+	return out
+}
+
+// RebindProxyURL 实现 ProxyAwareProvider，当代理 URL 原地修改时同步更新 Gemini 绑定账号并重建客户端。
+func (p *GeminiProvider) RebindProxyURL(oldURL, newURL string) (int, error) {
+	oldClean := strings.TrimSpace(oldURL)
+	newClean := strings.TrimSpace(newURL)
+	if p == nil || oldClean == "" || oldClean == newClean {
+		return 0, nil
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	migrated := 0
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) == oldClean {
+			a.Proxy = newClean
+			p.resetHTTPClient(a)
+			p.saveAccountToDB(a)
+			migrated++
+		}
+	}
+	return migrated, nil
+}
+
+// ReconcileProxies 实现 ProxyAwareProvider，将失效代理上的 Gemini 账号迁移至健康替代节点。
+func (p *GeminiProvider) ReconcileProxies(shouldRebind func(string) bool, pickHealthy func(map[string]bool) string) int {
+	if p == nil || shouldRebind == nil || pickHealthy == nil {
+		return 0
+	}
+	p.loadFromDatabase()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	migrated := 0
+	for _, a := range p.accounts {
+		if a == nil || strings.TrimSpace(a.Proxy) == "" {
+			continue
+		}
+		oldProxy := strings.TrimSpace(a.Proxy)
+		if !shouldRebind(oldProxy) {
+			continue
+		}
+		next := pickHealthy(map[string]bool{oldProxy: true})
+		if next == "" || next == oldProxy {
+			continue
+		}
+		a.Proxy = next
+		p.resetHTTPClient(a)
+		p.saveAccountToDB(a)
+		migrated++
+	}
+	return migrated
+}
+
 func (p *GeminiProvider) UpdateAccountCookie(id, cookie string) (map[string]interface{}, error) {
 	normalized, err := ParseGeminiCookiesInput(cookie)
 	if err != nil {

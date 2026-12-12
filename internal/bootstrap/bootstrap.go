@@ -101,11 +101,21 @@ func Init() (*App, error) {
 		seedAndApplySystemSettings(database, &cfg, activeProfile)
 	}
 	syncRuntimeAndChatGPTConfig(&cfg, rp)
-	proxies, proxyMetas := loadProxyListForProfile(database, activeProfile)
+	multiportEnabled := resolveMultiportEnabledForProfile(database, &cfg, activeProfile)
+	proxies, proxyMetas := loadProxyListForProfileWithPolicy(database, activeProfile, multiportEnabled)
 	proxyPool := proxy.NewPool(proxies)
 	proxyPool.SetActiveProfile(activeProfile)
 	proxyPool.SetNodeMetas(proxyMetas)
-	log.Printf("[Bootstrap] 当前运行环境 Profile=%s，已加载 %d 个环境专属代理节点", activeProfile, len(proxies))
+	proxyPool.SetBreakerPolicy(proxy.BreakerPolicy{
+		FailThreshold:     cfg.ProxyBreakerFailThreshold,
+		Cooldown:          time.Duration(cfg.ProxyBreakerCooldownSec) * time.Second,
+		BackoffEnabled:    cfg.ProxyBreakerBackoffEnabled,
+		MaxCooldown:       time.Duration(cfg.ProxyBreakerMaxCooldownSec) * time.Second,
+		SingleNodeProtect: cfg.ProxySingleNodeProtect,
+		ProbeURL:          cfg.ProxyProbeURL,
+		ProbeTimeout:      time.Duration(cfg.ProxyProbeTimeoutSec) * time.Second,
+	})
+	log.Printf("[Bootstrap] 当前运行环境 Profile=%s，多端代理=%t，已加载 %d 个环境专属代理节点", activeProfile, multiportEnabled, len(proxies))
 
 	// ─── 加载账号 ────────────────────────────────────────────────
 
@@ -585,21 +595,32 @@ func Init() (*App, error) {
 			OnRemoteChanged: func(changedTables map[string]int) {
 				curProf := proxyPool.ActiveProfile()
 				if changedTables["proxy_node_records"] > 0 {
+					mpEnabled := resolveMultiportEnabledForProfile(database, &cfg, curProf)
 					if nextRecords, err := db.LoadProxyRecordsByProfile(database, curProf); err == nil {
 						nextProxies := make([]string, 0, len(nextRecords))
 						nextMetas := make(map[string]proxy.NodeMeta, len(nextRecords))
 						for _, r := range nextRecords {
+							if r.Source == "clash_sub" && !mpEnabled {
+								continue
+							}
 							u := strings.TrimSpace(r.URL)
 							if u == "" {
 								continue
 							}
+							en := r.IsEnabled()
 							nextProxies = append(nextProxies, u)
 							nextMetas[u] = proxy.NodeMeta{
-								Profile:  r.Profile,
-								NodeName: r.NodeName,
-								Region:   r.Region,
-								Source:   r.Source,
-								Port:     r.Port,
+								ID:             r.ID,
+								Profile:        r.Profile,
+								NodeName:       r.NodeName,
+								Region:         r.Region,
+								Source:         r.Source,
+								Port:           r.Port,
+								Protocol:       r.Protocol,
+								Remark:         r.Remark,
+								Enabled:        &en,
+								ExitIP:         r.ExitIP,
+								DetectedRegion: r.DetectedRegion,
 							}
 						}
 						proxyPool.Replace(nextProxies)
@@ -926,14 +947,58 @@ func writeFileAtomic(path string, data []byte) {
 	}
 }
 
-// loadProxyListForProfile 按指定 Runtime Profile 从数据库 / proxies.txt / PROXY_URL / http_proxy 加载代理列表并双向对齐
+// resolveMultiportEnabledForProfile 计算指定 Profile 的多端代理显式启用状态（向后兼容存量 vps Profile 已有 clash_sub 节点的场景）。
+func resolveMultiportEnabledForProfile(database *gorm.DB, cfg *config.Config, profile string) bool {
+	normProfile := db.NormalizeProfileName(profile)
+	if database != nil {
+		secret := config.ResolveSettingsSecret(cfg)
+		if profRecs, err := db.LoadSystemSettingsByScope(database, normProfile); err == nil {
+			if rec, ok := profRecs["CLASH_MULTIPORT_ENABLED"]; ok {
+				if plain, decErr := db.DecodeSettingValue(rec, secret); decErr == nil {
+					return strings.EqualFold(strings.TrimSpace(plain), "true")
+				}
+			}
+		}
+		if globalRecs, err := db.LoadSystemSettingsByScope(database, "global"); err == nil {
+			if rec, ok := globalRecs["CLASH_MULTIPORT_ENABLED"]; ok {
+				if plain, decErr := db.DecodeSettingValue(rec, secret); decErr == nil {
+					return strings.EqualFold(strings.TrimSpace(plain), "true")
+				}
+			}
+		}
+	}
+	if envVal, ok := config.LookupInitialEnv("CLASH_MULTIPORT_ENABLED"); ok {
+		return strings.EqualFold(strings.TrimSpace(envVal), "true")
+	}
+	if cfg != nil && cfg.ClashMultiportEnabled {
+		return true
+	}
+	// 平滑向后兼容：若存量 vps Profile 数据库已有 clash_sub 节点且未显式配置开关，默认视为启用
+	if normProfile == "vps" && database != nil {
+		if recs, err := db.LoadProxyRecordsByProfile(database, normProfile); err == nil {
+			for _, r := range recs {
+				if r.Source == "clash_sub" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// loadProxyListForProfile 按指定 Runtime Profile 从数据库 / proxies.txt / PROXY_URL / http_proxy 加载代理列表并安全增量对齐（绝不覆写既有 Clash 节点元数据）
 func loadProxyListForProfile(database *gorm.DB, profile string) ([]string, map[string]proxy.NodeMeta) {
+	return loadProxyListForProfileWithPolicy(database, profile, true)
+}
+
+func loadProxyListForProfileWithPolicy(database *gorm.DB, profile string, multiportEnabled bool) ([]string, map[string]proxy.NodeMeta) {
 	normProfile := db.NormalizeProfileName(profile)
 	var proxies []string
 	seen := make(map[string]bool)
 	metas := make(map[string]proxy.NodeMeta)
+	var missingToInsert []db.ProxyNodeRecord
 
-	addProxy := func(raw string, meta proxy.NodeMeta) {
+	addProxy := func(raw string, meta proxy.NodeMeta, persistIfMissing bool) {
 		clean := strings.TrimSpace(raw)
 		if clean == "" || strings.HasPrefix(clean, "#") || seen[clean] {
 			return
@@ -944,52 +1009,81 @@ func loadProxyListForProfile(database *gorm.DB, profile string) ([]string, map[s
 			meta.Profile = normProfile
 		}
 		metas[clean] = meta
+		if persistIfMissing {
+			en := true
+			missingToInsert = append(missingToInsert, db.ProxyNodeRecord{
+				Profile:  normProfile,
+				URL:      clean,
+				NodeName: meta.NodeName,
+				Region:   meta.Region,
+				Source:   meta.Source,
+				Port:     meta.Port,
+				Protocol: meta.Protocol,
+				Remark:   meta.Remark,
+				Enabled:  &en,
+				Status:   "active",
+			})
+		}
 	}
 
-	// 1. 优先从数据库读取当前 Profile 的代理节点
-	var dbProxyCount int
+	// 1. 优先从数据库读取当前 Profile 的全部已启用代理节点（受多端代理开关控制）
+	var dbTotalCount int
 	if database != nil {
-		if dbRecords, err := db.LoadProxyRecordsByProfile(database, normProfile); err == nil {
-			dbProxyCount = len(dbRecords)
-			for _, r := range dbRecords {
+		if allRecs, err := db.LoadAllProxyRecordsByProfile(database, normProfile); err == nil {
+			dbTotalCount = len(allRecs)
+			for _, r := range allRecs {
+				if !r.IsEnabled() {
+					continue
+				}
+				if r.Source == "clash_sub" && !multiportEnabled {
+					continue
+				}
+				en := true
 				addProxy(r.URL, proxy.NodeMeta{
-					Profile:  r.Profile,
-					NodeName: r.NodeName,
-					Region:   r.Region,
-					Source:   r.Source,
-					Port:     r.Port,
-				})
+					ID:             r.ID,
+					Profile:        r.Profile,
+					NodeName:       r.NodeName,
+					Region:         r.Region,
+					Source:         r.Source,
+					Port:           r.Port,
+					Protocol:       r.Protocol,
+					Remark:         r.Remark,
+					Enabled:        &en,
+					ExitIP:         r.ExitIP,
+					DetectedRegion: r.DetectedRegion,
+				}, false)
 			}
 		}
 	}
 
-	// 2. 合并 PROXY_URL 环境变量
-	if p := os.Getenv("PROXY_URL"); p != "" {
-		addProxy(p, proxy.NodeMeta{Profile: normProfile, Source: "env_seed"})
-	}
-
-	// 3. 合并 proxies.txt（仅在当前 Profile 数据库尚无专属节点或为默认 home Profile 时导入，避免把本地 proxies.txt 混入其他 Profile）
+	// 2. 合并 proxies.txt（仅在当前 Profile 数据库尚无节点或为默认 home Profile 时增量导入缺失 URL，绝不覆写既有元数据）
 	proxiesPath := config.ActiveRuntimePaths().ResolvePath("proxies.txt")
-	if dbProxyCount == 0 || normProfile == "home" {
+	if dbTotalCount == 0 || normProfile == "home" {
 		if _, err := os.Stat(proxiesPath); err == nil {
 			if data, err := os.ReadFile(proxiesPath); err == nil {
 				for _, line := range strings.Split(string(data), "\n") {
-					addProxy(line, proxy.NodeMeta{Profile: normProfile, Source: "manual"})
+					addProxy(line, proxy.NodeMeta{Profile: normProfile, Source: "manual"}, true)
 				}
 			}
 		}
 	}
 
-	// 4. 合并 http_proxy 环境变量
-	if len(proxies) == 0 {
-		if p := os.Getenv("http_proxy"); p != "" {
-			addProxy(p, proxy.NodeMeta{Profile: normProfile, Source: "env_seed"})
+	// 3. 仅当当前 Profile 数据库尚无任何代理节点时，才以 PROXY_URL / http_proxy 种子初始化，
+	// 避免把全局兜底 PROXY_URL 混入已有独立节点池并污染元数据。
+	if dbTotalCount == 0 {
+		if p := strings.TrimSpace(os.Getenv("PROXY_URL")); p != "" {
+			addProxy(p, proxy.NodeMeta{Profile: normProfile, Source: "env_seed"}, true)
+		}
+		if len(proxies) == 0 {
+			if p := strings.TrimSpace(os.Getenv("http_proxy")); p != "" {
+				addProxy(p, proxy.NodeMeta{Profile: normProfile, Source: "env_seed"}, true)
+			}
 		}
 	}
 
-	// 5. 仅在有新增代理节点时持久化至数据库当前 Profile（无数据库时才回退至 proxies.txt）
-	if database != nil && len(proxies) > dbProxyCount {
-		_ = db.SaveProxiesByProfile(database, normProfile, proxies)
+	// 4. 仅增量写入真正缺失的节点记录，彻底修复重启覆写清空 Clash 节点名/地区元数据的 Bug
+	if database != nil && len(missingToInsert) > 0 {
+		_ = db.InsertMissingProxiesByProfile(database, normProfile, missingToInsert)
 	} else if database == nil && len(proxies) > 0 {
 		content := strings.Join(proxies, "\n") + "\n"
 		_ = os.WriteFile(proxiesPath, []byte(content), 0644)

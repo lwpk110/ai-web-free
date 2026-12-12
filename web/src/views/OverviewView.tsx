@@ -11,6 +11,7 @@ import {
   Layers,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Shield,
   Upload,
@@ -23,6 +24,7 @@ import {
   fetchOverview,
   fetchProxies,
   fetchServerStatus,
+  resetAllCoolingProxies,
   triggerDBSync,
   type AuditEntry,
   type DBSyncStatus,
@@ -50,6 +52,12 @@ import {
   type CapabilityCategory,
 } from "../components/pool/poolChannelConfig";
 import { useModelsCatalog } from "../lib/models";
+import {
+  dispatchProxyUpdated,
+  getEffectiveNodeRegion,
+  getProxyDisplayName,
+  getRegionInfo,
+} from "../lib/proxyDisplay";
 
 function buildThroughputSeries(logs: AuditEntry[]) {
   const buckets = 12;
@@ -147,6 +155,18 @@ export const OverviewView: React.FC<{
   const [recentLogs, setRecentLogs] = useState<AuditEntry[]>([]);
   const [trendLogs, setTrendLogs] = useState<AuditEntry[]>([]);
   const [proxyNodes, setProxyNodes] = useState<ProxyNodeStatus[]>([]);
+  const [proxyMeta, setProxyMeta] = useState<{
+    activeProfile: string;
+    multiportEnabled: boolean;
+    singleNodeProtected: boolean;
+    failThreshold: number;
+  }>({
+    activeProfile: "home",
+    multiportEnabled: false,
+    singleNodeProtected: false,
+    failThreshold: 3,
+  });
+  const [resettingCooling, setResettingCooling] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
@@ -179,6 +199,12 @@ export const OverviewView: React.FC<{
       setTrendLogs(entries);
       setRecentLogs(entries.slice(0, 6));
       setProxyNodes(proxiesRes.nodes || []);
+      setProxyMeta({
+        activeProfile: proxiesRes.active_profile || "home",
+        multiportEnabled: Boolean(proxiesRes.multiport_enabled),
+        singleNodeProtected: Boolean(proxiesRes.single_node_protected),
+        failThreshold: proxiesRes.breaker_policy?.fail_threshold ?? 3,
+      });
     } catch (err: any) {
       setError(err?.message || "加载网关总览失败");
     } finally {
@@ -190,8 +216,10 @@ export const OverviewView: React.FC<{
     load();
     const onPoolUpdated = () => load();
     window.addEventListener("pool-updated", onPoolUpdated);
+    window.addEventListener("proxy-updated", onPoolUpdated);
     return () => {
       window.removeEventListener("pool-updated", onPoolUpdated);
+      window.removeEventListener("proxy-updated", onPoolUpdated);
     };
   }, []);
 
@@ -808,11 +836,30 @@ export const OverviewView: React.FC<{
           </div>
         </div>
 
-        <div className="p-card rounded-2xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="z-text-muted">出口代理健康度</span>
+        <div
+          className="p-card rounded-2xl p-4 space-y-2.5 text-xs cursor-pointer hover:opacity-95 transition-opacity"
+          onClick={() => onNavigate("network")}
+          title="点击前往代理中心管理节点与策略"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="z-text-muted truncate">出口代理健康度</span>
+              <span className="px-1.5 py-0.25 rounded border z-border font-mono-num text-[10.5px] z-text-sec shrink-0">
+                {proxyMeta.activeProfile}
+              </span>
+              {proxyMeta.multiportEnabled && (
+                <span className="px-1.5 py-0.25 rounded border z-pill-info text-[10.5px] shrink-0">
+                  多端
+                </span>
+              )}
+              {proxyMeta.singleNodeProtected && (
+                <span className="px-1.5 py-0.25 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10.5px] shrink-0">
+                  单节点保护
+                </span>
+              )}
+            </div>
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium shrink-0 ${
                 proxySum.cooling > 0
                   ? "z-pill-warn"
                   : proxySum.total > 0
@@ -858,8 +905,39 @@ export const OverviewView: React.FC<{
               color="#38bdf8"
             />
           </div>
-          <div className="z-text-muted font-mono-num truncate">
-            {overview?.proxies?.[0] || "粘性绑定 · 连续 3 次异常自动漂移"}
+          <div className="flex items-center justify-between gap-2">
+            <div className="z-text-muted font-mono-num truncate">
+              {proxyNodes.length > 0
+                ? proxyNodes
+                    .slice(0, 2)
+                    .map((n) => {
+                      const r = getRegionInfo(getEffectiveNodeRegion(n));
+                      return `${r ? r.flag : "🌐"} ${getProxyDisplayName(n)}`;
+                    })
+                    .join(" · ")
+                : `粘性绑定 · 连续 ${proxyMeta.failThreshold} 次异常自动熔断`}
+            </div>
+            {proxySum.cooling > 0 && (
+              <button
+                type="button"
+                disabled={resettingCooling}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setResettingCooling(true);
+                  void resetAllCoolingProxies()
+                    .then(() => {
+                      dispatchProxyUpdated();
+                      return load();
+                    })
+                    .finally(() => setResettingCooling(false));
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10.5px] font-medium shrink-0 cursor-pointer hover:bg-amber-500/20"
+                title="一键解除全部熔断节点"
+              >
+                <RotateCcw size={10} className={resettingCooling ? "animate-spin" : ""} />
+                <span>解熔断</span>
+              </button>
+            )}
           </div>
         </div>
 

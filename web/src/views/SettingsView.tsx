@@ -33,6 +33,7 @@ import {
   type SystemSettingsResponse,
 } from "../api/client";
 import { NoticeBanner, triggerTextDownload } from "../components/ui";
+import { dispatchProxyUpdated } from "../lib/proxyDisplay";
 
 type CategoryId =
   | "featured"
@@ -204,6 +205,7 @@ export const SettingsView: React.FC = () => {
       setRevealedMap({});
       setPlainVisible({});
       const restartKeys = resp.requires_restart_keys ?? [];
+      dispatchProxyUpdated();
       setNotice({
         type: restartKeys.length > 0 ? "info" : "success",
         text:
@@ -304,6 +306,7 @@ export const SettingsView: React.FC = () => {
         return next;
       });
       const restartKeys = resp.requires_restart_keys ?? [];
+      dispatchProxyUpdated();
       const restartSuffix = restartKeys.length > 0 ? "（需重启进程生效）" : "，已实时热重载生效";
       setNotice({
         type: restartKeys.length > 0 ? "info" : "success",
@@ -341,6 +344,7 @@ export const SettingsView: React.FC = () => {
       setImportOpen(false);
       setImportText("");
       const restartKeys = resp.requires_restart_keys ?? [];
+      dispatchProxyUpdated();
       setNotice({
         type: restartKeys.length > 0 ? "info" : "success",
         text:
@@ -501,6 +505,13 @@ export const SettingsView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="#/network"
+              className="px-3 py-1.5 rounded-xl text-xs font-medium border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 flex items-center gap-1.5"
+              title="前往代理中心管理节点池、多端代理开关与熔断策略"
+            >
+              <Globe size={13} /> 前往代理中心
+            </a>
             <button
               type="button"
               onClick={() => setImportOpen(true)}

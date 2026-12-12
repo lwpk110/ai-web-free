@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
   Copy,
+  Cpu,
   Eye,
   KeyRound,
   Layers,
@@ -27,7 +28,7 @@ import {
   type GatewayGroup,
   type GatewayKey,
 } from "../api/client";
-import { useModelsCatalog } from "../lib/models";
+import { useModelsCatalog, type ModelCategory } from "../lib/models";
 import {
   formatClockTime,
   formatRelativeTimeAgo,
@@ -36,7 +37,7 @@ import {
 } from "../components/ui";
 
 export const GatewayView: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<"keys" | "groups" | "sdk">("keys");
+  const [activeTab, setActiveTab] = useState<"keys" | "groups" | "models" | "sdk">("keys");
   const [keys, setKeys] = useState<GatewayKey[]>([]);
   const [groups, setGroups] = useState<GatewayGroup[]>([]);
   const [accounts, setAccounts] = useState<AccountView[]>([]);
@@ -81,6 +82,9 @@ export const GatewayView: React.FC = () => {
   // 搜索过滤
   const [keyFilter, setKeyFilter] = useState("");
   const [groupFilter, setGroupFilter] = useState("");
+  const [modelCategoryFilter, setModelCategoryFilter] = useState<"all" | ModelCategory>("all");
+  const [modelSearch, setModelSearch] = useState("");
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -384,6 +388,38 @@ export const GatewayView: React.FC = () => {
     [selectedAllowlistModels]
   );
 
+  const modelCounts = useMemo(() => {
+    const all = modelsCatalog.catalog.length;
+    const chat = modelsCatalog.chatModels.length;
+    const image = modelsCatalog.imageModels.length;
+    const audio = modelsCatalog.audioModels.length;
+    const upstream = modelsCatalog.catalog.filter((m) => m.source === "upstream").length;
+    return { all, chat, image, audio, upstream };
+  }, [modelsCatalog.catalog, modelsCatalog.chatModels, modelsCatalog.imageModels, modelsCatalog.audioModels]);
+
+  const filteredCatalogModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    return modelsCatalog.catalog.filter((m) => {
+      if (modelCategoryFilter !== "all" && m.category !== modelCategoryFilter) return false;
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        (m.subtitle || "").toLowerCase().includes(q) ||
+        m.category.toLowerCase().includes(q)
+      );
+    });
+  }, [modelsCatalog.catalog, modelCategoryFilter, modelSearch]);
+
+  const handleCopyModelId = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedModelId(id);
+      window.setTimeout(() => setCopiedModelId((curr) => (curr === id ? null : curr)), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
   // 生成 SDK 代码
   const sdkSnippet = useMemo(() => {
     const origin = window.location.origin;
@@ -467,12 +503,18 @@ main().catch(console.error);`;
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={loadData}
-            disabled={loading}
+            onClick={() => {
+              if (activeTab === "models") {
+                void modelsCatalog.refresh({ forceRefresh: true });
+              } else {
+                void loadData();
+              }
+            }}
+            disabled={loading || modelsCatalog.loading}
             className="btn-ghost flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-            <span>刷新</span>
+            <RefreshCw size={14} className={loading || modelsCatalog.loading ? "animate-spin" : ""} />
+            <span>{activeTab === "models" ? "刷新实时目录" : "刷新"}</span>
           </button>
           {activeTab === "keys" && (
             <button
@@ -539,6 +581,22 @@ main().catch(console.error);`;
           <span>号池路由分组</span>
           <span className="px-1.5 py-0.2 rounded-full text-xs z-muted font-mono-num">
             {groups.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("models")}
+          className={`pb-2.5 text-sm font-medium border-b-2 cursor-pointer transition-colors flex items-center gap-2 ${
+            activeTab === "models"
+              ? "border-current z-text"
+              : "border-transparent z-text-muted hover:z-text"
+          }`}
+        >
+          <Cpu size={15} />
+          <span>模型目录</span>
+          <span className="px-1.5 py-0.2 rounded-full text-xs z-muted font-mono-num">
+            {modelCounts.all}
           </span>
         </button>
 
@@ -807,7 +865,121 @@ main().catch(console.error);`;
         </div>
       )}
 
-      {/* ─── TAB 3: SDK & PLAYGROUND ─────────────────────────── */}
+      {/* ─── TAB 3: MODELS CATALOG (/v1/models) ─────────────── */}
+      {activeTab === "models" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {(
+                [
+                  { k: "all", label: `全部模型 (${modelCounts.all})` },
+                  { k: "chat", label: `对话与推理 (${modelCounts.chat})` },
+                  { k: "image", label: `图像创作 (${modelCounts.image})` },
+                  { k: "audio", label: `语音 TTS / Whisper (${modelCounts.audio})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.k}
+                  type="button"
+                  onClick={() => setModelCategoryFilter(tab.k)}
+                  className={`px-3 py-1.5 rounded-xl border cursor-pointer transition-colors ${
+                    modelCategoryFilter === tab.k
+                      ? "z-primary-btn border-transparent font-medium"
+                      : "z-border z-surface z-ghost-btn z-text-sec"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search
+                  size={13}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 z-text-muted pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={modelSearch}
+                  onChange={(e) => setModelSearch(e.target.value)}
+                  placeholder="搜索模型 ID 或能力..."
+                  className="pl-8 pr-3 py-1.5 text-xs rounded-xl p-input w-56 focus:outline-none"
+                />
+              </div>
+              <span className="text-xs z-text-muted font-mono-num">
+                {modelsCatalog.source === "live" || modelsCatalog.source === "cache"
+                  ? `上游实时 ${modelCounts.upstream}${
+                      modelsCatalog.cachedAt ? ` · ${formatClockTime(modelsCatalog.cachedAt)}` : ""
+                    }`
+                  : modelsCatalog.error || modelsCatalog.warning || "等待拉取"}
+              </span>
+            </div>
+          </div>
+
+          {filteredCatalogModels.length === 0 ? (
+            <div className="py-10 text-center rounded-xl border z-border z-text-muted text-xs">
+              当前筛选条件下暂无可用模型
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {filteredCatalogModels.map((m) => {
+                const badgeCls =
+                  m.source === "upstream"
+                    ? "z-pill-success"
+                    : m.category === "image"
+                      ? "z-pill-warn"
+                      : "z-pill-info";
+                const isCopied = copiedModelId === m.id;
+                return (
+                  <div
+                    key={m.id}
+                    className="p-3 rounded-xl border z-border flex items-center justify-between gap-2 text-xs z-row-hover transition-colors"
+                    style={{ background: "var(--bg-input)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyModelId(m.id)}
+                      className="min-w-0 flex-1 text-left cursor-pointer"
+                      title="点击复制模型 ID"
+                    >
+                      <div className="font-mono-num font-semibold truncate flex items-center gap-1.5">
+                        <span className="truncate">{m.id}</span>
+                        {isCopied ? (
+                          <Check size={12} className="text-emerald-500 shrink-0" />
+                        ) : (
+                          <Copy size={11} className="z-text-muted shrink-0" />
+                        )}
+                      </div>
+                      <div className="z-text-muted truncate mt-0.5">
+                        {isCopied ? "已复制到剪贴板" : m.subtitle}
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`px-2 py-0.5 rounded-md border font-mono-num text-[11px] ${badgeCls}`}>
+                        {m.source === "upstream" ? "上游实时" : "Built-in"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSdkModel(m.id);
+                          setActiveTab("sdk");
+                        }}
+                        className="px-2 py-0.5 rounded-md border z-border z-surface z-ghost-btn text-[11px] cursor-pointer"
+                        title="带入此模型生成 SDK 示例"
+                      >
+                        SDK
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ─── TAB 4: SDK & PLAYGROUND ─────────────────────────── */}
       {activeTab === "sdk" && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="p-4 rounded-xl border z-border space-y-4" style={{ background: "var(--bg-input)" }}>

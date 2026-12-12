@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/db"
 	officialtypes "ai-web-free/typings/official"
 )
 
@@ -898,5 +899,52 @@ func TestGrokOwnsModelAndResolveUpstreamModel(t *testing.T) {
 	mBuild, modeBuild := p.resolveUpstreamModel(context.Background(), "build", false)
 	if mBuild != "build" || modeBuild != "MODEL_MODE_FAST" {
 		t.Fatalf("expected build -> (build, MODEL_MODE_FAST), got (%q, %q)", mBuild, modeBuild)
+	}
+}
+
+func TestGrokBulkUpdateAccountProxyPersistsAndRebinds(t *testing.T) {
+	database, err := db.InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	prevDB := db.GetDB()
+	db.SetDB(database)
+	defer db.SetDB(prevDB)
+
+	p := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
+	p.AddAccounts([]string{
+		"g1@example.com----sso=tok_g1; sso-rw=rw_g1",
+		"g2@example.com----sso=tok_g2; sso-rw=rw_g2",
+	}, true)
+
+	list := p.ListAccounts("", "", "")
+	if len(list) != 2 {
+		t.Fatalf("expected 2 grok accounts, got %d", len(list))
+	}
+
+	// 1. BulkUpdateAccountProxy 更新代理并持久化到 DB
+	updated, err := p.BulkUpdateAccountProxy([]string{list[0].ID}, "http://127.0.0.1:20001")
+	if err != nil || updated != 1 {
+		t.Fatalf("BulkUpdateAccountProxy failed: updated=%d err=%v", updated, err)
+	}
+
+	// 从 DB 重新加载一个新实例，验证代理绑定不丢失
+	pReloaded := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
+	pReloaded.loadFromDB()
+	counts := pReloaded.BoundProxyCounts()
+	if counts["http://127.0.0.1:20001"] != 1 {
+		t.Fatalf("expected reloaded grok account proxy persisted, got counts=%+v", counts)
+	}
+
+	// 2. RebindProxyURL 原地迁移并持久化
+	rebound, err := pReloaded.RebindProxyURL("http://127.0.0.1:20001", "http://127.0.0.1:20002")
+	if err != nil || rebound != 1 {
+		t.Fatalf("RebindProxyURL failed: rebound=%d err=%v", rebound, err)
+	}
+	pReloaded2 := NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
+	pReloaded2.loadFromDB()
+	briefs := pReloaded2.BoundAccountsByProxy("http://127.0.0.1:20002")
+	if len(briefs) != 1 || briefs[0].Provider != "grok" {
+		t.Fatalf("expected grok bound account migrated and persisted, got %+v", briefs)
 	}
 }

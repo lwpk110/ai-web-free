@@ -655,7 +655,7 @@ export const App: React.FC = () => {
                 ) : (
                 <div
                   className={
-                    route === "deals" || route === "pools"
+                    route === "deals" || route === "pools" || route === "network"
                       ? "mx-auto w-full min-w-0 max-w-[1600px]"
                       : "max-w-7xl mx-auto"
                   }

@@ -51,6 +51,7 @@ export interface ChannelConfig {
   coreCandidate?: boolean;
   primaryActionLabel: string;
   supportsImport: boolean;
+  supportsProxyBinding?: boolean;
   supportsKamiBatchLogin?: boolean;
   supportsOAuthWizard?: boolean;
   isBuiltinService?: boolean;
@@ -73,6 +74,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     coreCandidate: true,
     primaryActionLabel: "测活",
     supportsImport: true,
+    supportsProxyBinding: true,
     supportsKamiBatchLogin: true,
     defaultCaps: ["chat", "image", "audio"],
   },
@@ -84,6 +86,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     coreCandidate: true,
     primaryActionLabel: "测活",
     supportsImport: true,
+    supportsProxyBinding: true,
     supportsKamiBatchLogin: true,
     defaultCaps: ["chat", "image", "video"],
   },
@@ -95,6 +98,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     coreCandidate: true,
     primaryActionLabel: "同步资料",
     supportsImport: true,
+    supportsProxyBinding: true,
     supportsOAuthWizard: true,
     defaultCaps: ["chat", "image", "video"],
   },
@@ -106,6 +110,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     coreCandidate: true,
     primaryActionLabel: "对话调优",
     supportsImport: true,
+    supportsProxyBinding: true,
     supportsOAuthWizard: true,
     defaultCaps: ["image", "video"],
   },

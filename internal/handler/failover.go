@@ -356,12 +356,12 @@ func failureTag(kind failureKind, imgLimit bool) string {
 	}
 }
 
-func (rt *GatewayRuntime) reportProxyFailureAndMigrate(pool *accounts.Pool, acct *accounts.Account, errMsg string) {
+func (rt *GatewayRuntime) reportProxyFailureAndMigrate(pool *accounts.Pool, acct *accounts.Account, errMsg string, isWAF bool) {
 	if rt.ProxyPool == nil || acct == nil || acct.Proxy == "" {
 		return
 	}
 	failedProxy := acct.Proxy
-	if tripped := rt.ProxyPool.ReportFailure(failedProxy, errMsg); tripped {
+	if tripped := rt.ProxyPool.ReportFailureWithKind(failedProxy, errMsg, isWAF); tripped {
 		migrated := pool.ReconcileProxies(
 			func(u string) bool { return !rt.ProxyPool.IsHealthy(u) },
 			func(excl map[string]bool) string { return rt.ProxyPool.AllocateHealthy(excl) },
@@ -385,7 +385,7 @@ func (rt *GatewayRuntime) applyFailureSideEffects(pool *accounts.Pool, acct *acc
 		}
 	case failWAFChallenge:
 		pool.RecordProxyBlock(acct, 2*time.Minute, errMsg)
-		rt.reportProxyFailureAndMigrate(pool, acct, errMsg)
+		rt.reportProxyFailureAndMigrate(pool, acct, errMsg, true)
 	case failUnauthorized:
 		pool.MarkExpired(acct, errMsg)
 		if rt.KamiWorker != nil {
@@ -398,7 +398,7 @@ func (rt *GatewayRuntime) applyFailureSideEffects(pool *accounts.Pool, acct *acc
 		}
 		pool.ReportRateLimit(acct, imgLimit, cd, errMsg)
 	case failProxyTransport:
-		rt.reportProxyFailureAndMigrate(pool, acct, errMsg)
+		rt.reportProxyFailureAndMigrate(pool, acct, errMsg, false)
 	}
 }
 

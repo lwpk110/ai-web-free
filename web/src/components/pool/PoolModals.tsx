@@ -1,12 +1,14 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   Activity,
   Check,
+  Globe,
   Loader2,
   Pause,
   Pencil,
   Play,
   ShieldAlert,
+  Shuffle,
   SlidersHorizontal,
   Trash2,
   X,
@@ -17,22 +19,19 @@ import type {
   PoolStats,
   ProxyNodeStatus,
 } from "../../api/client";
-
-function proxyOptionLabel(node: ProxyNodeStatus, index: number): string {
-  let endpoint = `代理节点 ${index + 1}`;
-  try {
-    endpoint = new URL(node.url).host || endpoint;
-  } catch {
-    // ignore malformed URL
-  }
-  return `${endpoint} · ${node.status === "active" ? "可用" : "冷却"} · ${node.bound_accounts} 个账号`;
-}
+import { ProxyNodePicker } from "../proxy/ProxyNodePicker";
+import { getEffectiveNodeRegion, getRegionInfo } from "../../lib/proxyDisplay";
 
 export interface BulkEditModalProps {
   open: boolean;
   tab: "state" | "proxy" | "danger";
   selectedCount: number;
+  supportsProxyBinding?: boolean;
   proxyNodes: ProxyNodeStatus[];
+  multiportEnabled?: boolean;
+  multiportNodeCount?: number;
+  singleNodeProtected?: boolean;
+  nowMs?: number;
   bulkProxyUrl: string;
   updatingProxy: boolean;
   bulkOperatingAction: string | null;
@@ -40,7 +39,8 @@ export interface BulkEditModalProps {
   onChangeTab: (tab: "state" | "proxy" | "danger") => void;
   onChangeProxyUrl: (url: string) => void;
   onBulkAction: (action: AccountActionType) => void;
-  onBulkProxyUpdate: () => void;
+  onBulkProxyUpdate: (options?: { mode?: "fixed" | "distribute"; regions?: string[] }) => void;
+  onRefreshProxies?: () => Promise<void>;
   onOpenBulkDelete: () => void;
   onClose: () => void;
 }
@@ -49,7 +49,12 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   open,
   tab,
   selectedCount,
+  supportsProxyBinding = true,
   proxyNodes,
+  multiportEnabled = false,
+  multiportNodeCount = 0,
+  singleNodeProtected = false,
+  nowMs = Date.now(),
   bulkProxyUrl,
   updatingProxy,
   bulkOperatingAction,
@@ -58,9 +63,48 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   onChangeProxyUrl,
   onBulkAction,
   onBulkProxyUpdate,
+  onRefreshProxies,
   onOpenBulkDelete,
   onClose,
 }) => {
+  const [assignMode, setAssignMode] = useState<"fixed" | "distribute">("fixed");
+  const [selectedRegions, setSelectedRegions] = useState<string[]>([]);
+
+  const usableNodes = useMemo(() => {
+    return proxyNodes.filter((n) => {
+      if (n.enabled === false || n.status === "disabled") return false;
+      if (n.source === "clash_sub" && !multiportEnabled) return false;
+      return n.status === "active" || singleNodeProtected;
+    });
+  }, [proxyNodes, multiportEnabled, singleNodeProtected]);
+
+  const availableRegionGroups = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const n of usableNodes) {
+      const code = getEffectiveNodeRegion(n) || "OTHER";
+      map.set(code, (map.get(code) || 0) + 1);
+    }
+    return Array.from(map.entries())
+      .map(([code, count]) => ({
+        code,
+        count,
+        info: getRegionInfo(code),
+      }))
+      .sort((a, b) => b.count - a.count);
+  }, [usableNodes]);
+
+  const distributeCandidateCount = useMemo(() => {
+    if (selectedRegions.length === 0) return usableNodes.length;
+    const set = new Set(selectedRegions);
+    return usableNodes.filter((n) => set.has(getEffectiveNodeRegion(n) || "OTHER")).length;
+  }, [usableNodes, selectedRegions]);
+
+  const toggleRegion = (code: string) => {
+    setSelectedRegions((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
+    );
+  };
+
   if (!open) return null;
   const busy = updatingProxy || Boolean(bulkOperatingAction);
 
@@ -98,7 +142,7 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
           {(
             [
               { k: "state", label: "状态与健康" },
-              { k: "proxy", label: "出口代理绑定" },
+              ...(supportsProxyBinding ? [{ k: "proxy" as const, label: "出口代理绑定" }] : []),
               { k: "danger", label: "清理与移除" },
             ] as const
           ).map((t) => (
@@ -183,54 +227,143 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
           </div>
         )}
 
-        {tab === "proxy" && (
+        {tab === "proxy" && supportsProxyBinding && (
           <div className="space-y-3 py-1">
-            <div className="space-y-1.5">
-              <label className="font-medium z-text-sec block" htmlFor="bulk-proxy-select">
-                选择出口代理节点
-              </label>
-              <select
-                id="bulk-proxy-select"
-                value={bulkProxyUrl}
-                onChange={(e) => onChangeProxyUrl(e.target.value)}
+            {/* 模式切换：指定节点 vs 按地区自动均分 */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
                 disabled={busy}
-                className="w-full px-3 py-2 rounded-lg p-input"
+                onClick={() => setAssignMode("fixed")}
+                className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                  assignMode === "fixed"
+                    ? "border-primary bg-primary/8"
+                    : "z-border z-surface hover:z-text"
+                }`}
               >
-                {proxyNodes.length === 0 ? (
-                  <option value="">直连出口（未配置代理）</option>
-                ) : (
-                  <option value="">直连出口（解绑代理）</option>
-                )}
-                {proxyNodes.map((node, index) => (
-                  <option
-                    key={node.url}
-                    value={node.url}
-                    disabled={node.status !== "active"}
-                  >
-                    {proxyOptionLabel(node, index)}
-                  </option>
-                ))}
-              </select>
-              <p className="z-text-muted text-[11px]">
-                新代理将立即应用到所选 {selectedCount} 个账号并重建底层客户端。
-              </p>
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Globe size={13} />
+                  <span>指定同一代理节点</span>
+                </div>
+                <div className="text-[11px] z-text-muted mt-0.5">
+                  将选中的 {selectedCount} 个账号统一绑定到同一个出口
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={busy || usableNodes.length === 0}
+                onClick={() => setAssignMode("distribute")}
+                className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-50 ${
+                  assignMode === "distribute"
+                    ? "border-primary bg-primary/8"
+                    : "z-border z-surface hover:z-text"
+                }`}
+              >
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Shuffle size={13} />
+                  <span>按地区自动均分</span>
+                </div>
+                <div className="text-[11px] z-text-muted mt-0.5">
+                  最少绑定优先分散到不同端口，最大化防风控
+                </div>
+              </button>
             </div>
 
-            {proxyNodes.length > 0 &&
-              !proxyNodes.some((node) => node.status === "active") && (
-                <p className="text-amber-600 dark:text-amber-400 text-xs">
-                  当前没有健康代理节点，请先到代理管理页测活或更新代理池。
+            {assignMode === "fixed" ? (
+              <div className="space-y-1.5">
+                <label className="font-medium z-text-sec block">
+                  选择出口代理节点
+                </label>
+                <ProxyNodePicker
+                  nodes={proxyNodes}
+                  value={bulkProxyUrl}
+                  onChange={onChangeProxyUrl}
+                  disabled={busy}
+                  nowMs={nowMs}
+                  multiportEnabled={multiportEnabled}
+                  multiportNodeCount={multiportNodeCount}
+                  singleNodeProtected={singleNodeProtected}
+                  onAfterReset={onRefreshProxies}
+                />
+                <p className="z-text-muted text-[11px]">
+                  新代理将立即应用到所选 {selectedCount} 个账号并重建底层客户端。
                 </p>
-              )}
+              </div>
+            ) : (
+              <div className="space-y-2.5 rounded-xl border z-border p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium z-text-sec">
+                    选择优先分配地区（不选则使用全部可用节点）
+                  </span>
+                  {selectedRegions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRegions([])}
+                      className="text-[11px] text-primary hover:underline cursor-pointer"
+                    >
+                      清空地区限制
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {availableRegionGroups.map((g) => {
+                    const checked = selectedRegions.includes(g.code);
+                    return (
+                      <button
+                        key={g.code}
+                        type="button"
+                        onClick={() => toggleRegion(g.code)}
+                        className={`px-2.5 py-1 rounded-lg border text-xs transition-colors cursor-pointer ${
+                          checked
+                            ? "z-primary-btn border-transparent font-medium"
+                            : "z-border z-surface z-text-sec hover:z-text"
+                        }`}
+                      >
+                        {g.info ? `${g.info.flag} ${g.info.name} (${g.code})` : g.code}{" "}
+                        <span className="font-mono-num opacity-80">· {g.count} 节点</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="rounded-lg bg-emerald-500/8 border border-emerald-500/25 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                  {distributeCandidateCount > 0 ? (
+                    <>
+                      将把所选 <strong>{selectedCount}</strong> 个账号按「当前绑定最少 + 延迟最低」均匀分配至{" "}
+                      <strong>{distributeCandidateCount}</strong> 个健康代理节点（平均每节点约{" "}
+                      <strong>{Math.ceil(selectedCount / distributeCandidateCount)}</strong> 个账号）。
+                    </>
+                  ) : (
+                    <span>所选地区下暂无可用健康节点，请调整地区选择或先到代理中心解除熔断。</span>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-end pt-2">
               <button
                 type="button"
-                disabled={busy || selectedCount === 0 || isPlannedProvider}
-                onClick={onBulkProxyUpdate}
+                disabled={
+                  busy ||
+                  selectedCount === 0 ||
+                  isPlannedProvider ||
+                  (assignMode === "fixed"
+                    ? bulkProxyUrl === "" && usableNodes.length > 0
+                    : distributeCandidateCount === 0)
+                }
+                onClick={() =>
+                  onBulkProxyUpdate(
+                    assignMode === "distribute"
+                      ? { mode: "distribute", regions: selectedRegions }
+                      : { mode: "fixed" }
+                  )
+                }
                 className="px-4 py-1.5 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
               >
-                {updatingProxy ? "正在更新代理..." : "应用代理到所选账号"}
+                {updatingProxy
+                  ? "正在更新代理..."
+                  : assignMode === "distribute"
+                    ? `按地区均分到 ${selectedCount} 个账号`
+                    : "应用代理到所选账号"}
               </button>
             </div>
           </div>

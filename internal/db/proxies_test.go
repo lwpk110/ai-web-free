@@ -106,3 +106,95 @@ func TestProxiesAndRestrictionsCRUD(t *testing.T) {
 		t.Fatalf("expected vps sticky proxy http://127.0.0.1:20002, got %q", got)
 	}
 }
+
+func TestSingleProxyNodeCRUDAndProbeMetaPersistence(t *testing.T) {
+	database, err := InitDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+
+	// 1. CreateProxyNode assigns UUID ID, derives protocol/port, and rejects invalid URL
+	if _, err := CreateProxyNode(database, ProxyNodeRecord{Profile: "home", URL: "not-a-proxy"}); err == nil {
+		t.Fatal("expected invalid proxy URL to fail")
+	}
+
+	created, err := CreateProxyNode(database, ProxyNodeRecord{
+		Profile:  "vps",
+		URL:      "socks5://127.0.0.1:10808",
+		NodeName: "Tokyo Direct",
+		Region:   "jp",
+		Remark:   "专线入口",
+	})
+	if err != nil {
+		t.Fatalf("CreateProxyNode failed: %v", err)
+	}
+	if created.ID == "" || created.Protocol != "socks5" || created.Port != 10808 || created.Region != "JP" || !created.IsEnabled() {
+		t.Fatalf("unexpected created proxy record: %+v", created)
+	}
+
+	// Duplicate URL in same profile rejected
+	if _, err := CreateProxyNode(database, ProxyNodeRecord{Profile: "vps", URL: "socks5://127.0.0.1:10808"}); err == nil {
+		t.Fatal("expected duplicate URL in same profile to fail")
+	}
+
+	// 2. UpdateProxyNode keeps UUID primary key stable even when URL changes
+	newURL := "http://127.0.0.1:28080"
+	newName := "US East"
+	newRegion := "us"
+	disabled := false
+	oldRec, nextRec, err := UpdateProxyNode(database, created.ID, ProxyNodePatch{
+		URL:      &newURL,
+		NodeName: &newName,
+		Region:   &newRegion,
+		Enabled:  &disabled,
+	})
+	if err != nil {
+		t.Fatalf("UpdateProxyNode failed: %v", err)
+	}
+	if oldRec.URL != "socks5://127.0.0.1:10808" || nextRec.ID != created.ID || nextRec.URL != newURL || nextRec.Protocol != "http" || nextRec.Port != 28080 || nextRec.Region != "US" || nextRec.IsEnabled() {
+		t.Fatalf("unexpected updated record: old=%+v next=%+v", oldRec, nextRec)
+	}
+
+	// LoadProxyRecordsByProfile filters disabled, while LoadAllProxyRecordsByProfile retains it
+	enabledList, _ := LoadProxyRecordsByProfile(database, "vps")
+	if len(enabledList) != 0 {
+		t.Fatalf("expected 0 enabled nodes, got %d", len(enabledList))
+	}
+	allList, _ := LoadAllProxyRecordsByProfile(database, "vps")
+	if len(allList) != 1 || allList[0].ID != created.ID {
+		t.Fatalf("expected 1 total node, got %+v", allList)
+	}
+
+	// 3. UpdateProxyNodeProbeResult stores exit_ip, detected_region, latency
+	UpdateProxyNodeProbeResult(database, "vps", newURL, 145, "198.51.100.10", "US", "")
+	fetched, err := GetProxyNodeByID(database, created.ID)
+	if err != nil || fetched.ExitIP != "198.51.100.10" || fetched.DetectedRegion != "US" || fetched.LatencyMs != 145 {
+		t.Fatalf("unexpected probe meta persisted: %+v (err=%v)", fetched, err)
+	}
+
+	// 4. Legacy SHA1 ID compatibility: pre-existing SHA1 record can still be queried & updated & deleted
+	legacyID := proxyProfileID("home", "http://127.0.0.1:7890")
+	if err := database.Create(&ProxyNodeRecord{
+		ID:       legacyID,
+		Profile:  "home",
+		URL:      "http://127.0.0.1:7890",
+		NodeName: "Legacy Home",
+		Source:   "manual",
+		Status:   "active",
+	}).Error; err != nil {
+		t.Fatalf("seed legacy SHA1 node failed: %v", err)
+	}
+	legacyName := "Updated Legacy"
+	if _, updLeg, err := UpdateProxyNode(database, legacyID, ProxyNodePatch{NodeName: &legacyName}); err != nil || updLeg.ID != legacyID || updLeg.NodeName != legacyName {
+		t.Fatalf("expected legacy SHA1 node update success, got %+v (err=%v)", updLeg, err)
+	}
+
+	// 5. DeleteProxyNodeByID removes node
+	delRec, err := DeleteProxyNodeByID(database, created.ID)
+	if err != nil || delRec.ID != created.ID {
+		t.Fatalf("DeleteProxyNodeByID failed: %+v (err=%v)", delRec, err)
+	}
+	if _, err := GetProxyNodeByID(database, created.ID); err == nil {
+		t.Fatal("expected deleted node lookup to fail")
+	}
+}

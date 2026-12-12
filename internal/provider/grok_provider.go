@@ -1919,11 +1919,10 @@ func (p *GrokProvider) ExecuteAccountActionWithLoginOpts(id, action string, head
 	}
 }
 
-// BulkUpdateAccountProxy 批量分配代理
+// BulkUpdateAccountProxy 批量分配代理并同步持久化至数据库（修复重启后丢失绑定 Bug）
 func (p *GrokProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL string) (int, error) {
+	cleanProxy := strings.TrimSpace(proxyURL)
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	idMap := make(map[string]bool, len(accountIDs))
 	for _, id := range accountIDs {
 		idMap[id] = true
@@ -1931,12 +1930,105 @@ func (p *GrokProvider) BulkUpdateAccountProxy(accountIDs []string, proxyURL stri
 
 	updated := 0
 	for _, a := range p.accounts {
-		if len(accountIDs) == 0 || idMap[a.ID] {
-			a.Proxy = proxyURL
+		if len(accountIDs) == 0 || idMap[a.ID] || (a.Email != "" && idMap[a.Email]) {
+			a.Proxy = cleanProxy
 			updated++
 		}
 	}
+	p.mu.Unlock()
+	if updated > 0 {
+		p.persistToDB()
+	}
 	return updated, nil
+}
+
+// BoundProxyCounts 实现 ProxyAwareProvider，返回 Grok 号池每个代理 URL 当前绑定账号数。
+func (p *GrokProvider) BoundProxyCounts() map[string]int {
+	counts := make(map[string]int)
+	if p == nil {
+		return counts
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) != "" {
+			counts[strings.TrimSpace(a.Proxy)]++
+		}
+	}
+	return counts
+}
+
+// BoundAccountsByProxy 实现 ProxyAwareProvider，返回绑定到指定代理 URL 的 Grok 账号摘要列表。
+func (p *GrokProvider) BoundAccountsByProxy(proxyURL string) []BoundAccountBrief {
+	target := strings.TrimSpace(proxyURL)
+	if p == nil || target == "" {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out []BoundAccountBrief
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) == target {
+			out = append(out, BoundAccountBrief{
+				ID:       a.ID,
+				Email:    a.Email,
+				Provider: "grok",
+				Status:   a.Status.String(),
+			})
+		}
+	}
+	return out
+}
+
+// RebindProxyURL 实现 ProxyAwareProvider，当代理 URL 原地修改时同步更新 Grok 绑定账号并持久化。
+func (p *GrokProvider) RebindProxyURL(oldURL, newURL string) (int, error) {
+	oldClean := strings.TrimSpace(oldURL)
+	newClean := strings.TrimSpace(newURL)
+	if p == nil || oldClean == "" || oldClean == newClean {
+		return 0, nil
+	}
+	p.mu.Lock()
+	migrated := 0
+	for _, a := range p.accounts {
+		if a != nil && strings.TrimSpace(a.Proxy) == oldClean {
+			a.Proxy = newClean
+			migrated++
+		}
+	}
+	p.mu.Unlock()
+	if migrated > 0 {
+		p.persistToDB()
+	}
+	return migrated, nil
+}
+
+// ReconcileProxies 实现 ProxyAwareProvider，将失效代理上的 Grok 账号迁移至健康替代节点并持久化。
+func (p *GrokProvider) ReconcileProxies(shouldRebind func(string) bool, pickHealthy func(map[string]bool) string) int {
+	if p == nil || shouldRebind == nil || pickHealthy == nil {
+		return 0
+	}
+	p.mu.Lock()
+	migrated := 0
+	for _, a := range p.accounts {
+		if a == nil || strings.TrimSpace(a.Proxy) == "" {
+			continue
+		}
+		oldProxy := strings.TrimSpace(a.Proxy)
+		if !shouldRebind(oldProxy) {
+			continue
+		}
+		next := pickHealthy(map[string]bool{oldProxy: true})
+		if next == "" || next == oldProxy {
+			continue
+		}
+		a.Proxy = next
+		migrated++
+	}
+	p.mu.Unlock()
+	if migrated > 0 {
+		p.persistToDB()
+	}
+	return migrated
 }
 
 // PurgeBannedAccounts 一键清理 Grok 号池中所有封禁账号及其关联持久化数据。

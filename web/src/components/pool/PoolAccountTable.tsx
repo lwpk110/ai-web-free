@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   Activity,
+  AlertTriangle,
   Check,
   Clock,
   Copy,
@@ -27,7 +28,9 @@ import {
   type AccountActionType,
   type AccountView,
   type GeminiProfileMeta,
+  type ProxyNodeStatus,
 } from "../../api/client";
+import { formatAccountProxyDisplay } from "../../lib/proxyDisplay";
 import {
   ActionMenu,
   formatRelativeTimeAgo,
@@ -97,6 +100,9 @@ function formatProxyShort(proxy?: string): string {
 export interface PoolAccountTableProps {
   activeProvider: string;
   accounts: AccountView[];
+  proxyNodes?: ProxyNodeStatus[];
+  allProxyNodes?: ProxyNodeStatus[];
+  multiportEnabled?: boolean;
   totalPoolCount: number;
   loading: boolean;
   hasActiveFilters: boolean;
@@ -148,6 +154,9 @@ export interface PoolAccountTableProps {
 export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
   activeProvider,
   accounts,
+  proxyNodes = [],
+  allProxyNodes,
+  multiportEnabled = false,
   totalPoolCount,
   loading,
   hasActiveFilters,
@@ -199,8 +208,50 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
   const isWebCookieProvider =
     activeProvider === "meta_muse" || activeProvider === "gemini";
 
+  const activeProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of proxyNodes) m.set(n.url, n);
+    return m;
+  }, [proxyNodes]);
+
+  const allProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of allProxyNodes || proxyNodes) m.set(n.url, n);
+    return m;
+  }, [allProxyNodes, proxyNodes]);
+
   const renderChannelMetricCell = (acc: AccountView, isBanned: boolean) => {
-    const proxyShort = formatProxyShort(acc.proxy);
+    const pDisp = formatAccountProxyDisplay(
+      acc.proxy,
+      activeProxyMap,
+      allProxyMap,
+      multiportEnabled
+    );
+    const proxyShort = pDisp.isDirect ? "直连" : pDisp.shortLabel;
+    const proxyBadge = (
+      <span
+        className={`inline-flex items-center gap-1 truncate max-w-[140px] ${
+          pDisp.isInactiveOrRemoved || pDisp.isCooling
+            ? "text-amber-700 dark:text-amber-300 font-medium"
+            : "z-text-muted"
+        }`}
+        title={pDisp.fullTitle}
+      >
+        {(pDisp.isInactiveOrRemoved || pDisp.isCooling) && (
+          <AlertTriangle size={10} className="shrink-0" />
+        )}
+        <span className="truncate">{proxyShort}</span>
+      </span>
+    );
+    const proxyWarningBanner =
+      pDisp.warningText && !pDisp.isDirect ? (
+        <div
+          className="text-[10px] px-1.5 py-0.25 rounded border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 truncate max-w-[185px]"
+          title={pDisp.fullTitle}
+        >
+          {pDisp.warningText}
+        </div>
+      ) : null;
 
     if (activeProvider === "gemini") {
       const meta: GeminiProfileMeta | null = parseGeminiProfileMeta(
@@ -238,12 +289,15 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
               </>
             )}
           </div>
-          <div className="text-[11px] font-mono-num z-text-muted truncate max-w-[180px]">
-            {proxyShort}
-            {acc.last_checked
-              ? ` · ${formatRelativeTimeAgo(acc.last_checked, nowMs) || "刚刚"}同步`
-              : ""}
+          <div className="text-[11px] font-mono-num flex items-center gap-1 truncate max-w-[190px]">
+            {proxyBadge}
+            {acc.last_checked && (
+              <span className="z-text-muted shrink-0">
+                · {formatRelativeTimeAgo(acc.last_checked, nowMs) || "刚刚"}同步
+              </span>
+            )}
           </div>
+          {proxyWarningBanner}
         </div>
       );
     }
@@ -254,12 +308,15 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
           <div className="font-mono-num text-[11.5px] z-text-sec truncate max-w-[180px]">
             {acc.external_user_id ? `UID ${acc.external_user_id}` : "Web 会话"}
           </div>
-          <div className="text-[11px] font-mono-num z-text-muted truncate max-w-[180px]">
-            {proxyShort}
-            {acc.last_checked
-              ? ` · ${formatRelativeTimeAgo(acc.last_checked, nowMs) || "刚刚"}同步`
-              : " · 持久 Cookie"}
+          <div className="text-[11px] font-mono-num flex items-center gap-1 truncate max-w-[190px]">
+            {proxyBadge}
+            <span className="z-text-muted shrink-0">
+              {acc.last_checked
+                ? `· ${formatRelativeTimeAgo(acc.last_checked, nowMs) || "刚刚"}同步`
+                : "· 持久 Cookie"}
+            </span>
           </div>
+          {proxyWarningBanner}
         </div>
       );
     }
@@ -273,7 +330,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
               : acc.plan_type || "API Key 就绪"}
           </div>
           <div className="text-[11px] font-mono-num z-text-muted truncate max-w-[180px]">
-            {proxyShort}
+            {channelCfg.supportsProxyBinding ? proxyBadge : "直连 API"}
             {acc.token_preview ? ` · ${acc.token_preview}` : ""}
           </div>
         </div>
@@ -284,17 +341,17 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
       return (
         <div className="space-y-0.5">
           <div className="font-mono-num text-[11.5px] z-text-sec">免鉴权内置服务</div>
-          <div className="text-[11px] z-text-muted">开箱即用 · {proxyShort}</div>
+          <div className="text-[11px] z-text-muted">开箱即用 · 本机直连</div>
         </div>
       );
     }
 
-    // ChatGPT / Grok / Jimeng: TTL bar + proxy + credentials indicator
+    // ChatGPT / Grok / Jimeng: TTL bar + readable proxy + credentials indicator
     const ttlBar = getTtlBar(acc.remaining_days);
     return (
-      <div className="space-y-1 max-w-[170px]">
+      <div className="space-y-1 max-w-[190px]">
         <div className="flex items-center justify-between gap-2 font-mono-num text-[11px]">
-          <span className="z-text-sec">
+          <span className="z-text-sec shrink-0">
             {acc.remaining_days !== undefined
               ? `TTL ${acc.remaining_days.toFixed(1)} 天`
               : acc.has_kami_credentials
@@ -303,10 +360,9 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                   ? "SSO 会话"
                   : "免登会话"}
           </span>
-          <span className="z-text-muted truncate max-w-[85px]" title={acc.proxy || "直连"}>
-            {proxyShort}
-          </span>
+          {channelCfg.supportsProxyBinding && proxyBadge}
         </div>
+        {proxyWarningBanner}
         {acc.remaining_days !== undefined && (
           <div className="h-1 w-full rounded-full overflow-hidden z-muted">
             <div
@@ -1091,15 +1147,17 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={onOpenBulkProxy}
-              disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-            >
-              <Globe size={12} />
-              <span>修改代理</span>
-            </button>
+            {channelCfg.supportsProxyBinding && (
+              <button
+                type="button"
+                onClick={onOpenBulkProxy}
+                disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+              >
+                <Globe size={12} />
+                <span>修改代理</span>
+              </button>
+            )}
 
             <button
               type="button"

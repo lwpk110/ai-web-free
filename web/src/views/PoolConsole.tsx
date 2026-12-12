@@ -41,6 +41,10 @@ import { NoticeBanner, TotpRingModal } from "../components/ui";
 import { MuseChatModal } from "../components/MuseChatModal";
 import { seedModelsCatalogFromSlugs } from "../lib/models";
 import {
+  dispatchProxyUpdated,
+  formatAccountProxyDisplay,
+} from "../lib/proxyDisplay";
+import {
   buildPoolsHash,
   CAPABILITY_META,
   getChannelConfig,
@@ -104,7 +108,10 @@ export const PoolConsole: React.FC<{
   const [grokLoginHelperError, setGrokLoginHelperError] = useState<string | null>(
     null
   );
-  const [proxyNodes, setProxyNodes] = useState<ProxyNodeStatus[]>([]);
+  const [allProxyNodes, setAllProxyNodes] = useState<ProxyNodeStatus[]>([]);
+  const [multiportEnabled, setMultiportEnabled] = useState<boolean>(false);
+  const [multiportNodeCount, setMultiportNodeCount] = useState<number>(0);
+  const [singleNodeProtected, setSingleNodeProtected] = useState<boolean>(false);
   const [bulkProxyUrl, setBulkProxyUrl] = useState("");
   const [updatingProxy, setUpdatingProxy] = useState(false);
 
@@ -425,24 +432,66 @@ export const PoolConsole: React.FC<{
     setTypeFilter("");
   }, [activeProvider]);
 
-  useEffect(() => {
-    let cancelled = false;
-    fetchProxies()
-      .then((res) => {
-        if (cancelled) return;
-        setProxyNodes(res.nodes || []);
-        setBulkProxyUrl(
-          (current) =>
-            current ||
-            res.nodes.find((node) => node.status === "active")?.url ||
-            ""
-        );
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+  const refreshProxies = useCallback(async () => {
+    try {
+      const res = await fetchProxies(undefined, { includeAll: true });
+      const mpOn = Boolean(res.multiport_enabled);
+      const list = res.nodes || [];
+      setAllProxyNodes(list);
+      setMultiportEnabled(mpOn);
+      setMultiportNodeCount(res.multiport_node_count ?? 0);
+      setSingleNodeProtected(Boolean(res.single_node_protected));
+      const eligible = list.filter(
+        (n) =>
+          n.enabled !== false &&
+          n.status !== "disabled" &&
+          (n.source !== "clash_sub" || mpOn)
+      );
+      setBulkProxyUrl((current) => {
+        if (current && eligible.some((n) => n.url === current)) {
+          return current;
+        }
+        return eligible.find((node) => node.status === "active")?.url || eligible[0]?.url || "";
+      });
+    } catch {
+      // ignore
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshProxies();
+    const onProxyUpdated = () => {
+      void refreshProxies();
+      void loadData(true);
+    };
+    window.addEventListener("proxy-updated", onProxyUpdated);
+    return () => {
+      window.removeEventListener("proxy-updated", onProxyUpdated);
+    };
+  }, [refreshProxies, loadData]);
+
+  const proxyNodes = useMemo(
+    () =>
+      allProxyNodes.filter(
+        (n) =>
+          n.enabled !== false &&
+          n.status !== "disabled" &&
+          (n.source !== "clash_sub" || multiportEnabled)
+      ),
+    [allProxyNodes, multiportEnabled]
+  );
+
+  const activeProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of proxyNodes) m.set(n.url, n);
+    return m;
+  }, [proxyNodes]);
+
+  const allProxyMap = useMemo(() => {
+    const m = new Map<string, ProxyNodeStatus>();
+    for (const n of allProxyNodes) m.set(n.url, n);
+    return m;
+  }, [allProxyNodes]);
 
   const hasActiveOperations = useMemo(() => {
     const loginBusy = Boolean(
@@ -525,6 +574,12 @@ export const PoolConsole: React.FC<{
         return false;
       }
       if (!q) return true;
+      const proxyHay = formatAccountProxyDisplay(
+        a.proxy,
+        activeProxyMap,
+        allProxyMap,
+        multiportEnabled
+      ).searchHaystack;
       return (
         a.id.toLowerCase().includes(q) ||
         (a.email || "").toLowerCase().includes(q) ||
@@ -532,10 +587,11 @@ export const PoolConsole: React.FC<{
         (a.external_user_id || "").toLowerCase().includes(q) ||
         (a.remark || "").toLowerCase().includes(q) ||
         (a.chatgpt_account_id || "").toLowerCase().includes(q) ||
-        (a.proxy || "").toLowerCase().includes(q)
+        (a.proxy || "").toLowerCase().includes(q) ||
+        proxyHay.includes(q)
       );
     });
-  }, [accounts, search, statusFilter]);
+  }, [accounts, search, statusFilter, activeProxyMap, allProxyMap, multiportEnabled]);
 
   const selectedAccountsList = useMemo(
     () => accounts.filter((acc) => selectedAccountIds.has(acc.id)),
@@ -632,7 +688,9 @@ export const PoolConsole: React.FC<{
 
   const probeTaskActive = Boolean(probeTask && probeTask.status === "running");
   const proxyUnavailable =
-    proxyNodes.length > 0 && !proxyNodes.some((node) => node.status === "active");
+    proxyNodes.length > 0 &&
+    !singleNodeProtected &&
+    !proxyNodes.some((node) => node.status === "active");
   const effectiveProxyBlocked =
     proxyUnavailable && !(activeProvider === "grok" && !grokUseProxy);
   const allVisibleSelected =
@@ -1018,21 +1076,32 @@ export const PoolConsole: React.FC<{
     }
   };
 
-  const handleBulkProxyUpdate = async () => {
+  const handleBulkProxyUpdate = async (options?: {
+    mode?: "fixed" | "distribute";
+    regions?: string[];
+  }) => {
     const ids = [...selectedAccountIds];
     if (!ids.length) return;
     setUpdatingProxy(true);
     try {
-      const res = await bulkUpdateAccountProxy(activeProvider, ids, bulkProxyUrl);
+      const res = await bulkUpdateAccountProxy(
+        activeProvider,
+        ids,
+        bulkProxyUrl,
+        options
+      );
       setNotice({
         type: res.result.failed > 0 ? "info" : "success",
-        text: `代理更新完成：${res.result.updated}/${res.result.total} 个账号已重建客户端`,
+        text:
+          options?.mode === "distribute"
+            ? `按地区自动均分代理完成：${res.result.updated}/${res.result.total} 个账号已分配并重建客户端`
+            : `代理更新完成：${res.result.updated}/${res.result.total} 个账号已重建客户端`,
       });
       setShowBulkEdit(false);
       setSelectedAccountIds(new Set());
       await loadData(false);
-      const proxyRes = await fetchProxies();
-      setProxyNodes(proxyRes.nodes || []);
+      await refreshProxies();
+      dispatchProxyUpdated();
     } catch (e: any) {
       setNotice({
         type: "error",
@@ -1537,6 +1606,9 @@ export const PoolConsole: React.FC<{
                   <PoolAccountTable
                     activeProvider={activeProvider}
                     accounts={filteredAccounts}
+                    proxyNodes={proxyNodes}
+                    allProxyNodes={allProxyNodes}
+                    multiportEnabled={multiportEnabled}
                     totalPoolCount={stats?.total ?? accounts.length}
                     loading={loading}
                     hasActiveFilters={Boolean(
@@ -1653,6 +1725,10 @@ export const PoolConsole: React.FC<{
         providerId={activeProvider}
         providerName={activeProviderDisplayName}
         proxyNodes={proxyNodes}
+        allProxyNodes={allProxyNodes}
+        multiportEnabled={multiportEnabled}
+        multiportNodeCount={multiportNodeCount}
+        singleNodeProtected={singleNodeProtected}
         nowMs={nowMs}
         actionLoadingKey={actionLoadingKey}
         onClose={() => setDrawerAccountId(null)}
@@ -1664,9 +1740,9 @@ export const PoolConsole: React.FC<{
         onRequestDelete={(acc) => setDeleteTarget(acc)}
         onAccountUpdated={async () => {
           await loadData(true);
-          const proxyRes = await fetchProxies().catch(() => null);
-          if (proxyRes) setProxyNodes(proxyRes.nodes || []);
+          await refreshProxies();
         }}
+        onRefreshProxies={refreshProxies}
         onNotice={setNotice}
       />
 
@@ -1698,7 +1774,12 @@ export const PoolConsole: React.FC<{
         open={showBulkEdit}
         tab={bulkEditTab}
         selectedCount={selectedAccountIds.size}
+        supportsProxyBinding={Boolean(activeChannelCfg.supportsProxyBinding)}
         proxyNodes={proxyNodes}
+        multiportEnabled={multiportEnabled}
+        multiportNodeCount={multiportNodeCount}
+        singleNodeProtected={singleNodeProtected}
+        nowMs={nowMs}
         bulkProxyUrl={bulkProxyUrl}
         updatingProxy={updatingProxy}
         bulkOperatingAction={bulkOperatingAction}
@@ -1706,7 +1787,8 @@ export const PoolConsole: React.FC<{
         onChangeTab={setBulkEditTab}
         onChangeProxyUrl={setBulkProxyUrl}
         onBulkAction={(act) => void handleBulkAction(act)}
-        onBulkProxyUpdate={() => void handleBulkProxyUpdate()}
+        onBulkProxyUpdate={(opts) => void handleBulkProxyUpdate(opts)}
+        onRefreshProxies={refreshProxies}
         onOpenBulkDelete={() => setShowBulkDeleteConfirm(true)}
         onClose={() => setShowBulkEdit(false)}
       />

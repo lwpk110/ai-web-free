@@ -60,17 +60,25 @@ type Config struct {
 	QiniuRegion              string
 	QiniuUploadURL           string
 	AppProfile               string
-	ClashSubURL              string
-	ClashSubProfile          string
-	ClashMultiportHost       string
-	ClashMultiportStart      int
-	ClashMultiportMax        int
-	ClashExcludeRegex        string
-	ClashPriorityRegions     string
-	MihomoConfigPath         string
-	MihomoAPIURL             string
-	MihomoAPISecret          string
-	ClashSyncIntervalHours   int
+	ClashSubURL                string
+	ClashSubProfile            string
+	ClashMultiportEnabled      bool
+	ClashMultiportHost         string
+	ClashMultiportStart        int
+	ClashMultiportMax          int
+	ClashExcludeRegex          string
+	ClashPriorityRegions       string
+	MihomoConfigPath           string
+	MihomoAPIURL               string
+	MihomoAPISecret            string
+	ClashSyncIntervalHours     int
+	ProxyBreakerFailThreshold  int
+	ProxyBreakerCooldownSec    int
+	ProxyBreakerBackoffEnabled bool
+	ProxyBreakerMaxCooldownSec int
+	ProxySingleNodeProtect     bool
+	ProxyProbeURL              string
+	ProxyProbeTimeoutSec       int
 	DataRoot                 string
 	DataSource               string
 	WorktreeDir              string
@@ -171,17 +179,25 @@ func Load() Config {
 		QiniuRegion:              getEnv("QINIU_REGION", "z0"),
 		QiniuUploadURL:           getEnv("QINIU_UPLOAD_URL", "https://upload.qiniup.com"),
 		AppProfile:               NormalizeProfile(getEnvWithFallback("APP_PROFILE", "PROFILE", "home")),
-		ClashSubURL:              strings.TrimSpace(os.Getenv("CLASH_SUB_URL")),
-		ClashSubProfile:          NormalizeProfile(getEnv("CLASH_SUB_PROFILE", "vps")),
-		ClashMultiportHost:       getEnv("CLASH_MULTIPORT_HOST", "127.0.0.1"),
-		ClashMultiportStart:      getIntEnv("CLASH_MULTIPORT_START", 20001),
-		ClashMultiportMax:        getIntEnv("CLASH_MULTIPORT_MAX", 40),
-		ClashExcludeRegex:        getEnv("CLASH_EXCLUDE_REGEX", `(?i)(剩余|流量|到期|官网|重置|群|套餐|网址|失联|维护|测试|CN|中国|HK|香港|MO|澳门|RU|俄罗斯|BY|白俄罗斯|IR|伊朗|KP|朝鲜)`),
-		ClashPriorityRegions:     getEnv("CLASH_PRIORITY_REGIONS", "US,JP,SG,TW,KR,DE,UK,NL,CA,AU"),
-		MihomoConfigPath:         getEnv("MIHOMO_CONFIG_PATH", "/etc/mihomo/config.yaml"),
-		MihomoAPIURL:             getEnv("MIHOMO_API_URL", "http://127.0.0.1:9090"),
-		MihomoAPISecret:          strings.TrimSpace(os.Getenv("MIHOMO_API_SECRET")),
-		ClashSyncIntervalHours:   getIntEnv("CLASH_SYNC_INTERVAL_HOURS", 12),
+		ClashSubURL:                strings.TrimSpace(os.Getenv("CLASH_SUB_URL")),
+		ClashSubProfile:            NormalizeProfile(getEnv("CLASH_SUB_PROFILE", "vps")),
+		ClashMultiportEnabled:      getBoolEnv("CLASH_MULTIPORT_ENABLED", false),
+		ClashMultiportHost:         getEnv("CLASH_MULTIPORT_HOST", "127.0.0.1"),
+		ClashMultiportStart:        getIntEnv("CLASH_MULTIPORT_START", 20001),
+		ClashMultiportMax:          getIntEnv("CLASH_MULTIPORT_MAX", 40),
+		ClashExcludeRegex:          getEnv("CLASH_EXCLUDE_REGEX", `(?i)(剩余|流量|到期|官网|重置|群|套餐|网址|失联|维护|测试|CN|中国|HK|香港|MO|澳门|RU|俄罗斯|BY|白俄罗斯|IR|伊朗|KP|朝鲜)`),
+		ClashPriorityRegions:       getEnv("CLASH_PRIORITY_REGIONS", "US,JP,SG,TW,KR,DE,UK,NL,CA,AU"),
+		MihomoConfigPath:           getEnv("MIHOMO_CONFIG_PATH", "/etc/mihomo/config.yaml"),
+		MihomoAPIURL:               getEnv("MIHOMO_API_URL", "http://127.0.0.1:9090"),
+		MihomoAPISecret:            strings.TrimSpace(os.Getenv("MIHOMO_API_SECRET")),
+		ClashSyncIntervalHours:     getIntEnv("CLASH_SYNC_INTERVAL_HOURS", 12),
+		ProxyBreakerFailThreshold:  getIntEnv("PROXY_BREAKER_FAIL_THRESHOLD", 3),
+		ProxyBreakerCooldownSec:    getIntEnv("PROXY_BREAKER_COOLDOWN_SEC", 60),
+		ProxyBreakerBackoffEnabled: getBoolEnv("PROXY_BREAKER_BACKOFF_ENABLED", true),
+		ProxyBreakerMaxCooldownSec: getIntEnv("PROXY_BREAKER_MAX_COOLDOWN_SEC", 300),
+		ProxySingleNodeProtect:     getBoolEnv("PROXY_SINGLE_NODE_PROTECT", true),
+		ProxyProbeURL:              getEnv("PROXY_PROBE_URL", "https://chatgpt.com/cdn-cgi/trace"),
+		ProxyProbeTimeoutSec:       getIntEnv("PROXY_PROBE_TIMEOUT_SEC", 6),
 	}
 }
 

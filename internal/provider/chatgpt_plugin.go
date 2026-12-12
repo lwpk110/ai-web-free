@@ -82,7 +82,8 @@ func (p *ChatGPTProvider) reportProbeProxyFailure(acct *accounts.Account, errMsg
 		return
 	}
 	failedProxy := acct.Proxy
-	if tripped := p.proxyPool.ReportFailure(failedProxy, errMsg); tripped {
+	isWAF := strings.Contains(auditPrefix, "tripped")
+	if tripped := p.proxyPool.ReportFailureWithKind(failedProxy, errMsg, isWAF); tripped {
 		migrated := p.pool.ReconcileProxies(
 			func(u string) bool { return !p.proxyPool.IsHealthy(u) },
 			func(excl map[string]bool) string { return p.proxyPool.AllocateHealthy(excl) },
@@ -91,6 +92,61 @@ func (p *ChatGPTProvider) reportProbeProxyFailure(acct *accounts.Account, errMsg
 			p.auditLog.RecordEvent("/internal/proxy-breaker", acct.Email, failedProxy, fmt.Sprintf("%s%d", auditPrefix, migrated), errMsg)
 		}
 	}
+}
+
+// BoundProxyCounts 实现 ProxyAwareProvider，返回 ChatGPT 号池每个代理 URL 当前绑定账号数。
+func (p *ChatGPTProvider) BoundProxyCounts() map[string]int {
+	if p == nil || p.pool == nil {
+		return map[string]int{}
+	}
+	return p.pool.BoundProxyCounts()
+}
+
+// BoundAccountsByProxy 实现 ProxyAwareProvider，返回绑定到指定代理 URL 的 ChatGPT 账号摘要列表。
+func (p *ChatGPTProvider) BoundAccountsByProxy(proxyURL string) []BoundAccountBrief {
+	target := strings.TrimSpace(proxyURL)
+	if p == nil || p.pool == nil || target == "" {
+		return nil
+	}
+	var out []BoundAccountBrief
+	for _, snap := range p.pool.ListSnapshots("", "", "") {
+		if strings.TrimSpace(snap.Proxy) == target {
+			out = append(out, BoundAccountBrief{
+				ID:       snap.ID,
+				Email:    snap.Email,
+				Provider: "chatgpt",
+				Status:   snap.Status,
+			})
+		}
+	}
+	return out
+}
+
+// RebindProxyURL 实现 ProxyAwareProvider，当代理 URL 被原地修改时同步无损迁移 ChatGPT 绑定账号并重建客户端。
+func (p *ChatGPTProvider) RebindProxyURL(oldURL, newURL string) (int, error) {
+	oldClean := strings.TrimSpace(oldURL)
+	newClean := strings.TrimSpace(newURL)
+	if p == nil || p.pool == nil || oldClean == "" || oldClean == newClean {
+		return 0, nil
+	}
+	migrated := 0
+	for _, acct := range p.pool.AllPersistentAccounts() {
+		if strings.TrimSpace(acct.Proxy) == oldClean {
+			if err := p.pool.RebindAccountProxy(acct, newClean); err == nil {
+				_ = accounts.SaveAccountToDB(db.GetDB(), acct)
+				migrated++
+			}
+		}
+	}
+	return migrated, nil
+}
+
+// ReconcileProxies 实现 ProxyAwareProvider，将失效代理上的 ChatGPT 账号迁移至健康替代节点。
+func (p *ChatGPTProvider) ReconcileProxies(shouldRebind func(string) bool, pickHealthy func(map[string]bool) string) int {
+	if p == nil || p.pool == nil {
+		return 0
+	}
+	return p.pool.ReconcileProxies(shouldRebind, pickHealthy)
 }
 
 var defaultChatGPTImageModels = []string{
