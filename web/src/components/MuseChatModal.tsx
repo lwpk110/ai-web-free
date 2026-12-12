@@ -2,44 +2,74 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   Anchor,
+  Archive,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronUp,
   Clapperboard,
   Download,
   Eye,
+  FileCode2,
   Film,
+  FolderOpen,
+  GitBranch,
   History,
   Loader2,
+  Lock,
   MessageSquare,
+  Plus,
   RefreshCw,
+  RotateCw,
   Send,
   Sparkles,
+  UploadCloud,
   X,
 } from "lucide-react";
 import {
   AccountView,
   MuseAnchorContextResponse,
+  MuseBindingsResponse,
   MuseChatConfirmResponse,
   MuseChatMessage,
   MuseChatSendTask,
   MuseChatSession,
   MuseChatVideo,
+  MuseSessionBinding,
+  MuseWorkspaceFilesResponse,
   VideoTask,
+  archiveMuseBinding,
   closeMuseChatSession,
   confirmMuseChat,
+  createMuseSideChat,
   fetchAccounts,
   fetchMuseChatAnchorContext,
+  fetchMuseChatBindings,
   fetchMuseChatMessages,
+  fetchMuseWorkspaceFiles,
   getMuseChatTask,
   materializeMuseChatVideo,
+  rolloverMuseBinding,
   sendMuseChatMessage,
+  syncMuseWorkspaceAssets,
 } from "../api/client";
+import {
+  type MuseScopeContext,
+  computeMasterCapacity,
+  describeMuseProtocolMode,
+  groupMuseWorkspaceFiles,
+  isMuseBindingReadOnly,
+  resolveActiveMuseBinding,
+  resolveMuseScopeContext,
+  resolveMuseVideoPreviewUrl,
+  toSandboxWorkspaceUri,
+} from "../lib/museWorkspace";
 
 interface MuseChatModalProps {
   account?: AccountView | null;
   anchorTask?: VideoTask | null;
   accounts?: AccountView[];
+  scopeContext?: MuseScopeContext | null;
   onClose: () => void;
   onConfirmed?: (res: MuseChatConfirmResponse, account: AccountView) => void;
 }
@@ -88,8 +118,7 @@ function normalizeVideoKey(v: MuseChatVideo): string {
 }
 
 function getVideoPlayableURL(v?: MuseChatVideo | null): string {
-  if (!v) return "";
-  return (v.local_url || v.storage_url || "").trim();
+  return resolveMuseVideoPreviewUrl(v).playableUrl;
 }
 
 function getVideoSourceBadge(
@@ -182,14 +211,22 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   account: initialAccount,
   anchorTask,
   accounts: providedAccounts,
+  scopeContext,
   onClose,
   onConfirmed,
 }) => {
   const isAnchorMode = Boolean(anchorTask);
+  const resolvedScope = useMemo(
+    () => resolveMuseScopeContext(scopeContext, anchorTask),
+    [scopeContext, anchorTask]
+  );
+  const isDramaSyncTarget = Boolean(
+    scopeContext?.syncToDrama && resolvedScope?.projectId && resolvedScope?.shotId
+  );
 
   const [museAccounts, setMuseAccounts] = useState<AccountView[]>(providedAccounts || []);
   const [accountsLoaded, setAccountsLoaded] = useState<boolean>(
-    Boolean(providedAccounts && providedAccounts.length > 0) || !anchorTask
+    Boolean(providedAccounts && providedAccounts.length > 0) || Boolean(initialAccount && !anchorTask)
   );
 
   // 解析原账号状态与跨账号兜底选择（情形 B）
@@ -205,6 +242,10 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       if (found) return found;
     }
     if (initialAccount) return initialAccount;
+    // 无原始 Muse 账号/会话绑定（如短剧画布直接精修非 Muse 成片或本地片段）时，直接选用当前可用 Muse 账号
+    if (!target && !anchorTask.upstream_session_id) {
+      return museAccounts.find((a) => isMuseAccountUsable(a)) || museAccounts[0] || null;
+    }
     return null;
   }, [anchorTask, initialAccount, museAccounts]);
 
@@ -237,7 +278,17 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   }, [origAccountUnavailable, activeFallbackAccounts, fallbackAccountId]);
 
   const activeAccount: AccountView | null = useMemo(() => {
-    if (!anchorTask) return initialAccount || null;
+    if (!anchorTask) {
+      if (initialAccount) return initialAccount;
+      if (fallbackAccountId) {
+        return (
+          activeFallbackAccounts.find((a) => a.id === fallbackAccountId) ||
+          activeFallbackAccounts[0] ||
+          null
+        );
+      }
+      return activeFallbackAccounts[0] || museAccounts[0] || null;
+    }
     if (!origAccountUnavailable && origMatchedAccount) {
       return origMatchedAccount;
     }
@@ -256,6 +307,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     origMatchedAccount,
     fallbackAccountId,
     activeFallbackAccounts,
+    museAccounts,
   ]);
 
   const accountId = activeAccount?.id || "";
@@ -266,7 +318,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       setAccountsLoaded(true);
       return;
     }
-    if (!anchorTask) return;
+    if (!anchorTask && initialAccount) return;
     let cancelled = false;
     void fetchAccounts("meta_muse")
       .then((res) => {
@@ -283,7 +335,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [anchorTask, providedAccounts]);
+  }, [anchorTask, initialAccount, providedAccounts]);
 
   const [contextMode, setContextMode] = useState<"anchor" | "full">(
     anchorTask ? "anchor" : "full"
@@ -387,8 +439,115 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   const [confirming, setConfirming] = useState(false);
   const [closingSession, setClosingSession] = useState(false);
 
+  // ADR-0028: 主聊/旁聊绑定态、Rollover 容量、干净旁聊与 Workspace 文件勾选引用
+  const [bindingsData, setBindingsData] = useState<MuseBindingsResponse | null>(null);
+  const [loadingBindings, setLoadingBindings] = useState(false);
+  const [activeBindingId, setActiveBindingId] = useState<string>(
+    scopeContext?.bindingId || anchorTask?.muse_binding_id || ""
+  );
+  const [creatingSideChat, setCreatingSideChat] = useState(false);
+  const [archivingBinding, setArchivingBinding] = useState(false);
+  const [rollingOverMaster, setRollingOverMaster] = useState(false);
+  const [suggestFreshSideChat, setSuggestFreshSideChat] = useState(false);
+  const [archiveSideChatOnConfirm, setArchiveSideChatOnConfirm] = useState(true);
+
+  const [workspaceData, setWorkspaceData] = useState<MuseWorkspaceFilesResponse | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [syncingWorkspace, setSyncingWorkspace] = useState(false);
+  const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState(false);
+  const [selectedWorkspaceRefs, setSelectedWorkspaceRefs] = useState<string[]>(
+    () => scopeContext?.initialWorkspaceRefs?.filter((r) => Boolean(r && r.trim())) || []
+  );
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+
+  const loadBindings = useCallback(
+    async (opts?: {
+      targetAccountId?: string;
+      silent?: boolean;
+      preferredBindingId?: string;
+      selectedSessionId?: string;
+    }) => {
+      const targetAcc = opts?.targetAccountId ?? accountId;
+      if (!targetAcc || !resolvedScope) return null;
+      if (!opts?.silent) setLoadingBindings(true);
+      try {
+        const res = await fetchMuseChatBindings(targetAcc, {
+          scopeKey: resolvedScope.scopeKey,
+          scopeType: resolvedScope.scopeType,
+          seriesId: resolvedScope.seriesId,
+          projectId: resolvedScope.projectId,
+          episodeId: resolvedScope.episodeId,
+          shotId: resolvedScope.shotId,
+          batchId: resolvedScope.batchId,
+          rootTaskId: resolvedScope.rootTaskId,
+          includeArchived: true,
+        });
+        setBindingsData(res);
+        const targetPrefId =
+          opts?.preferredBindingId !== undefined ? opts.preferredBindingId : activeBindingId;
+        const targetSessId =
+          opts?.selectedSessionId !== undefined ? opts.selectedSessionId : selectedSessionId;
+        const matched = resolveActiveMuseBinding(res, {
+          selectedSessionId: targetSessId,
+          preferredBindingId: targetPrefId,
+          shotId: resolvedScope.shotId,
+          strictSessionMatch: Boolean(targetSessId && !targetPrefId),
+        });
+        if (matched) {
+          setActiveBindingId(matched.id);
+          if (
+            matched.role === "sidechat" &&
+            matched.status === "active" &&
+            res.rollover_config
+          ) {
+            const maxMsgs =
+              res.rollover_config.sidechat_max_messages_hint ||
+              (res.rollover_config.sidechat_max_turns_hint
+                ? res.rollover_config.sidechat_max_turns_hint * 2
+                : 24);
+            setSuggestFreshSideChat(maxMsgs > 0 && matched.message_count >= maxMsgs);
+          } else {
+            setSuggestFreshSideChat(false);
+          }
+        } else if (opts?.preferredBindingId === "" || (targetSessId && !targetPrefId)) {
+          setActiveBindingId("");
+          setSuggestFreshSideChat(false);
+        }
+        return { data: res, matched };
+      } catch {
+        return null;
+      } finally {
+        if (!opts?.silent) setLoadingBindings(false);
+      }
+    },
+    [accountId, resolvedScope, selectedSessionId, activeBindingId]
+  );
+
+  const loadWorkspaceFiles = useCallback(
+    async (opts?: { targetAccountId?: string; workspaceDir?: string; silent?: boolean }) => {
+      const targetAcc = opts?.targetAccountId ?? accountId;
+      if (!targetAcc) return null;
+      const wsDir = opts?.workspaceDir || bindingsData?.workspace_dir || resolvedScope?.workspaceDir;
+      const sKey = bindingsData?.scope_key || resolvedScope?.scopeKey;
+      if (!wsDir && !sKey) return null;
+      if (!opts?.silent) setLoadingWorkspace(true);
+      try {
+        const res = await fetchMuseWorkspaceFiles(targetAcc, {
+          scopeKey: sKey,
+          workspaceDir: wsDir,
+        });
+        setWorkspaceData(res);
+        return res;
+      } catch {
+        return null;
+      } finally {
+        if (!opts?.silent) setLoadingWorkspace(false);
+      }
+    },
+    [accountId, bindingsData?.scope_key, bindingsData?.workspace_dir, resolvedScope]
+  );
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -544,20 +703,68 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
   useEffect(() => {
     if (!accountsLoaded) return;
     if (!accountId) return;
-    if (anchorTask && !origAccountUnavailable && contextMode === "anchor") {
-      void loadAnchorContext({ targetAccountId: accountId });
-    } else if (anchorTask && origAccountUnavailable) {
-      // 情形 B：跨账号兜底模式下加载新选定活跃账号的会话列表，不强行拉取原账号历史
-      setMessages([]);
-      setAnchorMeta(null);
-      setSelectedSessionId("");
-      setStatusNotice(
-        `已切换至活跃账号 ${activeAccount?.email || activeAccount?.id}，可直接输入微调指令（发送时将自动附带本地原片作为参考素材）`
-      );
-      void loadMessages({ sessionId: "", limit: 10, includeSessions: true, targetAccountId: accountId });
-    } else {
-      void loadMessages({ sessionId: selectedSessionId || "", limit: 20, includeSessions: true, targetAccountId: accountId });
-    }
+    let cancelled = false;
+
+    const init = async () => {
+      if (resolvedScope) {
+        void loadWorkspaceFiles({ targetAccountId: accountId });
+      }
+      if (anchorTask && origAccountUnavailable) {
+        if (resolvedScope) {
+          void loadBindings({ targetAccountId: accountId });
+        }
+        // 情形 B：跨账号兜底模式下加载新选定活跃账号的会话列表，不强行拉取原账号历史
+        setMessages([]);
+        setAnchorMeta(null);
+        setSelectedSessionId("");
+        setStatusNotice(
+          `已切换至活跃账号 ${activeAccount?.email || activeAccount?.id}，可直接输入微调指令（发送时将自动附带本地原片作为参考素材）`
+        );
+        void loadMessages({ sessionId: "", limit: 10, includeSessions: true, targetAccountId: accountId });
+        return;
+      }
+
+      let boundSessionId = selectedSessionId;
+      if (resolvedScope && !anchorTask?.upstream_session_id) {
+        const bindRes = await loadBindings({ targetAccountId: accountId });
+        if (cancelled) return;
+        const matchedSessId = bindRes?.matched?.upstream_session_id || "";
+        if (matchedSessId) {
+          boundSessionId = matchedSessId;
+          setSelectedSessionId(matchedSessId);
+        } else if (scopeContext?.syncToDrama || resolvedScope.shotId) {
+          // 短剧分镜尚无已绑定旁聊时，严禁拉取账号无关主聊污染上下文；留空等待首条指令自动创建干净旁聊
+          setSelectedSessionId("");
+          setMessages([]);
+          setAnchorMeta(null);
+          setStatusNotice(
+            "当前分镜尚无绑定旁聊，发送首条指令将自动创建独立干净旁聊，或点击上方「新开干净旁聊」提前初始化"
+          );
+          return;
+        }
+      } else if (resolvedScope) {
+        void loadBindings({ targetAccountId: accountId });
+      }
+
+      if (anchorTask && contextMode === "anchor" && (anchorTask.upstream_session_id || anchorTask.upstream_asset_path || anchorTask.upstream_msg_id || anchorTask.vid_id || boundSessionId)) {
+        void loadAnchorContext({
+          sessionId: boundSessionId || anchorTask.upstream_session_id || undefined,
+          targetAccountId: accountId,
+        });
+      } else {
+        void loadMessages({
+          sessionId: boundSessionId || "",
+          limit: 20,
+          includeSessions: true,
+          targetAccountId: accountId,
+        });
+      }
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, accountsLoaded, origAccountUnavailable]);
 
@@ -637,26 +844,388 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     }
   };
 
+  const activeSessionObj = useMemo(
+    () => sessions.find((s) => s.session_id === selectedSessionId) || null,
+    [sessions, selectedSessionId]
+  );
+
+  const activeBinding = useMemo<MuseSessionBinding | null>(
+    () =>
+      resolveActiveMuseBinding(bindingsData, {
+        selectedSessionId,
+        preferredBindingId: activeBindingId,
+        shotId: resolvedScope?.shotId,
+        strictSessionMatch: Boolean(selectedSessionId && !activeBindingId),
+      }),
+    [bindingsData, selectedSessionId, activeBindingId, resolvedScope?.shotId]
+  );
+
+  const isReadOnlyBinding = useMemo(
+    () => isMuseBindingReadOnly(activeBinding, activeSessionObj),
+    [activeBinding, activeSessionObj]
+  );
+
+  const masterCapacity = useMemo(
+    () => computeMasterCapacity(bindingsData?.master, bindingsData?.rollover_config),
+    [bindingsData?.master, bindingsData?.rollover_config]
+  );
+
+  const protocolBadge = useMemo(
+    () =>
+      describeMuseProtocolMode(
+        activeBinding?.protocol_mode || bindingsData?.protocol_mode,
+        bindingsData?.protocol_level || workspaceData?.protocol_level
+      ),
+    [
+      activeBinding?.protocol_mode,
+      bindingsData?.protocol_mode,
+      bindingsData?.protocol_level,
+      workspaceData?.protocol_level,
+    ]
+  );
+
+  const workspaceGroups = useMemo(
+    () => groupMuseWorkspaceFiles(workspaceData?.files || []),
+    [workspaceData?.files]
+  );
+
+  const toggleWorkspaceRef = useCallback((refUri: string) => {
+    const clean = refUri.trim();
+    if (!clean) return;
+    setSelectedWorkspaceRefs((prev) =>
+      prev.includes(clean) ? prev.filter((item) => item !== clean) : [...prev, clean]
+    );
+  }, []);
+
+  const handleSyncWorkspace = useCallback(async () => {
+    if (!accountId || syncingWorkspace) return;
+    const scopeKey = bindingsData?.scope_key || resolvedScope?.scopeKey;
+    const workspaceDir = bindingsData?.workspace_dir || resolvedScope?.workspaceDir;
+    if (!scopeKey && !workspaceDir) {
+      setErrorMsg("当前会话未绑定隔离作用域，无法触发 Workspace 同步");
+      return;
+    }
+    setSyncingWorkspace(true);
+    setErrorMsg(null);
+    try {
+      const res = await syncMuseWorkspaceAssets(accountId, {
+        scope_type: resolvedScope?.scopeType,
+        scope_key: scopeKey,
+        series_id: resolvedScope?.seriesId,
+        project_id: resolvedScope?.projectId,
+        project_title: resolvedScope?.projectTitle,
+        episode_id: resolvedScope?.episodeId,
+        episode_number: resolvedScope?.episodeNumber,
+        batch_id: resolvedScope?.batchId,
+        root_task_id: resolvedScope?.rootTaskId,
+        workspace_dir: workspaceDir,
+        vault_asset_ids: scopeContext?.requiredVaultAssetIds,
+        workspace_refs: selectedWorkspaceRefs.length > 0 ? selectedWorkspaceRefs : undefined,
+        include_manifest: true,
+      });
+      const syncedCnt = (res.synced || []).length;
+      const skippedCnt = (res.skipped || []).length;
+      const fbCnt = (res.fallback_uploads || []).length;
+      setStatusNotice(
+        `Workspace 同步完成：新增 ${syncedCnt} 项，命中缓存 ${skippedCnt} 项${
+          fbCnt > 0 ? `，待随消息 DOM 上传 ${fbCnt} 项` : ""
+        }${res.manifest_version ? `（manifest v${res.manifest_version}）` : ""}`
+      );
+      await loadWorkspaceFiles({ targetAccountId: accountId, workspaceDir: res.workspace_dir, silent: true });
+      await loadBindings({ targetAccountId: accountId, silent: true });
+    } catch (e: any) {
+      setErrorMsg(e?.message || "按需同步 Workspace 素材失败");
+    } finally {
+      setSyncingWorkspace(false);
+    }
+  }, [
+    accountId,
+    syncingWorkspace,
+    bindingsData?.scope_key,
+    bindingsData?.workspace_dir,
+    resolvedScope,
+    scopeContext?.requiredVaultAssetIds,
+    selectedWorkspaceRefs,
+    loadWorkspaceFiles,
+    loadBindings,
+  ]);
+
+  const handleCreateCleanSideChat = useCallback(
+    async (forceNew = true) => {
+      if (!accountId || creatingSideChat) return;
+      setCreatingSideChat(true);
+      setErrorMsg(null);
+      setStatusNotice("正在创建干净旁聊并准备 manifest.md 与参考素材...");
+      try {
+        const seedPath =
+          activeBinding?.confirmed_path ||
+          selectedVideo?.video.path ||
+          activeAnchor?.path ||
+          anchorTask?.upstream_asset_path ||
+          undefined;
+        const res = await createMuseSideChat(accountId, {
+          scope_type: resolvedScope?.scopeType || (anchorTask ? "studio_task" : "studio_batch"),
+          scope_key: resolvedScope?.scopeKey,
+          series_id: resolvedScope?.seriesId,
+          project_id: resolvedScope?.projectId,
+          project_title: resolvedScope?.projectTitle,
+          episode_id: resolvedScope?.episodeId,
+          episode_number: resolvedScope?.episodeNumber,
+          shot_id: resolvedScope?.shotId,
+          batch_id: resolvedScope?.batchId,
+          root_task_id: resolvedScope?.rootTaskId || anchorTask?.root_task_id || anchorTask?.task_id,
+          parent_task_id: anchorTask?.task_id,
+          workspace_dir: resolvedScope?.workspaceDir || bindingsData?.workspace_dir,
+          workspace_refs: selectedWorkspaceRefs.length > 0 ? selectedWorkspaceRefs : undefined,
+          required_vault_asset_ids: scopeContext?.requiredVaultAssetIds,
+          seed_video_path: seedPath,
+          force_new: forceNew,
+        });
+        const newBinding = res.binding;
+        const newSessionId = res.session?.session_id || newBinding?.upstream_session_id || "";
+        if (newBinding?.id) {
+          setActiveBindingId(newBinding.id);
+        }
+        if (newSessionId) {
+          setSelectedSessionId(newSessionId);
+          setSessions((prev) => {
+            if (prev.some((s) => s.session_id === newSessionId)) return prev;
+            return [
+              res.session || {
+                session_id: newSessionId,
+                title: newBinding?.title || `干净旁聊 Gen #${newBinding?.generation || 1}`,
+                is_primary: false,
+                is_thread: true,
+                can_send_messages: true,
+              },
+              ...prev,
+            ];
+          });
+        }
+        setSuggestFreshSideChat(Boolean(res.suggest_fresh_sidechat));
+        if (Array.isArray(res.seed_workspace_refs) && res.seed_workspace_refs.length > 0) {
+          setSelectedWorkspaceRefs((prev) => {
+            const merged = new Set(prev);
+            for (const ref of res.seed_workspace_refs || []) {
+              if (ref && ref.trim()) merged.add(ref.trim());
+            }
+            return Array.from(merged);
+          });
+        }
+        setContextMode("full");
+        setMessages([]);
+        setAnchorMeta(null);
+        setHasMore(false);
+        setNextCursor(0);
+        setStatusNotice(
+          `已开启干净旁聊 Gen #${newBinding?.generation || 1}${
+            res.manifest_version ? ` · manifest v${res.manifest_version}` : ""
+          }${
+            res.seed_workspace_refs?.length
+              ? ` · 已载入 ${res.seed_workspace_refs.length} 项定稿/清单引用`
+              : ""
+          }`
+        );
+        await Promise.all([
+          loadBindings({
+            targetAccountId: accountId,
+            preferredBindingId: newBinding?.id || "",
+            selectedSessionId: newSessionId,
+            silent: true,
+          }),
+          loadWorkspaceFiles({
+            targetAccountId: accountId,
+            workspaceDir: newBinding?.workspace_dir,
+            silent: true,
+          }),
+        ]);
+      } catch (e: any) {
+        setErrorMsg(e?.message || "创建干净旁聊失败");
+      } finally {
+        setCreatingSideChat(false);
+      }
+    },
+    [
+      accountId,
+      creatingSideChat,
+      activeBinding?.confirmed_path,
+      selectedVideo?.video.path,
+      activeAnchor?.path,
+      anchorTask,
+      resolvedScope,
+      bindingsData?.workspace_dir,
+      selectedWorkspaceRefs,
+      scopeContext?.requiredVaultAssetIds,
+      loadBindings,
+      loadWorkspaceFiles,
+    ]
+  );
+
+  const handleArchiveCurrentBinding = useCallback(async () => {
+    if (!accountId || !activeBinding || archivingBinding || activeBinding.status !== "active") return;
+    setArchivingBinding(true);
+    setErrorMsg(null);
+    try {
+      const res = await archiveMuseBinding(accountId, activeBinding.id, "manual");
+      setStatusNotice(
+        `已归档当前${res.binding.role === "master" ? "主聊" : "旁聊"}（Gen #${res.binding.generation || 1}）${
+          res.upstream_archived ? "并同步归档上游会话" : "（本地标记只读归档）"
+        }`
+      );
+      await loadBindings({ targetAccountId: accountId, silent: true });
+    } catch (e: any) {
+      setErrorMsg(e?.message || "归档会话失败");
+    } finally {
+      setArchivingBinding(false);
+    }
+  }, [accountId, activeBinding, archivingBinding, loadBindings]);
+
+  const handleRolloverMaster = useCallback(async () => {
+    const master = bindingsData?.master;
+    if (!accountId || !master || rollingOverMaster || master.status !== "active") return;
+    setRollingOverMaster(true);
+    setErrorMsg(null);
+    try {
+      const res = await rolloverMuseBinding(accountId, master.id, "manual");
+      setStatusNotice(
+        `主聊已滚动至 Gen #${res.new_binding.generation}（manifest v${res.manifest_version}），旧主聊已只读归档`
+      );
+      if (activeBinding?.id === master.id && res.new_binding.upstream_session_id) {
+        setActiveBindingId(res.new_binding.id);
+        setSelectedSessionId(res.new_binding.upstream_session_id);
+      }
+      await Promise.all([
+        loadBindings({
+          targetAccountId: accountId,
+          preferredBindingId: activeBinding?.id === master.id ? res.new_binding.id : activeBindingId,
+          selectedSessionId:
+            activeBinding?.id === master.id
+              ? res.new_binding.upstream_session_id
+              : selectedSessionId,
+          silent: true,
+        }),
+        loadWorkspaceFiles({ targetAccountId: accountId, silent: true }),
+      ]);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "手动滚动主聊失败");
+    } finally {
+      setRollingOverMaster(false);
+    }
+  }, [
+    accountId,
+    bindingsData?.master,
+    rollingOverMaster,
+    activeBinding?.id,
+    activeBindingId,
+    selectedSessionId,
+    loadBindings,
+    loadWorkspaceFiles,
+  ]);
+
+  const handleSelectBinding = useCallback(
+    (binding: MuseSessionBinding) => {
+      setActiveBindingId(binding.id);
+      const sessId = binding.upstream_session_id || "";
+      setSelectedSessionId(sessId);
+      setSelectedVideo(null);
+      if (binding.role === "sidechat" && binding.status === "active" && bindingsData?.rollover_config) {
+        const maxMsgs =
+          bindingsData.rollover_config.sidechat_max_messages_hint ||
+          (bindingsData.rollover_config.sidechat_max_turns_hint
+            ? bindingsData.rollover_config.sidechat_max_turns_hint * 2
+            : 24);
+        setSuggestFreshSideChat(maxMsgs > 0 && binding.message_count >= maxMsgs);
+      } else {
+        setSuggestFreshSideChat(false);
+      }
+      if (sessId) {
+        setSessions((prev) => {
+          if (prev.some((s) => s.session_id === sessId)) return prev;
+          return [
+            {
+              session_id: sessId,
+              title: binding.title || `${binding.role === "master" ? "主聊" : "旁聊"} Gen #${binding.generation}`,
+              is_primary: binding.role === "master",
+              is_thread: binding.role !== "master",
+              archived: binding.status === "archived" || binding.status === "rolled_over",
+              can_send_messages: binding.status === "active",
+            },
+            ...prev,
+          ];
+        });
+      }
+      if (isAnchorMode && !origAccountUnavailable && contextMode === "anchor" && binding.upstream_session_id === anchorTask?.upstream_session_id) {
+        void loadAnchorContext({ sessionId: sessId, afterLim: afterLimit });
+      } else {
+        setContextMode("full");
+        void loadMessages({ sessionId: sessId, limit: limitInput, includeSessions: false });
+      }
+    },
+    [
+      isAnchorMode,
+      origAccountUnavailable,
+      contextMode,
+      anchorTask?.upstream_session_id,
+      afterLimit,
+      limitInput,
+      loadAnchorContext,
+      loadMessages,
+    ]
+  );
+
   const handleSendFollowup = async () => {
     const trimmed = promptInput.trim();
     if (!trimmed || sending || !accountId) return;
+    if (isReadOnlyBinding) {
+      setErrorMsg("当前会话已归档（只读），请点击「基于定稿开新旁聊」创建干净旁聊后继续微调。");
+      return;
+    }
     setSending(true);
     setErrorMsg(null);
     setStatusNotice("正在发送调整指令到 Muse Chat...");
     stopPolling();
 
-    const useCrossAccountMedia =
-      Boolean(anchorTask) &&
-      origAccountUnavailable &&
-      (!activeAnchor || !activeAnchor.belongsToActiveSession);
+    const useCrossAccountMedia = Boolean(
+      anchorTask &&
+        (origAccountUnavailable ||
+          (!anchorTask.account_email && !anchorTask.upstream_session_id && !anchorTask.upstream_asset_path)) &&
+        (!activeAnchor || !activeAnchor.belongsToActiveSession || !activeAnchor.path)
+    );
     const refVideoUrl = useCrossAccountMedia
       ? activeAnchor?.localUrl || anchorTask?.local_url || anchorTask?.video_url
       : undefined;
     const refImageUrl = useCrossAccountMedia ? anchorTask?.image_url : undefined;
+    const effectiveBinding =
+      activeBinding &&
+      activeBinding.status === "active" &&
+      (!selectedSessionId ||
+        !activeBinding.upstream_session_id ||
+        activeBinding.upstream_session_id === selectedSessionId)
+        ? activeBinding
+        : null;
+    const effectiveSessionId =
+      selectedSessionId || effectiveBinding?.upstream_session_id || undefined;
+    const shouldAutoCreateSideChat = Boolean(
+      resolvedScope && !effectiveSessionId && !effectiveBinding
+    );
 
     try {
       const res = await sendMuseChatMessage(accountId, {
-        session_id: selectedSessionId || undefined,
+        session_id: effectiveSessionId,
+        binding_id: effectiveBinding?.id,
+        scope_key: resolvedScope?.scopeKey,
+        series_id: resolvedScope?.seriesId,
+        project_id: resolvedScope?.projectId,
+        episode_id: resolvedScope?.episodeId,
+        shot_id: resolvedScope?.shotId,
+        batch_id: resolvedScope?.batchId,
+        workspace_dir: resolvedScope?.workspaceDir || bindingsData?.workspace_dir,
+        workspace_refs: selectedWorkspaceRefs.length > 0 ? selectedWorkspaceRefs : undefined,
+        required_vault_asset_ids:
+          scopeContext?.requiredVaultAssetIds && scopeContext.requiredVaultAssetIds.length > 0
+            ? scopeContext.requiredVaultAssetIds
+            : undefined,
+        auto_create_sidechat: shouldAutoCreateSideChat || undefined,
         prompt: trimmed,
         duration: duration > 0 ? duration : undefined,
         aspect_ratio: aspectRatio || undefined,
@@ -675,12 +1244,17 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
       const task = res.task;
       setActiveTask(task);
       setPromptInput("");
+      if (task.binding_id) setActiveBindingId(task.binding_id);
+      if (task.session_id) setSelectedSessionId(task.session_id);
 
       pollTimerRef.current = window.setInterval(async () => {
         try {
           const poll = await getMuseChatTask(accountId, task.task_id);
           const cur = poll.task;
           setActiveTask(cur);
+          if (cur.binding_id) setActiveBindingId(cur.binding_id);
+          if (cur.session_id) setSelectedSessionId((prev) => prev || cur.session_id || "");
+          if (cur.suggest_fresh_sidechat) setSuggestFreshSideChat(true);
           if (cur.new_messages && cur.new_messages.length > 0) {
             setMessages((prev) => mergeMessagesUnique(prev, cur.new_messages || []));
             window.setTimeout(() => {
@@ -692,9 +1266,20 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             setSending(false);
             setStatusNotice(
               cur.videos && cur.videos.length > 0
-                ? `本轮调整已出片（新增 ${cur.videos.length} 个视频），已自动切换锚点至最新版，可继续微调或点击「完成调整并确定」`
+                ? `本轮调整已出片（新增 ${cur.videos.length} 个视频），已自动切换锚点至最新版，可继续微调或点击「${
+                    isDramaSyncTarget ? "定稿、回写分镜并归档" : "定稿并归档旁聊"
+                  }」`
                 : "本轮交互已完成回复，可继续输入或确认完成"
             );
+            if (resolvedScope) {
+              void loadBindings({
+                targetAccountId: accountId,
+                preferredBindingId: cur.binding_id || task.binding_id || activeBindingId,
+                selectedSessionId: cur.session_id || task.session_id || effectiveSessionId || "",
+                silent: true,
+              });
+              void loadWorkspaceFiles({ targetAccountId: accountId, silent: true });
+            }
             if (cur.new_messages && cur.new_messages.length > 0) {
               applySelectedLatestVideo(cur.new_messages);
               // 自动将本轮新生成的视频加入锚点候选链并跟进最新版
@@ -775,6 +1360,13 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     try {
       const res = await confirmMuseChat(accountId, {
         session_id: selectedSessionId || undefined,
+        binding_id: activeBinding?.id || undefined,
+        scope_key: resolvedScope?.scopeKey,
+        series_id: resolvedScope?.seriesId,
+        project_id: resolvedScope?.projectId,
+        episode_id: resolvedScope?.episodeId,
+        shot_id: resolvedScope?.shotId,
+        batch_id: resolvedScope?.batchId,
         message_id: chosenMsgId,
         upstream_seq: chosenSeq,
         video_path: chosenVideo?.path,
@@ -791,13 +1383,17 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           chosenVideo?.label ||
           anchorTask?.prompt,
         parent_task_id: anchorTask?.task_id,
-        root_task_id: anchorTask?.root_task_id || anchorTask?.task_id,
+        root_task_id:
+          resolvedScope?.rootTaskId || anchorTask?.root_task_id || anchorTask?.task_id,
         duration: duration > 0 ? duration : anchorTask?.duration,
         aspect_ratio: aspectRatio || anchorTask?.aspect_ratio,
         resolution: resolution || anchorTask?.resolution,
         image_url: anchorTask?.image_url,
         audio_url: anchorTask?.audio_url,
         close_session: true,
+        write_back_final: true,
+        archive_sidechat: archiveSideChatOnConfirm,
+        sync_to_drama: isDramaSyncTarget || undefined,
       });
       stopPolling();
       onConfirmed?.(res, activeAccount);
@@ -832,11 +1428,6 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
     }
     return activeAccount.email || activeAccount.id;
   }, [activeAccount, anchorTask]);
-
-  const activeSessionObj = useMemo(
-    () => sessions.find((s) => s.session_id === selectedSessionId) || null,
-    [sessions, selectedSessionId]
-  );
 
   return (
     <div
@@ -886,6 +1477,196 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               <X size={15} />
             </button>
           </div>
+
+          {/* ADR-0028 轻量会话绑定状态条（主聊/旁聊/归档态、Gen 代数、降级提示、一键新旁聊与归档） */}
+          {(resolvedScope || activeBinding || bindingsData) && (
+            <div className="rounded-xl border z-border bg-background/60 px-3 py-2 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  {activeBinding ? (
+                    activeBinding.status === "archived" || activeBinding.status === "rolled_over" ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-500/20 text-zinc-700 dark:text-zinc-300 border border-zinc-500/30 text-[10px] font-semibold">
+                        <Lock size={10} />
+                        {activeBinding.status === "rolled_over"
+                          ? `旧主聊 · Gen #${activeBinding.generation || 1} · 只读`
+                          : `已归档 · 只读${activeBinding.generation > 1 ? ` · Gen #${activeBinding.generation}` : ""}`}
+                      </span>
+                    ) : activeBinding.role === "sidechat" ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/35 text-[10px] font-semibold">
+                        <GitBranch size={10} />
+                        旁聊
+                        {resolvedScope?.shotIndex
+                          ? ` · Shot #${resolvedScope.shotIndex}`
+                          : activeBinding.shot_id
+                            ? ` · ${activeBinding.shot_id}`
+                            : ""}
+                        {` · Gen #${activeBinding.generation || 1}`}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/35 text-[10px] font-semibold">
+                        <MessageSquare size={10} />
+                        {`主聊 · Gen #${activeBinding.generation || 1}`}
+                      </span>
+                    )
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 text-[10px] font-medium">
+                      <GitBranch size={10} />
+                      自动旁聊隔离
+                    </span>
+                  )}
+
+                  {(bindingsData?.scope_key || resolvedScope?.scopeKey) && (
+                    <span
+                      className="px-1.5 py-0.5 rounded bg-zinc-500/10 font-mono text-[10px] z-text-sec truncate max-w-[220px]"
+                      title={`隔离作用域：${bindingsData?.scope_key || resolvedScope?.scopeKey}\nWorkspace：${toSandboxWorkspaceUri(bindingsData?.workspace_dir || resolvedScope?.workspaceDir)}`}
+                    >
+                      {bindingsData?.scope_key || resolvedScope?.scopeKey}
+                    </span>
+                  )}
+
+                  {(bindingsData?.manifest_version || activeBinding?.manifest_version || workspaceData?.manifest_version || 0) > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-mono-num text-[10px]">
+                      manifest v{bindingsData?.manifest_version || activeBinding?.manifest_version || workspaceData?.manifest_version}
+                    </span>
+                  )}
+
+                  {protocolBadge.isDegraded ? (
+                    <span
+                      title={protocolBadge.title}
+                      className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[10px] font-medium"
+                    >
+                      {protocolBadge.label}
+                    </span>
+                  ) : (
+                    <span
+                      title={protocolBadge.title}
+                      className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px]"
+                    >
+                      {protocolBadge.label}
+                    </span>
+                  )}
+
+                  {activeBinding?.role === "sidechat" && (
+                    <span className="text-[10px] z-text-muted font-mono-num">
+                      消息 {activeBinding.message_count || 0} 条
+                      {activeBinding.last_seq > 0 ? ` · seq #${activeBinding.last_seq}` : ""}
+                    </span>
+                  )}
+
+                  {masterCapacity && (
+                    <div
+                      className="inline-flex items-center gap-1.5 text-[10px] z-text-muted"
+                      title={`主聊防膨胀容量：消息 ${masterCapacity.usedMessages}/${masterCapacity.maxMessages}，镜头 ${masterCapacity.usedShots}/${masterCapacity.maxShots}，seq ${masterCapacity.lastSeq}/${masterCapacity.maxSeq}`}
+                    >
+                      <span className="font-mono-num">{masterCapacity.summaryText}</span>
+                      <span className="w-12 h-1.5 rounded-full bg-zinc-500/20 overflow-hidden inline-block">
+                        <span
+                          className={`block h-full transition-all ${
+                            masterCapacity.nearLimit ? "bg-amber-500" : "bg-blue-500"
+                          }`}
+                          style={{ width: `${Math.max(6, masterCapacity.percent)}%` }}
+                        />
+                      </span>
+                      {bindingsData?.master && bindingsData.master.status === "active" && masterCapacity.percent >= 50 && (
+                        <button
+                          type="button"
+                          disabled={rollingOverMaster || sending}
+                          onClick={() => void handleRolloverMaster()}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border z-border z-ghost-btn text-[10px] cursor-pointer disabled:opacity-50"
+                          title="立即滚动到新一代主聊（旧主聊只读归档，仅继承 manifest.md）"
+                        >
+                          {rollingOverMaster ? <Loader2 size={9} className="animate-spin" /> : <RotateCw size={9} />}
+                          <span>滚动主聊</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {loadingBindings && (
+                    <Loader2 size={11} className="animate-spin z-text-muted" />
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {activeBinding && activeBinding.role === "sidechat" && activeBinding.status === "active" && (
+                    <button
+                      type="button"
+                      disabled={archivingBinding || sending || confirming || !accountId}
+                      onClick={() => void handleArchiveCurrentBinding()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border z-border z-ghost-btn text-[11px] z-text-sec cursor-pointer disabled:opacity-50"
+                      title="手动归档当前旁聊为只读状态"
+                    >
+                      {archivingBinding ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Archive size={11} />
+                      )}
+                      <span>归档旁聊</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={creatingSideChat || sending || confirming || !accountId}
+                    onClick={() => void handleCreateCleanSideChat(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-500/45 bg-violet-500/15 hover:bg-violet-500/25 text-violet-700 dark:text-violet-300 text-[11px] font-medium cursor-pointer disabled:opacity-50 transition-colors"
+                    title="基于当前成片与最新 manifest.md 开启全新干净旁聊（Gen+1），零历史噪音"
+                  >
+                    {creatingSideChat ? (
+                      <Loader2 size={11} className="animate-spin" />
+                    ) : (
+                      <Plus size={11} />
+                    )}
+                    <span>{creatingSideChat ? "开启中..." : "新开干净旁聊"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 同作用域轻量绑定切换胶囊（仅当存在主聊/多个旁聊时展示） */}
+              {bindingsData &&
+                ((bindingsData.master ? 1 : 0) + (bindingsData.sidechats?.length || 0) > 1) && (
+                  <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-dashed z-border">
+                    <span className="text-[10px] z-text-muted mr-0.5">作用域会话：</span>
+                    {bindingsData.master && (
+                      <button
+                        type="button"
+                        disabled={loadingMessages || sending}
+                        onClick={() => handleSelectBinding(bindingsData.master!)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] border cursor-pointer transition-colors ${
+                          activeBinding?.id === bindingsData.master.id
+                            ? "border-blue-500 bg-blue-500/15 text-blue-700 dark:text-blue-300 font-medium"
+                            : "z-border z-ghost-btn z-text-muted"
+                        }`}
+                      >
+                        主聊 Gen#{bindingsData.master.generation || 1}
+                      </button>
+                    )}
+                    {(bindingsData.sidechats || []).slice(0, 6).map((sc) => {
+                      const isCur = activeBinding?.id === sc.id;
+                      const isArch = sc.status === "archived" || sc.status === "rolled_over";
+                      return (
+                        <button
+                          key={sc.id}
+                          type="button"
+                          disabled={loadingMessages || sending}
+                          onClick={() => handleSelectBinding(sc)}
+                          className={`px-2 py-0.5 rounded-full text-[10px] border cursor-pointer transition-colors ${
+                            isCur
+                              ? isArch
+                                ? "border-zinc-500 bg-zinc-500/20 z-text font-medium"
+                                : "border-violet-500 bg-violet-500/15 text-violet-700 dark:text-violet-300 font-medium"
+                              : "z-border z-ghost-btn z-text-muted"
+                          }`}
+                          title={sc.title || sc.id}
+                        >
+                          旁聊{sc.shot_id ? ` ${sc.shot_id}` : ""} #{sc.generation || 1}
+                          {isArch ? " (已归档)" : ""}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+            </div>
+          )}
 
           {/* 情形 B：原账号失效 / 禁用 / 不存在时的显式提示与跨账号切换栏 */}
           {isAnchorMode && origAccountUnavailable && (
@@ -1008,6 +1789,12 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                   const nextId = e.target.value;
                   setSelectedSessionId(nextId);
                   setSelectedVideo(null);
+                  const matchedForSession = resolveActiveMuseBinding(bindingsData, {
+                    selectedSessionId: nextId,
+                    strictSessionMatch: true,
+                  });
+                  setActiveBindingId(matchedForSession?.id || "");
+                  setSuggestFreshSideChat(false);
                   if (isAnchorMode && !origAccountUnavailable && contextMode === "anchor") {
                     void loadAnchorContext({ sessionId: nextId, afterLim: afterLimit });
                   } else {
@@ -1404,8 +2191,8 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           <div ref={messagesEndRef} />
         </div>
 
-        {/* 底部交互输入区 + 确认完成栏 */}
-        <div className="px-5 py-3.5 border-t z-border space-y-3 shrink-0 bg-zinc-500/5">
+        {/* 底部交互输入区 + Workspace 引用面板 + 确认完成栏 */}
+        <div className="px-5 py-3 border-t z-border space-y-2.5 shrink-0 bg-zinc-500/5">
           {activeTask && activeTask.status === "RUNNING" && (
             <div className="w-full h-1.5 rounded-full bg-zinc-500/20 overflow-hidden">
               <div
@@ -1415,11 +2202,205 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             </div>
           )}
 
+          {/* 已归档旁聊只读提示栏 */}
+          {isReadOnlyBinding && (
+            <div className="rounded-xl border border-zinc-500/35 bg-zinc-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5 z-text-sec min-w-0">
+                <Lock size={12} className="z-text-muted shrink-0" />
+                <span>
+                  当前{activeBinding?.role === "master" ? "主聊已滚动" : "旁聊已定稿归档"}（只读），点击「基于定稿开新旁聊」仅载入定稿路径 + manifest.md 继续微调。
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={creatingSideChat || !accountId}
+                onClick={() => void handleCreateCleanSideChat(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {creatingSideChat ? <Loader2 size={11} className="animate-spin" /> : <Plus size={11} />}
+                <span>基于定稿开新旁聊</span>
+              </button>
+            </div>
+          )}
+
+          {/* 单旁聊轮次较多建议换新轻提示 */}
+          {!isReadOnlyBinding && suggestFreshSideChat && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-amber-700 dark:text-amber-300">
+                当前旁聊微调轮次较多，建议基于当前最佳候选一键开干净旁聊以防画风漂移。
+              </span>
+              <button
+                type="button"
+                disabled={creatingSideChat || sending || !accountId}
+                onClick={() => void handleCreateCleanSideChat(true)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <Plus size={10} />
+                <span>一键开干净旁聊</span>
+              </button>
+            </div>
+          )}
+
+          {/* 可折叠 Workspace 文件勾选引用栏 */}
+          {accountId && (resolvedScope || workspaceData) && (
+            <div className="rounded-xl border z-border bg-background/60 overflow-hidden">
+              <div className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !workspaceDrawerOpen;
+                    setWorkspaceDrawerOpen(nextOpen);
+                    if (nextOpen && !workspaceData && !loadingWorkspace) {
+                      void loadWorkspaceFiles();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 font-medium z-text cursor-pointer hover:opacity-80 min-w-0"
+                >
+                  <FolderOpen size={12} className="text-indigo-500 shrink-0" />
+                  <span>Workspace 引用</span>
+                  <span className="px-1.5 py-0.25 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[10px] font-mono-num">
+                    已选 {selectedWorkspaceRefs.length}
+                  </span>
+                  {workspaceData && (
+                    <span className="text-[10px] z-text-muted font-mono-num">
+                      · {workspaceData.files.filter((f) => !f.is_dir).length} 文件
+                    </span>
+                  )}
+                  {workspaceData?.source && (
+                    <span className="px-1.5 py-0.25 rounded bg-zinc-500/10 text-[10px] z-text-muted">
+                      {workspaceData.source === "noise_fs" ? "Noise-FS" : "虚拟目录"}
+                    </span>
+                  )}
+                  {workspaceDrawerOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                </button>
+
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="hidden sm:inline font-mono text-[10px] z-text-muted truncate max-w-[240px]"
+                    title={workspaceData?.sandbox_dir || resolvedScope?.sandboxDir}
+                  >
+                    {workspaceData?.sandbox_dir || resolvedScope?.sandboxDir || ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingWorkspace}
+                    onClick={() => void loadWorkspaceFiles()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border z-border z-ghost-btn text-[10px] z-text-sec cursor-pointer disabled:opacity-50"
+                    title="刷新 Workspace 文件列表"
+                  >
+                    {loadingWorkspace ? (
+                      <Loader2 size={10} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={10} />
+                    )}
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingWorkspace || sending}
+                    onClick={() => void handleSyncWorkspace()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-indigo-500/35 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                    title="按需懒同步资产库关联素材与 manifest.md 到当前账号 Workspace"
+                  >
+                    {syncingWorkspace ? (
+                      <Loader2 size={10} className="animate-spin" />
+                    ) : (
+                      <UploadCloud size={10} />
+                    )}
+                    <span>{syncingWorkspace ? "同步中..." : "按需同步"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {workspaceDrawerOpen && (
+                <div className="border-t z-border px-2.5 py-2 max-h-40 overflow-y-auto space-y-2 bg-zinc-500/5">
+                  {loadingWorkspace && !workspaceData ? (
+                    <div className="flex items-center justify-center py-4 gap-1.5 text-[11px] z-text-muted">
+                      <Loader2 size={12} className="animate-spin" />
+                      <span>正在加载 Workspace 文件清单...</span>
+                    </div>
+                  ) : workspaceGroups.length === 0 ? (
+                    <div className="py-3 text-center text-[11px] z-text-muted">
+                      当前作用域暂无可引用文件，点击「按需同步」可生成 manifest.md 并同步参考素材。
+                    </div>
+                  ) : (
+                    workspaceGroups.map((grp) => (
+                      <div key={grp.group} className="space-y-1">
+                        <div className="text-[10px] font-semibold z-text-muted uppercase tracking-wide flex items-center gap-1">
+                          <FileCode2 size={10} />
+                          <span>{grp.label}</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                          {grp.files.map((file) => {
+                            const refUri = file.sandbox_uri || toSandboxWorkspaceUri(file.path);
+                            const checked = selectedWorkspaceRefs.includes(refUri);
+                            return (
+                              <label
+                                key={refUri}
+                                title={refUri}
+                                className={`flex items-center justify-between gap-2 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                                  checked
+                                    ? "border-indigo-500/50 bg-indigo-500/10"
+                                    : "z-border hover:bg-zinc-500/10"
+                                }`}
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleWorkspaceRef(refUri)}
+                                    className="rounded accent-indigo-600 shrink-0"
+                                  />
+                                  <span className="truncate font-mono text-[10px] z-text">
+                                    {file.name}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {file.size ? (
+                                    <span className="text-[9px] z-text-muted font-mono-num">
+                                      {formatBytes(file.size)}
+                                    </span>
+                                  ) : null}
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[9px] font-medium ${
+                                      file.synced
+                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                    }`}
+                                  >
+                                    {file.synced ? "已同步" : "发送时自动懒同步"}
+                                  </span>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))
+                  )}
+
+                  {selectedWorkspaceRefs.length > 0 && (
+                    <div className="pt-1.5 border-t border-dashed z-border flex items-center justify-between text-[10px] z-text-muted">
+                      <span>已勾选 {selectedWorkspaceRefs.length} 项，将在本轮发送与新开旁聊时自动注入引用</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWorkspaceRefs([])}
+                        className="text-rose-500 hover:underline cursor-pointer"
+                      >
+                        清空已选
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             <span className="z-text-sec">调整参数（可选）：</span>
             <select
               value={duration}
-              disabled={sending}
+              disabled={sending || isReadOnlyBinding}
               onChange={(e) => setDuration(Number(e.target.value))}
               className="px-2 py-1 rounded-lg border z-border bg-transparent focus:outline-none"
             >
@@ -1429,7 +2410,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             </select>
             <select
               value={aspectRatio}
-              disabled={sending}
+              disabled={sending || isReadOnlyBinding}
               onChange={(e) => setAspectRatio(e.target.value)}
               className="px-2 py-1 rounded-lg border z-border bg-transparent focus:outline-none"
             >
@@ -1440,7 +2421,7 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
             </select>
             <select
               value={resolution}
-              disabled={sending}
+              disabled={sending || isReadOnlyBinding}
               onChange={(e) => setResolution(e.target.value)}
               className="px-2 py-1 rounded-lg border z-border bg-transparent focus:outline-none"
             >
@@ -1448,13 +2429,18 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
               <option value="720p">720p</option>
               <option value="1080p">1080p</option>
             </select>
+            {selectedWorkspaceRefs.length > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-[10px]">
+                将附带 {selectedWorkspaceRefs.length} 个 Workspace 文件引用
+              </span>
+            )}
           </div>
 
           <div className="flex items-end gap-2">
             <textarea
               rows={2}
               value={promptInput}
-              disabled={sending || confirming}
+              disabled={sending || confirming || isReadOnlyBinding}
               onChange={(e) => setPromptInput(e.target.value)}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -1462,12 +2448,16 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                   void handleSendFollowup();
                 }
               }}
-              placeholder="继续输入调整指令（如：把镜头拉近、人物微笑幅度小一点、背景色调再暗一些...），Ctrl+Enter 发送"
-              className="flex-1 p-2.5 rounded-xl p-code-box text-xs resize-none focus:outline-none"
+              placeholder={
+                isReadOnlyBinding
+                  ? "当前会话已归档只读，请先点击上方「基于定稿开新旁聊」..."
+                  : "继续输入调整指令（如：把镜头拉近、人物微笑幅度小一点、背景色调再暗一些...），Ctrl+Enter 发送"
+              }
+              className="flex-1 p-2.5 rounded-xl p-code-box text-xs resize-none focus:outline-none disabled:opacity-60"
             />
             <button
               type="button"
-              disabled={sending || confirming || !promptInput.trim() || !accountId}
+              disabled={sending || confirming || isReadOnlyBinding || !promptInput.trim() || !accountId}
               onClick={() => void handleSendFollowup()}
               className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl z-primary-btn text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
             >
@@ -1481,16 +2471,29 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t z-border">
-            <div className="text-[11px] z-text-muted truncate max-w-md">
-              {selectedVideo ? (
-                <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                  当前候选成片：
-                  {selectedVideo.video.label ||
-                    selectedVideo.video.path?.split("/").pop() ||
-                    "已选视频"}
-                </span>
-              ) : (
-                <span>可先拉取消息或发送多轮调整提示词，满意后点击右侧确认完成</span>
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-md">
+              <div className="text-[11px] z-text-muted truncate">
+                {selectedVideo ? (
+                  <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    当前候选成片：
+                    {selectedVideo.video.label ||
+                      selectedVideo.video.path?.split("/").pop() ||
+                      "已选视频"}
+                  </span>
+                ) : (
+                  <span>可先拉取消息或发送多轮调整提示词，满意后点击右侧定稿</span>
+                )}
+              </div>
+              {(resolvedScope || activeBinding?.role === "sidechat") && (
+                <label className="inline-flex items-center gap-1 text-[10px] z-text-muted cursor-pointer select-none shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={archiveSideChatOnConfirm}
+                    onChange={(e) => setArchiveSideChatOnConfirm(e.target.checked)}
+                    className="rounded accent-emerald-600"
+                  />
+                  <span>定稿后自动归档旁聊</span>
+                </label>
               )}
             </div>
             <div className="flex items-center gap-2">
@@ -1514,7 +2517,19 @@ export const MuseChatModal: React.FC<MuseChatModalProps> = ({
                 ) : (
                   <CheckCircle2 size={13} />
                 )}
-                <span>{confirming ? "确认保存中..." : "完成调整并确定"}</span>
+                <span>
+                  {confirming
+                    ? "定稿保存中..."
+                    : isDramaSyncTarget
+                      ? archiveSideChatOnConfirm
+                        ? "定稿回写分镜并归档"
+                        : "定稿并回写分镜"
+                      : resolvedScope || activeBinding?.role === "sidechat"
+                        ? archiveSideChatOnConfirm
+                          ? "定稿并归档旁聊"
+                          : "完成调整并定稿"
+                        : "完成调整并确定"}
+                </span>
               </button>
             </div>
           </div>

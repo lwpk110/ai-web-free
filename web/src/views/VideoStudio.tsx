@@ -86,6 +86,11 @@ import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
 import { MuseChatModal } from "../components/MuseChatModal";
 import {
+  formatMuseSessionRoleLabel,
+  resolveMuseScopeContext,
+  type MuseScopeContext,
+} from "../lib/museWorkspace";
+import {
   StudioAllWorksDrawer,
   StudioDetailsLineage,
   StudioFilmstrip,
@@ -175,11 +180,16 @@ export function VideoStudio(): React.JSX.Element {
   const [duration, setDuration] = useState<number>(5);
   const [modelsList, setModelsList] = useState<VideoModelInfo[]>([]);
 
-  // 归属工程与短剧镜头/角色上下文 + 血缘来源追踪（ADR-0027 决策 8 & 12）
+  // 归属工程与短剧镜头/角色上下文 + 血缘来源追踪（ADR-0027 决策 8 & 12 + ADR-0028 隔离透传）
   const [dramaProjects, setDramaProjects] = useState<DramaProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [selectedSeriesId, setSelectedSeriesId] = useState<string>("");
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>("");
+  const [selectedShotId, setSelectedShotId] = useState<string>("");
   const [selectedRoleName, setSelectedRoleName] = useState<string>("");
   const [selectedShotIndex, setSelectedShotIndex] = useState<number>(0);
+  const [museSessionMode, setMuseSessionMode] = useState<"auto" | "sidechat" | "master">("auto");
+  const [museWorkspaceRefsInput, setMuseWorkspaceRefsInput] = useState<string>("");
   const [derivedImageRef, setDerivedImageRef] = useState<string>("");
   const [derivedAudioRef, setDerivedAudioRef] = useState<string>("");
   const [extraDerivedRefs, setExtraDerivedRefs] = useState<string[]>([]);
@@ -317,6 +327,15 @@ export function VideoStudio(): React.JSX.Element {
     const params = parseStudioHashParams(hash);
     if (params.projectId) {
       setSelectedProjectId(params.projectId);
+    }
+    if (params.seriesId !== undefined) {
+      setSelectedSeriesId(params.seriesId);
+    }
+    if (params.episodeId !== undefined) {
+      setSelectedEpisodeId(params.episodeId);
+    }
+    if (params.shotId !== undefined) {
+      setSelectedShotId(params.shotId);
     }
     if (params.roleName !== undefined) {
       setSelectedRoleName(params.roleName);
@@ -1229,6 +1248,51 @@ export function VideoStudio(): React.JSX.Element {
     return refs;
   }, [derivedImageRef, derivedAudioRef, extraDerivedRefs]);
 
+  const parsedMuseWorkspaceRefs = useMemo(
+    () =>
+      museWorkspaceRefsInput
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [museWorkspaceRefsInput],
+  );
+
+  const selectedDramaProjectRecord = useMemo(
+    () => dramaProjects.find((p) => p.id === selectedProjectId) || null,
+    [dramaProjects, selectedProjectId],
+  );
+
+  const isMuseModelSelected = useMemo(
+    () => model.toLowerCase().includes("muse"),
+    [model],
+  );
+
+  const previewMuseSubmitScope = useMemo(() => {
+    const projSeries = selectedSeriesId || selectedDramaProjectRecord?.project?.series_id || "";
+    const projEpNum = selectedDramaProjectRecord?.project?.episode_number;
+    return resolveMuseScopeContext({
+      projectId: selectedProjectId || undefined,
+      projectTitle: selectedDramaProjectRecord?.title || undefined,
+      seriesId: projSeries || undefined,
+      episodeId: selectedEpisodeId || undefined,
+      episodeNumber: projEpNum,
+      shotId: selectedShotId || undefined,
+      shotIndex: selectedShotIndex > 0 ? selectedShotIndex : undefined,
+      rootTaskId: refineParentTask
+        ? refineParentTask.root_task_id || refineParentTask.task_id
+        : undefined,
+      batchId: refineParentTask?.batch_id || undefined,
+    });
+  }, [
+    selectedProjectId,
+    selectedSeriesId,
+    selectedEpisodeId,
+    selectedShotId,
+    selectedShotIndex,
+    selectedDramaProjectRecord,
+    refineParentTask,
+  ]);
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!prompt.trim() && !imageUrl.trim()) return;
@@ -1242,6 +1306,11 @@ export function VideoStudio(): React.JSX.Element {
     const rootTaskId = refineParentTask
       ? refineParentTask.root_task_id || refineParentTask.task_id
       : undefined;
+    const effectiveSeriesId =
+      selectedSeriesId || selectedDramaProjectRecord?.project?.series_id || refineParentTask?.series_id || undefined;
+    const effectiveEpisodeId = selectedEpisodeId || refineParentTask?.episode_id || undefined;
+    const effectiveEpisodeNumber = selectedDramaProjectRecord?.project?.episode_number || undefined;
+    const effectiveShotId = selectedShotId || refineParentTask?.shot_id || undefined;
 
     try {
       const res = await submitVideo(
@@ -1260,6 +1329,15 @@ export function VideoStudio(): React.JSX.Element {
           derivedFrom: derivedFrom.length > 0 ? derivedFrom : undefined,
           parentTaskId,
           rootTaskId,
+          seriesId: effectiveSeriesId,
+          episodeId: effectiveEpisodeId,
+          episodeNumber: effectiveEpisodeNumber,
+          shotId: effectiveShotId,
+          museSessionMode: isMuseModelSelected ? museSessionMode : undefined,
+          workspaceRefs:
+            isMuseModelSelected && parsedMuseWorkspaceRefs.length > 0
+              ? parsedMuseWorkspaceRefs
+              : undefined,
         },
       );
       if (selectedCameraId) {
@@ -1285,6 +1363,12 @@ export function VideoStudio(): React.JSX.Element {
         source: res.source || "video_studio",
         batch_id: res.batch_id || batchId,
         derived_from: res.derived_from || (derivedFrom.length > 0 ? derivedFrom : undefined),
+        series_id: res.series_id || effectiveSeriesId,
+        episode_id: res.episode_id || effectiveEpisodeId,
+        shot_id: res.shot_id || effectiveShotId,
+        muse_binding_id: res.muse_binding_id,
+        muse_session_role: res.muse_session_role,
+        muse_workspace_dir: res.muse_workspace_dir,
         created_at: new Date().toISOString(),
       };
 
@@ -1320,10 +1404,14 @@ export function VideoStudio(): React.JSX.Element {
           roleName: task.role_name || undefined,
           shotIndex: task.shot_index && task.shot_index > 0 ? task.shot_index : undefined,
           source: task.source || "video_studio",
-          batchId: generateBatchId(),
+          batchId: task.batch_id || generateBatchId(),
           derivedFrom: task.derived_from,
           parentTaskId: task.parent_task_id || undefined,
           rootTaskId: task.root_task_id || undefined,
+          seriesId: task.series_id || undefined,
+          episodeId: task.episode_id || undefined,
+          shotId: task.shot_id || undefined,
+          workspaceDir: task.muse_workspace_dir || undefined,
         },
       );
       if (focusStage) {
@@ -1362,10 +1450,14 @@ export function VideoStudio(): React.JSX.Element {
               roleName: task.role_name || undefined,
               shotIndex: task.shot_index && task.shot_index > 0 ? task.shot_index : undefined,
               source: task.source || "video_studio",
-              batchId: generateBatchId(),
+              batchId: task.batch_id || generateBatchId(),
               derivedFrom: task.derived_from,
               parentTaskId: task.parent_task_id || undefined,
               rootTaskId: task.root_task_id || undefined,
+              seriesId: task.series_id || undefined,
+              episodeId: task.episode_id || undefined,
+              shotId: task.shot_id || undefined,
+              workspaceDir: task.muse_workspace_dir || undefined,
             },
           );
           okCount++;
@@ -1910,6 +2002,27 @@ export function VideoStudio(): React.JSX.Element {
         value: activeStageVideo.upstream_session_id,
         mono: true,
         title: activeStageVideo.upstream_session_id,
+      });
+    }
+    if (activeStageVideo.muse_session_role) {
+      list.push({
+        label: "会话隔离",
+        value: formatMuseSessionRoleLabel(activeStageVideo.muse_session_role) || activeStageVideo.muse_session_role,
+      });
+    }
+    if (activeStageVideo.muse_workspace_dir) {
+      list.push({
+        label: "Workspace",
+        value: activeStageVideo.muse_workspace_dir,
+        mono: true,
+        title: `sandbox://${activeStageVideo.muse_workspace_dir.replace(/^\/+/, "")}`,
+      });
+    }
+    if (activeStageVideo.muse_binding_id) {
+      list.push({
+        label: "绑定 ID",
+        value: activeStageVideo.muse_binding_id,
+        mono: true,
       });
     }
     if (activeStageVideo.upstream_seq && activeStageVideo.upstream_seq > 0) {
@@ -2661,6 +2774,49 @@ export function VideoStudio(): React.JSX.Element {
               )}
             </div>
           )}
+
+          {/* ADR-0028: Meta Muse 轻量会话隔离与 Workspace 引用透传 */}
+          {isMuseModelSelected && (
+            <div className="rounded-xl border border-violet-500/30 bg-violet-500/5 p-2.5 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-violet-700 dark:text-violet-300 inline-flex items-center gap-1">
+                  <GitBranch className="w-3 h-3" />
+                  <span>Muse 隔离域</span>
+                </span>
+                <select
+                  value={museSessionMode}
+                  onChange={(e) =>
+                    setMuseSessionMode(e.target.value as "auto" | "sidechat" | "master")
+                  }
+                  className="px-1.5 py-0.5 rounded-md border z-border bg-transparent text-[10px] z-text focus:outline-none"
+                  title="默认自动编排：按工程/批次建立轻主聊与独立旁聊"
+                >
+                  <option value="auto">自动隔离（推荐）</option>
+                  <option value="sidechat">强制独立旁聊</option>
+                  <option value="master">使用轻主聊</option>
+                </select>
+              </div>
+              <div
+                className="text-[10px] z-text-muted font-mono truncate"
+                title={
+                  previewMuseSubmitScope
+                    ? `${previewMuseSubmitScope.scopeKey} -> ${previewMuseSubmitScope.sandboxDir}`
+                    : "提交时按新批次自动分配 studio:batch:{batch_id}"
+                }
+              >
+                {previewMuseSubmitScope
+                  ? `${previewMuseSubmitScope.scopeKey}`
+                  : "自动按本次批次隔离 (studio:batch:*)"}
+              </div>
+              <input
+                type="text"
+                value={museWorkspaceRefsInput}
+                onChange={(e) => setMuseWorkspaceRefsInput(e.target.value)}
+                placeholder="可选 Workspace 引用（sandbox://workspace/... 或 vault:id，逗号分隔）"
+                className="w-full text-[10px] font-mono rounded-lg p-input px-2 py-1.5 z-text"
+              />
+            </div>
+          )}
         </div>
 
         {/* 左栏底部固定提交按钮 */}
@@ -2843,6 +2999,22 @@ export function VideoStudio(): React.JSX.Element {
                 {activeStageVideo && isMuseVideoTask(activeStageVideo) && (
                   <span className="px-2 py-0.5 rounded-full border border-blue-500/35 bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-semibold">
                     Muse
+                  </span>
+                )}
+                {activeStageVideo?.muse_session_role && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-medium ${
+                      activeStageVideo.muse_session_role === "sidechat"
+                        ? "border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                        : "border-zinc-500/30 bg-zinc-500/10 z-text-sec"
+                    }`}
+                    title={
+                      activeStageVideo.muse_workspace_dir
+                        ? `Workspace: sandbox://${activeStageVideo.muse_workspace_dir.replace(/^\/+/, "")}`
+                        : "Muse 隔离会话"
+                    }
+                  >
+                    {formatMuseSessionRoleLabel(activeStageVideo.muse_session_role)}
                   </span>
                 )}
                 {activeStageChain.versions.map((ver, idx) => {
@@ -3733,6 +3905,23 @@ export function VideoStudio(): React.JSX.Element {
         <MuseChatModal
           anchorTask={refineAnchorTask}
           accounts={museAccounts}
+          scopeContext={
+            {
+              seriesId: refineAnchorTask.series_id || undefined,
+              projectId: refineAnchorTask.project_id || undefined,
+              projectTitle: refineAnchorTask.project_title || undefined,
+              episodeId: refineAnchorTask.episode_id || undefined,
+              shotId: refineAnchorTask.shot_id || undefined,
+              shotIndex: refineAnchorTask.shot_index || undefined,
+              batchId: refineAnchorTask.batch_id || undefined,
+              rootTaskId: refineAnchorTask.root_task_id || refineAnchorTask.task_id,
+              taskId: refineAnchorTask.task_id,
+              workspaceDir: refineAnchorTask.muse_workspace_dir || undefined,
+              bindingId: refineAnchorTask.muse_binding_id || undefined,
+              initialWorkspaceRefs:
+                parsedMuseWorkspaceRefs.length > 0 ? parsedMuseWorkspaceRefs : undefined,
+            } satisfies MuseScopeContext
+          }
           onClose={() => setRefineAnchorTask(null)}
           onConfirmed={async (res) => {
             await loadTasks();
@@ -3757,6 +3946,40 @@ export function VideoStudio(): React.JSX.Element {
         <MuseChatModal
           account={freeMuseAccount}
           accounts={museAccounts}
+          scopeContext={
+            previewMuseSubmitScope
+              ? ({
+                  scopeType: previewMuseSubmitScope.scopeType,
+                  scopeKey: previewMuseSubmitScope.scopeKey,
+                  seriesId: previewMuseSubmitScope.seriesId,
+                  projectId: previewMuseSubmitScope.projectId,
+                  projectTitle: previewMuseSubmitScope.projectTitle,
+                  episodeId: previewMuseSubmitScope.episodeId,
+                  episodeNumber: previewMuseSubmitScope.episodeNumber,
+                  shotId: previewMuseSubmitScope.shotId,
+                  shotIndex: previewMuseSubmitScope.shotIndex,
+                  batchId: previewMuseSubmitScope.batchId,
+                  rootTaskId: previewMuseSubmitScope.rootTaskId,
+                  workspaceDir: previewMuseSubmitScope.workspaceDir,
+                  initialWorkspaceRefs:
+                    parsedMuseWorkspaceRefs.length > 0 ? parsedMuseWorkspaceRefs : undefined,
+                } satisfies MuseScopeContext)
+              : activeStageVideo
+                ? ({
+                    seriesId: activeStageVideo.series_id || undefined,
+                    projectId: activeStageVideo.project_id || undefined,
+                    projectTitle: activeStageVideo.project_title || undefined,
+                    episodeId: activeStageVideo.episode_id || undefined,
+                    shotId: activeStageVideo.shot_id || undefined,
+                    shotIndex: activeStageVideo.shot_index || undefined,
+                    batchId: activeStageVideo.batch_id || undefined,
+                    rootTaskId: activeStageVideo.root_task_id || activeStageVideo.task_id,
+                    workspaceDir: activeStageVideo.muse_workspace_dir || undefined,
+                    initialWorkspaceRefs:
+                      parsedMuseWorkspaceRefs.length > 0 ? parsedMuseWorkspaceRefs : undefined,
+                  } satisfies MuseScopeContext)
+                : null
+          }
           onClose={() => setFreeMuseAccount(null)}
           onConfirmed={async (res) => {
             await loadTasks();
