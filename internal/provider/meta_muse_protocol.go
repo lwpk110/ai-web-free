@@ -24,6 +24,9 @@ type MuseUpstreamMeta struct {
 	UpstreamAssetURL  string `json:"upstream_asset_url,omitempty"`
 	ExpectedBytes     int64  `json:"expected_bytes,omitempty"`
 	UpstreamMeta      string `json:"upstream_meta,omitempty"`
+	MuseBindingID     string `json:"muse_binding_id,omitempty"`
+	MuseSessionRole   string `json:"muse_session_role,omitempty"`
+	MuseWorkspaceDir  string `json:"muse_workspace_dir,omitempty"`
 }
 
 type museProtoVideoAsset struct {

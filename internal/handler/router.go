@@ -86,6 +86,14 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		opsLogBuf = opslog.Global()
 	}
 
+	if deps.Registry != nil && deps.AuditLog != nil {
+		if mp, ok := deps.Registry.Get("meta_muse"); ok {
+			if museProv, ok := mp.(*provider.MetaMuseProvider); ok && museProv != nil {
+				museProv.SetAuditLogger(deps.AuditLog)
+			}
+		}
+	}
+
 	rt := &GatewayRuntime{
 		AccountPool:   accountPool,
 		ProxyPool:     proxyPool,
@@ -340,6 +348,11 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/video", adminHandler.MuseChatMaterializeVideo)
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/confirm", adminHandler.MuseChatConfirm)
 		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/close", adminHandler.MuseChatCloseSession)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/bindings", adminHandler.MuseChatListBindings)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/sidechats", adminHandler.MuseChatCreateSideChat)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/archive", adminHandler.MuseChatArchiveBinding)
+		adminGroup.POST("/providers/:provider/accounts/:id/muse-chat/bindings/:bindingID/rollover", adminHandler.MuseChatRolloverBinding)
+		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/workspace/files", adminHandler.MuseChatListWorkspaceFiles)
 		adminGroup.POST("/providers/:provider/pool/rebalance", adminHandler.RebalancePool)
 		adminGroup.POST("/providers/:provider/pool/probe-all", adminHandler.ProbeAllAccounts)
 		adminGroup.GET("/prompts", adminHandler.ListPrompts)

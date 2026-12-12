@@ -229,6 +229,12 @@ type VideoTask struct {
 	Source            string    `json:"source,omitempty"`
 	BatchID           string    `json:"batch_id,omitempty"`
 	DerivedFrom       []string  `json:"derived_from,omitempty"`
+	SeriesID          string    `json:"series_id,omitempty"`
+	EpisodeID         string    `json:"episode_id,omitempty"`
+	ShotID            string    `json:"shot_id,omitempty"`
+	MuseBindingID     string    `json:"muse_binding_id,omitempty"`
+	MuseSessionRole   string    `json:"muse_session_role,omitempty"`
+	MuseWorkspaceDir  string    `json:"muse_workspace_dir,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	CompletedAt       time.Time `json:"completed_at,omitempty"`
 }
@@ -1182,7 +1188,8 @@ func matchSemanticDemoVideo(prompt, model string) string {
 func (h *VideoHandler) applyMuseUpstreamMeta(taskID string, meta provider.MuseUpstreamMeta) {
 	if meta.VidID == "" && meta.AccountEmail == "" && meta.UpstreamSessionID == "" &&
 		meta.UpstreamMsgID == "" && meta.UpstreamSeq == 0 && meta.UpstreamAssetPath == "" &&
-		meta.UpstreamAssetURL == "" && meta.ExpectedBytes == 0 && meta.UpstreamMeta == "" {
+		meta.UpstreamAssetURL == "" && meta.ExpectedBytes == 0 && meta.UpstreamMeta == "" &&
+		meta.MuseBindingID == "" && meta.MuseSessionRole == "" && meta.MuseWorkspaceDir == "" {
 		return
 	}
 
@@ -1224,6 +1231,18 @@ func (h *VideoHandler) applyMuseUpstreamMeta(taskID string, meta provider.MuseUp
 		if meta.UpstreamMeta != "" {
 			cur.UpstreamMeta = meta.UpstreamMeta
 			updates["upstream_meta"] = meta.UpstreamMeta
+		}
+		if meta.MuseBindingID != "" {
+			cur.MuseBindingID = meta.MuseBindingID
+			updates["muse_binding_id"] = meta.MuseBindingID
+		}
+		if meta.MuseSessionRole != "" {
+			cur.MuseSessionRole = meta.MuseSessionRole
+			updates["muse_session_role"] = meta.MuseSessionRole
+		}
+		if meta.MuseWorkspaceDir != "" {
+			cur.MuseWorkspaceDir = meta.MuseWorkspaceDir
+			updates["muse_workspace_dir"] = meta.MuseWorkspaceDir
 		}
 	}
 	h.mu.Unlock()
@@ -1677,9 +1696,15 @@ type MuseConfirmedVideoParams struct {
 	ProjectTitle string
 	RoleName     string
 	ShotIndex    int
-	Source       string
-	BatchID      string
-	DerivedFrom  []string
+	Source            string
+	BatchID           string
+	DerivedFrom       []string
+	SeriesID          string
+	EpisodeID         string
+	ShotID            string
+	MuseBindingID     string
+	MuseSessionRole   string
+	MuseWorkspaceDir  string
 }
 
 // RegisterConfirmedMuseVideo 将在 Muse Chat 中交互调优并确认定稿的视频登记至系统视频任务库。
@@ -1732,6 +1757,12 @@ func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfi
 	source := strings.TrimSpace(params.Source)
 	batchID := strings.TrimSpace(params.BatchID)
 	derivedFrom := db.NormalizeDerivedFrom(params.DerivedFrom)
+	seriesID := strings.TrimSpace(params.SeriesID)
+	episodeID := strings.TrimSpace(params.EpisodeID)
+	shotID := strings.TrimSpace(params.ShotID)
+	museBindingID := strings.TrimSpace(params.MuseBindingID)
+	museSessionRole := strings.TrimSpace(params.MuseSessionRole)
+	museWorkspaceDir := strings.TrimSpace(params.MuseWorkspaceDir)
 
 	if parentTaskID != "" {
 		var parentTask *VideoTask
@@ -1796,6 +1827,18 @@ func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfi
 			}
 			if len(derivedFrom) == 0 && len(parentTask.DerivedFrom) > 0 {
 				derivedFrom = append([]string(nil), parentTask.DerivedFrom...)
+			}
+			if seriesID == "" {
+				seriesID = parentTask.SeriesID
+			}
+			if episodeID == "" {
+				episodeID = parentTask.EpisodeID
+			}
+			if shotID == "" {
+				shotID = parentTask.ShotID
+			}
+			if museWorkspaceDir == "" {
+				museWorkspaceDir = parentTask.MuseWorkspaceDir
 			}
 		} else {
 			if rootTaskID == "" {
@@ -1879,6 +1922,12 @@ func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfi
 		Source:            source,
 		BatchID:           batchID,
 		DerivedFrom:       derivedFrom,
+		SeriesID:          seriesID,
+		EpisodeID:         episodeID,
+		ShotID:            shotID,
+		MuseBindingID:     museBindingID,
+		MuseSessionRole:   museSessionRole,
+		MuseWorkspaceDir:  museWorkspaceDir,
 		CreatedAt:         now,
 		CompletedAt:       now,
 	}
@@ -1924,6 +1973,12 @@ func (h *VideoHandler) RegisterConfirmedMuseVideoWithProvenance(params MuseConfi
 			Source:            task.Source,
 			BatchID:           task.BatchID,
 			DerivedFrom:       task.DerivedFrom,
+			SeriesID:          task.SeriesID,
+			EpisodeID:         task.EpisodeID,
+			ShotID:            task.ShotID,
+			MuseBindingID:     task.MuseBindingID,
+			MuseSessionRole:   task.MuseSessionRole,
+			MuseWorkspaceDir:  task.MuseWorkspaceDir,
 			CreatedAt:         now,
 			CompletedAt:       &completedAt,
 		}
@@ -2097,6 +2152,12 @@ func videoTaskFromRecord(r db.VideoTaskRecord) *VideoTask {
 		Source:            r.Source,
 		BatchID:           r.BatchID,
 		DerivedFrom:       append([]string(nil), r.DerivedFrom...),
+		SeriesID:          r.SeriesID,
+		EpisodeID:         r.EpisodeID,
+		ShotID:            r.ShotID,
+		MuseBindingID:     r.MuseBindingID,
+		MuseSessionRole:   r.MuseSessionRole,
+		MuseWorkspaceDir:  r.MuseWorkspaceDir,
 		CreatedAt:         r.CreatedAt,
 	}
 	if r.CompletedAt != nil {

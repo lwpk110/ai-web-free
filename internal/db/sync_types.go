@@ -406,6 +406,9 @@ func DefaultSyncTables() []SyncTableSpec {
 		NewTypedSyncTable[SystemSettingRecord](),
 		NewTypedSyncTable[AssetCollection](),
 		NewTypedSyncTable[UserAsset](SyncTableOptions{HasBlobData: true}),
+		NewTypedSyncTable[MuseSessionBindingRecord](),
+		NewTypedSyncTable[MuseWorkspaceSyncCacheRecord](),
+		NewTypedSyncTable[MuseWorkspaceManifestRecord](),
 	}
 }
 

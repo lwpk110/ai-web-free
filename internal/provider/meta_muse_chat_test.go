@@ -32,8 +32,17 @@ type mockMuseChatTransport struct {
 	sendOutcome  *museChatSendOutcome
 	sendErr      error
 	materialize  func(video MuseChatVideo) (MuseChatVideo, error)
-	closedIDs    []string
-	sentRequests []MuseChatSendRequest
+	closedIDs      []string
+	sentRequests   []MuseChatSendRequest
+	createSessFn   func(ctx context.Context, sess *metaMuseSession, req MuseCreateSessionRequest) (MuseChatSession, error)
+	archiveSessFn  func(ctx context.Context, sess *metaMuseSession, upstreamSessionID string) error
+	listWSFilesFn  func(ctx context.Context, sess *metaMuseSession, workspaceDir string) ([]MuseWorkspaceFile, error)
+	writeWSFileFn  func(ctx context.Context, sess *metaMuseSession, workspacePath string, data []byte, mimeType string) error
+	statWSFileFn   func(ctx context.Context, sess *metaMuseSession, workspacePath string) (*MuseWorkspaceFile, error)
+	createdReqs    []MuseCreateSessionRequest
+	archivedIDs    []string
+	writtenWSFiles map[string][]byte
+	seqCounter     int
 }
 
 func (m *mockMuseChatTransport) ListSessions(_ context.Context, _ *metaMuseSession) ([]MuseChatSession, error) {
@@ -100,6 +109,108 @@ func (m *mockMuseChatTransport) CloseSession(accountID string) error {
 	defer m.mu.Unlock()
 	m.closedIDs = append(m.closedIDs, accountID)
 	return nil
+}
+
+func (m *mockMuseChatTransport) CreateSession(ctx context.Context, sess *metaMuseSession, req MuseCreateSessionRequest) (MuseChatSession, error) {
+	m.mu.Lock()
+	m.createdReqs = append(m.createdReqs, req)
+	fn := m.createSessFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sess, req)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seqCounter++
+	sid := strings.TrimSpace(req.Kind) + "-sess-" + string(rune('a'+((m.seqCounter-1)%26)))
+	if req.IsSideChat {
+		sid = "sidechat-" + strings.ReplaceAll(time.Now().UTC().Format("150405.000000"), ".", "") + "-" + string(rune('0'+(m.seqCounter%10)))
+	} else {
+		sid = "thread-" + strings.ReplaceAll(time.Now().UTC().Format("150405.000000"), ".", "") + "-" + string(rune('0'+(m.seqCounter%10)))
+	}
+	s := MuseChatSession{
+		SessionID:       sid,
+		Title:           req.Title,
+		IsPrimary:       false,
+		IsThread:        true,
+		CanSendMessages: true,
+	}
+	m.sessions = append(m.sessions, s)
+	return s, nil
+}
+
+func (m *mockMuseChatTransport) ArchiveSession(ctx context.Context, sess *metaMuseSession, upstreamSessionID string) error {
+	m.mu.Lock()
+	m.archivedIDs = append(m.archivedIDs, upstreamSessionID)
+	fn := m.archiveSessFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sess, upstreamSessionID)
+	}
+	return nil
+}
+
+func (m *mockMuseChatTransport) ListWorkspaceFiles(ctx context.Context, sess *metaMuseSession, workspaceDir string) ([]MuseWorkspaceFile, error) {
+	m.mu.Lock()
+	fn := m.listWSFilesFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sess, workspaceDir)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []MuseWorkspaceFile
+	for p, data := range m.writtenWSFiles {
+		if workspaceDir == "" || strings.HasPrefix(p, strings.TrimRight(workspaceDir, "/")+"/") || p == workspaceDir {
+			out = append(out, MuseWorkspaceFile{
+				Path:       p,
+				SandboxURI: ToSandboxWorkspaceURI(p),
+				Size:       int64(len(data)),
+				Synced:     true,
+				Source:     MuseWorkspaceSourceNoiseFS,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (m *mockMuseChatTransport) WriteWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string, data []byte, mimeType string) error {
+	m.mu.Lock()
+	fn := m.writeWSFileFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sess, workspacePath, data, mimeType)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.writtenWSFiles == nil {
+		m.writtenWSFiles = make(map[string][]byte)
+	}
+	cp := append([]byte(nil), data...)
+	m.writtenWSFiles[normalizeMuseWorkspacePath(workspacePath, "")] = cp
+	return nil
+}
+
+func (m *mockMuseChatTransport) StatWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string) (*MuseWorkspaceFile, error) {
+	m.mu.Lock()
+	fn := m.statWSFileFn
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sess, workspacePath)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	np := normalizeMuseWorkspacePath(workspacePath, "")
+	if data, ok := m.writtenWSFiles[np]; ok {
+		return &MuseWorkspaceFile{
+			Path:       np,
+			SandboxURI: ToSandboxWorkspaceURI(np),
+			Size:       int64(len(data)),
+			Synced:     true,
+			Source:     MuseWorkspaceSourceNoiseFS,
+		}, nil
+	}
+	return nil, os.ErrNotExist
 }
 
 func TestParseMuseChatSessionsAndEvents(t *testing.T) {
