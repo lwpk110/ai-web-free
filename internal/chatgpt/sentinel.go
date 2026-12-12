@@ -178,6 +178,10 @@ func InitSentinelWithState(client httpclient.HttpClient, account *accounts.Accou
 	requirementsToken := proofConfig.RequirementsToken()
 
 	prepare, status, err := POSTSentinelPrepareWithState(client, account, requirementsToken, state)
+	if IsDebugSentinel() {
+		fmt.Printf("[sentinel-prepare] status=%d err=%v force_login=%v pow=%v turnstile=%v so=%v\n",
+			status, err, prepare != nil && prepare.ForceLogin, prepare != nil && prepare.Proof.Required, prepare != nil && prepare.Turnstile.DX != "", prepare != nil && prepare.So.Required)
+	}
 	if err != nil {
 		if account.Type == accounts.TypeNoAuth && status == http.StatusUnauthorized && retry < 2 {
 			time.Sleep(time.Second * 2)
@@ -237,6 +241,10 @@ func InitSentinelWithState(client httpclient.HttpClient, account *accounts.Accou
 	}
 
 	finalize, status, err := POSTSentinelFinalizeWithState(client, account, prepare.PrepareToken, proofToken, turnstileToken, state)
+	if IsDebugSentinel() {
+		fmt.Printf("[sentinel-finalize] status=%d err=%v token_present=%v\n",
+			status, err, finalize != nil && finalize.Token != "")
+	}
 	if err != nil {
 		if account.Type == accounts.TypeNoAuth && status == http.StatusUnauthorized && retry < 2 {
 			time.Sleep(time.Second * 2)

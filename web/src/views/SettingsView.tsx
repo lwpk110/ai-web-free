@@ -203,9 +203,13 @@ export const SettingsView: React.FC = () => {
       setDirtyMap({});
       setRevealedMap({});
       setPlainVisible({});
+      const restartKeys = resp.requires_restart_keys ?? [];
       setNotice({
-        type: "success",
-        text: `已保存 ${dirtyKeys.length} 项配置（scope=${resp.scope}），内存配置、多供应商引擎与热池策略已零重启同步生效`,
+        type: restartKeys.length > 0 ? "info" : "success",
+        text:
+          restartKeys.length > 0
+            ? `已保存 ${dirtyKeys.length} 项配置（scope=${resp.scope}），其中 ${restartKeys.join("、")} 需重启进程生效，其余已实时热重载生效`
+            : `已保存 ${dirtyKeys.length} 项配置（scope=${resp.scope}），全部已实时热生效（无需重启）`,
       });
     } catch (e) {
       setNotice({
@@ -299,12 +303,14 @@ export const SettingsView: React.FC = () => {
         delete next[item.key];
         return next;
       });
+      const restartKeys = resp.requires_restart_keys ?? [];
+      const restartSuffix = restartKeys.length > 0 ? "（需重启进程生效）" : "，已实时热重载生效";
       setNotice({
-        type: "success",
+        type: restartKeys.length > 0 ? "info" : "success",
         text:
           scope === "global"
-            ? `${item.label} (${item.key}) 已恢复为环境变量 / 代码默认值`
-            : `${item.label} (${item.key}) 已取消 ${scope} 覆盖，自动继承全局配置`,
+            ? `${item.label} (${item.key}) 已恢复为环境变量 / 代码默认值${restartSuffix}`
+            : `${item.label} (${item.key}) 已取消 ${scope} 覆盖，自动继承全局配置${restartSuffix}`,
       });
     } catch (e) {
       setNotice({
@@ -334,9 +340,13 @@ export const SettingsView: React.FC = () => {
       setRevealedMap({});
       setImportOpen(false);
       setImportText("");
+      const restartKeys = resp.requires_restart_keys ?? [];
       setNotice({
-        type: "success",
-        text: `已批量解析并导入 .env 配置至 ${resp.scope}，网关与号池参数已热重载生效`,
+        type: restartKeys.length > 0 ? "info" : "success",
+        text:
+          restartKeys.length > 0
+            ? `已批量解析并导入 .env 配置至 ${resp.scope}（其中 ${restartKeys.join("、")} 需重启进程生效，其余已实时热重载生效）`
+            : `已批量解析并导入 .env 配置至 ${resp.scope}，网关、后台开关与号池参数已实时热重载生效`,
       });
     } catch (e) {
       setNotice({
@@ -831,6 +841,31 @@ export const SettingsView: React.FC = () => {
                                 )}
                               </button>
                               {sourceBadge(item)}
+                              {!item.read_only && (
+                                item.requires_restart ? (
+                                  <span
+                                    title="该配置涉及底层路径或引导参数，保存后需重启进程生效"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/12 text-amber-600 dark:text-amber-300 border border-amber-500/25"
+                                  >
+                                    <RotateCcw size={9} /> 需重启生效
+                                  </span>
+                                ) : (
+                                  <span
+                                    title="保存后立即同步内存配置与后台调度器，无需重启"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25"
+                                  >
+                                    <Zap size={9} /> 实时热生效
+                                  </span>
+                                )
+                              )}
+                              {item.read_only && (
+                                <span
+                                  title="仅在 .env 中配置，修改后需重启进程"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/20"
+                                >
+                                  需重启生效
+                                </span>
+                              )}
                               {scope === "global" && item.profile_overridable && !item.read_only && (
                                 <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] z-text-muted border z-border">
                                   支持分环境覆盖

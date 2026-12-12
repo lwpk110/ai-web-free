@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -26,6 +27,7 @@ var BaseURL string
 var (
 	API_REVERSE_PROXY   = os.Getenv("API_REVERSE_PROXY")
 	FILES_REVERSE_PROXY = os.Getenv("FILES_REVERSE_PROXY")
+	debugSentinel       atomic.Bool
 	// oaiDeviceID / oaiSessionID 进程启动时随机生成。
 	// 每次进程启动都重新生成,保持"每次运行都是新设备"的风控画像,
 	// 避免多个进程/部署共享同一个指纹导致关联降权。
@@ -41,6 +43,16 @@ var (
 	cachedDpl          = "dpl=baf36960d05dde6d8b941194fa4093fb5cb78c6a"
 	cachedRequireProof = ""
 )
+
+// SetDebugSentinel 热切换 Sentinel 过盾调试日志开关。
+func SetDebugSentinel(enabled bool) {
+	debugSentinel.Store(enabled)
+}
+
+// IsDebugSentinel 返回当前是否启用 Sentinel 调试日志。
+func IsDebugSentinel() bool {
+	return debugSentinel.Load()
+}
 
 func init() {
 	_ = godotenv.Load(".env")

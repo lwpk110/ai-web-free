@@ -75,6 +75,21 @@ func NewRingBuffer(capacity int, filePath string, maxMB int) *RingBuffer {
 	}
 }
 
+// Reconfigure 热更新审计日志的 JSONL 落盘路径与单文件轮转体积上限（MB）。
+func (r *RingBuffer) Reconfigure(filePath string, maxMB int) {
+	if r == nil {
+		return
+	}
+	maxBytes := int64(maxMB) * 1024 * 1024
+	if maxBytes <= 0 {
+		maxBytes = 10 * 1024 * 1024
+	}
+	r.mu.Lock()
+	r.filePath = strings.TrimSpace(filePath)
+	r.maxBytes = maxBytes
+	r.mu.Unlock()
+}
+
 // Record 写入一条结构化日志或运维事件。
 func (r *RingBuffer) Record(e Entry) Entry {
 	if r == nil {

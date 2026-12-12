@@ -34,11 +34,12 @@ type dashScopeKey struct {
 
 // DashScopeProvider 阿里云百炼多模态号池与 CosyVoice 语音/万相生图/Wan 视频插件
 type DashScopeProvider struct {
-	mu      sync.RWMutex
-	baseURL string
-	keys    []*dashScopeKey
-	idx     int
-	client  *http.Client
+	mu         sync.RWMutex
+	baseURL    string
+	keys       []*dashScopeKey
+	configKeys map[string]bool
+	idx        int
+	client     *http.Client
 }
 
 // NewDashScopeProvider 创建阿里云百炼 Provider
@@ -99,6 +100,82 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 		}
 	}
 	return added
+}
+
+// SyncConfigKeys 按系统配置同步阿里云百炼 Key（新增未存在条目，移除仅由旧系统配置注入且已删除的条目，保留手工导入 Key）。
+func (p *DashScopeProvider) SyncConfigKeys(keys []string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	type parsedKey struct {
+		key  string
+		wsID string
+	}
+	desired := make(map[string]bool, len(keys))
+	ordered := make([]parsedKey, 0, len(keys))
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		trimmed = strings.TrimPrefix(trimmed, "Bearer ")
+		if trimmed == "" {
+			continue
+		}
+		keyVal := trimmed
+		wsID := ""
+		if strings.Contains(trimmed, "#") {
+			parts := strings.SplitN(trimmed, "#", 2)
+			keyVal = strings.TrimSpace(parts[0])
+			wsID = strings.TrimSpace(parts[1])
+		}
+		if keyVal != "" && !desired[keyVal] {
+			desired[keyVal] = true
+			ordered = append(ordered, parsedKey{key: keyVal, wsID: wsID})
+		}
+	}
+
+	next := make([]*dashScopeKey, 0, len(p.keys)+len(ordered))
+	existing := make(map[string]bool, len(p.keys))
+	nextConfigKeys := make(map[string]bool, len(ordered))
+	for _, k := range p.keys {
+		if k == nil {
+			continue
+		}
+		if p.configKeys[k.Key] && !desired[k.Key] {
+			continue
+		}
+		next = append(next, k)
+		existing[k.Key] = true
+		if p.configKeys[k.Key] && desired[k.Key] {
+			nextConfigKeys[k.Key] = true
+		}
+	}
+
+	remarksMap := loadProviderRemarksMap("dashscope")
+	for _, entry := range ordered {
+		if existing[entry.key] {
+			continue
+		}
+		item := &dashScopeKey{
+			Key:         entry.key,
+			WorkspaceID: entry.wsID,
+		}
+		if remarksMap != nil {
+			item.Remark = remarksMap[stableProviderCredID("dashscope", entry.key)]
+		}
+		next = append(next, item)
+		existing[entry.key] = true
+		nextConfigKeys[entry.key] = true
+	}
+
+	p.keys = next
+	p.configKeys = nextConfigKeys
+	if len(p.keys) == 0 {
+		p.idx = 0
+	} else {
+		p.idx = p.idx % len(p.keys)
+	}
 }
 
 func (p *DashScopeProvider) nextKey() (*dashScopeKey, int, error) {

@@ -4020,6 +4020,8 @@ export interface SystemSettingItem {
   is_featured: boolean;
   profile_overridable: boolean;
   read_only: boolean;
+  hot_reloadable: boolean;
+  requires_restart: boolean;
   effective_value: string;
   scope_value: string;
   global_value: string;
@@ -4037,6 +4039,7 @@ export interface SystemSettingsResponse {
   available_scopes: string[];
   items: SystemSettingItem[];
   bootstrap_env_template: string;
+  requires_restart_keys?: string[];
 }
 
 export async function fetchSystemSettings(scope = "global"): Promise<SystemSettingsResponse> {

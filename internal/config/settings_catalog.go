@@ -22,11 +22,13 @@ type SettingSpec struct {
 	IsFeatured         bool   `json:"is_featured"`
 	ProfileOverridable bool   `json:"profile_overridable"`
 	ReadOnlyBootstrap  bool   `json:"read_only"`
+	HotReloadable      bool   `json:"hot_reloadable"`
+	RequiresRestart    bool   `json:"requires_restart"`
 }
 
 // Catalog 返回平台全量系统配置元数据清单（按分类与展示优先级排序）。
 func Catalog() []SettingSpec {
-	return []SettingSpec{
+	items := []SettingSpec{
 		// ─── 1. 多模态云端 Key & 通道 (multimodal) ──────────────────────
 		{
 			Key:          "SILICONFLOW_API_KEY",
@@ -431,8 +433,8 @@ func Catalog() []SettingSpec {
 		},
 		{
 			Key:          "FREE_ACCOUNTS",
-			Label:        "启动生成匿名免登设备账号",
-			Description:  "开启后冷启动自动生成一批免登 UUID 匿名号用于免费兜底对话。",
+			Label:        "自动生成匿名免登设备账号",
+			Description:  "开启后自动生成一批免登 UUID 匿名号用于免费兜底对话（保存后立即按数量补充）。",
 			GroupTitle:   "账号自动运维与提示词广场",
 			Category:     "pool",
 			Type:         "bool",
@@ -441,7 +443,7 @@ func Catalog() []SettingSpec {
 		{
 			Key:          "FREE_ACCOUNTS_NUM",
 			Label:        "匿名免登设备账号生成数量",
-			Description:  "FREE_ACCOUNTS=true 时生成的免登设备账号数量。",
+			Description:  "FREE_ACCOUNTS=true 时生成的免登设备账号数量（保存后即时按缺口补齐）。",
 			GroupTitle:   "账号自动运维与提示词广场",
 			Category:     "pool",
 			Type:         "int",
@@ -461,12 +463,13 @@ func Catalog() []SettingSpec {
 		{
 			Key:                "STORAGE_DIR",
 			Label:              "本地多媒体缓存目录",
-			Description:        "生图、音频与短剧素材的本地磁盘存储路径。",
+			Description:        "生图、音频与短剧素材的本地磁盘存储路径（保存后需重启服务生效）。",
 			GroupTitle:         "本地存储与审计日志",
 			Category:           "storage",
 			Type:               "string",
 			DefaultValue:       "data/storage",
 			ProfileOverridable: true,
+			RequiresRestart:    true,
 		},
 		{
 			Key:                "AUDIT_LOG_FILE",
@@ -603,6 +606,13 @@ func Catalog() []SettingSpec {
 			ReadOnlyBootstrap: true,
 		},
 	}
+	for i := range items {
+		if items[i].ReadOnlyBootstrap {
+			items[i].RequiresRestart = true
+		}
+		items[i].HotReloadable = !items[i].ReadOnlyBootstrap && !items[i].RequiresRestart
+	}
+	return items
 }
 
 // FindSettingSpec 按变量名查找配置元数据定义。

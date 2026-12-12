@@ -23,6 +23,7 @@ type qiniuListCacheEntry struct {
 // L2: 七牛云对象存储 (QiniuClient)，持久备份源、跨机器迁移按需回填
 type TieredStorageEngine struct {
 	local             *LocalStorageEngine
+	qiniuMu           sync.RWMutex
 	qiniu             *QiniuClient
 	asyncUp           bool
 	listMu            sync.RWMutex
@@ -42,7 +43,10 @@ func NewTieredStorageEngine(local *LocalStorageEngine, qiniu *QiniuClient) *Tier
 }
 
 func (t *TieredStorageEngine) Type() string {
-	return "tiered_qiniu"
+	if t.GetQiniuClient() != nil {
+		return "tiered_qiniu"
+	}
+	return "local"
 }
 
 func (t *TieredStorageEngine) BaseDir() string {
@@ -71,12 +75,33 @@ func (t *TieredStorageEngine) GetLocalStorage() *LocalStorageEngine {
 }
 
 func (t *TieredStorageEngine) GetQiniuClient() *QiniuClient {
+	if t == nil {
+		return nil
+	}
+	t.qiniuMu.RLock()
+	defer t.qiniuMu.RUnlock()
 	return t.qiniu
+}
+
+// SetQiniuClient 热更新七牛云对象存储客户端并清空远端列表缓存。
+func (t *TieredStorageEngine) SetQiniuClient(client *QiniuClient) {
+	if t == nil {
+		return
+	}
+	t.qiniuMu.Lock()
+	t.qiniu = client
+	t.qiniuMu.Unlock()
+
+	t.listMu.Lock()
+	t.listCache = make(map[string]qiniuListCacheEntry)
+	t.listRefreshActive = make(map[string]bool)
+	t.listMu.Unlock()
 }
 
 // QiniuObjectURL 检查对象是否存在于七牛云并返回对应的云端 URL（优先复用 listedSet 缓存以避开逐条 STAT 请求）。
 func (t *TieredStorageEngine) QiniuObjectURL(ctx context.Context, relPath string, listedSet map[string]bool) (string, bool) {
-	if t == nil || t.qiniu == nil {
+	qiniu := t.GetQiniuClient()
+	if t == nil || qiniu == nil {
 		return "", false
 	}
 	normalized := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"), "/")
@@ -93,7 +118,7 @@ func (t *TieredStorageEngine) QiniuObjectURL(ctx context.Context, relPath string
 		for _, k := range keysToTry {
 			norm := strings.TrimPrefix(k, "storage/")
 			if listedSet[k] || listedSet[norm] {
-				if u := t.qiniu.DownloadURL(k); u != "" {
+				if u := qiniu.DownloadURL(k); u != "" {
 					return u, true
 				}
 				return "/storage/" + norm, true
@@ -101,8 +126,8 @@ func (t *TieredStorageEngine) QiniuObjectURL(ctx context.Context, relPath string
 		}
 	}
 	for _, k := range keysToTry {
-		if t.qiniu.Exists(ctx, k) {
-			if u := t.qiniu.DownloadURL(k); u != "" {
+		if qiniu.Exists(ctx, k) {
+			if u := qiniu.DownloadURL(k); u != "" {
 				return u, true
 			}
 			return "/storage/" + strings.TrimPrefix(k, "storage/"), true
@@ -148,7 +173,8 @@ func (t *TieredStorageEngine) SaveInCategory(ctx context.Context, category, id s
 	t.invalidateListCache(relPath)
 
 	// 2. 双写异步备份至七牛云 (Key 固定规范: storage/<category>/<filename>)
-	if t.qiniu != nil && len(data) > 0 {
+	qiniu := t.GetQiniuClient()
+	if qiniu != nil && len(data) > 0 {
 		normalizedRel := strings.ReplaceAll(relPath, "\\", "/")
 		qiniuKey := "storage/" + normalizedRel
 		if t.asyncUp {
@@ -157,10 +183,10 @@ func (t *TieredStorageEngine) SaveInCategory(ctx context.Context, category, id s
 			go func() {
 				uploadCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
-				_, _ = t.qiniu.Upload(uploadCtx, qiniuKey, dataCopy, mimeType)
+				_, _ = qiniu.Upload(uploadCtx, qiniuKey, dataCopy, mimeType)
 			}()
 		} else {
-			_, _ = t.qiniu.Upload(ctx, qiniuKey, data, mimeType)
+			_, _ = qiniu.Upload(ctx, qiniuKey, data, mimeType)
 		}
 	}
 
@@ -174,7 +200,7 @@ func (t *TieredStorageEngine) Read(ctx context.Context, path string) ([]byte, er
 	}
 
 	// 2. 本地未命中（换机或本地缓存已清理），从七牛云按需回填
-	if t.qiniu != nil {
+	if qiniu := t.GetQiniuClient(); qiniu != nil {
 		normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
 		keysToTry := []string{normalized}
 		if !strings.HasPrefix(normalized, "storage/") {
@@ -186,7 +212,7 @@ func (t *TieredStorageEngine) Read(ctx context.Context, path string) ([]byte, er
 		var data []byte
 		var err error
 		for _, qKey := range keysToTry {
-			data, err = t.qiniu.Download(ctx, qKey)
+			data, err = qiniu.Download(ctx, qKey)
 			if err == nil && len(data) > 0 {
 				break
 			}
@@ -216,11 +242,11 @@ func (t *TieredStorageEngine) Read(ctx context.Context, path string) ([]byte, er
 func (t *TieredStorageEngine) Delete(ctx context.Context, path string) error {
 	_ = t.local.Delete(ctx, path)
 	t.invalidateListCache(path)
-	if t.qiniu != nil {
+	if qiniu := t.GetQiniuClient(); qiniu != nil {
 		normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
-		_ = t.qiniu.Delete(ctx, normalized)
+		_ = qiniu.Delete(ctx, normalized)
 		if !strings.HasPrefix(normalized, "storage/") {
-			_ = t.qiniu.Delete(ctx, "storage/"+normalized)
+			_ = qiniu.Delete(ctx, "storage/"+normalized)
 		}
 	}
 	return nil
@@ -230,12 +256,12 @@ func (t *TieredStorageEngine) Exists(ctx context.Context, path string) bool {
 	if t.local.Exists(ctx, path) {
 		return true
 	}
-	if t.qiniu != nil {
+	if qiniu := t.GetQiniuClient(); qiniu != nil {
 		normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
-		if t.qiniu.Exists(ctx, normalized) {
+		if qiniu.Exists(ctx, normalized) {
 			return true
 		}
-		if !strings.HasPrefix(normalized, "storage/") && t.qiniu.Exists(ctx, "storage/"+normalized) {
+		if !strings.HasPrefix(normalized, "storage/") && qiniu.Exists(ctx, "storage/"+normalized) {
 			return true
 		}
 	}
@@ -243,18 +269,19 @@ func (t *TieredStorageEngine) Exists(ctx context.Context, path string) bool {
 }
 
 func (t *TieredStorageEngine) fetchQiniuPrefix(ctx context.Context, normalized string) []string {
-	if t.qiniu == nil {
+	qiniu := t.GetQiniuClient()
+	if qiniu == nil {
 		return nil
 	}
 	listCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 
 	var collected []string
-	if qItems, err := t.qiniu.List(listCtx, normalized, 1000); err == nil {
+	if qItems, err := qiniu.List(listCtx, normalized, 1000); err == nil {
 		collected = append(collected, qItems...)
 	}
 	if !strings.HasPrefix(normalized, "storage/") {
-		if qItems, err := t.qiniu.List(listCtx, "storage/"+normalized, 1000); err == nil {
+		if qItems, err := qiniu.List(listCtx, "storage/"+normalized, 1000); err == nil {
 			collected = append(collected, qItems...)
 		}
 	}
@@ -271,7 +298,7 @@ func (t *TieredStorageEngine) fetchQiniuPrefix(ctx context.Context, normalized s
 }
 
 func (t *TieredStorageEngine) refreshQiniuPrefixAsync(normalized string) {
-	if t.qiniu == nil {
+	if t.GetQiniuClient() == nil {
 		return
 	}
 	t.listMu.Lock()
@@ -314,7 +341,7 @@ func (t *TieredStorageEngine) ListPrefix(ctx context.Context, prefix string) ([]
 			add(item)
 		}
 	}
-	if t.qiniu != nil {
+	if t.GetQiniuClient() != nil {
 		normalized := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
 		t.listMu.RLock()
 		entry, hasCache := t.listCache[normalized]

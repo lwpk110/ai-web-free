@@ -8,11 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"ai-web-free/internal/accounts"
-	"ai-web-free/internal/chatgpt"
 	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
-	"ai-web-free/internal/provider"
+	"ai-web-free/internal/storage"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -43,6 +41,8 @@ type SystemSettingView struct {
 	IsFeatured         bool   `json:"is_featured"`
 	ProfileOverridable bool   `json:"profile_overridable"`
 	ReadOnly           bool   `json:"read_only"`
+	HotReloadable      bool   `json:"hot_reloadable"`
+	RequiresRestart    bool   `json:"requires_restart"`
 	EffectiveValue     string `json:"effective_value"`
 	ScopeValue         string `json:"scope_value"`
 	GlobalValue        string `json:"global_value"`
@@ -74,7 +74,7 @@ func (h *AdminHandler) settingsSecret() string {
 	return config.ResolveSettingsSecret(h.cfg)
 }
 
-// ReloadSystemSettings 从数据库加载最新系统配置，按优先级覆盖内存 *config.Config 并触发各组件热重载。
+// ReloadSystemSettings 从数据库加载最新系统配置，按优先级覆盖内存 *config.Config 并触发各组件与后台控制器热重载。
 func (h *AdminHandler) ReloadSystemSettings() {
 	database := h.settingsDB()
 	if database == nil {
@@ -91,36 +91,25 @@ func (h *AdminHandler) ReloadSystemSettings() {
 
 	effective, _ := config.BuildEffectiveMap(globalVals, profileVals)
 	config.ApplyEffectiveMap(h.cfg, effective)
-	if h.cfg != nil {
-		h.cfg.ApplyRuntimePaths(config.ActiveRuntimePaths())
-		if strings.TrimSpace(h.cfg.BaseURL) != "" {
-			chatgpt.BaseURL = strings.TrimSpace(h.cfg.BaseURL)
-		}
-		chatgpt.API_REVERSE_PROXY = h.cfg.APIReverseProxy
-		chatgpt.FILES_REVERSE_PROXY = h.cfg.FilesReverseProxy
-	}
 
-	if h.registry != nil && h.cfg != nil {
-		provider.ApplyConfig(h.registry, h.cfg)
+	var storageEng storage.StorageEngine
+	var ctrl *RuntimeController
+	if h.runtime != nil {
+		storageEng = h.runtime.StorageEngine
+		ctrl = h.runtime.RuntimeController
 	}
-
-	if pool := h.accountPool(); pool != nil {
-		for _, acctType := range []accounts.AccountType{accounts.TypeFree, accounts.TypePUID} {
-			pc := config.LoadPoolPolicy("chatgpt", acctType.String())
-			pool.SetPolicy(acctType, accounts.PoolPolicy{
-				ActiveTarget:   pc.ActiveTarget,
-				MinHealthy:     pc.MinHealthy,
-				MaxActive:      pc.MaxActive,
-				RotateInterval: pc.RotateInterval,
-				RotateRatio:    pc.RotateRatio,
-				ActivateBatch:  pc.ActivateBatch,
-			})
-		}
-		pool.Rebalance()
-	}
-
-	if h.proxyPool != nil && h.cfg != nil && h.cfg.ProxyURL != "" && !h.proxyPool.Contains(h.cfg.ProxyURL) {
-		h.proxyPool.Replace(append(h.proxyPool.List(), h.cfg.ProxyURL))
+	ApplyNonSchedulerRuntimeSettings(RuntimeApplyDeps{
+		AccountPool:   h.accountPool(),
+		ProxyPool:     h.proxyPool,
+		Registry:      h.registry,
+		Config:        h.cfg,
+		KamiWorker:    h.kamiWorker(),
+		AuditLog:      h.auditLog(),
+		DB:            database,
+		StorageEngine: storageEng,
+	})
+	if ctrl != nil {
+		ctrl.Reconcile(h.cfg)
 	}
 }
 
@@ -271,6 +260,8 @@ func (h *AdminHandler) buildSystemSettingsPayload(reqScope string) gin.H {
 			IsFeatured:         spec.IsFeatured,
 			ProfileOverridable: spec.ProfileOverridable,
 			ReadOnly:           spec.ReadOnlyBootstrap,
+			HotReloadable:      spec.HotReloadable,
+			RequiresRestart:    spec.RequiresRestart,
 			EffectiveValue:     dispEff,
 			ScopeValue:         dispScope,
 			GlobalValue:        dispGlobal,
@@ -393,6 +384,7 @@ func (h *AdminHandler) UpdateSystemSettings(c *gin.Context) {
 	var scopeItems []db.SystemSettingUpsertItem
 	var globalItems []db.SystemSettingUpsertItem
 	var updatedKeys []string
+	var requiresRestartKeys []string
 
 	for k, rawVal := range merged {
 		spec, ok := config.FindSettingSpec(k)
@@ -425,6 +417,9 @@ func (h *AdminHandler) UpdateSystemSettings(c *gin.Context) {
 			scopeItems = append(scopeItems, item)
 		}
 		updatedKeys = append(updatedKeys, spec.Key)
+		if spec.RequiresRestart {
+			requiresRestartKeys = append(requiresRestartKeys, spec.Key)
+		}
 	}
 
 	secret := h.settingsSecret()
@@ -447,7 +442,11 @@ func (h *AdminHandler) UpdateSystemSettings(c *gin.Context) {
 		logBuf.RecordEvent("/admin/api/v1/settings", "", "", fmt.Sprintf("settings_updated_scope_%s_count_%d", targetScope, len(updatedKeys)), "")
 	}
 
-	c.JSON(http.StatusOK, h.buildSystemSettingsPayload(targetScope))
+	payload := h.buildSystemSettingsPayload(targetScope)
+	if len(requiresRestartKeys) > 0 {
+		payload["requires_restart_keys"] = requiresRestartKeys
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 // DeleteSystemSettingOverride 删除指定 Scope 下的配置项覆盖（恢复上一级继承或默认值），并触发热重载。
@@ -488,7 +487,11 @@ func (h *AdminHandler) DeleteSystemSettingOverride(c *gin.Context) {
 		logBuf.RecordEvent("/admin/api/v1/settings", "", "", fmt.Sprintf("settings_reset_%s_%s", normScope, key), "")
 	}
 
-	c.JSON(http.StatusOK, h.buildSystemSettingsPayload(normScope))
+	payload := h.buildSystemSettingsPayload(normScope)
+	if spec, ok := config.FindSettingSpec(key); ok && spec.RequiresRestart {
+		payload["requires_restart_keys"] = []string{spec.Key}
+	}
+	c.JSON(http.StatusOK, payload)
 }
 
 // RevealSystemSetting 显式揭露单个敏感配置的真实明文（支持编辑页即看即改）。

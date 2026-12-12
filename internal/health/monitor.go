@@ -111,7 +111,7 @@ func resolveServiceStatus(enabled, running bool) string {
 	return "stopped"
 }
 
-// RegisterService 注册或更新一个后台服务的初始状态。
+// RegisterService 注册或更新一个后台服务的初始状态；若同名服务已存在则保留其历史心跳时间，避免热重载覆盖。
 func (t *Tracker) RegisterService(name, label, category, interval, detail string, enabled, running bool) {
 	if t == nil || name == "" {
 		return
@@ -119,23 +119,32 @@ func (t *Tracker) RegisterService(name, label, category, interval, detail string
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if _, exists := t.services[name]; !exists {
+	existing, exists := t.services[name]
+	if !exists {
 		t.order = append(t.order, name)
 	}
 	startedAt := ""
-	if running {
+	lastTickAt := ""
+	if exists && existing != nil {
+		lastTickAt = existing.LastTickAt
+		if running && existing.Running && existing.StartedAt != "" {
+			startedAt = existing.StartedAt
+		}
+	}
+	if running && startedAt == "" {
 		startedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	t.services[name] = &BackgroundServiceStatus{
-		Name:      name,
-		Label:     label,
-		Category:  category,
-		Enabled:   enabled,
-		Running:   running,
-		Status:    resolveServiceStatus(enabled, running),
-		Interval:  interval,
-		StartedAt: startedAt,
-		Detail:    detail,
+		Name:       name,
+		Label:      label,
+		Category:   category,
+		Enabled:    enabled,
+		Running:    running,
+		Status:     resolveServiceStatus(enabled, running),
+		Interval:   interval,
+		StartedAt:  startedAt,
+		LastTickAt: lastTickAt,
+		Detail:     detail,
 	}
 }
 
