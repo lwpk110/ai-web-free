@@ -359,30 +359,39 @@ func findGrokAuthenticatedTarget(targets []chromeDebugTarget) (chromeDebugTarget
 	return chromeDebugTarget{}, false
 }
 
-func hasGrokSignInTarget(targets []chromeDebugTarget) bool {
+func findGrokSignInTarget(targets []chromeDebugTarget) (chromeDebugTarget, bool) {
 	for _, t := range targets {
 		if t.Type == "page" && isGrokSignInTargetURL(t.URL) {
-			return true
+			return t, true
 		}
 	}
-	return false
+	return chromeDebugTarget{}, false
+}
+
+func hasGrokSignInTarget(targets []chromeDebugTarget) bool {
+	_, ok := findGrokSignInTarget(targets)
+	return ok
 }
 
 type grokNativePollConfig struct {
-	httpBase      string
-	exitedCh      <-chan struct{}
-	pollInterval  time.Duration
-	settleDelay   time.Duration
-	retryBackoff  time.Duration
-	startupGrace  time.Duration
-	fetchTargets  func(context.Context, string) ([]chromeDebugTarget, error)
-	extractCookie func(context.Context, string, string) (string, error)
-	onPhase       func(phase string)
+	httpBase        string
+	exitedCh        <-chan struct{}
+	pollInterval    time.Duration
+	settleDelay     time.Duration
+	retryBackoff    time.Duration
+	startupGrace    time.Duration
+	card            GrokCardAccount
+	disableAutofill bool
+	autofillRunner  grokAutofillRunner
+	fetchTargets    func(context.Context, string) ([]chromeDebugTarget, error)
+	extractCookie   func(context.Context, string, string) (string, error)
+	onPhase         func(phase string)
 }
 
-// waitGrokLoginViaHTTPTargets 仅通过纯 HTTP 轮询 /json/list 观察标签页 URL，
-// 用户在 accounts.x.ai 登录及过盾期间零 CDP WebSocket 附着；
-// 仅在标签页跳转到 grok.com / x.ai 已认证页面后一次性连接提取 SSO Cookie。
+// waitGrokLoginViaHTTPTargets 通过 HTTP 轮询 /json/list 观察标签页状态：
+// 在 accounts.x.ai 登录页可选启用纯 Go 隔离世界（Page.createIsolatedWorld + Runtime.evaluate）
+// 静默填表（严禁发送 Runtime.enable / Console.enable / Network.enable），且绝不干预 Turnstile；
+// 当标签页跳转到 grok.com / x.ai 已认证页面后先断开填表连接，再一次性提取 SSO Cookie。
 func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) (string, error) {
 	if cfg.pollInterval <= 0 {
 		cfg.pollInterval = time.Second
@@ -404,7 +413,23 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 			return extractGrokCookieOnceFromDebugEndpoint(c, base, tabID, true)
 		}
 	}
+
+	var autofill grokAutofillRunner
+	if cfg.autofillRunner != nil {
+		autofill = cfg.autofillRunner
+	} else if !cfg.disableAutofill && hasGrokAutofillCredentials(cfg.card) {
+		autofill = newGrokAutofillController(cfg.card, nil)
+	}
+	if autofill != nil {
+		defer autofill.Close()
+	}
+
+	lastPhase := ""
 	report := func(phase string) {
+		if phase == "" || phase == lastPhase {
+			return
+		}
+		lastPhase = phase
 		if cfg.onPhase != nil {
 			cfg.onPhase(phase)
 		}
@@ -455,6 +480,9 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 		consecutiveFetchErrors = 0
 
 		if targetTab, ok := findGrokAuthenticatedTarget(targets); ok {
+			if autofill != nil {
+				autofill.Disconnect()
+			}
 			if !lastExtractAttempt.IsZero() && time.Since(lastExtractAttempt) < cfg.retryBackoff {
 				return "", false, nil
 			}
@@ -479,9 +507,16 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 			return "", false, nil
 		}
 
-		if !sawLoginPage && hasGrokSignInTarget(targets) {
+		if signInTab, ok := findGrokSignInTarget(targets); ok {
+			firstSignInSeen := !sawLoginPage
 			sawLoginPage = true
-			report("waiting_challenge")
+			if autofill != nil && strings.TrimSpace(signInTab.WebSocketDebuggerURL) != "" {
+				if stepErr := autofill.Step(ctx, signInTab, report); stepErr != nil && lastPhase == "" {
+					report("waiting_challenge")
+				}
+			} else if firstSignInSeen {
+				report("waiting_challenge")
+			}
 		}
 		return "", false, nil
 	}
@@ -620,6 +655,7 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 		settleDelay:  1200 * time.Millisecond,
 		retryBackoff: 3 * time.Second,
 		startupGrace: 15 * time.Second,
+		card:         card,
 		onPhase:      reportPhase,
 	})
 	if err != nil {
