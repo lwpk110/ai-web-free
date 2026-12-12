@@ -1,7 +1,7 @@
 import React from "react";
 import { ChevronDown, ChevronUp, Loader2, Maximize2 } from "lucide-react";
 import { StudioMoreMenu, type StudioMenuItem } from "./StudioMoreMenu";
-import { resolveAspectRatioCss } from "./batchGrouping";
+import { parseAspectRatioTuple, resolveAspectRatioCss } from "./batchGrouping";
 
 export interface StudioStageAction {
   id: string;
@@ -27,6 +27,7 @@ export interface StudioStageProps {
   generatingStatusText?: string;
   generatingProgress?: number;
   stretchBody?: boolean;
+  viewportClassName?: string;
   emptyState?: React.ReactNode;
   children?: React.ReactNode;
   primaryActions?: StudioStageAction[];
@@ -49,6 +50,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
   generatingStatusText,
   generatingProgress,
   stretchBody = false,
+  viewportClassName,
   emptyState,
   children,
   primaryActions = [],
@@ -75,17 +77,22 @@ export const StudioStage: React.FC<StudioStageProps> = ({
   const clampedProgress = hasProgress
     ? Math.max(0, Math.min(100, generatingProgress!))
     : 0;
+  const [genRatioW, genRatioH] = parseAspectRatioTuple(generatingAspectRatio);
 
   return (
     <div
-      className={`p-card rounded-2xl flex flex-col flex-1 min-h-[340px] overflow-hidden ${className}`}
+      className={`p-card rounded-2xl flex flex-col flex-1 min-h-[260px] sm:min-h-[320px] overflow-hidden ${className}`}
     >
       {/* Stage Top Header */}
       {!emptyState && (
-        <div className="px-3.5 py-2.5 border-b z-border flex items-center gap-2.5 shrink-0 min-w-0">
-          {headerPrefix && <div className="shrink-0 flex items-center gap-1">{headerPrefix}</div>}
+        <div className="px-3.5 py-2 border-b z-border flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1.5 shrink-0 min-w-0">
+          {headerPrefix && (
+            <div className="shrink-0 max-w-full overflow-x-auto flex items-center gap-1">
+              {headerPrefix}
+            </div>
+          )}
           <div
-            className="flex-1 min-w-0 truncate text-xs font-medium z-text"
+            className="flex-1 min-w-[120px] truncate text-xs font-medium z-text"
             title={prompt || ""}
           >
             {prompt || "未命名作品"}
@@ -101,17 +108,23 @@ export const StudioStage: React.FC<StudioStageProps> = ({
 
       {/* Stage Main Viewport */}
       <div
-        className={`flex-1 min-h-0 overflow-auto p-3.5 flex ${
+        className={`flex-1 min-h-0 overflow-auto ${viewportClassName ?? "p-2.5 sm:p-3"} flex ${
           stretchBody
             ? "flex-col items-stretch justify-start"
             : "items-center justify-center"
         }`}
       >
         {isGenerating ? (
-          <div className="w-full h-full flex items-center justify-center p-2">
+          <div
+            className="w-full h-full min-h-[200px] sm:min-h-[260px] flex items-center justify-center p-1"
+            style={{ containerType: "size" }}
+          >
             <div
-              className="studio-shimmer relative w-full max-w-[460px] max-h-[52vh] rounded-xl border z-border flex flex-col items-center justify-center gap-3 p-6 text-center overflow-hidden"
-              style={{ aspectRatio: generatingAspectRatio }}
+              className="studio-shimmer relative max-w-full max-h-full rounded-xl border z-border flex flex-col items-center justify-center gap-3 p-6 text-center overflow-hidden"
+              style={{
+                aspectRatio: `${genRatioW} / ${genRatioH}`,
+                width: `min(100cqw, calc(100cqh * ${genRatioW} / ${genRatioH}))`,
+              }}
             >
               <div className="w-10 h-10 rounded-xl z-surface/80 border z-border flex items-center justify-center shadow-xs">
                 <Loader2 size={18} className="animate-spin text-indigo-500" />
@@ -152,7 +165,7 @@ export const StudioStage: React.FC<StudioStageProps> = ({
 
       {/* Stage Fixed Bottom Action Bar */}
       {showFooter && (
-        <div className="px-3.5 py-2.5 border-t z-border flex flex-wrap items-center gap-2 shrink-0 relative">
+        <div className="px-3.5 py-2 border-t z-border flex flex-wrap items-center gap-2 shrink-0 relative">
           <div className="flex flex-wrap items-center gap-1.5">
             {primaryActions.map((act) => {
               const btnCls =
