@@ -10,9 +10,11 @@ import {
   groupProjectCollectionRows,
   groupVideoChains,
   groupVideoProjectCollectionRows,
+  parseAspectRatioTuple,
   parseStudioHashParams,
   partitionVideoTasks,
   resolveAspectRatioCss,
+  resolveVideoAspectRatioCss,
   resolveVideoChainKey,
   resolveVideoTaskCoverUrl,
   resolveVideoTaskPlayableUrl,
@@ -518,4 +520,33 @@ test("parseStudioHashParams extracts video jump context including image, audio, 
       derivedFrom: "img:1",
     },
   );
+});
+
+test("parseAspectRatioTuple parses CSS ratios and pixel dimensions safely", () => {
+  assert.deepEqual(parseAspectRatioTuple("16 / 9"), [16, 9]);
+  assert.deepEqual(parseAspectRatioTuple("9:16"), [9, 16]);
+  assert.deepEqual(parseAspectRatioTuple("1024x1792"), [9, 16]);
+  assert.deepEqual(parseAspectRatioTuple(""), [1, 1]);
+  assert.deepEqual(parseAspectRatioTuple("invalid"), [1, 1]);
+});
+
+test("resolveVideoAspectRatioCss prioritizes measured dimensions, then task metadata, defaulting to 16 / 9", () => {
+  assert.equal(
+    resolveVideoAspectRatioCss(
+      { width: 1280, height: 720, aspect_ratio: "9:16", resolution: "720x1280" },
+      { width: 1080, height: 1920 },
+    ),
+    "1080 / 1920",
+  );
+  assert.equal(
+    resolveVideoAspectRatioCss({ width: 720, height: 1280, aspect_ratio: "16:9" }),
+    "720 / 1280",
+  );
+  assert.equal(
+    resolveVideoAspectRatioCss({ aspect_ratio: "9:16", resolution: "1280x720" }),
+    "9 / 16",
+  );
+  assert.equal(resolveVideoAspectRatioCss({ resolution: "1024x1024" }), "1 / 1");
+  assert.equal(resolveVideoAspectRatioCss({}), "16 / 9");
+  assert.equal(resolveVideoAspectRatioCss(null), "16 / 9");
 });

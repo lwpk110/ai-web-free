@@ -21,6 +21,8 @@ import {
   Link2,
   Loader2,
   MessageSquarePlus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RefreshCw,
   Repeat2,
@@ -96,6 +98,7 @@ import {
   parseStudioHashParams,
   partitionVideoTasks,
   resolveAspectRatioCss,
+  resolveVideoAspectRatioCss,
   resolveVideoChainKey,
   resolveVideoTaskCoverUrl,
   resolveVideoTaskPlayableUrl,
@@ -221,6 +224,12 @@ export function VideoStudio(): React.JSX.Element {
   const [refineAnchorTask, setRefineAnchorTask] = useState<VideoTask | null>(null);
   const [museAccounts, setMuseAccounts] = useState<AccountView[]>([]);
   const [comparePair, setComparePair] = useState<{ prev: VideoTask; curr: VideoTask } | null>(null);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(false);
+  const [loadedVideoMeta, setLoadedVideoMeta] = useState<{
+    taskId: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1608,15 +1617,21 @@ export function VideoStudio(): React.JSX.Element {
     if (activeStageVideo) {
       const ts = Date.parse(activeStageVideo.completed_at || activeStageVideo.created_at || "");
       const rel = Number.isFinite(ts) ? formatRelativeTime(ts) : "";
+      const measuredDim =
+        loadedVideoMeta?.taskId === activeStageVideo.task_id
+          ? `${loadedVideoMeta.width}×${loadedVideoMeta.height}`
+          : activeStageVideo.width && activeStageVideo.height
+            ? `${activeStageVideo.width}×${activeStageVideo.height}`
+            : "";
       const parts = [
         rel,
         `${Math.round(activeStageVideo.duration_sec || activeStageVideo.duration || 5)}s`,
-        activeStageVideo.aspect_ratio || activeStageVideo.resolution || "16:9",
+        activeStageVideo.aspect_ratio || activeStageVideo.resolution || measuredDim || "16:9",
       ].filter(Boolean);
       return parts.join(" · ");
     }
     return "";
-  }, [activeInProgressTask, activeCollectionEntry, activeStageVideo]);
+  }, [activeInProgressTask, activeCollectionEntry, activeStageVideo, loadedVideoMeta]);
 
   // 舞台底栏主操作（严格 3 个常驻：精修 / 复用参数 / 下载；合集卡 2 个）
   const stagePrimaryActions: StudioStageAction[] = useMemo(() => {
@@ -2049,12 +2064,31 @@ export function VideoStudio(): React.JSX.Element {
     !refineAnchorTask &&
     !comparePair;
 
+  const stageVideoAspectCss = useMemo(
+    () =>
+      resolveVideoAspectRatioCss(
+        activeStageVideo,
+        activeStageVideo && loadedVideoMeta?.taskId === activeStageVideo.task_id
+          ? loadedVideoMeta
+          : null,
+      ),
+    [activeStageVideo, loadedVideoMeta],
+  );
+
   return (
-    <div className="flex-1 grid grid-cols-1 md:grid-cols-[360px_1fr] lg:grid-cols-[380px_1fr] min-h-0 h-full overflow-hidden">
+    <div
+      className={`flex-1 grid grid-cols-1 ${
+        leftPanelCollapsed
+          ? "md:grid-cols-1"
+          : "md:grid-cols-[316px_1fr] lg:grid-cols-[340px_1fr] xl:grid-cols-[360px_1fr]"
+      } min-h-0 h-full overflow-y-auto md:overflow-hidden`}
+    >
       {/* ─── 左栏：视频创作参数台 ──────────────────────────────────────── */}
       <form
         onSubmit={handleSubmit}
-        className="z-surface border-b md:border-b-0 md:border-r z-border flex flex-col min-h-0 max-h-[48vh] md:max-h-none md:h-full overflow-hidden"
+        className={`z-surface border-b md:border-b-0 md:border-r z-border flex flex-col min-h-0 max-h-[46vh] md:max-h-none md:h-full overflow-hidden ${
+          leftPanelCollapsed ? "md:hidden" : ""
+        }`}
       >
         {/* 左栏紧凑头部 */}
         <div className="px-3.5 py-2.5 border-b z-border flex items-center justify-between gap-2 shrink-0">
@@ -2582,7 +2616,7 @@ export function VideoStudio(): React.JSX.Element {
       </form>
 
       {/* ─── 右栏：纯净创作视图（顶部状态条 + 舞台 + 横向胶片条） ──────── */}
-      <div className="relative flex-1 flex flex-col min-h-0 min-w-0 h-full overflow-hidden studio-grid-bg p-3 sm:p-4 gap-3">
+      <div className="relative flex-1 flex flex-col min-h-[520px] md:min-h-0 min-w-0 h-full overflow-hidden studio-grid-bg p-2 sm:p-3 gap-2">
         {/* 顶部状态胶囊栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -2614,6 +2648,24 @@ export function VideoStudio(): React.JSX.Element {
                 <span className="font-mono-num">失败 {failedTasks.length}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setLeftPanelCollapsed((prev) => !prev)}
+              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] cursor-pointer transition-colors ${
+                leftPanelCollapsed
+                  ? "p-badge-indigo font-medium"
+                  : "z-border z-surface z-ghost-btn z-text-muted"
+              }`}
+              title={
+                leftPanelCollapsed
+                  ? "恢复左侧参数配置栏"
+                  : "收起左侧参数配置栏，扩大视频舞台显示面积"
+              }
+            >
+              {leftPanelCollapsed ? <PanelLeftOpen size={11} /> : <PanelLeftClose size={11} />}
+              <span>{leftPanelCollapsed ? "展开参数栏" : "扩大舞台"}</span>
+            </button>
 
             <button
               type="button"
@@ -2733,9 +2785,7 @@ export function VideoStudio(): React.JSX.Element {
             ) : undefined
           }
           isGenerating={Boolean(activeInProgressTask)}
-          generatingAspectRatio={resolveAspectRatioCss(
-            activeInProgressTask?.aspect_ratio || "16:9",
-          )}
+          generatingAspectRatio={resolveVideoAspectRatioCss(activeInProgressTask)}
           generatingProgress={activeInProgressTask?.progress ?? 10}
           generatingStatusText={
             activeInProgressTask
@@ -2743,6 +2793,7 @@ export function VideoStudio(): React.JSX.Element {
               : undefined
           }
           stretchBody={Boolean(activeCollectionEntry)}
+          viewportClassName={activeCollectionEntry ? "p-3" : "p-2 sm:p-2.5"}
           emptyState={
             !activeInProgressTask && !activeCollectionEntry && !activeStageVideo ? (
               <div className="flex flex-col items-center justify-center p-6 text-center gap-3 max-w-md text-xs">
@@ -2823,7 +2874,7 @@ export function VideoStudio(): React.JSX.Element {
                             })
                           }
                           title={chain.prompt}
-                          className="relative shrink-0 w-[108px] h-[62px] rounded-lg overflow-hidden border z-border hover:border-indigo-500 cursor-pointer group z-muted"
+                          className="relative shrink-0 w-[128px] sm:w-[152px] aspect-video rounded-lg overflow-hidden border z-border hover:border-indigo-500 cursor-pointer group z-muted"
                         >
                           {cover ? (
                             <img
@@ -2852,19 +2903,36 @@ export function VideoStudio(): React.JSX.Element {
               ))}
             </div>
           ) : activeStageVideo ? (
-            <div className="w-full h-full flex items-center justify-center">
+            <div className="w-full h-full min-h-[180px] sm:min-h-[240px] flex items-center justify-center">
               {resolveVideoTaskPlayableUrl(activeStageVideo) ? (
-                <video
-                  key={activeStageVideo.task_id}
-                  src={resolveVideoTaskPlayableUrl(activeStageVideo)}
-                  poster={resolveVideoTaskCoverUrl(activeStageVideo) || undefined}
-                  controls
-                  playsInline
-                  className="w-full max-w-[760px] max-h-[54vh] aspect-video rounded-xl bg-black shadow-sm"
-                />
+                <div
+                  className="relative w-full h-full flex items-center justify-center rounded-xl bg-zinc-950 overflow-hidden shadow-sm border border-black/15 dark:border-white/10"
+                  data-aspect-ratio={stageVideoAspectCss}
+                >
+                  <video
+                    key={activeStageVideo.task_id}
+                    src={resolveVideoTaskPlayableUrl(activeStageVideo)}
+                    poster={resolveVideoTaskCoverUrl(activeStageVideo) || undefined}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const vw = e.currentTarget.videoWidth;
+                      const vh = e.currentTarget.videoHeight;
+                      if (vw > 0 && vh > 0) {
+                        setLoadedVideoMeta({
+                          taskId: activeStageVideo.task_id,
+                          width: vw,
+                          height: vh,
+                        });
+                      }
+                    }}
+                    className="w-full h-full object-contain outline-none"
+                  />
+                </div>
               ) : (
-                <div className="w-full max-w-[640px] aspect-video rounded-xl border z-border z-muted flex flex-col items-center justify-center gap-2 text-xs z-text-muted">
-                  <Film size={24} className="opacity-50" />
+                <div className="w-full h-full min-h-[180px] rounded-xl border z-border z-muted flex flex-col items-center justify-center gap-2 text-xs z-text-muted">
+                  <Film size={28} className="opacity-50" />
                   <span>当前视频暂无可播放地址</span>
                 </div>
               )}
@@ -3524,10 +3592,10 @@ export function VideoStudio(): React.JSX.Element {
           onClick={() => setComparePair(null)}
         >
           <div
-            className="p-card rounded-2xl border z-border shadow-2xl max-w-4xl w-full overflow-hidden"
+            className="p-card rounded-2xl border z-border shadow-2xl max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3.5 border-b z-border flex items-center justify-between">
+            <div className="px-5 py-3.5 border-b z-border flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
                 <GitBranch className="w-4 h-4 text-indigo-500" />
                 <h3 className="text-sm font-semibold z-text">
@@ -3544,7 +3612,7 @@ export function VideoStudio(): React.JSX.Element {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-4 overflow-y-auto flex-1 min-h-0">
               <div className="space-y-2 rounded-xl border z-border p-3 z-canvas/40">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold z-text">
@@ -3559,7 +3627,8 @@ export function VideoStudio(): React.JSX.Element {
                     src={resolveVideoTaskPlayableUrl(comparePair.prev)}
                     controls
                     preload="metadata"
-                    className="w-full aspect-video rounded-lg bg-black"
+                    style={{ aspectRatio: resolveVideoAspectRatioCss(comparePair.prev) }}
+                    className="w-full max-h-[46vh] object-contain rounded-lg bg-black"
                   />
                 )}
                 <p className="text-xs z-text-sec leading-relaxed">
@@ -3580,7 +3649,8 @@ export function VideoStudio(): React.JSX.Element {
                     src={resolveVideoTaskPlayableUrl(comparePair.curr)}
                     controls
                     preload="metadata"
-                    className="w-full aspect-video rounded-lg bg-black"
+                    style={{ aspectRatio: resolveVideoAspectRatioCss(comparePair.curr) }}
+                    className="w-full max-h-[46vh] object-contain rounded-lg bg-black"
                   />
                 )}
                 <p className="text-xs z-text leading-relaxed">

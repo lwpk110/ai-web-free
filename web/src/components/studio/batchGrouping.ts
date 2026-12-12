@@ -616,6 +616,65 @@ export function resolveAspectRatioCss(size?: string): string {
 }
 
 /**
+ * 将宽高比字符串解析为正数二元组 [width, height]，用于容器比例自适应计算。
+ */
+export function parseAspectRatioTuple(sizeOrCss?: string): [number, number] {
+  const css = resolveAspectRatioCss(sizeOrCss);
+  const match = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(css);
+  if (match) {
+    const w = Number(match[1]);
+    const h = Number(match[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return [w, h];
+    }
+  }
+  return [1, 1];
+}
+
+/**
+ * 解析视频任务的展示宽高比 CSS（优先实测媒体尺寸，其次任务宽高、aspect_ratio、resolution，默认 16 / 9）。
+ */
+export function resolveVideoAspectRatioCss(
+  task?:
+    | (Pick<VideoChainTaskInput, "aspect_ratio" | "resolution"> & {
+        width?: number;
+        height?: number;
+      })
+    | null,
+  measured?: { width?: number; height?: number } | null,
+): string {
+  if (
+    measured &&
+    typeof measured.width === "number" &&
+    typeof measured.height === "number" &&
+    Number.isFinite(measured.width) &&
+    Number.isFinite(measured.height) &&
+    measured.width > 0 &&
+    measured.height > 0
+  ) {
+    return `${measured.width} / ${measured.height}`;
+  }
+  if (
+    task &&
+    typeof task.width === "number" &&
+    typeof task.height === "number" &&
+    Number.isFinite(task.width) &&
+    Number.isFinite(task.height) &&
+    task.width > 0 &&
+    task.height > 0
+  ) {
+    return `${task.width} / ${task.height}`;
+  }
+  if (task?.aspect_ratio?.trim()) {
+    return resolveAspectRatioCss(task.aspect_ratio);
+  }
+  if (task?.resolution?.trim()) {
+    return resolveAspectRatioCss(task.resolution);
+  }
+  return "16 / 9";
+}
+
+/**
  * 解析工坊 Hash 路由上的血缘/上下文参数（如 #/image?project=p1&shot=2&role=林月&work=img-1）。
  */
 export function parseStudioHashParams(hash: string): StudioHashParams {
