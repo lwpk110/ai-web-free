@@ -134,6 +134,51 @@ func TestAdminAuthStatusAndOverviewProtection(t *testing.T) {
 	}
 }
 
+type panicStatsProvider struct {
+	*provider.StubProvider
+}
+
+func (panicStatsProvider) Stats() accounts.PoolStats {
+	panic("simulated provider stats failure")
+}
+
+type fixedStatsProvider struct {
+	*provider.StubProvider
+	stats accounts.PoolStats
+}
+
+func (p fixedStatsProvider) Stats() accounts.PoolStats {
+	return p.stats
+}
+
+func TestBuildProviderSummariesPreservesPoolsWhenOneStatsReadFails(t *testing.T) {
+	registry := provider.NewRegistry()
+	registry.Register(fixedStatsProvider{
+		StubProvider: provider.NewStubProvider(provider.ProviderDescriptor{
+			ID: "chatgpt", Name: "ChatGPT", Status: "enabled",
+		}),
+		stats: accounts.PoolStats{Total: 106, Active: 2},
+	})
+	registry.Register(panicStatsProvider{StubProvider: provider.NewStubProvider(provider.ProviderDescriptor{
+		ID: "grok", Name: "Grok", Status: "enabled",
+	})})
+
+	summaries := buildProviderSummaries(registry)
+	if len(summaries) != 2 {
+		t.Fatalf("expected both provider summaries, got %d", len(summaries))
+	}
+	stats, ok := summaries[0]["stats"].(accounts.PoolStats)
+	if !ok || stats.Active != 2 || stats.Total != 106 {
+		t.Fatalf("expected healthy provider counts 2/106, got %+v", summaries[0]["stats"])
+	}
+	if summaries[0]["stats_available"] != true {
+		t.Fatal("expected healthy provider stats to be marked available")
+	}
+	if summaries[1]["stats_available"] != false {
+		t.Fatalf("expected failed provider stats to be marked unavailable, got %+v", summaries[1])
+	}
+}
+
 func TestBulkUpdateAccountProxyRebindsSelectedAccounts(t *testing.T) {
 	router, pool, _, auditLog := setupTestAdminRouter(t, "", []string{
 		"http://127.0.0.1:8888",

@@ -26,14 +26,14 @@ import (
 )
 
 type AdminHandler struct {
-	registry        *provider.Registry
-	proxyPool       *proxy.Pool
-	cfg             *config.Config
-	runtime         *GatewayRuntime
-	videoHandler    *VideoHandler
-	startedAt       time.Time
-	bulkTaskMu      sync.Mutex
-	currentBulkTask *BulkActionTask
+	registry              *provider.Registry
+	proxyPool             *proxy.Pool
+	cfg                   *config.Config
+	runtime               *GatewayRuntime
+	videoHandler          *VideoHandler
+	startedAt             time.Time
+	bulkTaskMu            sync.Mutex
+	currentBulkTask       *BulkActionTask
 	bulkCancelCh          chan struct{}
 	clashMu               sync.RWMutex
 	lastClashSync         *proxy.ClashSyncResult
@@ -167,19 +167,7 @@ func buildProxySummary(nodes []proxy.NodeStatus) gin.H {
 
 // Overview 返回网关全局总览、代理池健康摘要、卡密队列状态及供应商插件统计。
 func (h *AdminHandler) Overview(c *gin.Context) {
-	descriptors := h.registry.ListDescriptors()
-	providerSummaries := make([]gin.H, 0, len(descriptors))
-	for _, desc := range descriptors {
-		p, _ := h.registry.Get(desc.ID)
-		var stats interface{}
-		if p != nil {
-			stats = p.Stats()
-		}
-		providerSummaries = append(providerSummaries, gin.H{
-			"descriptor": desc,
-			"stats":      stats,
-		})
-	}
+	providerSummaries := buildProviderSummaries(h.registry)
 
 	var proxies []string
 	var proxyNodes []proxy.NodeStatus
@@ -224,6 +212,48 @@ func (h *AdminHandler) Overview(c *gin.Context) {
 		"server_health":          serverStatus.Summary,
 		"providers":              providerSummaries,
 	})
+}
+
+func buildProviderSummaries(registry *provider.Registry) []gin.H {
+	descriptors := registry.ListDescriptors()
+	summaries := make([]gin.H, 0, len(descriptors))
+	for _, descriptor := range descriptors {
+		plugin, ok := registry.Get(descriptor.ID)
+		if !ok || plugin == nil {
+			summaries = append(summaries, gin.H{
+				"descriptor":      descriptor,
+				"stats":           accounts.PoolStats{},
+				"stats_available": false,
+			})
+			continue
+		}
+
+		stats, ok := readProviderStats(plugin)
+		if !ok {
+			summaries = append(summaries, gin.H{
+				"descriptor":      descriptor,
+				"stats":           accounts.PoolStats{},
+				"stats_available": false,
+			})
+			continue
+		}
+		summaries = append(summaries, gin.H{
+			"descriptor":      descriptor,
+			"stats":           stats,
+			"stats_available": true,
+		})
+	}
+	return summaries
+}
+
+func readProviderStats(plugin provider.ProviderPlugin) (stats accounts.PoolStats, ok bool) {
+	defer func() {
+		if recover() != nil {
+			stats = accounts.PoolStats{}
+			ok = false
+		}
+	}()
+	return plugin.Stats(), true
 }
 
 // ListProviders 返回所有已注册供应商插件

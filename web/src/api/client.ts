@@ -209,6 +209,7 @@ export interface PoolStats {
 export interface ProviderSummary {
   descriptor: ProviderDescriptor;
   stats: PoolStats;
+  stats_available?: boolean;
 }
 
 export interface ProxySummary {

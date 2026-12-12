@@ -7,7 +7,7 @@
 - **技术栈架构**：
   - **后端**：100% 纯 Golang（Module: `ai-web-free`，严格保持 `CGO_ENABLED=0` 静态二进制编译与 `embed.FS` 打包）。
   - **前端（双层 AI 全栈 UI 标准）**：
-    - **全局控制台层（Tailwind CSS + Porcelain / Obsidian 精工令牌体系）**：采用方案 A「可折叠分组左侧栏 + 面包屑顶栏」骨架，默认 **Porcelain 极简亮色**（`#f8fafc` / `#ffffff` / `rgba(15,23,42,0.08)` 发丝线 + 顶部高光层）并支持一键切换 **Obsidian 精致暗色**（`#09090b` / `#18181b` / `rgba(255,255,255,0.08)`），主题选择持久化至 `localStorage`；侧栏收起时底部状态卡自动收敛为居中的 `Pool Pulse` 呼吸圆点（悬停 Tooltip 展示实时健康配额）。
+    - **全局控制台层（Tailwind CSS + Porcelain / Obsidian 精工令牌体系）**：采用方案 A「可折叠分组左侧栏 + 面包屑顶栏」骨架，默认 **Porcelain 极简亮色**（`#f8fafc` / `#ffffff` / `rgba(15,23,42,0.08)` 发丝线 + 顶部高光层）并支持一键切换 **Obsidian 精致暗色**（`#09090b` / `#18181b` / `rgba(255,255,255,0.08)`），主题选择持久化至 `localStorage`；侧栏底部以单个可键盘访问的入口按渠道展示可用数/总数，空池、规划中、读取失败和正在读取各自显示；侧栏收起时保留直达号池管理的状态入口。
     - **前端本地持久化（Web IndexedDB `ai_web_free_studio_db`）**：采用零 CGO 约束下的浏览器 IndexedDB 方案，将图像创作工坊（`#/image`）生成的 PNG `Blob` / 远程链接及提示词元数据持久化至本地，刷新页面无损恢复；同时保留多模态资产下载与导出能力。
     - **对话工作台状态与生成式交互层（`assistant-ui` + Thesys OpenUI 局部作用域）**：对话操场（`#/chat`）采用 `@assistant-ui/react`（`useRemoteThreadListRuntime` + `useLocalRuntime` + 自定义 `ChatModelAdapter` / `ThreadHistoryAdapter`）原生托管分支对话树、编辑重发、流式中止与多模态附件；保留 `@openuidev/react-lang` 与 `@openuidev/react-ui` 作为无状态声明式组件渲染引擎及预生成的 `web/system-prompt.txt`，并**严格收敛在 `#/chat` 消息流 `OpenUITextPart` 混合渲染域内**（`<ThemeProvider>` + `.openui-scope`），通过 `useBranchCardState` 对话树确定性推导实现对话推进动作的分级锁定与时间旅行。
 

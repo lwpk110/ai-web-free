@@ -169,6 +169,7 @@ export const App: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [overviewLoadState, setOverviewLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [authRequired, setAuthRequired] = useState(false);
   const [adminLocked, setAdminLocked] = useState(false);
 
@@ -223,7 +224,10 @@ export const App: React.FC = () => {
       setAdminLocked(false);
       const ov = await fetchOverview();
       setOverview(ov);
+      setOverviewLoadState("ready");
     } catch (err) {
+      setOverview(null);
+      setOverviewLoadState("error");
       if (err instanceof AdminUnauthorizedError) {
         setAdminLocked(true);
       }
@@ -285,20 +289,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const chatgpt = overview?.providers?.find(
-    (p) => p.descriptor.id === "chatgpt"
-  );
-  const poolStats = chatgpt?.stats;
-  const activeCount = poolStats?.active ?? 0;
-  const totalCount = poolStats?.total ?? 0;
-  const imgLimitedCount = poolStats?.image_limited ?? 0;
-  const imgReadyCount = Math.max(0, activeCount - imgLimitedCount);
-  const healthPct =
-    totalCount > 0 ? Math.round((activeCount / totalCount) * 100) : 0;
-  const greenBarPct =
-    totalCount > 0 ? Math.max(0, (imgReadyCount / totalCount) * 100) : 0;
-  const amberBarPct =
-    totalCount > 0 ? Math.max(0, (imgLimitedCount / totalCount) * 100) : 0;
   const queueLen = overview?.kami_worker?.queue_length ?? 0;
   const proxySum = overview?.proxies_summary;
 
@@ -318,7 +308,6 @@ export const App: React.FC = () => {
   const portHint = window.location.port ? `:${window.location.port}/v1` : "/v1";
 
   const renderBadge = (id: RouteKey): string => {
-    if (id === "pools" && overview) return `${activeCount}/${totalCount}`;
     if (id === "network" && proxySum && proxySum.total > 0) {
       return `${proxySum.active}/${proxySum.total}`;
     }
@@ -458,86 +447,85 @@ export const App: React.FC = () => {
         </nav>
       </div>
 
-      {/* Bottom Pool Pulse Card */}
+      {/* Multi-provider pool overview */}
       <div className="p-2.5 shrink-0 border-t z-border">
         <button
           type="button"
           onClick={() => navigate("pools")}
-          title="查看号池健康状态"
-          className={`w-full rounded-xl p-surface cursor-pointer ${
+          title="打开号池与供应商管理"
+          aria-label="号池概览，打开号池与供应商管理"
+          className={`w-full max-h-[34vh] overflow-y-auto rounded-xl p-surface cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
             collapsed
               ? "p-2 flex items-center justify-center"
               : "p-2.5 text-left"
           }`}
         >
-          <div
-            className={`flex items-center ${
-              collapsed ? "justify-center" : "justify-between gap-2"
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={
-                  activeCount > 0 ? "status-dot-green" : "status-dot-amber"
-                }
-              />
-              {!collapsed && (
-                <span className="text-xs font-medium truncate">
-                  {overview
-                    ? `${activeCount} / ${totalCount} 号池就绪`
-                    : "连接网关中..."}
-                </span>
+          {collapsed ? (
+            <span className="flex items-center justify-center" aria-hidden="true">
+              <span className={overviewLoadState === "ready" ? "status-dot-green" : "status-dot-amber"} />
+            </span>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <span className="text-xs font-medium">号池概览</span>
+                {overviewLoadState === "loading" ? (
+                  <span className="text-xs z-text-muted">读取中…</span>
+                ) : overviewLoadState === "error" ? (
+                  <span className="text-xs z-text-muted">读取失败</span>
+                ) : null}
+              </div>
+              {overviewLoadState === "loading" && (
+                <div className="text-xs z-text-muted">正在读取渠道汇总</div>
               )}
-            </div>
-            {!collapsed && overview && (
-              <span
-                className="font-mono-num text-xs"
-                style={{ color: "var(--pill-success-text)" }}
-              >
-                {healthPct}%
-              </span>
-            )}
-          </div>
+              {overviewLoadState === "error" && (
+                <div className="text-xs z-text-muted">暂时无法读取号池数据</div>
+              )}
+              {overviewLoadState === "ready" && overview?.providers.length === 0 && (
+                <div className="text-xs z-text-muted">暂无已注册渠道</div>
+              )}
+              {overviewLoadState === "ready" && overview?.providers.map((item) => {
+                const { descriptor, stats } = item;
+                const isPlanned = descriptor.status !== "enabled";
+                const hasCounts =
+                  item.stats_available !== false &&
+                  typeof stats?.active === "number" &&
+                  typeof stats?.total === "number";
+                const poolStatus = isPlanned
+                  ? "规划中"
+                  : !hasCounts
+                    ? "读取失败"
+                    : stats.total === 0
+                      ? "空池"
+                      : `${stats.active} / ${stats.total}`;
+                const showRenewal = descriptor.id === "chatgpt" && (
+                  queueLen > 0 || overview.kami_worker?.running
+                );
 
-          {!collapsed && (
-            <>
-              <div className="mt-2 h-1.5 w-full rounded-full overflow-hidden flex gap-0.5 z-muted">
-                <div
-                  className="h-full rounded-l-full"
-                  style={{
-                    width: `${greenBarPct}%`,
-                    background: "#10b981",
-                  }}
-                />
-                {amberBarPct > 0 && (
+                return (
                   <div
-                    className="h-full rounded-r-full"
-                    style={{
-                      width: `${amberBarPct}%`,
-                      background: "#f59e0b",
-                    }}
-                  />
-                )}
-              </div>
-              <div className="mt-1.5 flex items-center justify-between text-xs z-text-muted gap-1">
-                <span className="truncate">
-                  {activeLoginTask
-                    ? `重登 ${activeLoginTask.completed}/${activeLoginTask.total}${activeLoginTask.current_phase_label ? ` · ${activeLoginTask.current_phase_label}` : ""}`
-                    : activeProbeTask
-                      ? `测活 ${activeProbeTask.probed}/${activeProbeTask.total}`
-                      : overview?.kami_worker?.running
-                        ? overview.kami_worker.running_phase_label || "自动续期中"
-                        : `对话 ${activeCount} · 生图 ${imgReadyCount}`}
-                </span>
-                <span className="shrink-0">
-                  {activeLoginTask
-                    ? `${activeLoginTask.queued_account_ids?.length ?? 0} 排队`
-                    : queueLen > 0
-                      ? `${queueLen} 续期`
-                      : `${imgLimitedCount} 冷却`}
-                </span>
-              </div>
-            </>
+                    key={descriptor.id}
+                    className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 min-h-5 text-xs"
+                    aria-label={`${descriptor.name}号池 ${poolStatus}`}
+                  >
+                    <span className="truncate z-text-sec">{descriptor.name || descriptor.id}</span>
+                    <span className="flex items-center gap-1.5 justify-end">
+                      <span className={`font-mono-num tabular-nums ${
+                        hasCounts && stats?.total > 0 && stats.active === 0
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "z-text-muted"
+                      }`}>
+                        {poolStatus}
+                      </span>
+                      {showRenewal && (
+                        <span className="shrink-0 z-text-muted">
+                          {queueLen > 0 ? `续期 ${queueLen}` : "续期中"}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </button>
       </div>
