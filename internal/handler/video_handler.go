@@ -856,7 +856,11 @@ func (h *VideoHandler) RescueTask(c *gin.Context) {
 func (h *VideoHandler) executeVideoTask(task *VideoTask) {
 	h.updateTaskStatus(task.TaskID, "RUNNING", 30, "", "")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 360*time.Second)
+	taskTimeout := 360 * time.Second
+	if task.Provider == "meta_muse" {
+		taskTimeout = 420 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), taskTimeout)
 	defer cancel()
 
 	// 将站内 /storage/... 相对路径透明解析为 data URI，保证任意远程供应商可消费首帧参考图/对白音频

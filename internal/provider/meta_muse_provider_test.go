@@ -2,11 +2,13 @@ package provider
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"ai-web-free/internal/accounts"
@@ -592,5 +594,107 @@ func TestMetaMuseProvider_OpenAccountWeb(t *testing.T) {
 	}
 	if failRes["ok"] != false || !strings.Contains(failRes["error"].(string), "chrome binary missing") {
 		t.Fatalf("expected ok=false with failure detail, got %+v", failRes)
+	}
+}
+
+func buildTestValidMP4Bytes(mdatPayloadSize int) []byte {
+	total := 16 + 16 + 8 + mdatPayloadSize
+	buf := make([]byte, total)
+	binary.BigEndian.PutUint32(buf[0:4], 16)
+	copy(buf[4:8], "ftyp")
+	binary.BigEndian.PutUint32(buf[16:20], 16)
+	copy(buf[20:24], "moov")
+	binary.BigEndian.PutUint32(buf[32:36], uint32(8+mdatPayloadSize))
+	copy(buf[36:40], "mdat")
+	return buf
+}
+
+func TestMetaMuseProvider_DownloadUpstreamVideoRetryAndProxy(t *testing.T) {
+	validMP4 := buildTestValidMP4Bytes(64)
+	truncatedMP4 := append([]byte(nil), validMP4[:40]...) // declares larger mdat than actual bytes
+
+	var attempts atomic.Int32
+	var gotCookie string
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookie = r.Header.Get("Cookie")
+		n := attempts.Add(1)
+		switch n {
+		case 1:
+			// Simulate CDN not yet replicated
+			w.WriteHeader(http.StatusAccepted)
+		case 2:
+			// Simulate truncated/incomplete MP4 payload
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(truncatedMP4)
+		default:
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(validMP4)
+		}
+	}))
+	defer cdnSrv.Close()
+
+	p := NewMetaMuseProvider(nil, "")
+	p.skipDB = true
+
+	// 1. Direct retry recovery: 202 -> truncated MP4 -> valid complete MP4
+	dataURL, source, err := p.acquireCompleteMuseVideoDataURL(
+		context.Background(),
+		nil,
+		&metaMuseSession{Cookie: "hatch_sess=test_cookie"},
+		"",
+		MuseUpstreamMeta{
+			UpstreamAssetURL: cdnSrv.URL + "/media/raw/video.mp4",
+			ExpectedBytes:    int64(len(validMP4)),
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected retry recovery to succeed, got err=%v", err)
+	}
+	if source != "upstream_http" || !strings.HasPrefix(dataURL, "data:video/mp4;base64,") {
+		t.Fatalf("unexpected acquire result: source=%q prefix=%q", source, dataURL[:min(32, len(dataURL))])
+	}
+	if gotCookie != "hatch_sess=test_cookie" {
+		t.Fatalf("expected session cookie forwarded, got %q", gotCookie)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+	}
+
+	// 2. Proxy binding verification: session proxy must be configured on HTTP client
+	var proxyHit atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Store(true)
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(validMP4)
+	}))
+	defer proxySrv.Close()
+
+	proxiedURL, err := p.downloadFullUpstreamVideoAsDataURLWithSession(
+		context.Background(),
+		"http://example.invalid/video.mp4",
+		&metaMuseSession{
+			Cookie: "hatch_sess=proxy_cookie",
+			Proxy:  proxySrv.URL,
+		},
+		int64(len(validMP4)),
+	)
+	if err != nil {
+		t.Fatalf("expected proxied download to succeed, got %v", err)
+	}
+	if !proxyHit.Load() || !strings.HasPrefix(proxiedURL, "data:video/mp4;base64,") {
+		t.Fatalf("expected request to route through session proxy, proxyHit=%v", proxyHit.Load())
+	}
+}
+
+func TestMetaMuseProtoHookJS_TopLevelPresentationSeqAndSession(t *testing.T) {
+	for _, want := range []string{
+		"pr.message_id || pr.id || p.message_id || p.id",
+		"pr.seq ?? pr.chat_event_seq ?? p.seq ?? p.chat_event_seq",
+		"pr.session_id || p.session_id || pr.chat_context?.chat_id",
+		"m.session_id || p.session_id || m.chat_context?.chat_id",
+	} {
+		if !strings.Contains(museProtoHookJS, want) {
+			t.Fatalf("expected museProtoHookJS to contain %q", want)
+		}
 	}
 }
