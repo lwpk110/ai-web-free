@@ -48,16 +48,16 @@ func optionsHandler(c *gin.Context) {
 
 // RouterDeps 聚合 RegisterRouterWithDeps 所需的运行时依赖。
 type RouterDeps struct {
-	AccountPool   *accounts.Pool
-	ProxyPool     *proxy.Pool
-	Registry      *provider.Registry
-	Config        *config.Config
-	KamiWorker    *provider.KamiRenewWorker
-	AuditLog      *audit.RingBuffer
-	OpsLog        *opslog.Buffer
-	PromptPlaza   *promptplaza.Manager
-	DB            *gorm.DB
-	SyncEngine    *db.SyncEngine
+	AccountPool       *accounts.Pool
+	ProxyPool         *proxy.Pool
+	Registry          *provider.Registry
+	Config            *config.Config
+	KamiWorker        *provider.KamiRenewWorker
+	AuditLog          *audit.RingBuffer
+	OpsLog            *opslog.Buffer
+	PromptPlaza       *promptplaza.Manager
+	DB                *gorm.DB
+	SyncEngine        *db.SyncEngine
 	StorageEngine     storage.StorageEngine
 	VectorStore       vectorstore.VectorStore
 	HealthTracker     *health.Tracker
@@ -95,15 +95,15 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 	}
 
 	rt := &GatewayRuntime{
-		AccountPool:   accountPool,
-		ProxyPool:     proxyPool,
-		KamiWorker:    deps.KamiWorker,
-		AuditLog:      deps.AuditLog,
-		OpsLog:        opsLogBuf,
-		PromptPlaza:   deps.PromptPlaza,
-		Config:        cfg,
-		DB:            deps.DB,
-		SyncEngine:    deps.SyncEngine,
+		AccountPool:       accountPool,
+		ProxyPool:         proxyPool,
+		KamiWorker:        deps.KamiWorker,
+		AuditLog:          deps.AuditLog,
+		OpsLog:            opsLogBuf,
+		PromptPlaza:       deps.PromptPlaza,
+		Config:            cfg,
+		DB:                deps.DB,
+		SyncEngine:        deps.SyncEngine,
 		StorageEngine:     deps.StorageEngine,
 		VectorStore:       deps.VectorStore,
 		HealthTracker:     deps.HealthTracker,
@@ -321,6 +321,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/proxies/clash-sync", adminHandler.SyncClashProxies)
 		adminGroup.POST("/proxies/multiport/toggle", adminHandler.ToggleMultiportProxies)
 		adminGroup.GET("/proxies/mihomo/status", adminHandler.GetMihomoStatus)
+		adminGroup.POST("/proxies/mihomo/start", adminHandler.StartMihomo)
 		adminGroup.POST("/proxies/nodes", adminHandler.CreateProxyNode)
 		adminGroup.PUT("/proxies/nodes/:id", adminHandler.UpdateProxyNode)
 		adminGroup.PATCH("/proxies/nodes/:id", adminHandler.UpdateProxyNode)

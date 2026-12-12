@@ -895,9 +895,39 @@ func (h *AdminHandler) GetMihomoStatus(c *gin.Context) {
 		}
 	}
 	status := proxy.CheckMihomoStatus(c.Request.Context(), apiURL, secret, cfgPath, nil)
+	launch := h.mihomoLauncher.Status(c.Request.Context(), apiURL, secret, cfgPath)
+	if status.Reachable {
+		launch.State = proxy.MihomoLaunchReady
+		launch.CanStart = false
+		launch.Message = "Mihomo Controller 已就绪"
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"mihomo": status,
+		"launch": launch,
 	})
+}
+
+// StartMihomo starts the trusted local Windows deployment once after a final status recheck.
+func (h *AdminHandler) StartMihomo(c *gin.Context) {
+	if h.mihomoLauncher == nil {
+		h.mihomoLauncher = proxy.NewMihomoLauncher()
+	}
+	apiURL, secret, cfgPath := "http://127.0.0.1:9090", "", "/etc/mihomo/config.yaml"
+	if h.cfg != nil {
+		if strings.TrimSpace(h.cfg.MihomoAPIURL) != "" {
+			apiURL = h.cfg.MihomoAPIURL
+		}
+		secret = h.cfg.MihomoAPISecret
+		if strings.TrimSpace(h.cfg.MihomoConfigPath) != "" {
+			cfgPath = h.cfg.MihomoConfigPath
+		}
+	}
+	launch := h.mihomoLauncher.Start(c.Request.Context(), apiURL, secret, cfgPath)
+	code := http.StatusOK
+	if launch.State == proxy.MihomoLaunchFailed {
+		code = http.StatusConflict
+	}
+	c.JSON(code, gin.H{"launch": launch})
 }
 
 // ToggleMultiportProxies 显式启用或停用指定 Profile 的多端代理池（Clash/Mihomo 多端口节点），并处理跨渠道绑定迁移。
@@ -1020,15 +1050,20 @@ func (h *AdminHandler) ToggleMultiportProxies(c *gin.Context) {
 	}
 
 	resp := gin.H{
-		"profile":            targetProf,
-		"multiport_enabled":  body.Enabled,
-		"affected_count":     len(affected),
-		"affected_accounts":  affected,
-		"migrated":           migrated,
-		"migration_skipped":  skippedNoHealthy,
-		"restored":           restored,
-		"mihomo_status":      mihomoStatus,
-		"remaining_pool_cnt": func() int { if h.proxyPool != nil { return h.proxyPool.Count() }; return 0 }(),
+		"profile":           targetProf,
+		"multiport_enabled": body.Enabled,
+		"affected_count":    len(affected),
+		"affected_accounts": affected,
+		"migrated":          migrated,
+		"migration_skipped": skippedNoHealthy,
+		"restored":          restored,
+		"mihomo_status":     mihomoStatus,
+		"remaining_pool_cnt": func() int {
+			if h.proxyPool != nil {
+				return h.proxyPool.Count()
+			}
+			return 0
+		}(),
 	}
 	if skippedNoHealthy > 0 {
 		resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"

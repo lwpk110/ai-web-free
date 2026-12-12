@@ -26,30 +26,32 @@ import (
 )
 
 type AdminHandler struct {
-	registry        *provider.Registry
-	proxyPool       *proxy.Pool
-	cfg             *config.Config
-	runtime         *GatewayRuntime
-	videoHandler    *VideoHandler
-	assetVault      *AssetVaultHandler
-	dramaHandler    *DramaHandler
-	startedAt       time.Time
-	bulkTaskMu      sync.Mutex
-	currentBulkTask *BulkActionTask
+	registry              *provider.Registry
+	proxyPool             *proxy.Pool
+	cfg                   *config.Config
+	runtime               *GatewayRuntime
+	videoHandler          *VideoHandler
+	assetVault            *AssetVaultHandler
+	dramaHandler          *DramaHandler
+	startedAt             time.Time
+	bulkTaskMu            sync.Mutex
+	currentBulkTask       *BulkActionTask
 	bulkCancelCh          chan struct{}
 	clashMu               sync.RWMutex
 	lastClashSync         *proxy.ClashSyncResult
 	modelsProbeMu         sync.Mutex
 	lastModelsProbeFailAt time.Time
 	lastModelsProbeErr    string
+	mihomoLauncher        *proxy.MihomoLauncher
 }
 
 func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.Config) *AdminHandler {
 	return &AdminHandler{
-		registry:  reg,
-		proxyPool: proxyPool,
-		cfg:       cfg,
-		startedAt: time.Now(),
+		registry:       reg,
+		proxyPool:      proxyPool,
+		cfg:            cfg,
+		startedAt:      time.Now(),
+		mihomoLauncher: proxy.NewMihomoLauncher(),
 	}
 }
 
