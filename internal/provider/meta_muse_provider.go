@@ -1337,7 +1337,7 @@ func (p *MetaMuseProvider) openAccountWeb(id string) (map[string]interface{}, er
 			"id":     targetCopy.SessionID,
 			"ok":     false,
 			"status": targetCopy.Status,
-			"error":  "打开 Muse 网页失败: " + err.Error(),
+			"error":  formatMuseOpenWebActionError(err),
 		}, nil
 	}
 	if strings.TrimSpace(openedURL) == "" {
@@ -1353,7 +1353,7 @@ func (p *MetaMuseProvider) openAccountWeb(id string) (map[string]interface{}, er
 	}
 	proxyHint := "直连"
 	if strings.TrimSpace(targetCopy.Proxy) != "" {
-		proxyHint = "代理 " + strings.TrimSpace(targetCopy.Proxy)
+		proxyHint = "代理 " + sanitizeMuseProxyURL(targetCopy.Proxy)
 	}
 
 	return map[string]interface{}{
@@ -1943,13 +1943,13 @@ func syncMuseProfileViaCDP(ctx context.Context, sess *metaMuseSession) (museProf
 	defer cancel()
 
 	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/about")); err != nil {
-		return museProfileInfo{}, fmt.Errorf("初始化 Muse 页面失败: %w", err)
+		return museProfileInfo{}, formatMuseProxyActionError("初始化 Muse 页面失败", sess.Proxy, err)
 	}
 	injectMuseCookiesToCDP(bCtx, sess.Cookie)
 	installMuseProfileHook(bCtx)
 
 	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/")); err != nil {
-		return museProfileInfo{}, fmt.Errorf("加载 Muse 主页失败: %w", err)
+		return museProfileInfo{}, formatMuseProxyActionError("加载 Muse 主页失败", sess.Proxy, err)
 	}
 
 	if err := waitForMuseAppShellReady(bCtx, 15*time.Second, true); err != nil {
@@ -2100,7 +2100,7 @@ func launchMuseAccountBrowserSession(ctx context.Context, sess *metaMuseSession,
 
 	if _, err := chromedp.Run(opCtx, chromedp.Navigate(targetURL)); err != nil {
 		abortLaunch()
-		return "", fmt.Errorf("打开 Muse 网页失败: %w", err)
+		return "", formatMuseBrowserNavigateError(sess.Proxy, err)
 	}
 
 	// Chrome 已完成认证注入并打开目标页面；保持窗口常驻运行，仅在用户关闭浏览器后回收进程句柄与临时目录。
@@ -2110,6 +2110,110 @@ func launchMuseAccountBrowserSession(ctx context.Context, sess *metaMuseSession,
 	}()
 
 	return targetURL, nil
+}
+
+// sanitizeMuseProxyURL 对代理 URL 中的认证凭据脱敏，仅保留协议、主机和端口用于排障定位。
+func sanitizeMuseProxyURL(rawProxy string) string {
+	trimmed := strings.TrimSpace(rawProxy)
+	if trimmed == "" {
+		return "direct"
+	}
+	parseInput := trimmed
+	hasScheme := strings.Contains(parseInput, "://")
+	if !hasScheme {
+		parseInput = "http://" + parseInput
+	}
+	parsed, err := url.Parse(parseInput)
+	if err != nil || parsed.Host == "" {
+		if at := strings.LastIndex(trimmed, "@"); at >= 0 {
+			if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 && schemeIdx+3 <= at {
+				return trimmed[:schemeIdx+3] + "***@" + trimmed[at+1:]
+			}
+			return "***@" + trimmed[at+1:]
+		}
+		return trimmed
+	}
+	if !hasScheme {
+		if parsed.User != nil {
+			return "***@" + parsed.Host
+		}
+		return parsed.Host
+	}
+	if parsed.User != nil {
+		return fmt.Sprintf("%s://***@%s", parsed.Scheme, parsed.Host)
+	}
+	return fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host)
+}
+
+// isMuseBrowserNetworkError 判断 Chrome 导航报错是否属于代理或网络连通性错误。
+func isMuseBrowserNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	upper := strings.ToUpper(err.Error())
+	for _, marker := range []string{
+		"ERR_EMPTY_RESPONSE",
+		"ERR_PROXY_CONNECTION_FAILED",
+		"ERR_PROXY_",
+		"ERR_TUNNEL_CONNECTION_FAILED",
+		"ERR_SOCKS_CONNECTION_FAILED",
+		"ERR_CONNECTION_REFUSED",
+		"ERR_CONNECTION_RESET",
+		"ERR_CONNECTION_CLOSED",
+		"ERR_CONNECTION_ABORTED",
+		"ERR_CONNECTION_FAILED",
+		"ERR_CONNECTION_TIMED_OUT",
+		"ERR_TIMED_OUT",
+		"ERR_NAME_NOT_RESOLVED",
+		"ERR_INTERNET_DISCONNECTED",
+		"ERR_ADDRESS_UNREACHABLE",
+		"ERR_NETWORK_CHANGED",
+		"ERR_SSL_PROTOCOL_ERROR",
+	} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatMuseProxyActionError 为 Muse 浏览器导航/初始化报错附带脱敏后的当前代理地址，便于定位代理连通性问题。
+func formatMuseProxyActionError(action, proxyURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s (proxy=%s): %w", action, sanitizeMuseProxyURL(proxyURL), err)
+}
+
+// formatMuseBrowserNavigateError 构造 launchMuseAccountBrowserSession 调用 abortLaunch 后的导航错误文案。
+func formatMuseBrowserNavigateError(proxyURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	proxyInfo := sanitizeMuseProxyURL(proxyURL)
+	if isMuseBrowserNetworkError(err) {
+		return fmt.Errorf("加载 Muse 页面失败 (proxy=%s): %w（浏览器窗口已关闭，请检查账号绑定代理连通性）", proxyInfo, err)
+	}
+	return fmt.Errorf("加载 Muse 页面失败 (proxy=%s): %w（浏览器窗口已关闭）", proxyInfo, err)
+}
+
+// formatMuseOpenWebActionError 为 open_web 动作构造单层「打开 Muse 网页失败: 」前缀错误文案，避免重复包装。
+func formatMuseOpenWebActionError(err error) string {
+	if err == nil {
+		return ""
+	}
+	const prefix = "打开 Muse 网页失败: "
+	msg := strings.TrimSpace(err.Error())
+	for {
+		switch {
+		case strings.HasPrefix(msg, "打开 Muse 网页失败:"):
+			msg = strings.TrimSpace(strings.TrimPrefix(msg, "打开 Muse 网页失败:"))
+		case strings.HasPrefix(msg, "打开 Muse 网页失败："):
+			msg = strings.TrimSpace(strings.TrimPrefix(msg, "打开 Muse 网页失败："))
+		default:
+			return prefix + msg
+		}
+	}
 }
 
 // launchBrowserMuseLogin 启动可见 Chrome 窗口供用户登录 muse.ai，登录完成后自动通过 CDP 提取完整 Cookie（含 HttpOnly）与账号资料。
@@ -3063,7 +3167,7 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	installMuseProtoHook(ctx)
 	p.updateCDPTask(taskID, "RUNNING", 40, "", "")
 	if _, err := chromedp.Run(ctx, chromedp.Navigate(targetURL)); err != nil {
-		errMsg := "载入已认证页面失败: " + err.Error()
+		errMsg := formatMuseProxyActionError("载入已认证页面失败", sess.Proxy, err).Error()
 		p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 		p.reportStatus(sessIdx, false, false, errMsg)
 		return
@@ -3909,7 +4013,7 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	defer cancel()
 
 	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/about")); err != nil {
-		return "", meta, fmt.Errorf("初始化浏览器域失败: %w", err)
+		return "", meta, formatMuseProxyActionError("初始化浏览器域失败", sess.Proxy, err)
 	}
 
 	for _, part := range strings.Split(sess.Cookie, ";") {
@@ -3936,7 +4040,7 @@ func (p *MetaMuseProvider) RescueVideoTaskWithMeta(ctx context.Context, saveTask
 	installMuseProtoHook(bCtx)
 	// 先加载主页面确保认证与 Noise-XX 网关就绪，避免将主会话 session_id 误拼为 /thread/<primary_id>
 	if _, err := chromedp.Run(bCtx, chromedp.Navigate("https://muse.ai/")); err != nil {
-		return "", meta, fmt.Errorf("载入 Muse 官方页面失败: %w", err)
+		return "", meta, formatMuseProxyActionError("载入 Muse 官方页面失败", sess.Proxy, err)
 	}
 	ensureMuseProtoHook(bCtx)
 

@@ -339,6 +339,49 @@ func (p *Pool) AllocateHealthy(exclude map[string]bool) string {
 	return ""
 }
 
+// AllocateStrictlyHealthy 仅在存在真正健康的替代节点时返回节点，严禁兜底回退到冷却或失败节点。
+// 严格健康判定：节点不在 exclude 集合内、未显式禁用、status == "active"、非 HealthFailed、无连续失败计数、无未清空的最近错误且未被标记为 WAF 拦截。
+// 若无符合条件的健康节点则返回 ""，调用方应跳过迁移并保持账号原绑定不动。
+func (p *Pool) AllocateStrictlyHealthy(exclude map[string]bool) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.ipv4List) == 0 {
+		return ""
+	}
+
+	now := time.Now()
+	p.recoverExpiredLocked(now)
+
+	for i := 0; i < len(p.ipv4List); i++ {
+		idx := (p.cursor + i) % len(p.ipv4List)
+		candidate := p.ipv4List[idx]
+		if exclude != nil && exclude[candidate] {
+			continue
+		}
+		st := p.ensureNodeLocked(candidate)
+		if isNodeStrictlyHealthyLocked(st) {
+			p.cursor = (idx + 1) % len(p.ipv4List)
+			return candidate
+		}
+	}
+	return ""
+}
+
+func isNodeStrictlyHealthyLocked(st *nodeState) bool {
+	if st == nil {
+		return false
+	}
+	if st.meta.Enabled != nil && !*st.meta.Enabled {
+		return false
+	}
+	return st.status == "active" &&
+		st.healthStateLocked() != HealthFailed &&
+		st.consecutiveErrors == 0 &&
+		strings.TrimSpace(st.lastError) == "" &&
+		!st.wafBlocked
+}
+
 // Release 回收一个代理 IP。
 func (p *Pool) Release(ip string) {
 	p.mu.Lock()

@@ -2091,9 +2091,8 @@ func (h *AdminHandler) ProbeProxies(c *gin.Context) {
 		}
 	}
 
-	migrated := h.reconcileProxiesAcrossProviders(
+	migrated, skippedNoHealthy := h.reconcileProxiesStrictlyHealthy(
 		func(u string) bool { return !h.proxyPool.IsHealthy(u) },
-		func(excl map[string]bool) string { return h.proxyPool.AllocateHealthy(excl) },
 		activeProf,
 	)
 	if migrated > 0 {
@@ -2101,13 +2100,24 @@ func (h *AdminHandler) ProbeProxies(c *gin.Context) {
 		nodes = h.proxyPool.SnapshotsWithProviderCounts(totals, byProv)
 	}
 	if logBuf := h.auditLog(); logBuf != nil {
-		logBuf.RecordEvent("/admin/api/v1/proxies/probe", "", "", fmt.Sprintf("probed_%d_migrated_%d", len(nodes), migrated), "")
+		action := fmt.Sprintf("probed_%d_migrated_%d", len(nodes), migrated)
+		detail := ""
+		if skippedNoHealthy > 0 {
+			action = fmt.Sprintf("probed_%d_migrated_%d_skipped_no_healthy_%d", len(nodes), migrated, skippedNoHealthy)
+			detail = "无健康替代节点，已跳过迁移并保留原绑定"
+		}
+		logBuf.RecordEvent("/admin/api/v1/proxies/probe", "", "", action, detail)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"migrated": migrated,
-		"summary":  buildProxySummary(nodes),
-		"nodes":    nodes,
-	})
+	resp := gin.H{
+		"migrated":          migrated,
+		"migration_skipped": skippedNoHealthy,
+		"summary":           buildProxySummary(nodes),
+		"nodes":             nodes,
+	}
+	if skippedNoHealthy > 0 {
+		resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // ListLogs 查询请求与号池运维环形审计日志。
