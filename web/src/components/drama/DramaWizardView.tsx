@@ -35,6 +35,7 @@ interface DramaWizardViewProps {
   removeNode: (nodeId: string) => void;
   onSelectShot: (nodeId: string) => void;
   onRunBreakdown: () => void;
+  hasShots: boolean;
   onRunPipeline: () => void;
   onGenerateCharacter: (nodeId: string) => void;
   onGenerateScene: (nodeId: string) => void;
@@ -62,6 +63,7 @@ export const DramaWizardView: React.FC<DramaWizardViewProps> = ({
   removeNode,
   onSelectShot,
   onRunBreakdown,
+  hasShots,
   onRunPipeline,
   onGenerateCharacter,
   onGenerateScene,
@@ -72,7 +74,7 @@ export const DramaWizardView: React.FC<DramaWizardViewProps> = ({
   onExportVideo,
   onExportZip,
 }) => {
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(hasShots ? 3 : 1);
 
   const scriptNode = nodes.find((n) => n.type === "script") as (DramaFlowNode & { data: ScriptNodeData }) | undefined;
   const composerNode = nodes.find((n) => n.type === "composer") as
@@ -166,7 +168,7 @@ export const DramaWizardView: React.FC<DramaWizardViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500"
                 >
                   <Sparkles className="h-4 w-4" />
-                  AI 自动拆解角色与分镜
+                  {hasShots ? "重新拆解剧本" : "AI 自动拆解角色与分镜"}
                 </button>
                 <button
                   type="button"
@@ -355,21 +357,21 @@ export const DramaWizardView: React.FC<DramaWizardViewProps> = ({
                           onClick={() => onGenerateShotAudio(sh.id)}
                           className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] px-2.5 py-1 hover:bg-[var(--bg-surface-hover)]"
                         >
-                          <Mic className="h-3 w-3 text-emerald-500" /> 配音
+                          <Mic className="h-3 w-3 text-emerald-500" /> {branch.audioUrl ? "配音候选" : "配音"}
                         </button>
                         <button
                           type="button"
                           onClick={() => onGenerateShotKeyframe(sh.id)}
                           className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] px-2.5 py-1 hover:bg-[var(--bg-surface-hover)]"
                         >
-                          <ImageIcon className="h-3 w-3 text-indigo-500" /> 首帧
+                          <ImageIcon className="h-3 w-3 text-indigo-500" /> {branch.imageUrl ? "首帧候选" : "首帧"}
                         </button>
                         <button
                           type="button"
                           onClick={() => onGenerateShotVideo(sh.id)}
                           className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] px-2.5 py-1 hover:bg-[var(--bg-surface-hover)]"
                         >
-                          <Video className="h-3 w-3 text-amber-500" /> 出片
+                          <Video className="h-3 w-3 text-amber-500" /> {branch.videoUrl ? "视频候选" : "出片"}
                         </button>
                       </div>
                     </div>

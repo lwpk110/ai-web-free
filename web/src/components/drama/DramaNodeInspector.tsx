@@ -4,7 +4,6 @@ import {
   Copy,
   ExternalLink,
   Film,
-  GitBranch,
   Image as ImageIcon,
   Layers,
   MessageSquare,
@@ -50,6 +49,8 @@ interface DramaNodeInspectorProps {
   voices: VoiceDescriptor[];
   museAvailable?: boolean;
   onRunBreakdown: () => void;
+  hasShots: boolean;
+  onOpenShotAssets: (shotId: string) => void;
   onGenerateCharacter: (nodeId: string) => void;
   onGenerateScene: (nodeId: string) => void;
   onGenerateShotAudio: (nodeId: string) => void;
@@ -77,6 +78,8 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
   voices,
   museAvailable,
   onRunBreakdown,
+  hasShots,
+  onOpenShotAssets,
   onGenerateCharacter,
   onGenerateScene,
   onGenerateShotAudio,
@@ -96,7 +99,6 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
     removeNode,
     duplicateShotNode,
     moveShotOrder,
-    addShotVersionBranch,
     switchShotVersionBranch,
   } = useDramaCanvasStore();
 
@@ -343,7 +345,7 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 py-2 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
         >
           <Sparkles className="h-3.5 w-3.5" />
-          AI 导演自动拆解角色/场景与分镜
+          {hasShots ? "重新拆解角色、场景与分镜" : "AI 导演自动拆解角色/场景与分镜"}
         </button>
       </div>
     );
@@ -911,18 +913,9 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </div>
         </div>
 
-        {/* A/B 分支 */}
-        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-2">
+        {d.versions.length > 1 && <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-muted)] p-2">
           <div className="mb-1.5 flex items-center justify-between">
             <span className="text-[11px] font-medium">A/B 平行实验版本</span>
-            <button
-              type="button"
-              onClick={() => addShotVersionBranch(selectedNode.id)}
-              className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
-            >
-              <GitBranch className="h-3 w-3" />
-              新建对比分支
-            </button>
           </div>
           <div className="flex flex-wrap gap-1">
             {d.versions.map((ver) => (
@@ -940,7 +933,7 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
               </button>
             ))}
           </div>
-        </div>
+        </div>}
 
         <div className="grid grid-cols-2 gap-2">
           <label className="block space-y-1">
@@ -1085,20 +1078,20 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           <button
             type="button"
             onClick={() => onGenerateShotAudio(selectedNode.id)}
-            disabled={branch.audioStatus === "running"}
+            disabled={branch.audioLocked || branch.audioStatus === "running"}
             className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 font-medium hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
           >
             <Mic className="h-3.5 w-3.5 text-emerald-500" />
-            配音
+            {branch.audioUrl ? "配音候选" : "配音"}
           </button>
           <button
             type="button"
             onClick={() => onGenerateShotKeyframe(selectedNode.id)}
-            disabled={branch.keyframeStatus === "running"}
+            disabled={branch.keyframeLocked || branch.keyframeStatus === "running"}
             className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] py-1.5 font-medium hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
           >
             <ImageIcon className="h-3.5 w-3.5 text-indigo-500" />
-            首帧
+            {branch.imageUrl ? "首帧候选" : "首帧"}
           </button>
           <button
             type="button"
@@ -1107,9 +1100,14 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
             className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-600 py-1.5 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
           >
             <Video className="h-3.5 w-3.5" />
-            出片
+            {branch.videoUrl ? "视频候选" : "出片"}
           </button>
         </div>
+
+        <button type="button" onClick={() => onOpenShotAssets(d.shotId)}
+          className="w-full rounded-lg border border-[var(--border-default)] py-1.5 hover:bg-[var(--bg-surface-hover)]">
+          查看分镜素材版本
+        </button>
 
         {(() => {
           const shotMuseScope = resolveMuseScopeContext({
