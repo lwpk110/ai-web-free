@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -36,6 +36,7 @@ import {
   type RouteKey,
 } from "../components/ui";
 import { useModelsCatalog } from "../lib/models";
+import { PoolStatusTable, readPoolCounts } from "./PoolStatusTable";
 
 function buildThroughputSeries(logs: AuditEntry[]) {
   const buckets = 12;
@@ -121,6 +122,8 @@ export const OverviewView: React.FC<{
   onOpenExport: () => void;
 }> = ({ onNavigate, onOpenExport }) => {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [poolLoadFailed, setPoolLoadFailed] = useState(false);
+  const loadID = useRef(0);
   const [serverStatus, setServerStatus] = useState<ServerStatusReport | null>(
     null
   );
@@ -146,28 +149,36 @@ export const OverviewView: React.FC<{
   } = useModelsCatalog();
 
   const load = async () => {
+    const id = ++loadID.current;
     setLoading(true);
     setError(null);
-    try {
-      const [ov, logsRes, proxiesRes, sysRes, syncRes] = await Promise.all([
-        fetchOverview(),
-        fetchLogs({ filter: "all", limit: 60 }),
-        fetchProxies(),
-        fetchServerStatus().catch(() => null),
-        fetchDBSyncStatus().catch(() => null),
-      ]);
-      setOverview(ov);
-      if (sysRes) setServerStatus(sysRes);
-      if (syncRes) setDbSync(syncRes);
-      const entries = logsRes.entries || [];
+    const poolRequest = fetchOverview().then((result) => {
+      if (id !== loadID.current) return;
+      const valid = Array.isArray(result?.providers);
+      if (valid) setOverview(result);
+      setPoolLoadFailed(!valid);
+    }, () => {
+      if (id === loadID.current) setPoolLoadFailed(true);
+    });
+    const [logs, proxies, system, sync] = await Promise.allSettled([
+      fetchLogs({ filter: "all", limit: 60 }),
+      fetchProxies(),
+      fetchServerStatus(),
+      fetchDBSyncStatus(),
+      poolRequest,
+    ]);
+    if (id !== loadID.current) return;
+    if (system.status === "fulfilled") setServerStatus(system.value);
+    if (sync.status === "fulfilled") setDbSync(sync.value);
+    if (logs.status === "fulfilled") {
+      const entries = logs.value.entries || [];
       setTrendLogs(entries);
       setRecentLogs(entries.slice(0, 6));
-      setProxyNodes(proxiesRes.nodes || []);
-    } catch (err: any) {
-      setError(err?.message || "加载网关总览失败");
-    } finally {
-      setLoading(false);
     }
+    if (proxies.status === "fulfilled") setProxyNodes(proxies.value.nodes || []);
+    const failure = [logs, proxies].find((result) => result.status === "rejected");
+    if (failure) setError(failure.reason?.message || "加载网关总览失败");
+    setLoading(false);
   };
 
   useEffect(() => {
@@ -175,6 +186,7 @@ export const OverviewView: React.FC<{
     const onPoolUpdated = () => load();
     window.addEventListener("pool-updated", onPoolUpdated);
     return () => {
+      loadID.current++;
       window.removeEventListener("pool-updated", onPoolUpdated);
     };
   }, []);
@@ -182,13 +194,11 @@ export const OverviewView: React.FC<{
   const chatgpt = overview?.providers?.find(
     (p) => p.descriptor.id === "chatgpt"
   );
-  const poolStats = chatgpt?.stats;
-  const activeCount = poolStats?.active ?? 0;
-  const totalCount = poolStats?.total ?? 0;
-  const imgLimited = poolStats?.image_limited ?? 0;
-  const imgReady = Math.max(0, activeCount - imgLimited);
-  const greenBarPct = totalCount > 0 ? (imgReady / totalCount) * 100 : 0;
-  const amberBarPct = totalCount > 0 ? (imgLimited / totalCount) * 100 : 0;
+  const poolStats = poolLoadFailed ? undefined : readPoolCounts(chatgpt);
+  const imgReady = poolStats && Number.isFinite(poolStats.image_limited)
+    ? Math.max(0, poolStats.active - poolStats.image_limited)
+    : undefined;
+  const chatGPTReadiness = poolStats ? (poolStats.active > 0 ? "就绪" : "无可用账号") : "暂无统计";
 
   const proxySum = overview?.proxies_summary ?? {
     total: overview?.proxies_count ?? 0,
@@ -367,53 +377,15 @@ export const OverviewView: React.FC<{
       {/* 4 Telemetry KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="p-card rounded-2xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="z-text-muted">号池总可用率 (ChatGPT)</span>
-            <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${
-                activeCount > 0 ? "z-pill-success" : "z-pill-warn"
-              }`}
-            >
-              <span
-                className={
-                  activeCount > 0 ? "status-dot-green" : "status-dot-amber"
-                }
-              />
-              <span>{activeCount > 0 ? "活跃" : "待补充"}</span>
-            </span>
-          </div>
-          <div className="flex items-baseline justify-between gap-2">
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold font-mono-num tracking-tight">
-                {poolStats ? activeCount : "--"}
-              </span>
-              <span className="font-mono-num z-text-muted">
-                / {poolStats ? totalCount : "--"}
-              </span>
-            </div>
-            <span className="font-mono-num z-text-muted">
-              429: {poolStats?.rate_limited ?? 0} · 过期{" "}
-              {poolStats?.expired ?? 0}
-            </span>
-          </div>
-          <div className="h-1.5 w-full rounded-full overflow-hidden flex gap-0.5 z-muted">
-            <div
-              className="h-full rounded-l-full"
-              style={{ width: `${greenBarPct}%`, background: "#10b981" }}
-            />
-            {amberBarPct > 0 && (
-              <div
-                className="h-full rounded-r-full"
-                style={{ width: `${amberBarPct}%`, background: "#f59e0b" }}
-              />
-            )}
-          </div>
-          <div className="flex items-center justify-between z-text-muted">
-            <span>对话可用 {activeCount}</span>
-            <span>
-              生图 {imgReady} · 冷却 {imgLimited}
-            </span>
-          </div>
+          <h2 className="z-text-muted">ChatGPT 账号限制</h2>
+          <dl className="grid grid-cols-3 gap-2">
+            {[["429 限流", poolStats?.rate_limited], ["过期", poolStats?.expired], ["生图冷却", poolStats?.image_limited]].map(([label, value]) => (
+              <div key={label}>
+                <dt className="z-text-muted">{label}</dt>
+                <dd className="mt-1 text-lg font-semibold font-mono-num">{value ?? "--"}</dd>
+              </div>
+            ))}
+          </dl>
         </div>
 
         <div className="p-card rounded-2xl p-4 space-y-2.5 text-xs">
@@ -610,6 +582,8 @@ export const OverviewView: React.FC<{
           </div>
         </div>
       </div>
+
+      <PoolStatusTable providers={overview?.providers} failed={poolLoadFailed} />
 
       {/* Server Status & Background Services Health */}
       {serverStatus && (
@@ -1173,8 +1147,7 @@ export const OverviewView: React.FC<{
               >
                 <div className="z-text-muted">对话 / Responses</div>
                 <div className="font-medium mt-1 flex items-center gap-1.5">
-                  <span className="status-dot-green" />
-                  <span>{activeCount} 账号</span>
+                  {chatGPTReadiness}
                 </div>
               </div>
               <div
@@ -1201,10 +1174,10 @@ export const OverviewView: React.FC<{
                 <div className="font-medium mt-1 flex items-center gap-1.5">
                   <span
                     className={
-                      imgReady > 0 ? "status-dot-green" : "status-dot-amber"
+                      imgReady === undefined ? "status-dot-muted" : imgReady > 0 ? "status-dot-green" : "status-dot-amber"
                     }
                   />
-                  <span>{imgReady} 账号</span>
+                  <span>{imgReady === undefined ? "暂无统计" : `${imgReady} 账号`}</span>
                 </div>
               </div>
               <div
@@ -1216,8 +1189,7 @@ export const OverviewView: React.FC<{
               >
                 <div className="z-text-muted">TTS / Whisper STT</div>
                 <div className="font-medium mt-1 flex items-center gap-1.5">
-                  <span className="status-dot-green" />
-                  <span>{activeCount} 账号</span>
+                  {chatGPTReadiness}
                 </div>
               </div>
               <div
