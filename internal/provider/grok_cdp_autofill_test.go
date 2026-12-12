@@ -48,6 +48,13 @@ func newMockCDPServer(t *testing.T, handler func(cmd recordedCDPCommand) (interf
 	}
 	m.server = fhttptest.NewServer(fhttp.HandlerFunc(func(w fhttp.ResponseWriter, r *fhttp.Request) {
 		switch {
+		case r.URL.Path == "/json/version":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"Browser":              "Chrome/Mock",
+				"webSocketDebuggerUrl": m.wsURL("/devtools/browser/mock-browser"),
+			})
+			return
 		case r.URL.Path == "/json/list":
 			var tabs []chromeDebugTarget
 			if m.listHandler != nil {
@@ -791,4 +798,78 @@ func TestGrokRawCDPClientRespectsContextTimeout(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 	srv.assertZeroForbiddenMethods(t)
+}
+
+func TestGrokCDPAutofillSkipsAuthenticatedPageAndGuardsSubmitJS(t *testing.T) {
+	t.Run("submit_js_guards_nav_links_and_forbidden_buttons", func(t *testing.T) {
+		for _, step := range []string{"email", "password", "otp"} {
+			js := buildGrokCDPClickSubmitJS(step)
+			for _, wantFragment := range []string{
+				`header, nav, footer, a[href], [role="navigation"]`,
+				`aria-disabled`,
+				`forgot`,
+				`switch\s*account`,
+				`if (!activeInput) return false;`,
+			} {
+				if !strings.Contains(js, wantFragment) {
+					t.Fatalf("buildGrokCDPClickSubmitJS(%q) missing safety guard %q", step, wantFragment)
+				}
+			}
+		}
+	})
+
+	t.Run("step_is_noop_when_page_already_authenticated", func(t *testing.T) {
+		var fillOrClickCalls atomic.Int32
+		srv := newMockCDPServer(t, func(cmd recordedCDPCommand) (interface{}, *cdpRawError) {
+			switch cmd.Method {
+			case "Page.getFrameTree":
+				return map[string]interface{}{
+					"frameTree": map[string]interface{}{
+						"frame": map[string]interface{}{"id": "frame-acct", "url": "https://accounts.x.ai/account"},
+					},
+				}, nil
+			case "Page.createIsolatedWorld":
+				return map[string]interface{}{"executionContextId": 99}, nil
+			case "Runtime.evaluate":
+				expr, _ := cmd.Params["expression"].(string)
+				op, _ := classifyMockEvalJS(expr)
+				if op == "inspect" {
+					return map[string]interface{}{
+						"result": map[string]interface{}{
+							"type": "object",
+							"value": grokCDPPageState{
+								ReadyState:   "complete",
+								URL:          "https://accounts.x.ai/account",
+								EmailVisible: true,
+							},
+						},
+					}, nil
+				}
+				fillOrClickCalls.Add(1)
+				return map[string]interface{}{"result": map[string]interface{}{"type": "boolean", "value": true}}, nil
+			default:
+				return map[string]interface{}{}, nil
+			}
+		}, nil)
+
+		ctrl := newGrokAutofillController(GrokCardAccount{
+			Email:    "alice@example.com",
+			Password: "secret",
+		}, nil)
+		defer ctrl.Close()
+
+		target := chromeDebugTarget{
+			ID:                   "tab-acct",
+			Type:                 "page",
+			URL:                  "https://accounts.x.ai/sign-in?redirect=account&return_to=%2F",
+			WebSocketDebuggerURL: srv.wsURL("/devtools/page/tab-acct"),
+		}
+		if err := ctrl.Step(context.Background(), target, nil); err != nil {
+			t.Fatalf("Step returned unexpected error: %v", err)
+		}
+		if fillOrClickCalls.Load() != 0 {
+			t.Fatalf("expected zero fill/click calls on authenticated page, got %d", fillOrClickCalls.Load())
+		}
+		srv.assertZeroForbiddenMethods(t)
+	})
 }

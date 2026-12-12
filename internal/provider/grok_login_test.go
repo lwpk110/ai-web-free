@@ -345,27 +345,39 @@ func TestGrokLoginRejectsHeadlessMode(t *testing.T) {
 
 func TestIsGrokAuthenticatedTargetURL(t *testing.T) {
 	cases := []struct {
-		url  string
-		want bool
+		url        string
+		wantAuth   bool
+		wantSignIn bool
 	}{
-		{"https://accounts.x.ai/sign-in?redirect=grok-com&email=true", false},
-		{"https://accounts.x.ai/verify", false},
-		{"https://accounts.x.ai/account", false},
-		{"https://challenges.cloudflare.com/turnstile", false},
-		{"about:blank", false},
-		{"chrome://newtab/", false},
-		{"https://grok.com/sign-in", false},
-		{"https://grok.com/login", false},
-		{"https://grok.com/", true},
-		{"https://grok.com/c/abc-123", true},
-		{"https://grok.com/?referrer=accounts", true},
-		{"https://x.ai/", false},
-		{"https://x.ai/account", true},
-		{"https://console.x.ai/team", true},
+		{"https://accounts.x.ai/sign-in?redirect=grok-com&email=true", false, true},
+		{"https://accounts.x.ai/sign-in?redirect=account&return_to=%2F", false, true},
+		{"https://accounts.x.ai/signin", false, true},
+		{"https://accounts.x.ai/login", false, true},
+		{"https://accounts.x.ai/sign-up", false, true},
+		{"https://accounts.x.ai/signup", false, true},
+		{"https://accounts.x.ai/reset-password", false, true},
+		{"https://accounts.x.ai/verify", false, true},
+		{"https://accounts.x.ai/oauth2/authorize?client_id=grok", false, true},
+		{"https://accounts.x.ai/account", true, false},
+		{"https://accounts.x.ai/", true, false},
+		{"https://challenges.cloudflare.com/turnstile", false, false},
+		{"about:blank", false, false},
+		{"chrome://newtab/", false, false},
+		{"https://grok.com/sign-in", false, false},
+		{"https://grok.com/login", false, false},
+		{"https://grok.com/", true, false},
+		{"https://grok.com/c/abc-123", true, false},
+		{"https://grok.com/?referrer=accounts", true, false},
+		{"https://x.ai/", true, false},
+		{"https://x.ai/account", true, false},
+		{"https://console.x.ai/team", true, false},
 	}
 	for _, tc := range cases {
-		if got := isGrokAuthenticatedTargetURL(tc.url); got != tc.want {
-			t.Errorf("isGrokAuthenticatedTargetURL(%q) = %v, want %v", tc.url, got, tc.want)
+		if got := isGrokAuthenticatedTargetURL(tc.url); got != tc.wantAuth {
+			t.Errorf("isGrokAuthenticatedTargetURL(%q) = %v, want %v", tc.url, got, tc.wantAuth)
+		}
+		if got := isGrokSignInTargetURL(tc.url); got != tc.wantSignIn {
+			t.Errorf("isGrokSignInTargetURL(%q) = %v, want %v", tc.url, got, tc.wantSignIn)
 		}
 	}
 }
@@ -485,6 +497,259 @@ func TestWaitGrokLoginViaHTTPTargetsHandlesBrowserExitAndTimeout(t *testing.T) {
 		if extractCalls.Load() != 0 {
 			t.Fatalf("expected zero CDP extraction calls while on accounts.x.ai, got %d", extractCalls.Load())
 		}
+	})
+}
+
+func TestGrokExtractSSOCookieFromRawCookies(t *testing.T) {
+	now := time.Unix(1750000000, 0)
+	cookies := []rawCDPCookie{
+		{Name: "sso", Value: "expired-token", Domain: ".x.ai", Expires: float64(now.Add(-time.Hour).Unix())},
+		{Name: "sso", Value: "unrelated-domain", Domain: "example.com", Expires: float64(now.Add(time.Hour).Unix())},
+		{Name: "sso", Value: "older-valid", Domain: ".x.ai", Expires: float64(now.Add(time.Hour).Unix())},
+		{Name: "sso", Value: "newer-valid", Domain: ".grok.com", Expires: float64(now.Add(24 * time.Hour).Unix())},
+		{Name: "sso-rw", Value: "session-rw", Domain: "accounts.x.ai", Expires: -1},
+	}
+	got := extractGrokSSOCookieFromRawCookies(cookies, now)
+	want := "sso=newer-valid; sso-rw=session-rw"
+	if got != want {
+		t.Fatalf("extractGrokSSOCookieFromRawCookies = %q, want %q", got, want)
+	}
+}
+
+func TestGrokWaitLoginAutoExtractsOnAccountsXAIAccountWithoutGrokCom(t *testing.T) {
+	var listCalls atomic.Int32
+	var browserClosed atomic.Int32
+	futureExp := float64(time.Now().Add(24 * time.Hour).Unix())
+
+	srv := newMockCDPServer(t, func(cmd recordedCDPCommand) (interface{}, *cdpRawError) {
+		switch cmd.Method {
+		case "Storage.getCookies":
+			if listCalls.Load() < 3 {
+				return map[string]interface{}{"cookies": []rawCDPCookie{}}, nil
+			}
+			return map[string]interface{}{
+				"cookies": []rawCDPCookie{
+					{Name: "sso", Value: "acct-sso-token", Domain: ".x.ai", Expires: futureExp},
+					{Name: "sso-rw", Value: "acct-rw-token", Domain: ".x.ai", Expires: futureExp},
+				},
+			}, nil
+		case "Browser.close":
+			browserClosed.Add(1)
+			return map[string]interface{}{}, nil
+		default:
+			return map[string]interface{}{}, nil
+		}
+	}, func() []chromeDebugTarget {
+		n := listCalls.Add(1)
+		if n < 3 {
+			return []chromeDebugTarget{
+				{ID: "tab-acct", Type: "page", URL: "https://accounts.x.ai/sign-in?redirect=account&return_to=%2F"},
+			}
+		}
+		// Never navigates to grok.com — stays on accounts.x.ai/account.
+		return []chromeDebugTarget{
+			{ID: "tab-acct", Type: "page", URL: "https://accounts.x.ai/account"},
+		}
+	})
+
+	var phases []string
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cookie, err := waitGrokLoginViaHTTPTargets(ctx, grokNativePollConfig{
+		httpBase:            srv.server.URL,
+		pollInterval:        15 * time.Millisecond,
+		settleDelay:         5 * time.Millisecond,
+		startupGrace:        2 * time.Second,
+		cookieProbeInterval: 15 * time.Millisecond,
+		disableAutofill:     true,
+		onPhase: func(phase string) {
+			phases = append(phases, phase)
+		},
+	})
+	if err != nil {
+		t.Fatalf("waitGrokLoginViaHTTPTargets failed: %v", err)
+	}
+	if cookie != "sso=acct-sso-token; sso-rw=acct-rw-token" {
+		t.Fatalf("unexpected cookie: %q", cookie)
+	}
+	if browserClosed.Load() != 1 {
+		t.Fatalf("expected Browser.close once, got %d", browserClosed.Load())
+	}
+	joined := strings.Join(phases, ",")
+	if !strings.Contains(joined, "waiting_challenge") || !strings.Contains(joined, "wait_session_token") {
+		t.Fatalf("expected waiting_challenge and wait_session_token phases, got %v", phases)
+	}
+	srv.assertZeroForbiddenMethods(t)
+}
+
+func TestGrokWaitLoginAutoExtractsNewCookieViaStorageWhileStillOnAccountsXAI(t *testing.T) {
+	var storageCalls atomic.Int32
+	var browserClosed atomic.Int32
+	futureExp := float64(time.Now().Add(24 * time.Hour).Unix())
+
+	srv := newMockCDPServer(t, func(cmd recordedCDPCommand) (interface{}, *cdpRawError) {
+		switch cmd.Method {
+		case "Storage.getCookies":
+			n := storageCalls.Add(1)
+			if n <= 2 {
+				return map[string]interface{}{"cookies": []rawCDPCookie{}}, nil
+			}
+			return map[string]interface{}{
+				"cookies": []rawCDPCookie{
+					{Name: "sso", Value: "live-sso-jwt", Domain: ".x.ai", Expires: futureExp},
+					{Name: "sso-rw", Value: "live-sso-rw-jwt", Domain: ".x.ai", Expires: futureExp},
+				},
+			}, nil
+		case "Browser.close":
+			browserClosed.Add(1)
+			return map[string]interface{}{}, nil
+		default:
+			return map[string]interface{}{}, nil
+		}
+	}, func() []chromeDebugTarget {
+		// Tab remains on accounts.x.ai sign-in URL the entire time (no redirect).
+		return []chromeDebugTarget{
+			{ID: "tab-signin", Type: "page", URL: "https://accounts.x.ai/sign-in?redirect=account&return_to=%2F"},
+		}
+	})
+
+	var phases []string
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cookie, err := waitGrokLoginViaHTTPTargets(ctx, grokNativePollConfig{
+		httpBase:            srv.server.URL,
+		pollInterval:        15 * time.Millisecond,
+		settleDelay:         5 * time.Millisecond,
+		startupGrace:        2 * time.Second,
+		cookieProbeInterval: 15 * time.Millisecond,
+		disableAutofill:     true,
+		onPhase: func(phase string) {
+			phases = append(phases, phase)
+		},
+	})
+	if err != nil {
+		t.Fatalf("waitGrokLoginViaHTTPTargets failed: %v", err)
+	}
+	if cookie != "sso=live-sso-jwt; sso-rw=live-sso-rw-jwt" {
+		t.Fatalf("unexpected cookie: %q", cookie)
+	}
+	if browserClosed.Load() != 1 {
+		t.Fatalf("expected Browser.close once, got %d", browserClosed.Load())
+	}
+	if !strings.Contains(strings.Join(phases, ","), "wait_session_token") {
+		t.Fatalf("expected wait_session_token phase, got %v", phases)
+	}
+	srv.assertZeroForbiddenMethods(t)
+}
+
+func TestGrokWaitLoginIgnoresStaleCookieOnSignInUntilNewCookieIssued(t *testing.T) {
+	futureExp := float64(time.Now().Add(24 * time.Hour).Unix())
+
+	t.Run("waits_until_stale_cookie_is_replaced", func(t *testing.T) {
+		var storageCalls atomic.Int32
+		var browserClosed atomic.Int32
+
+		srv := newMockCDPServer(t, func(cmd recordedCDPCommand) (interface{}, *cdpRawError) {
+			switch cmd.Method {
+			case "Storage.getCookies":
+				n := storageCalls.Add(1)
+				if n <= 3 {
+					// Pre-existing stale cookie present from reused profile before user finishes login.
+					return map[string]interface{}{
+						"cookies": []rawCDPCookie{
+							{Name: "sso", Value: "stale-old-sso", Domain: ".x.ai", Expires: futureExp},
+							{Name: "sso-rw", Value: "stale-old-rw", Domain: ".x.ai", Expires: futureExp},
+						},
+					}, nil
+				}
+				// Fresh cookie issued after user completes login.
+				return map[string]interface{}{
+					"cookies": []rawCDPCookie{
+						{Name: "sso", Value: "brand-new-sso", Domain: ".x.ai", Expires: futureExp},
+						{Name: "sso-rw", Value: "brand-new-rw", Domain: ".x.ai", Expires: futureExp},
+					},
+				}, nil
+			case "Browser.close":
+				browserClosed.Add(1)
+				return map[string]interface{}{}, nil
+			default:
+				return map[string]interface{}{}, nil
+			}
+		}, func() []chromeDebugTarget {
+			return []chromeDebugTarget{
+				{ID: "tab-stale", Type: "page", URL: "https://accounts.x.ai/sign-in?redirect=grok-com&email=true"},
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		cookie, err := waitGrokLoginViaHTTPTargets(ctx, grokNativePollConfig{
+			httpBase:            srv.server.URL,
+			pollInterval:        15 * time.Millisecond,
+			settleDelay:         5 * time.Millisecond,
+			startupGrace:        2 * time.Second,
+			cookieProbeInterval: 15 * time.Millisecond,
+			disableAutofill:     true,
+		})
+		if err != nil {
+			t.Fatalf("waitGrokLoginViaHTTPTargets failed: %v", err)
+		}
+		if cookie != "sso=brand-new-sso; sso-rw=brand-new-rw" {
+			t.Fatalf("expected fresh cookie, got %q", cookie)
+		}
+		if storageCalls.Load() < 4 {
+			t.Fatalf("expected stale cookie to be ignored for first 3 probes, storageCalls=%d", storageCalls.Load())
+		}
+		if browserClosed.Load() != 1 {
+			t.Fatalf("expected Browser.close once after fresh cookie, got %d", browserClosed.Load())
+		}
+		srv.assertZeroForbiddenMethods(t)
+	})
+
+	t.Run("never_accepts_unchanged_stale_cookie_before_timeout", func(t *testing.T) {
+		var browserClosed atomic.Int32
+		srv := newMockCDPServer(t, func(cmd recordedCDPCommand) (interface{}, *cdpRawError) {
+			switch cmd.Method {
+			case "Storage.getCookies":
+				return map[string]interface{}{
+					"cookies": []rawCDPCookie{
+						{Name: "sso", Value: "stale-never-refreshed", Domain: ".x.ai", Expires: futureExp},
+						{Name: "sso-rw", Value: "stale-never-refreshed-rw", Domain: ".x.ai", Expires: futureExp},
+					},
+				}, nil
+			case "Browser.close":
+				browserClosed.Add(1)
+				return map[string]interface{}{}, nil
+			default:
+				return map[string]interface{}{}, nil
+			}
+		}, func() []chromeDebugTarget {
+			return []chromeDebugTarget{
+				{ID: "tab-stale-timeout", Type: "page", URL: "https://accounts.x.ai/sign-in?redirect=account&return_to=%2F"},
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+
+		cookie, err := waitGrokLoginViaHTTPTargets(ctx, grokNativePollConfig{
+			httpBase:            srv.server.URL,
+			pollInterval:        15 * time.Millisecond,
+			settleDelay:         5 * time.Millisecond,
+			startupGrace:        2 * time.Second,
+			cookieProbeInterval: 15 * time.Millisecond,
+			disableAutofill:     true,
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when only stale cookie exists, got cookie=%q err=%v", cookie, err)
+		}
+		if browserClosed.Load() != 0 {
+			t.Fatalf("expected zero Browser.close calls for stale cookie, got %d", browserClosed.Load())
+		}
+		srv.assertZeroForbiddenMethods(t)
 	})
 }
 

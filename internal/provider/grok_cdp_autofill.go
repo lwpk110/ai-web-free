@@ -288,6 +288,31 @@ func (c *rawCDPClient) Call(ctx context.Context, method string, params interface
 	}
 }
 
+// rawCDPCookie models one cookie entry returned by CDP Storage.getCookies.
+type rawCDPCookie struct {
+	Name    string  `json:"name"`
+	Value   string  `json:"value"`
+	Domain  string  `json:"domain"`
+	Expires float64 `json:"expires"`
+}
+
+// GetStorageCookies calls browser-level Storage.getCookies without Runtime.enable, Console.enable, or Network.enable.
+func (c *rawCDPClient) GetStorageCookies(ctx context.Context) ([]rawCDPCookie, error) {
+	var res struct {
+		Cookies []rawCDPCookie `json:"cookies"`
+	}
+	if err := c.Call(ctx, "Storage.getCookies", map[string]interface{}{}, &res); err != nil {
+		return nil, err
+	}
+	return res.Cookies, nil
+}
+
+// CloseBrowser sends browser-level Browser.close to gracefully persist the browser profile and exit Chrome.
+func (c *rawCDPClient) CloseBrowser(ctx context.Context) error {
+	c.setSessionID("")
+	return c.Call(ctx, "Browser.close", map[string]interface{}{}, nil)
+}
+
 // AttachToTarget optionally attaches to a target over a browser-level CDP WebSocket using flattened sessions.
 func (c *rawCDPClient) AttachToTarget(ctx context.Context, targetID string) error {
 	var res struct {
@@ -615,6 +640,10 @@ func (c *grokAutofillController) Step(ctx context.Context, target chromeDebugTar
 	}
 	c.lastLoggedErr = ""
 
+	if strings.TrimSpace(state.URL) != "" && isGrokAuthenticatedTargetURL(state.URL) {
+		return nil
+	}
+
 	if state.ReadyState == "loading" && !state.EmailVisible && !state.PasswordVisible && !state.OTPVisible {
 		return nil
 	}
@@ -812,6 +841,7 @@ const findCookieBannerButton = () => {
   const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
   return buttons.find((el) => {
     if (!isVisible(el)) return false;
+    if (el.closest && el.closest('header, nav, a[href]')) return false;
     if (isLoginForm(el.closest && el.closest('form'))) return false;
     const text = (el.innerText || el.textContent || el.value || '').trim();
     return /^(accept all cookies?|accept cookies?|accept all|接受所有\s*cookie|同意所有\s*cookie|全部接受)$/i.test(text);
@@ -926,8 +956,53 @@ func buildGrokCDPClickSubmitJS(step string) string {
     if (!el || !el.closest) return false;
     return Boolean(el.closest('.cf-turnstile, [data-sitekey], #challenge-form, .cf-browser-verification'));
   };
+  const isNavOrLinkEl = (el) => {
+    if (!el) return false;
+    if (el.tagName === 'A') return true;
+    if (el.getAttribute && (el.getAttribute('role') || '').toLowerCase() === 'link') return true;
+    if (el.closest && el.closest('header, nav, footer, a[href], [role="navigation"]')) return true;
+    return false;
+  };
+  const forbiddenActionRe = /(?:back|cancel|return|close|forgot|reset\s*password|switch\s*account|another\s*account|sign\s*out|log\s*out|sign\s*up|create\s*account|register|resend|show\s*password|hide\s*password|google|apple|github|passkey|home|logo|返回|取消|上一步|关闭|忘记密码|重置密码|切换账|退出|注册|创建账|重新发送|显示密码|隐藏密码)/i;
+  const isForbiddenActionEl = (el) => {
+    if (!el) return true;
+    const label = [
+      el.innerText || '',
+      el.textContent || '',
+      el.value || '',
+      el.getAttribute ? (el.getAttribute('aria-label') || '') : '',
+      el.getAttribute ? (el.getAttribute('title') || '') : ''
+    ].join(' ').trim();
+    return forbiddenActionRe.test(label);
+  };
+  const isDisplayed = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    } else if (el.offsetParent === null) {
+      return false;
+    }
+    return true;
+  };
+  const isDisabledEl = (el) => {
+    if (!el) return true;
+    if (el.disabled) return true;
+    if (el.getAttribute && (el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled'))) return true;
+    return false;
+  };
   const cookieBtn = findCookieBannerButton();
-  const canClick = (el) => Boolean(el && el !== cookieBtn && !isTurnstileEl(el) && isVisible(el) && !el.disabled);
+  const isSafeCandidate = (el) => Boolean(
+    el &&
+    el !== cookieBtn &&
+    !isTurnstileEl(el) &&
+    !isNavOrLinkEl(el) &&
+    !isForbiddenActionEl(el) &&
+    isDisplayed(el)
+  );
+  const canClick = (el) => Boolean(isSafeCandidate(el) && isVisible(el) && !isDisabledEl(el));
 
   let activeInput = null;
   if (step === 'email') activeInput = findEmailInput();
@@ -936,17 +1011,7 @@ func buildGrokCDPClickSubmitJS(step string) string {
     const els = findOTPInputs();
     activeInput = els.length > 0 ? els[0] : null;
   }
-
-  const activeForm = activeInput && activeInput.form ? activeInput.form : (activeInput && activeInput.closest ? activeInput.closest('form') : null);
-  if (activeForm) {
-    const formSubmits = Array.from(activeForm.querySelectorAll('button[type="submit"], input[type="submit"]'));
-    const match = formSubmits.find(canClick);
-    if (match) { match.click(); return true; }
-  }
-
-  const pageSubmits = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"]'));
-  const submitMatch = pageSubmits.find(canClick);
-  if (submitMatch) { submitMatch.click(); return true; }
+  if (!activeInput) return false;
 
   let labelRe = /^(next|continue|下一步|继续|sign\s*in|log\s*in|登录)$/i;
   if (step === 'password') {
@@ -955,7 +1020,36 @@ func buildGrokCDPClickSubmitJS(step string) string {
     labelRe = /^(verify|continue|confirm|submit|sign\s*in|log\s*in|验证|确认|继续|登录|提交)$/i;
   }
 
-  const buttons = Array.from(document.querySelectorAll('button, input[type="button"]'));
+  const activeForm = activeInput.form ? activeInput.form : (activeInput.closest ? activeInput.closest('form') : null);
+  if (activeForm) {
+    const formSubmits = Array.from(activeForm.querySelectorAll('button[type="submit"], input[type="submit"]')).filter(isSafeCandidate);
+    if (formSubmits.length > 0) {
+      const enabledSubmit = formSubmits.find(canClick);
+      if (enabledSubmit) { enabledSubmit.click(); return true; }
+      return false;
+    }
+    const formButtons = Array.from(activeForm.querySelectorAll('button, input[type="button"]')).filter((el) => {
+      if (!isSafeCandidate(el)) return false;
+      const text = (el.innerText || el.textContent || el.value || '').trim();
+      return labelRe.test(text);
+    });
+    if (formButtons.length > 0) {
+      const enabledBtn = formButtons.find(canClick);
+      if (enabledBtn) { enabledBtn.click(); return true; }
+      return false;
+    }
+    return false;
+  }
+
+  const scope = (activeInput.closest && activeInput.closest('main, [role="main"], section, dialog')) || document;
+  const scopedSubmits = Array.from(scope.querySelectorAll('button[type="submit"], input[type="submit"]')).filter(isSafeCandidate);
+  if (scopedSubmits.length > 0) {
+    const enabledSubmit = scopedSubmits.find(canClick);
+    if (enabledSubmit) { enabledSubmit.click(); return true; }
+    return false;
+  }
+
+  const buttons = Array.from(scope.querySelectorAll('button, input[type="button"]'));
   const textMatch = buttons.find((el) => {
     if (!canClick(el)) return false;
     const text = (el.innerText || el.textContent || el.value || '').trim();

@@ -15,14 +15,6 @@ import (
 	"time"
 
 	"ai-web-free/internal/config"
-
-	"github.com/chromedp/cdproto/browser"
-	"github.com/chromedp/cdproto/cdp"
-	"github.com/chromedp/cdproto/network"
-	"github.com/chromedp/cdproto/storage"
-	"github.com/chromedp/cdproto/target"
-	"github.com/chromedp/chromedp"
-	"github.com/chromedp/chromedp/remote"
 )
 
 const (
@@ -310,6 +302,19 @@ func buildGrokNativeChromeArgsForOS(profileDir string, debugPort int, proxyURL, 
 	return args
 }
 
+func isGrokAuthPath(rawPath string) bool {
+	path := strings.ToLower(strings.TrimRight(rawPath, "/"))
+	return strings.HasPrefix(path, "/sign-in") ||
+		strings.HasPrefix(path, "/signin") ||
+		strings.HasPrefix(path, "/login") ||
+		strings.HasPrefix(path, "/sign-up") ||
+		strings.HasPrefix(path, "/signup") ||
+		strings.HasPrefix(path, "/reset-password") ||
+		strings.HasPrefix(path, "/verify") ||
+		path == "/oauth2" ||
+		strings.HasPrefix(path, "/oauth2/")
+}
+
 // isGrokSignInTargetURL 判断标签页是否停留在 accounts.x.ai 登录/验证阶段。
 func isGrokSignInTargetURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -317,34 +322,26 @@ func isGrokSignInTargetURL(rawURL string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host == "accounts.x.ai" || strings.HasSuffix(host, ".accounts.x.ai")
+	if host != "accounts.x.ai" && !strings.HasSuffix(host, ".accounts.x.ai") {
+		return false
+	}
+	return isGrokAuthPath(u.Path)
 }
 
-// isGrokAuthenticatedTargetURL 判断标签页是否已离开 accounts.x.ai 并跳转到 grok.com 或 x.ai 已认证页面。
+// isGrokAuthenticatedTargetURL 判断标签页是否位于 grok.com / x.ai（含非登录路径的 accounts.x.ai）已认证页面。
 func isGrokAuthenticatedTargetURL(rawURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "accounts.x.ai" || strings.HasSuffix(host, ".accounts.x.ai") {
-		return false
-	}
-	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
-	isAuthPath := strings.HasPrefix(path, "/sign-in") ||
-		strings.HasPrefix(path, "/signin") ||
-		strings.HasPrefix(path, "/login") ||
-		strings.HasPrefix(path, "/sign-up") ||
-		strings.HasPrefix(path, "/signup") ||
-		strings.HasPrefix(path, "/reset-password") ||
-		strings.HasPrefix(path, "/verify")
-	if isAuthPath {
+	if isGrokAuthPath(u.Path) {
 		return false
 	}
 	if host == "grok.com" || strings.HasSuffix(host, ".grok.com") {
 		return true
 	}
-	if (host == "x.ai" || strings.HasSuffix(host, ".x.ai")) && path != "" {
+	if host == "x.ai" || strings.HasSuffix(host, ".x.ai") {
 		return true
 	}
 	return false
@@ -374,24 +371,98 @@ func hasGrokSignInTarget(targets []chromeDebugTarget) bool {
 }
 
 type grokNativePollConfig struct {
-	httpBase        string
-	exitedCh        <-chan struct{}
-	pollInterval    time.Duration
-	settleDelay     time.Duration
-	retryBackoff    time.Duration
-	startupGrace    time.Duration
-	card            GrokCardAccount
-	disableAutofill bool
-	autofillRunner  grokAutofillRunner
-	fetchTargets    func(context.Context, string) ([]chromeDebugTarget, error)
-	extractCookie   func(context.Context, string, string) (string, error)
-	onPhase         func(phase string)
+	httpBase            string
+	exitedCh            <-chan struct{}
+	pollInterval        time.Duration
+	settleDelay         time.Duration
+	retryBackoff        time.Duration
+	startupGrace        time.Duration
+	cookieProbeInterval time.Duration
+	card                GrokCardAccount
+	disableAutofill     bool
+	autofillRunner      grokAutofillRunner
+	fetchTargets        func(context.Context, string) ([]chromeDebugTarget, error)
+	extractCookie       func(context.Context, string, string) (string, error)
+	probeCookie         func(context.Context, string) (string, error)
+	closeBrowser        func(context.Context, string) error
+	onPhase             func(phase string)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func parseGrokCookieParts(raw string) map[string]string {
+	parts := make(map[string]string, 2)
+	for _, seg := range strings.Split(strings.TrimSpace(raw), ";") {
+		kv := strings.SplitN(strings.TrimSpace(seg), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(kv[0]))
+		val := strings.TrimSpace(kv[1])
+		if (name == "sso" || name == "sso-rw") && val != "" {
+			parts[name] = val
+		}
+	}
+	return parts
+}
+
+func grokCookieMatchesStale(candidateParts, staleParts map[string]string) bool {
+	if len(staleParts) == 0 {
+		return false
+	}
+	candSSO := candidateParts["sso"]
+	candRW := candidateParts["sso-rw"]
+	staleSSO := staleParts["sso"]
+	staleRW := staleParts["sso-rw"]
+
+	if candSSO != "" && staleSSO != "" {
+		return candSSO == staleSSO
+	}
+	if candRW != "" && staleRW != "" {
+		return candRW == staleRW
+	}
+	if candSSO != "" && staleRW != "" && candSSO == staleRW {
+		return true
+	}
+	if candRW != "" && staleSSO != "" && candRW == staleSSO {
+		return true
+	}
+	return false
+}
+
+// isGrokCookieStaleOnSignIn guards against prematurely extracting a pre-existing or
+// previously expired SSO cookie while the tab is still on an accounts.x.ai sign-in flow.
+func isGrokCookieStaleOnSignIn(candidate, baselineCookie, cardOldCookie string) bool {
+	candParts := parseGrokCookieParts(candidate)
+	if len(candParts) == 0 {
+		return true
+	}
+	if grokCookieMatchesStale(candParts, parseGrokCookieParts(baselineCookie)) {
+		return true
+	}
+	if grokCookieMatchesStale(candParts, parseGrokCookieParts(cardOldCookie)) {
+		return true
+	}
+	return false
 }
 
 // waitGrokLoginViaHTTPTargets 通过 HTTP 轮询 /json/list 观察标签页状态：
 // 在 accounts.x.ai 登录页可选启用纯 Go 隔离世界（Page.createIsolatedWorld + Runtime.evaluate）
 // 静默填表（严禁发送 Runtime.enable / Console.enable / Network.enable），且绝不干预 Turnstile；
-// 当标签页跳转到 grok.com / x.ai 已认证页面后先断开填表连接，再一次性提取 SSO Cookie。
+// 同时周期性通过浏览器级 Storage.getCookies（零 Runtime.enable）监测新颁发的 SSO Cookie，
+// 无论页面跳转到 grok.com / x.ai / accounts.x.ai/account 还是停留在 accounts.x.ai，都能自动提取并优雅关闭浏览器。
 func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) (string, error) {
 	if cfg.pollInterval <= 0 {
 		cfg.pollInterval = time.Second
@@ -405,12 +476,21 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 	if cfg.startupGrace <= 0 {
 		cfg.startupGrace = 15 * time.Second
 	}
+	if cfg.cookieProbeInterval <= 0 {
+		cfg.cookieProbeInterval = 2 * time.Second
+	}
 	if cfg.fetchTargets == nil {
 		cfg.fetchTargets = fetchChromeDebugTargetList
 	}
 	if cfg.extractCookie == nil {
 		cfg.extractCookie = func(c context.Context, base, tabID string) (string, error) {
 			return extractGrokCookieOnceFromDebugEndpoint(c, base, tabID, true)
+		}
+		if cfg.probeCookie == nil {
+			cfg.probeCookie = probeGrokCookieFromDebugEndpoint
+		}
+		if cfg.closeBrowser == nil {
+			cfg.closeBrowser = closeChromeBrowserFromDebugEndpoint
 		}
 	}
 
@@ -438,8 +518,11 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 	startupDeadline := time.Now().Add(cfg.startupGrace)
 	debugPortReady := false
 	sawLoginPage := false
+	baselineCaptured := false
+	baselineCookie := ""
 	consecutiveFetchErrors := 0
 	var lastExtractAttempt time.Time
+	var lastCookieProbe time.Time
 
 	checkOnce := func() (cookie string, done bool, err error) {
 		if ctx.Err() != nil {
@@ -487,14 +570,8 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 				return "", false, nil
 			}
 			report("wait_session_token")
-			if cfg.settleDelay > 0 {
-				timer := time.NewTimer(cfg.settleDelay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return "", true, ctx.Err()
-				case <-timer.C:
-				}
+			if err := sleepWithContext(ctx, cfg.settleDelay); err != nil {
+				return "", true, err
 			}
 			extracted, extractErr := cfg.extractCookie(ctx, cfg.httpBase, targetTab.ID)
 			if extractErr == nil && strings.TrimSpace(extracted) != "" {
@@ -505,6 +582,43 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 				report("waiting_challenge")
 			}
 			return "", false, nil
+		}
+
+		if cfg.probeCookie != nil {
+			now := time.Now()
+			if !baselineCaptured {
+				if lastCookieProbe.IsZero() || now.Sub(lastCookieProbe) >= cfg.cookieProbeInterval {
+					lastCookieProbe = now
+					if probed, probeErr := cfg.probeCookie(ctx, cfg.httpBase); probeErr == nil {
+						baselineCookie = normalizeExtractedGrokCookie(probed)
+						baselineCaptured = true
+					}
+				}
+			} else if now.Sub(lastCookieProbe) >= cfg.cookieProbeInterval {
+				lastCookieProbe = now
+				if probed, probeErr := cfg.probeCookie(ctx, cfg.httpBase); probeErr == nil {
+					normalized := normalizeExtractedGrokCookie(probed)
+					if normalized != "" && !isGrokCookieStaleOnSignIn(normalized, baselineCookie, cfg.card.OldCookie) {
+						if autofill != nil {
+							autofill.Disconnect()
+						}
+						report("wait_session_token")
+						if err := sleepWithContext(ctx, cfg.settleDelay); err != nil {
+							return "", true, err
+						}
+						if settled, settleErr := cfg.probeCookie(ctx, cfg.httpBase); settleErr == nil {
+							settledNorm := normalizeExtractedGrokCookie(settled)
+							if settledNorm != "" && !isGrokCookieStaleOnSignIn(settledNorm, baselineCookie, cfg.card.OldCookie) {
+								normalized = settledNorm
+							}
+						}
+						if cfg.closeBrowser != nil {
+							_ = cfg.closeBrowser(ctx, cfg.httpBase)
+						}
+						return normalized, true, nil
+					}
+				}
+			}
 		}
 
 		if signInTab, ok := findGrokSignInTarget(targets); ok {
@@ -544,8 +658,49 @@ func waitGrokLoginViaHTTPTargets(ctx context.Context, cfg grokNativePollConfig) 
 	}
 }
 
-// extractGrokCookieOnceFromDebugEndpoint 在用户完成登录后一次性附着远程调试端口提取 sso / sso-rw Cookie，
-// 提取后立即断开（并按 closeBrowser 参数优雅关闭浏览器以落盘持久化 Profile）。
+// probeGrokCookieFromDebugEndpoint 通过浏览器级 CDP Storage.getCookies 读取当前有效 sso / sso-rw Cookie，
+// 绝不发送 Runtime.enable / Console.enable / Network.enable，也不会关闭浏览器。
+func probeGrokCookieFromDebugEndpoint(ctx context.Context, httpBase string) (string, error) {
+	wsURL, err := fetchChromeDebugVersionWS(ctx, httpBase)
+	if err != nil {
+		return "", err
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer probeCancel()
+
+	client, err := dialRawCDPClient(probeCtx, wsURL)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = client.Close() }()
+
+	cookies, err := client.GetStorageCookies(probeCtx)
+	if err != nil {
+		return "", err
+	}
+	return extractGrokSSOCookieFromRawCookies(cookies, time.Now()), nil
+}
+
+// closeChromeBrowserFromDebugEndpoint 通过浏览器级 CDP Browser.close 优雅关闭 Chrome 以落盘持久化 Profile。
+func closeChromeBrowserFromDebugEndpoint(ctx context.Context, httpBase string) error {
+	wsURL, err := fetchChromeDebugVersionWS(ctx, httpBase)
+	if err != nil {
+		return err
+	}
+	closeCtx, closeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer closeCancel()
+
+	client, err := dialRawCDPClient(closeCtx, wsURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+
+	return client.CloseBrowser(closeCtx)
+}
+
+// extractGrokCookieOnceFromDebugEndpoint 在用户完成登录后通过浏览器级 raw CDP Storage.getCookies 提取 sso / sso-rw Cookie，
+// 严禁发送 Runtime.enable / Console.enable / Network.enable；提取成功后按 closeBrowser 参数优雅关闭浏览器以落盘持久化 Profile。
 func extractGrokCookieOnceFromDebugEndpoint(ctx context.Context, httpBase, targetID string, closeBrowser bool) (string, error) {
 	wsURL, err := fetchChromeDebugVersionWS(ctx, httpBase)
 	if err != nil {
@@ -558,25 +713,28 @@ func extractGrokCookieOnceFromWS(ctx context.Context, wsURL, targetID string, cl
 	extractCtx, extractCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer extractCancel()
 
-	allocCtx, allocCancel := remote.NewAllocator(extractCtx, wsURL)
-	defer allocCancel()
-
-	var ctxOpts []chromedp.ContextOption
-	if strings.TrimSpace(targetID) != "" {
-		ctxOpts = append(ctxOpts,
-			chromedp.WithTargetID(target.ID(strings.TrimSpace(targetID))),
-			chromedp.WithDetachOnCancel(),
-		)
+	client, err := dialRawCDPClient(extractCtx, wsURL)
+	if err != nil {
+		return "", err
 	}
-	tabCtx, tabCancel := chromedp.NewContext(allocCtx, ctxOpts...)
-	defer tabCancel()
+	defer func() { _ = client.Close() }()
 
-	cookie := extractGrokSSOCookie(tabCtx)
+	cookies, err := client.GetStorageCookies(extractCtx)
+	if err != nil && strings.TrimSpace(targetID) != "" {
+		if attachErr := client.AttachToTarget(extractCtx, targetID); attachErr == nil {
+			cookies, err = client.GetStorageCookies(extractCtx)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+
+	cookie := extractGrokSSOCookieFromRawCookies(cookies, time.Now())
 	if cookie == "" {
 		return "", errors.New("未提取到 Grok SSO Cookie")
 	}
 	if closeBrowser {
-		_, _ = chromedp.Call(tabCtx, browser.Close, cdp.Empty{})
+		_ = client.CloseBrowser(extractCtx)
 	}
 	return cookie, nil
 }
@@ -649,14 +807,15 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 
 	httpBase := fmt.Sprintf("http://127.0.0.1:%d", debugPort)
 	cookie, err := waitGrokLoginViaHTTPTargets(loginCtx, grokNativePollConfig{
-		httpBase:     httpBase,
-		exitedCh:     exitedCh,
-		pollInterval: time.Second,
-		settleDelay:  1200 * time.Millisecond,
-		retryBackoff: 3 * time.Second,
-		startupGrace: 15 * time.Second,
-		card:         card,
-		onPhase:      reportPhase,
+		httpBase:            httpBase,
+		exitedCh:            exitedCh,
+		pollInterval:        time.Second,
+		settleDelay:         1200 * time.Millisecond,
+		retryBackoff:        3 * time.Second,
+		startupGrace:        15 * time.Second,
+		cookieProbeInterval: 2 * time.Second,
+		card:                card,
+		onPhase:             reportPhase,
 	})
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -667,35 +826,31 @@ func loginGrokCard(ctx context.Context, card GrokCardAccount, options GrokLoginO
 	return cookie, nil
 }
 
-func extractGrokSSOCookie(ctx context.Context) string {
-	values := make(map[string]string)
-
-	// 1. 全局存储检索（不受特定 URL 路径限制）
-	if storageRes, err := chromedp.Call(ctx, storage.GetCookies, storage.GetCookiesParams{}); err == nil {
-		for _, cookie := range storageRes.Cookies {
-			name := strings.ToLower(cookie.Name)
-			if (name == "sso" || name == "sso-rw") && cookie.Value != "" && grokCookieDomainAllowed(cookie.Domain) {
-				values[name] = cookie.Value
+func extractGrokSSOCookieFromRawCookies(cookies []rawCDPCookie, now time.Time) string {
+	values := make(map[string]string, 2)
+	bestExpires := make(map[string]float64, 2)
+	nowSec := float64(now.Unix())
+	for _, cookie := range cookies {
+		name := strings.ToLower(strings.TrimSpace(cookie.Name))
+		if name != "sso" && name != "sso-rw" {
+			continue
+		}
+		val := strings.TrimSpace(cookie.Value)
+		if val == "" || !grokCookieDomainAllowed(cookie.Domain) {
+			continue
+		}
+		// Ignore cookies whose explicit expiration timestamp is already in the past.
+		// Session cookies report expires <= 0 (typically -1).
+		if cookie.Expires > 0 && cookie.Expires <= nowSec {
+			continue
+		}
+		if prev, exists := values[name]; exists && prev != "" {
+			if cookie.Expires > 0 && bestExpires[name] > 0 && cookie.Expires < bestExpires[name] {
+				continue
 			}
 		}
-		if len(values) > 0 {
-			return FormatGrokSSOCookie(values)
-		}
-	}
-
-	// 2. 显式 URL 域检索兜底
-	response, err := chromedp.Call(ctx, network.GetCookies, network.GetCookiesParams{
-		URLs: []string{"https://grok.com", "https://x.ai", "https://accounts.x.ai", "https://x.com"},
-	})
-	if err != nil {
-		return ""
-	}
-
-	for _, cookie := range response.Cookies {
-		name := strings.ToLower(cookie.Name)
-		if (name == "sso" || name == "sso-rw") && cookie.Value != "" && grokCookieDomainAllowed(cookie.Domain) {
-			values[name] = cookie.Value
-		}
+		values[name] = val
+		bestExpires[name] = cookie.Expires
 	}
 	return FormatGrokSSOCookie(values)
 }
