@@ -155,6 +155,8 @@ type ProxyNodeRecord struct {
 	LatencyMs int64     `gorm:"default:0" json:"latency_ms"`
 	Status    string    `gorm:"size:32;default:'active';index" json:"status"` // active | cooling | disabled
 	LastError string    `gorm:"type:text" json:"last_error,omitempty"`
+	// LastChecked 最近一次测活时间；nil = 从未测活（不得视为在线可用）
+	LastChecked *time.Time `gorm:"index" json:"last_checked,omitempty"`
 	CreatedAt time.Time `gorm:"index" json:"created_at"`
 	UpdatedAt time.Time `gorm:"index" json:"updated_at"`
 }
@@ -272,6 +274,14 @@ listeners:
      - `profiles`: 数据库中已存在的所有 Profile 概览（含每个 Profile 的节点数：`home`、`office`、`vps`）
      - `clash_config`: 当前 Clash 订阅多端口配置脱敏摘要（订阅是否已配置、起始端口、最大端口数、目标 Profile、上次同步时间与结果）
      - `nodes`: 每个节点除 `url`、`status`、`latency_ms`、`bound_accounts` 外，新增 `profile`、`node_name`、`region`、`source`、`port`。
+   - **节点状态口径：调度状态与测活健康解耦**（`proxy.NodeStatus`，前端 `getProxyVisualState` 与后端 `DisplayState()` 一一对应）：
+     - `status`：**调度状态**，取值与语义保持不变（`active` = 在调度池内参与请求调度 / `cooling` = 熔断冷却 / `disabled` = 停用）。`active` 仅代表调度资格，**不等于连通性正常**，调度、熔断、号池绑定选择等既有消费方继续只依赖该字段。
+     - `health`：**测活健康状态**（增量字段）——`healthy` = 最近一次测活或真实请求成功 / `failed` = 最近一次测活或请求失败 / `unchecked` = 进程启动后从未测活。
+     - `in_runtime_pool`：节点是否在当前激活 Profile 的内存调度池中；为 `false`（非当前 Profile、人工停用或多端开关关闭）时测活结果来自持久化记录，失败计数不可用。
+     - 5 种展示状态按「停用 > 熔断 > 测活健康」优先级派生：**已停用**（`disabled`）→ **熔断冷却**（`cooling`）→ **测活异常**（`active` + `failed`）→ **未检测**（`active` + `unchecked`）→ **在线可用**（`active` + `healthy`）。只有最后一种可显示为绿色「在线可用」。
+     - 测活语义（手动单节点 `POST .../nodes/:id/probe`、并发探活与真实请求一致）：无论成功失败均记录 `last_checked`；成功清空 `last_error` 并写入 `latency_ms`，失败写入 `last_error` 并将 `latency_ms` 置 0。熔断冷却期满仅恢复调度资格（`active`），`health` 保持 `failed` 并保留 `last_error`，直至再次成功；解除熔断 / 重置节点后回到 `unchecked`。
+     - `summary`：`active` / `cooling` / `disabled` 为既有调度口径（保持兼容），新增测活口径 `healthy` / `unchecked` / `failed`（仅统计已启用且未熔断的节点）。界面中「在线可用 / 健康」类文案一律使用 `healthy`，不把未检测或测活异常的节点混算在内。
+     - 管理台 `#/network` 在当前 Profile 含 `clash_sub` 多端口节点且 Mihomo External Controller（`GET .../mihomo/status` 的 `reachable=false`）不可达时，于节点列表上方提示「Mihomo Controller 未运行、本地多端口监听未启动」；行内 `last_error` 命中 `proxy dial failed` + 连接被拒时，展示中文原因「本地代理端口未监听，请确认 Mihomo 或对应代理服务已启动」并保留原始错误文本。
 2. **`POST /admin/api/v1/proxies/profile`（新增：热切换当前激活 Profile）**
    - 请求体：`{"profile": "office"}`
    - 动作：切换网关当前激活 Profile，从数据库加载该 Profile 的代理节点替换内存 `proxyPool`，并按该 Profile 的 `account_profile_proxies` 重新绑定号池所有账号代理。

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -58,20 +58,60 @@ import {
   StatusBadge,
 } from "../components/ui";
 import {
+  describeMultiportRange,
   dispatchProxyUpdated,
   extractProxyHostPort,
   extractProxyPort,
+  explainProxyError,
   getEffectiveNodeRegion,
   getLatencyColorClass,
   getProxyDisplayName,
   getProxySourceLabel,
+  getProxyVisualState,
   getRegionInfo,
+  getSummaryHealthy,
+  isMihomoUnreachable,
   maskProxyURL,
+  PROXY_STATE_LABEL,
   REGION_CATALOG,
+  type ProxyVisualState,
 } from "../lib/proxyDisplay";
 
 type ProxyCenterTab = "nodes" | "multiport" | "policy";
-type NodeFilterKind = "all" | "active" | "cooling" | "disabled" | "manual" | "clash_sub";
+/** 节点筛选：healthy / unchecked / failed / cooling 为互斥的视觉状态口径，manual / clash_sub 为来源口径。 */
+type NodeFilterKind =
+  | "all"
+  | "healthy"
+  | "unchecked"
+  | "failed"
+  | "cooling"
+  | "disabled"
+  | "manual"
+  | "clash_sub";
+
+const PROXY_STATE_BADGE_CLASS: Record<ProxyVisualState, { cls: string; dot: string }> = {
+  healthy: { cls: "z-pill-success", dot: "status-dot-green" },
+  failed: { cls: "z-pill-danger", dot: "status-dot-red" },
+  cooling: { cls: "z-pill-danger", dot: "status-dot-red" },
+  unchecked: { cls: "z-muted z-border z-text-muted", dot: "status-dot-muted" },
+  disabled: { cls: "z-muted z-border z-text-muted", dot: "status-dot-muted" },
+};
+
+/**
+ * 代理节点健康徽标。与通用 StatusBadge 不同：status=active 仅代表节点在调度池内，
+ * 这里按「停用 / 熔断 / 测活异常 / 未检测 / 在线可用」5 态渲染，未检测与测活异常绝不显示为绿色在线。
+ */
+const ProxyHealthBadge: React.FC<{ state: ProxyVisualState }> = ({ state }) => {
+  const spec = PROXY_STATE_BADGE_CLASS[state];
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-medium whitespace-nowrap ${spec.cls}`}
+    >
+      <span className={spec.dot} />
+      <span>{PROXY_STATE_LABEL[state]}</span>
+    </span>
+  );
+};
 
 const PROFILE_PRESET_EXAMPLES: Record<
   string,
@@ -110,6 +150,9 @@ export const NetworkView: React.FC<{
     active: 0,
     cooling: 0,
     disabled: 0,
+    healthy: 0,
+    unchecked: 0,
+    failed: 0,
   });
   const [activeProfile, setActiveProfile] = useState<string>("home");
   const [envProfile, setEnvProfile] = useState<string>("home");
@@ -190,6 +233,7 @@ export const NetworkView: React.FC<{
 
   // Multiport / Mihomo / Clash Sync states
   const [mihomoStatus, setMihomoStatus] = useState<MihomoStatus | null>(null);
+  const mihomoStatusRef = useRef<MihomoStatus | null>(null);
   const [checkingMihomo, setCheckingMihomo] = useState<boolean>(false);
   const [togglingMultiport, setTogglingMultiport] = useState<boolean>(false);
   const [disableMultiportModalOpen, setDisableMultiportModalOpen] = useState<boolean>(false);
@@ -234,6 +278,19 @@ export const NetworkView: React.FC<{
   const [savingPolicy, setSavingPolicy] = useState<boolean>(false);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const clashNodesInView = useMemo(
+    () => nodes.filter((n) => n.source === "clash_sub"),
+    [nodes]
+  );
+  const manualNodesInView = useMemo(
+    () => nodes.filter((n) => n.source !== "clash_sub" && n.enabled !== false),
+    [nodes]
+  );
+  const clashBoundCountInView = useMemo(
+    () => clashNodesInView.reduce((sum, n) => sum + (n.bound_accounts || 0), 0),
+    [clashNodesInView]
+  );
 
   const loadProxies = useCallback(async (targetViewProfile?: string) => {
     setLoading(true);
@@ -305,6 +362,7 @@ export const NetworkView: React.FC<{
     setCheckingMihomo(true);
     try {
       const res = await fetchMihomoStatus();
+      mihomoStatusRef.current = res.mihomo;
       setMihomoStatus(res.mihomo);
     } catch {
       // ignore
@@ -313,10 +371,22 @@ export const NetworkView: React.FC<{
     }
   }, []);
 
+  // 上一次判定 Mihomo 未运行时，在测活 / 切换等操作后重新检测，使用户启动 Mihomo 后提示条能自动消失
+  const reconcileMihomoAfterAction = useCallback(() => {
+    if (isMihomoUnreachable(mihomoStatusRef.current)) {
+      void refreshMihomo();
+    }
+  }, [refreshMihomo]);
+
+  // 其他页面派发 proxy-updated 时需刷新「当前正在查看」的 Profile；事件监听器只注册一次，
+  // 因此通过 ref 读取最新的 viewProfile，避免闭包捕获初始值后把视图意外跳回启动时的 Profile。
+  const viewProfileRef = useRef(viewProfile);
+  viewProfileRef.current = viewProfile;
+
   useEffect(() => {
     void loadProxies();
     const onProxyUpdated = () => {
-      void loadProxies(viewProfile);
+      void loadProxies(viewProfileRef.current);
     };
     window.addEventListener("proxy-updated", onProxyUpdated);
     return () => {
@@ -324,11 +394,14 @@ export const NetworkView: React.FC<{
     };
   }, []);
 
+  // 多端代理页，或节点列表中存在 Clash 多端口节点时，自动检测一次 Mihomo Controller 是否在运行
+  const shouldWatchMihomo =
+    activeTab === "multiport" || (activeTab === "nodes" && clashNodesInView.length > 0);
   useEffect(() => {
-    if (activeTab === "multiport" && !mihomoStatus) {
+    if (shouldWatchMihomo && !mihomoStatus) {
       void refreshMihomo();
     }
-  }, [activeTab, mihomoStatus, refreshMihomo]);
+  }, [shouldWatchMihomo, mihomoStatus, refreshMihomo]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -340,12 +413,18 @@ export const NetworkView: React.FC<{
     setNotice(null);
     try {
       const res = await probeProxies();
+      // 汇总按测活口径陈述：只有 healthy 才是在线可用，未检测 / 测活异常 / 熔断分别列出
+      const healthyCount = getSummaryHealthy(res.summary);
+      const unhealthyParts = [
+        res.summary.failed ? `测活异常 ${res.summary.failed}` : "",
+        res.summary.cooling ? `熔断冷却 ${res.summary.cooling}` : "",
+        res.summary.unchecked ? `未检测 ${res.summary.unchecked}` : "",
+      ].filter(Boolean);
       setNotice({
-        type: res.summary.cooling > 0 ? "info" : "success",
-        text:
-          (res.migrated ?? 0) > 0
-            ? `探活完成（${res.summary.active}/${res.summary.total} 健康），已自动跨渠道漂移重绑 ${res.migrated ?? 0} 个账号`
-            : `探活完成：当前共有 ${res.summary.active}/${res.summary.total} 个代理节点健康可用`,
+        type: res.summary.cooling > 0 || (res.summary.failed ?? 0) > 0 ? "info" : "success",
+        text: `探活完成：在线可用 ${healthyCount}/${res.summary.total} 个代理节点${
+          unhealthyParts.length > 0 ? `（${unhealthyParts.join(" · ")}）` : ""
+        }${(res.migrated ?? 0) > 0 ? `，已自动跨渠道漂移重绑 ${res.migrated ?? 0} 个账号` : ""}`,
       });
       await loadProxies(viewProfile);
       dispatchProxyUpdated();
@@ -356,6 +435,7 @@ export const NetworkView: React.FC<{
       });
     } finally {
       setProbing(false);
+      reconcileMihomoAfterAction();
     }
   };
 
@@ -588,14 +668,24 @@ export const NetworkView: React.FC<{
     setNotice(null);
     try {
       const res = await probeSingleProxyNode(key, false);
-      setNotice({
-        type: res.ok ? "success" : "error",
-        text: res.ok
-          ? `节点探活通过 (${res.detail.latency_ms}ms)${
-              res.detail.exit_ip ? ` · 出口 ${res.detail.exit_ip}` : ""
-            }${res.detail.detected_region ? ` [${res.detail.detected_region}]` : ""}`
-          : `节点探活异常: ${res.error || "连接失败"}`,
-      });
+      if (res.ok) {
+        setNotice({
+          type: "success",
+          text: `节点探活通过 (${res.detail.latency_ms}ms)${
+            res.detail.exit_ip ? ` · 出口 ${res.detail.exit_ip}` : ""
+          }${res.detail.detected_region ? ` [${res.detail.detected_region}]` : ""}`,
+        });
+      } else {
+        // 常见错误（如本地端口未监听）给出中文原因，原始错误保留在括号内便于排障
+        const rawErr = res.error || "连接失败";
+        const { hint } = explainProxyError(rawErr);
+        setNotice({
+          type: "error",
+          text: `节点 ${getProxyDisplayName(node)} 测活异常：${
+            hint ? `${hint}（原始错误：${rawErr}）` : rawErr
+          }`,
+        });
+      }
       await loadProxies(viewProfile);
       dispatchProxyUpdated();
     } catch (err: any) {
@@ -605,6 +695,7 @@ export const NetworkView: React.FC<{
       });
     } finally {
       setProbingNodeKey(null);
+      reconcileMihomoAfterAction();
     }
   };
 
@@ -616,7 +707,7 @@ export const NetworkView: React.FC<{
       await resetSingleProxyNode(key, false);
       setNotice({
         type: "success",
-        text: `已解除节点 ${getProxyDisplayName(node)} 的熔断/停用状态并重新加入调度`,
+        text: `已解除节点 ${getProxyDisplayName(node)} 的熔断/停用状态并重新加入调度（状态回到「未检测」，请重新测活确认连通性）`,
       });
       await loadProxies(viewProfile);
       dispatchProxyUpdated();
@@ -658,19 +749,6 @@ export const NetworkView: React.FC<{
     }
   };
 
-  const clashNodesInView = useMemo(
-    () => nodes.filter((n) => n.source === "clash_sub"),
-    [nodes]
-  );
-  const manualNodesInView = useMemo(
-    () => nodes.filter((n) => n.source !== "clash_sub" && n.enabled !== false),
-    [nodes]
-  );
-  const clashBoundCountInView = useMemo(
-    () => clashNodesInView.reduce((sum, n) => sum + (n.bound_accounts || 0), 0),
-    [clashNodesInView]
-  );
-
   const handleToggleMultiportClick = async () => {
     if (multiportEnabled) {
       if (clashBoundCountInView > 0) {
@@ -699,6 +777,7 @@ export const NetworkView: React.FC<{
       });
       setDisableMultiportModalOpen(false);
       if (res.mihomo_status) {
+        mihomoStatusRef.current = res.mihomo_status;
         setMihomoStatus(res.mihomo_status);
       }
       const mihomoWarn =
@@ -828,14 +907,43 @@ export const NetworkView: React.FC<{
       .sort((a, b) => b.count - a.count);
   }, [nodes]);
 
+  // 按视觉状态统计当前 Profile 节点分布（在线可用 / 未检测 / 测活异常 / 熔断 / 停用互斥）
+  const stateCounts = useMemo(() => {
+    const counts: Record<ProxyVisualState, number> = {
+      disabled: 0,
+      cooling: 0,
+      failed: 0,
+      unchecked: 0,
+      healthy: 0,
+    };
+    for (const n of nodes) {
+      counts[getProxyVisualState(n)] += 1;
+    }
+    return counts;
+  }, [nodes]);
+
   const filteredNodes = useMemo(() => {
     const q = nodeSearch.trim().toLowerCase();
     return nodes.filter((n) => {
-      if (nodeFilter === "active" && n.status !== "active") return false;
-      if (nodeFilter === "cooling" && n.status !== "cooling") return false;
-      if (nodeFilter === "disabled" && n.status !== "disabled" && n.enabled !== false) return false;
-      if (nodeFilter === "manual" && n.source === "clash_sub") return false;
-      if (nodeFilter === "clash_sub" && n.source !== "clash_sub") return false;
+      switch (nodeFilter) {
+        case "healthy":
+        case "unchecked":
+        case "failed":
+        case "cooling":
+          if (getProxyVisualState(n) !== nodeFilter) return false;
+          break;
+        case "disabled":
+          if (getProxyVisualState(n) !== "disabled") return false;
+          break;
+        case "manual":
+          if (n.source === "clash_sub") return false;
+          break;
+        case "clash_sub":
+          if (n.source !== "clash_sub") return false;
+          break;
+        default:
+          break;
+      }
 
       if (regionFilter !== "ALL") {
         const rc = getEffectiveNodeRegion(n) || "OTHER";
@@ -863,6 +971,10 @@ export const NetworkView: React.FC<{
     () => nodes.reduce((sum, n) => sum + (n.bound_accounts || 0), 0),
     [nodes]
   );
+
+  // 当前 Profile 含 Clash 多端口节点且 Mihomo Controller 已检测为不可达时，在节点列表上方给出明确提示
+  const mihomoDown = clashNodesInView.length > 0 && isMihomoUnreachable(mihomoStatus);
+  const multiportRange = describeMultiportRange(clashNodesInView);
 
   return (
     <div className="space-y-4 pb-10">
@@ -1073,7 +1185,7 @@ export const NetworkView: React.FC<{
               k: "nodes",
               label: "代理节点池",
               icon: <Globe size={15} />,
-              badge: `${summary.active}/${summary.total}`,
+              badge: `${getSummaryHealthy(summary)}/${summary.total}`,
             },
             {
               k: "multiport",
@@ -1093,6 +1205,11 @@ export const NetworkView: React.FC<{
             key={t.k}
             type="button"
             onClick={() => setActiveTab(t.k)}
+            title={
+              t.k === "nodes"
+                ? "在线可用节点 / 当前 Profile 全部节点（未检测与测活异常不计入在线可用）"
+                : undefined
+            }
             className={`pb-2.5 font-medium border-b-2 cursor-pointer transition-colors flex items-center gap-2 ${
               activeTab === t.k
                 ? "border-current z-text"
@@ -1117,9 +1234,11 @@ export const NetworkView: React.FC<{
               {(
                 [
                   { k: "all", label: `全部 (${nodes.length})` },
-                  { k: "active", label: `健康 (${nodes.filter((n) => n.status === "active").length})` },
-                  { k: "cooling", label: `熔断中 (${nodes.filter((n) => n.status === "cooling").length})` },
-                  { k: "disabled", label: `停用 (${nodes.filter((n) => n.status === "disabled" || n.enabled === false).length})` },
+                  { k: "healthy", label: `在线可用 (${stateCounts.healthy})` },
+                  { k: "unchecked", label: `未检测 (${stateCounts.unchecked})` },
+                  { k: "failed", label: `测活异常 (${stateCounts.failed})` },
+                  { k: "cooling", label: `熔断中 (${stateCounts.cooling})` },
+                  { k: "disabled", label: `已停用 (${stateCounts.disabled})` },
                   { k: "manual", label: `手动 (${nodes.filter((n) => n.source !== "clash_sub").length})` },
                   { k: "clash_sub", label: `多端 (${nodes.filter((n) => n.source === "clash_sub").length})` },
                 ] as const
@@ -1275,6 +1394,48 @@ export const NetworkView: React.FC<{
             </div>
           )}
 
+          {/* Mihomo 未运行提示：当前 Profile 含 Clash 多端口节点，但本机 Controller 不可达 */}
+          {mihomoDown && (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2 text-amber-800 dark:text-amber-300"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <div className="font-medium">Mihomo Controller 未运行：本地多端口代理监听未启动</div>
+                  <div className="leading-relaxed">
+                    Mihomo External Controller（<code className="font-mono-num">{mihomoStatus?.api_url || "http://127.0.0.1:9090"}</code>
+                    ）当前不可达{multiportRange ? `，${multiportRange} 未在本地监听` : ""}。
+                    此时对多端节点测活会直接报「连接被拒绝」，无法判断节点出口是否正常；本地调试请先启动 Mihomo
+                    （加载已生成的 Mihomo 配置）后再测活。
+                  </div>
+                  {mihomoStatus?.error && (
+                    <div className="text-[11px] font-mono-num opacity-80 break-all">{mihomoStatus.error}</div>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={checkingMihomo}
+                  onClick={() => void refreshMihomo()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 font-medium cursor-pointer hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={checkingMihomo ? "animate-spin" : ""} />
+                  <span>重新检测</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("multiport")}
+                  className="font-medium underline cursor-pointer"
+                >
+                  前往「多端代理」
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 全宽结构化节点表格 */}
           <div className="p-card rounded-2xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -1321,8 +1482,14 @@ export const NetworkView: React.FC<{
                         node.status === "cooling"
                           ? formatRemainingCountdown(node.cooldown_until, nowMs)
                           : "";
-                      const isDisabledNode = node.status === "disabled" || node.enabled === false;
-                      const isCoolingNode = node.status === "cooling";
+                      const visualState = getProxyVisualState(node);
+                      const isDisabledNode = visualState === "disabled";
+                      const isCoolingNode = visualState === "cooling";
+                      const errorExplain = explainProxyError(node.last_error);
+                      const errorHasHint = !isDisabledNode && Boolean(errorExplain.hint);
+                      const lastCheckedText = node.last_checked
+                        ? `检测于 ${formatClockTime(node.last_checked)}`
+                        : "尚未测活";
                       const provEntries = Object.entries(node.bound_by_provider || {}).filter(
                         ([, c]) => c > 0
                       );
@@ -1381,11 +1548,11 @@ export const NetworkView: React.FC<{
                             )}
                           </td>
 
-                          {/* 4. 健康态 + 延迟 + 失败计数 */}
+                          {/* 4. 健康态 + 延迟 + 失败计数（状态徽标按 5 态渲染，未检测 / 测活异常不再显示为在线可用） */}
                           <td className="py-2.5 px-3">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <StatusBadge status={node.status} />
-                              {node.latency_ms > 0 && (
+                              <ProxyHealthBadge state={visualState} />
+                              {visualState === "healthy" && node.latency_ms > 0 && (
                                 <span
                                   className={`font-mono-num font-semibold ${getLatencyColorClass(node.latency_ms)}`}
                                 >
@@ -1399,15 +1566,34 @@ export const NetworkView: React.FC<{
                               )}
                             </div>
                             <div className="text-[11px] font-mono-num z-text-muted mt-0.5">
-                              连续失败 {node.consecutive_errors} · 累计 {node.total_failures}
-                              {node.waf_blocked ? " · WAF标记" : ""}
+                              {/* 失败计数仅运行内存池节点有意义；其他 Profile / 停用节点的测活结果来自持久化记录 */}
+                              {node.in_runtime_pool !== false
+                                ? `连续失败 ${node.consecutive_errors} · 累计 ${node.total_failures}${
+                                    node.waf_blocked ? " · WAF标记" : ""
+                                  } · `
+                                : node.waf_blocked
+                                  ? "WAF标记 · "
+                                  : ""}
+                              {lastCheckedText}
                             </div>
                             {node.last_error && (
-                              <div
-                                className="text-[10.5px] text-rose-500 truncate max-w-[220px]"
-                                title={node.last_error}
-                              >
-                                {node.last_error}
+                              <div className="mt-1 max-w-[240px]">
+                                {errorHasHint && (
+                                  <div
+                                    className="text-[11px] text-rose-600 dark:text-rose-400 leading-snug"
+                                    title={node.last_error}
+                                  >
+                                    {errorExplain.hint}
+                                  </div>
+                                )}
+                                <div
+                                  className={`text-[10.5px] font-mono-num truncate ${
+                                    errorHasHint || isDisabledNode ? "z-text-muted" : "text-rose-500 dark:text-rose-400"
+                                  }`}
+                                  title={node.last_error}
+                                >
+                                  {errorHasHint ? `原始错误：${node.last_error}` : node.last_error}
+                                </div>
                               </div>
                             )}
                           </td>

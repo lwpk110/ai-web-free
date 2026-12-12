@@ -57,6 +57,7 @@ import {
   getEffectiveNodeRegion,
   getProxyDisplayName,
   getRegionInfo,
+  getSummaryHealthy,
 } from "../lib/proxyDisplay";
 
 function buildThroughputSeries(logs: AuditEntry[]) {
@@ -253,6 +254,9 @@ export const OverviewView: React.FC<{
     cooling: 0,
   };
   const measuredProxies = proxyNodes.filter((n) => n.latency_ms > 0);
+  // 「健康」按测活口径统计：未检测与测活异常的节点不计入在线可用
+  const proxyHealthy = getSummaryHealthy(proxySum);
+  const proxyDegraded = proxySum.cooling > 0 || (proxySum.failed ?? 0) > 0;
   const avgProxyMs =
     measuredProxies.length > 0
       ? Math.round(
@@ -860,25 +864,25 @@ export const OverviewView: React.FC<{
             </div>
             <span
               className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium shrink-0 ${
-                proxySum.cooling > 0
+                proxyDegraded
                   ? "z-pill-warn"
-                  : proxySum.total > 0
+                  : proxyHealthy > 0
                     ? "z-pill-success"
                     : "z-muted z-border"
               }`}
             >
               <span
                 className={
-                  proxySum.cooling > 0
+                  proxyDegraded
                     ? "status-dot-amber"
-                    : proxySum.total > 0
+                    : proxyHealthy > 0
                       ? "status-dot-green"
                       : "status-dot-muted"
                 }
               />
               <span>
                 {proxySum.total > 0
-                  ? `${proxySum.active}/${proxySum.total} 健康`
+                  ? `${proxyHealthy}/${proxySum.total} 健康`
                   : "直连模式"}
               </span>
             </span>
@@ -889,7 +893,7 @@ export const OverviewView: React.FC<{
                 {avgProxyMs > 0
                   ? avgProxyMs
                   : proxySum.total > 0
-                    ? `${proxySum.active}/${proxySum.total}`
+                    ? `${proxyHealthy}/${proxySum.total}`
                     : "直连"}
               </span>
               {avgProxyMs > 0 && (

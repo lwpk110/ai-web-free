@@ -109,6 +109,111 @@ export function getLatencyColorClass(latencyMs?: number): string {
   return "text-red-600 dark:text-red-400";
 }
 
+/** 代理节点面向用户的 5 种视觉状态（与后端 NodeStatus.DisplayState 一一对应）。 */
+export type ProxyVisualState = "disabled" | "cooling" | "failed" | "unchecked" | "healthy";
+
+export const PROXY_STATE_LABEL: Record<ProxyVisualState, string> = {
+  disabled: "已停用",
+  cooling: "熔断冷却",
+  failed: "测活异常",
+  unchecked: "未检测",
+  healthy: "在线可用",
+};
+
+/**
+ * 派生节点的视觉状态。后端 status=active 只代表节点在调度池内（参与请求调度），
+ * 并不代表连通性正常：只有「已启用、未熔断且最近一次测活通过」才显示为在线可用。
+ */
+export function getProxyVisualState(node: ProxyNodeStatus): ProxyVisualState {
+  if (node.status === "disabled" || node.enabled === false) return "disabled";
+  if (node.status === "cooling") return "cooling";
+  if (node.health) {
+    if (node.health === "healthy") return "healthy";
+    if (node.health === "failed") return "failed";
+    return "unchecked";
+  }
+  // 兼容未返回 health 字段的旧后端：有错误即异常；既无检测时间也无延迟视为未检测
+  if (node.last_error) return "failed";
+  if (!node.last_checked && !(node.latency_ms > 0)) return "unchecked";
+  return "healthy";
+}
+
+/** 读取汇总中的「在线可用」节点数（旧后端无 healthy 字段时回退到调度口径 active）。 */
+export function getSummaryHealthy(summary?: { healthy?: number; active: number }): number {
+  return summary?.healthy ?? summary?.active ?? 0;
+}
+
+export type ProxyErrorKind = "" | "refused" | "dial_timeout" | "invalid_url" | "waf" | "upstream";
+
+export interface ProxyErrorExplanation {
+  kind: ProxyErrorKind;
+  /** 面向用户的简明中文原因；无法归类时为空字符串 */
+  hint: string;
+}
+
+/**
+ * 将测活原始错误归类并给出中文原因提示。原始错误文本由调用方保留用于排障。
+ * - refused：本地代理端口未监听（Mihomo / Clash 等代理服务未启动）——这是最容易被误读的一类错误
+ */
+export function explainProxyError(lastError?: string): ProxyErrorExplanation {
+  const raw = (lastError || "").trim();
+  const lower = raw.toLowerCase();
+  if (!lower) return { kind: "", hint: "" };
+  if (lower.includes("invalid proxy url")) {
+    return { kind: "invalid_url", hint: "代理地址格式无效，请检查协议与主机端口" };
+  }
+  if (lower.includes("proxy dial failed")) {
+    if (
+      lower.includes("actively refused") ||
+      lower.includes("connection refused") ||
+      lower.includes("econnrefused")
+    ) {
+      return {
+        kind: "refused",
+        hint: "本地代理端口未监听，请确认 Mihomo 或对应代理服务已启动",
+      };
+    }
+    if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("did not properly respond")) {
+      return { kind: "dial_timeout", hint: "代理端口连接超时，请确认代理服务地址与防火墙放行" };
+    }
+    return { kind: "dial_timeout", hint: "无法连接代理入口，请确认代理服务已启动且地址端口正确" };
+  }
+  if (lower.includes("waf") || lower.includes("cloudflare")) {
+    return { kind: "waf", hint: "代理入口可达，但出口 IP 被 Cloudflare 风控拦截" };
+  }
+  if (lower.includes("upstream reachability failed")) {
+    return { kind: "upstream", hint: "代理入口可达，但经该代理访问校验端点失败（出口不可用或网络受限）" };
+  }
+  return { kind: "", hint: "" };
+}
+
+/** Mihomo Controller 已检测且不可达（未启动）。未检测或可达时返回 false。 */
+export function isMihomoUnreachable(status?: { reachable: boolean } | null): boolean {
+  return Boolean(status) && status?.reachable === false;
+}
+
+/** 归纳多端口节点的本地监听范围，例如 `127.0.0.1:20001..20020`；端口无法解析时返回空字符串。 */
+export function describeMultiportRange(nodes: ProxyNodeStatus[]): string {
+  let host = "";
+  let min = 0;
+  let max = 0;
+  for (const node of nodes) {
+    const port = extractProxyPort(node);
+    if (port <= 0) continue;
+    if (!host) {
+      try {
+        host = new URL(node.url).hostname;
+      } catch {
+        host = "";
+      }
+    }
+    min = min > 0 ? Math.min(min, port) : port;
+    max = Math.max(max, port);
+  }
+  if (!host || max <= 0) return "";
+  return min === max ? `${host}:${min}` : `${host}:${min}..${max}`;
+}
+
 export interface AccountProxyDisplayInfo {
   isDirect: boolean;
   shortLabel: string;

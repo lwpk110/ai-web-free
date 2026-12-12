@@ -213,9 +213,16 @@ export interface ProviderSummary {
 
 export interface ProxySummary {
   total: number;
+  /** 调度口径：在调度池内（active）的节点数，含未检测与测活异常的节点，不等同于「在线可用」。 */
   active: number;
   cooling: number;
   disabled?: number;
+  /** 测活口径：已启用、未熔断且最近一次测活通过的节点数（真正的「在线可用」）。 */
+  healthy?: number;
+  /** 测活口径：已启用、未熔断但从未测活的节点数。 */
+  unchecked?: number;
+  /** 测活口径：已启用、未熔断但最近一次测活失败的节点数。 */
+  failed?: number;
 }
 
 export interface ProxyProfileSummary {
@@ -320,7 +327,12 @@ export interface ProxyNodeStatus {
   enabled?: boolean;
   exit_ip?: string;
   detected_region?: string;
+  /** 调度状态：active 仅表示在调度池内（含未检测 / 测活异常），cooling=熔断冷却，disabled=停用。 */
   status: "active" | "cooling" | "disabled" | "unknown" | string;
+  /** 测活健康状态：healthy=最近测活通过 / failed=最近测活失败 / unchecked=从未测活。 */
+  health?: "healthy" | "failed" | "unchecked" | string;
+  /** 是否在当前运行 Profile 的内存调度池中（false 时失败计数不可用，测活结果来自持久化记录）。 */
+  in_runtime_pool?: boolean;
   waf_blocked?: boolean;
   latency_ms: number;
   consecutive_errors: number;

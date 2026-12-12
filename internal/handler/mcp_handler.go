@@ -361,7 +361,7 @@ func (h *MCPHandler) registerOpsTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "ops_manage_proxies",
-		Description: "管理代理池：list / probe / probe_node / reset_node / reset_cooling / mihomo_status / add_node / update_node / delete_node / toggle_multiport / update（变更类操作需 confirm=true）",
+		Description: "管理代理池：list / probe / probe_node / reset_node / reset_cooling / mihomo_status / add_node / update_node / delete_node / toggle_multiport / update（变更类操作需 confirm=true）。节点字段：status 为调度状态（active=在调度池内 / cooling=熔断冷却 / disabled=停用），health 为测活健康状态（healthy=最近测活通过 / failed=最近测活失败 / unchecked=从未测活）；判断节点是否真正可用须同时满足 status=active 且 health=healthy，summary.healthy 为在线可用数",
 		Scope:       mcp.ScopeOps,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Manage Proxies", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(true)},

@@ -327,7 +327,8 @@ export const App: React.FC = () => {
       return `${poolAgg.activeAccounts}/${poolAgg.totalAccounts}`;
     }
     if (id === "network" && proxySum && proxySum.total > 0) {
-      return `${proxySum.active}/${proxySum.total}`;
+      // 侧栏徽标按测活口径显示「在线可用 / 总节点」，未检测与测活异常的节点不计入
+      return `${proxySum.healthy ?? proxySum.active}/${proxySum.total}`;
     }
     if (id === "logs" && overview?.audit_summary) {
       return `${overview.audit_summary.buffered_count}`;
