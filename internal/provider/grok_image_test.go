@@ -1,8 +1,12 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -264,5 +268,245 @@ func TestGrokGenerateImageAssetDeadProxyFallback(t *testing.T) {
 	snaps := pxPool.Snapshots(nil)
 	if len(snaps) != 1 || snaps[0].TotalFailures == 0 {
 		t.Fatalf("expected dead proxy failure recorded in proxy pool, got: %+v", snaps)
+	}
+}
+
+func TestParseGrokCardAttachmentJSONRejectsSearchAndInvalidCards(t *testing.T) {
+	// 1. Search / citation / external cards must be rejected
+	rejectedCards := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "render_searched_image",
+			raw:  `{"cardType":"image_card","type":"render_searched_image","imageUrl":"https://images.unsplash.com/photo-123.jpg","url":"https://unsplash.com/photos/123"}`,
+		},
+		{
+			name: "render_inline_citation",
+			raw:  `{"type":"render_inline_citation","url":"https://en.wikipedia.org/wiki/Lighthouse"}`,
+		},
+		{
+			name: "external_domain_even_if_generated_card_type",
+			raw:  `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"https://images.unsplash.com/photo-stock.jpg","progress":100}}`,
+		},
+		{
+			name: "partial_part_url",
+			raw:  `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"users/u1/generated/g1-part-0/image.jpg","progress":100}}`,
+		},
+		{
+			name: "incomplete_progress",
+			raw:  `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"users/u1/generated/g1/image.jpg","progress":50}}`,
+		},
+		{
+			name: "moderated_chunk",
+			raw:  `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"users/u1/generated/g1/image.jpg","moderated":true}}`,
+		},
+		{
+			name: "system_err_code",
+			raw:  `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"users/u1/generated/g1/image.jpg","systemErrCode":429}}`,
+		},
+		{
+			name: "generic_url_field_only",
+			raw:  `{"url":"users/test/generated/should-not-accept-card-url/image.jpg"}`,
+		},
+	}
+
+	for _, tc := range rejectedCards {
+		if got := parseGrokCardAttachmentJSON(tc.raw); got != "" {
+			t.Fatalf("%s: expected rejection (empty url), got %q", tc.name, got)
+		}
+	}
+
+	// 2. Valid generated_image_card passes
+	validRaw := `{"cardType":"generated_image_card","type":"render_generated_image","image_chunk":{"imageUrl":"users/u1/generated/g1/image.jpg","progress":100,"moderated":false}}`
+	if got := parseGrokCardAttachmentJSON(validRaw); got != "users/u1/generated/g1/image.jpg" {
+		t.Fatalf("expected valid generated card url, got %q", got)
+	}
+}
+
+func TestParseGrokImageStreamRejectsSearchAndDetectsRateLimit(t *testing.T) {
+	// 1. Stream with only search card + external modelOutput URLs must fail
+	searchOnlyStream := strings.Join([]string{
+		`data: {"result":{"response":{"cardAttachment":{"cardType":"image_card","type":"render_searched_image","jsonData":"{\"cardType\":\"image_card\",\"type\":\"render_searched_image\",\"image\":{\"link\":\"https://example.com/maple.jpg\"},\"url\":\"https://example.com/maple\"}"}}}}`,
+		`data: {"result":{"response":{"modelOutput":{"imageUrls":["https://images.unsplash.com/photo-maple.jpg"]}}}}`,
+		`data: [DONE]`,
+	}, "\n")
+	if u, rateLimited, err := parseGrokImageStreamWithBase(strings.NewReader(searchOnlyStream), "https://assets.grok.com"); err == nil || u != "" || rateLimited {
+		t.Fatalf("expected search-only stream to fail without rateLimited, got url=%q rateLimited=%v err=%v", u, rateLimited, err)
+	}
+
+	// 2. Partial progress (-part-0) skipped in favor of final 100% URL
+	progressiveStream := strings.Join([]string{
+		`data: {"result":{"response":{"streamingImageGenerationResponse":{"imageUrl":"users/u2/generated/g2-part-0/image.jpg","progress":40,"moderated":false}}}}`,
+		`data: {"result":{"response":{"streamingImageGenerationResponse":{"imageUrl":"users/u2/generated/g2/image.jpg","progress":100,"moderated":false}}}}`,
+	}, "\n")
+	u, rateLimited, err := parseGrokImageStreamWithBase(strings.NewReader(progressiveStream), "https://assets.grok.com")
+	if err != nil || rateLimited || u != "users/u2/generated/g2/image.jpg" {
+		t.Fatalf("expected final progress=100 url, got url=%q rateLimited=%v err=%v", u, rateLimited, err)
+	}
+
+	// 3. renderToolRateLimited (IMAGINE_USAGE_REASON_NOT_IN_PLAN) detected as rateLimited
+	rateLimitStream := `data: {"error":{"code":8,"message":"Rate limited","renderToolRateLimited":{"reason":"IMAGINE_USAGE_REASON_NOT_IN_PLAN"}}}`
+	if _, rateLimited, err := parseGrokImageStreamWithBase(strings.NewReader(rateLimitStream), "https://assets.grok.com"); err == nil || !rateLimited {
+		t.Fatalf("expected rateLimited=true on renderToolRateLimited, got rateLimited=%v err=%v", rateLimited, err)
+	}
+
+	// 4. Streaming image moderated after intermediate progress fails
+	moderatedStream := strings.Join([]string{
+		`data: {"result":{"response":{"streamingImageGenerationResponse":{"imageUrl":"users/u2/generated/g2/image.jpg","progress":100,"moderated":false}}}}`,
+		`data: {"result":{"response":{"streamingImageGenerationResponse":{"imageUrl":"users/u2/generated/g2/image.jpg","progress":100,"moderated":true}}}}`,
+	}, "\n")
+	if _, _, err := parseGrokImageStreamWithBase(strings.NewReader(moderatedStream), "https://assets.grok.com"); err == nil {
+		t.Fatalf("expected error when image is moderated")
+	}
+}
+
+func TestGrokGenerateImageAssetSearchCardRotatesToValidAccount(t *testing.T) {
+	validBytes := []byte("VALID_GROK_GENERATED_IMAGE_BYTES")
+	expectedB64 := base64.StdEncoding.EncodeToString(validBytes)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/app-chat/conversations/new":
+			cookie := r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if strings.Contains(cookie, "token-search-only") {
+				_, _ = w.Write([]byte(`data: {"result":{"response":{"cardAttachment":{"type":"render_searched_image","cardType":"image_card","jsonData":"{\"cardType\":\"image_card\",\"type\":\"render_searched_image\",\"url\":\"https://example.com/lighthouse.jpg\"}"}}}}` + "\n\n"))
+				return
+			}
+			_, _ = w.Write([]byte(`data: {"result":{"response":{"cardAttachment":{"jsonData":"{\"cardType\":\"generated_image_card\",\"type\":\"render_generated_image\",\"image_chunk\":{\"imageUrl\":\"users/u2/generated/ok-1/image.jpg\",\"progress\":100}}"}}}}` + "\n\n"))
+		case "/users/u2/generated/ok-1/image.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(validBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	p := NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	p.SetAssetBaseURL(ts.URL)
+	p.AddAccounts([]string{
+		"sso=token-search-only; sso-rw=token-search-only",
+		"sso=token-gen-ok; sso-rw=token-gen-ok",
+	}, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	res, err := p.GenerateImageAsset(ctx, "a cyberpunk cat", "grok-2-image", "1024x1024", 1)
+	if err != nil {
+		t.Fatalf("expected rotation to valid account to succeed, got: %v", err)
+	}
+	if res.Attempts != 2 || res.AccountID == "" {
+		t.Fatalf("expected 2 attempts after search-card rejection, got attempts=%d trace=%s", res.Attempts, res.Trace)
+	}
+	if !strings.Contains(res.Trace, "200:parse_err") || !strings.Contains(res.Trace, "200:ok") {
+		t.Fatalf("unexpected failover trace: %s", res.Trace)
+	}
+	if len(res.Images) != 1 || res.Images[0].B64JSON != expectedB64 {
+		t.Fatalf("unexpected returned images: %+v", res.Images)
+	}
+}
+
+func buildSyntheticJPEGForDHash(width, height int, targetHash uint64) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for row := 0; row < 8; row++ {
+		var lum [9]uint8
+		var base [9]int
+		for col := 0; col < 8; col++ {
+			bitIdx := uint(63 - (row*8 + col))
+			if ((targetHash >> bitIdx) & 1) == 1 {
+				base[col+1] = base[col] - 25
+			} else {
+				base[col+1] = base[col] + 25
+			}
+		}
+		minV := base[0]
+		for _, v := range base {
+			if v < minV {
+				minV = v
+			}
+		}
+		for col := 0; col < 9; col++ {
+			lum[col] = uint8(16 + (base[col] - minV))
+		}
+		y0, y1 := row*height/8, (row+1)*height/8
+		for col := 0; col < 9; col++ {
+			x0, x1 := col*width/9, (col+1)*width/9
+			c := color.RGBA{R: lum[col], G: lum[col], B: lum[col], A: 255}
+			for py := y0; py < y1; py++ {
+				for px := x0; px < x1; px++ {
+					img.SetRGBA(px, py, c)
+				}
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 95})
+	return buf.Bytes()
+}
+
+func TestGrokGenerateImageAssetDecoyAndInvalidContentType(t *testing.T) {
+	decoyBytes := buildSyntheticJPEGForDHash(832, 1248, grokPlaceholderDecoys[0].Hash)
+	validBytes := buildSyntheticJPEGForDHash(512, 512, 0x0f00f00ff00ff00f)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/app-chat/conversations/new":
+			cookie := r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			switch {
+			case strings.Contains(cookie, "token-decoy"):
+				_, _ = w.Write([]byte(`data: {"result":{"response":{"cardAttachment":{"jsonData":"{\"cardType\":\"generated_image_card\",\"type\":\"render_generated_image\",\"image_chunk\":{\"imageUrl\":\"users/u1/generated/decoy/image.jpg\",\"progress\":100}}"}}}}` + "\n\n"))
+			case strings.Contains(cookie, "token-html"):
+				_, _ = w.Write([]byte(`data: {"result":{"response":{"cardAttachment":{"jsonData":"{\"cardType\":\"generated_image_card\",\"type\":\"render_generated_image\",\"image_chunk\":{\"imageUrl\":\"users/u2/generated/html/image.jpg\",\"progress\":100}}"}}}}` + "\n\n"))
+			default:
+				_, _ = w.Write([]byte(`data: {"result":{"response":{"cardAttachment":{"jsonData":"{\"cardType\":\"generated_image_card\",\"type\":\"render_generated_image\",\"image_chunk\":{\"imageUrl\":\"users/u3/generated/real/image.jpg\",\"progress\":100}}"}}}}` + "\n\n"))
+			}
+		case "/users/u1/generated/decoy/image.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(decoyBytes)
+		case "/users/u2/generated/html/image.jpg":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><body>Blocked</body></html>"))
+		case "/users/u3/generated/real/image.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(validBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	p := NewGrokProvider(nil, ts.URL, "", accounts.PoolPolicy{})
+	p.SetAssetBaseURL(ts.URL)
+	p.AddAccounts([]string{
+		"sso=token-decoy; sso-rw=token-decoy",
+		"sso=token-html; sso-rw=token-html",
+		"sso=token-real; sso-rw=token-real",
+	}, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := p.GenerateImageAsset(ctx, "a neon dragon", "grok-2-image", "1024x1024", 1)
+	if err != nil {
+		t.Fatalf("expected decoy & html accounts to rotate to real account, got err=%v (trace=%s)", err, res.Trace)
+	}
+	if res.Attempts != 3 {
+		t.Fatalf("expected 3 attempts across decoy, html, and real accounts, got %d (trace=%s)", res.Attempts, res.Trace)
+	}
+	if !strings.Contains(res.Trace, "200:decoy_err") || !strings.Contains(res.Trace, "200:dl_err") || !strings.Contains(res.Trace, "200:ok") {
+		t.Fatalf("unexpected decoy/html trace: %s", res.Trace)
+	}
+	if len(res.Images) != 1 || res.Images[0].B64JSON != base64.StdEncoding.EncodeToString(validBytes) {
+		t.Fatalf("expected valid image bytes from third account")
 	}
 }
