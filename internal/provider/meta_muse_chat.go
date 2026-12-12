@@ -107,22 +107,27 @@ type MuseChatHistoryResult struct {
 
 // MuseChatSendRequest 表示在指定 Muse Chat 上下文中继续发送调整消息的请求。
 type MuseChatSendRequest struct {
-	SessionID        string `json:"session_id,omitempty"`
-	Prompt           string `json:"prompt"`
-	Duration         int    `json:"duration,omitempty"`
-	AspectRatio      string `json:"aspect_ratio,omitempty"`
-	Resolution       string `json:"resolution,omitempty"`
-	ImageURL         string `json:"image_url,omitempty"`
-	AudioURL         string `json:"audio_url,omitempty"`
-	VideoURL         string `json:"video_url,omitempty"`
-	AnchorVideoPath  string `json:"anchor_video_path,omitempty"`
-	AnchorVideoLabel string `json:"anchor_video_label,omitempty"`
-	AnchorMessageID  string `json:"anchor_message_id,omitempty"`
-	AnchorSeq        int64  `json:"anchor_seq,omitempty"`
-	AnchorPrompt     string `json:"anchor_prompt,omitempty"`
-	AnchorVidID      string `json:"anchor_vid_id,omitempty"`
-	ParentTaskID     string `json:"parent_task_id,omitempty"`
-	CrossAccountRef  bool   `json:"cross_account_ref,omitempty"`
+	SessionID          string   `json:"session_id,omitempty"`
+	BindingID          string   `json:"binding_id,omitempty"`
+	ScopeKey           string   `json:"scope_key,omitempty"`
+	WorkspaceDir       string   `json:"workspace_dir,omitempty"`
+	WorkspaceRefs      []string `json:"workspace_refs,omitempty"`
+	AutoCreateSideChat bool     `json:"auto_create_sidechat,omitempty"`
+	Prompt             string   `json:"prompt"`
+	Duration           int      `json:"duration,omitempty"`
+	AspectRatio        string   `json:"aspect_ratio,omitempty"`
+	Resolution         string   `json:"resolution,omitempty"`
+	ImageURL           string   `json:"image_url,omitempty"`
+	AudioURL           string   `json:"audio_url,omitempty"`
+	VideoURL           string   `json:"video_url,omitempty"`
+	AnchorVideoPath    string   `json:"anchor_video_path,omitempty"`
+	AnchorVideoLabel   string   `json:"anchor_video_label,omitempty"`
+	AnchorMessageID    string   `json:"anchor_message_id,omitempty"`
+	AnchorSeq          int64    `json:"anchor_seq,omitempty"`
+	AnchorPrompt       string   `json:"anchor_prompt,omitempty"`
+	AnchorVidID        string   `json:"anchor_vid_id,omitempty"`
+	ParentTaskID       string   `json:"parent_task_id,omitempty"`
+	CrossAccountRef    bool     `json:"cross_account_ref,omitempty"`
 }
 
 // MuseAnchorContextQuery 描述按视频任务锚点拉取 Muse Chat 双段聚焦上下文的查询参数。
@@ -168,52 +173,71 @@ type MuseAnchorContextResult struct {
 
 // MuseChatSendTask 表示一次交互式继续对话/调整视频的异步任务状态。
 type MuseChatSendTask struct {
-	TaskID      string            `json:"task_id"`
-	AccountID   string            `json:"account_id"`
-	SessionID   string            `json:"session_id,omitempty"`
-	Prompt      string            `json:"prompt"`
-	Status      string            `json:"status"` // "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED"
-	Progress    int               `json:"progress"`
-	StageLabel  string            `json:"stage_label,omitempty"`
-	NewMessages []MuseChatMessage `json:"new_messages,omitempty"`
-	Videos      []MuseChatVideo   `json:"videos,omitempty"`
-	Error       string            `json:"error,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	CompletedAt *time.Time        `json:"completed_at,omitempty"`
+	TaskID               string            `json:"task_id"`
+	AccountID            string            `json:"account_id"`
+	SessionID            string            `json:"session_id,omitempty"`
+	BindingID            string            `json:"binding_id,omitempty"`
+	ProtocolMode         string            `json:"protocol_mode,omitempty"`
+	WorkspaceDir         string            `json:"workspace_dir,omitempty"`
+	SuggestFreshSideChat bool              `json:"suggest_fresh_sidechat,omitempty"`
+	Prompt               string            `json:"prompt"`
+	Status               string            `json:"status"` // "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED"
+	Progress             int               `json:"progress"`
+	StageLabel           string            `json:"stage_label,omitempty"`
+	NewMessages          []MuseChatMessage `json:"new_messages,omitempty"`
+	Videos               []MuseChatVideo   `json:"videos,omitempty"`
+	Error                string            `json:"error,omitempty"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+	CompletedAt          *time.Time        `json:"completed_at,omitempty"`
 }
 
 // MuseChatConfirmRequest 表示用户确认最终调整结果的请求。
 type MuseChatConfirmRequest struct {
-	SessionID    string `json:"session_id,omitempty"`
-	MessageID    string `json:"message_id,omitempty"`
-	UpstreamSeq  int64  `json:"upstream_seq,omitempty"`
-	VideoPath    string `json:"video_path,omitempty"`
-	OriginalURL  string `json:"original_url,omitempty"`
-	LocalURL     string `json:"local_url,omitempty"`
-	Label        string `json:"label,omitempty"`
-	ByteLen      int64  `json:"byte_len,omitempty"`
-	Prompt       string `json:"prompt,omitempty"`
-	ParentTaskID string `json:"parent_task_id,omitempty"`
-	RootTaskID   string `json:"root_task_id,omitempty"`
-	Duration     int    `json:"duration,omitempty"`
-	AspectRatio  string `json:"aspect_ratio,omitempty"`
-	Resolution   string `json:"resolution,omitempty"`
-	ImageURL     string `json:"image_url,omitempty"`
-	AudioURL     string `json:"audio_url,omitempty"`
-	CloseSession *bool  `json:"close_session,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	BindingID       string `json:"binding_id,omitempty"`
+	ScopeKey        string `json:"scope_key,omitempty"`
+	SeriesID        string `json:"series_id,omitempty"`
+	ProjectID       string `json:"project_id,omitempty"`
+	EpisodeID       string `json:"episode_id,omitempty"`
+	ShotID          string `json:"shot_id,omitempty"`
+	BatchID         string `json:"batch_id,omitempty"`
+	MessageID       string `json:"message_id,omitempty"`
+	UpstreamSeq     int64  `json:"upstream_seq,omitempty"`
+	VideoPath       string `json:"video_path,omitempty"`
+	OriginalURL     string `json:"original_url,omitempty"`
+	LocalURL        string `json:"local_url,omitempty"`
+	Label           string `json:"label,omitempty"`
+	ByteLen         int64  `json:"byte_len,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	ParentTaskID    string `json:"parent_task_id,omitempty"`
+	RootTaskID      string `json:"root_task_id,omitempty"`
+	Duration        int    `json:"duration,omitempty"`
+	AspectRatio     string `json:"aspect_ratio,omitempty"`
+	Resolution      string `json:"resolution,omitempty"`
+	ImageURL        string `json:"image_url,omitempty"`
+	AudioURL        string `json:"audio_url,omitempty"`
+	CloseSession    *bool  `json:"close_session,omitempty"`
+	WriteBackFinal  *bool  `json:"write_back_final,omitempty"`
+	ArchiveSideChat *bool  `json:"archive_sidechat,omitempty"`
 }
 
 // MuseChatConfirmResult 表示确认最终结果并收敛会话的响应。
 type MuseChatConfirmResult struct {
-	OK            bool           `json:"ok"`
-	AccountID     string         `json:"account_id"`
-	AccountEmail  string         `json:"account_email,omitempty"`
-	SessionID     string         `json:"session_id,omitempty"`
-	MessageID     string         `json:"message_id,omitempty"`
-	Video         *MuseChatVideo `json:"video,omitempty"`
-	SessionClosed bool           `json:"session_closed"`
-	Message       string         `json:"message"`
+	OK                 bool                         `json:"ok"`
+	AccountID          string                       `json:"account_id"`
+	AccountEmail       string                       `json:"account_email,omitempty"`
+	SessionID          string                       `json:"session_id,omitempty"`
+	MessageID          string                       `json:"message_id,omitempty"`
+	Video              *MuseChatVideo               `json:"video,omitempty"`
+	SessionClosed      bool                         `json:"session_closed"`
+	Binding            *db.MuseSessionBindingRecord `json:"binding,omitempty"`
+	ArchivedSideChat   bool                         `json:"archived_sidechat,omitempty"`
+	FinalWorkspacePath string                       `json:"final_workspace_path,omitempty"`
+	ManifestVersion    int                          `json:"manifest_version,omitempty"`
+	MasterRolledOver   bool                         `json:"master_rolled_over,omitempty"`
+	NewMasterBindingID string                       `json:"new_master_binding_id,omitempty"`
+	Message            string                       `json:"message"`
 }
 
 type museChatSendOutcome struct {
@@ -228,6 +252,11 @@ type museChatTransport interface {
 	SendAndWait(ctx context.Context, sess *metaMuseSession, req MuseChatSendRequest, isPrimary bool, onProgress func(progress int, stage string, partialMsgs []MuseChatMessage)) (*museChatSendOutcome, error)
 	MaterializeVideo(ctx context.Context, sess *metaMuseSession, video MuseChatVideo) (MuseChatVideo, error)
 	CloseSession(accountID string) error
+	CreateSession(ctx context.Context, sess *metaMuseSession, req MuseCreateSessionRequest) (MuseChatSession, error)
+	ArchiveSession(ctx context.Context, sess *metaMuseSession, upstreamSessionID string) error
+	ListWorkspaceFiles(ctx context.Context, sess *metaMuseSession, workspaceDir string) ([]MuseWorkspaceFile, error)
+	WriteWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string, data []byte, mimeType string) error
+	StatWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string) (*MuseWorkspaceFile, error)
 }
 
 type museChatBrowserSession struct {
@@ -815,6 +844,8 @@ type museFollowupAnchor struct {
 	VidID           string
 	HasRefVideo     bool
 	CrossAccountRef bool
+	WorkspaceDir    string
+	WorkspaceRefs   []string
 }
 
 func cleanMuseSingleLine(raw string) string {
@@ -892,6 +923,7 @@ func buildMuseFollowupPromptWithAnchor(prompt string, duration int, aspectRatio,
 		}
 	}
 
+	result := body
 	if len(anchorRefs) > 0 || anchor.HasRefVideo || anchor.CrossAccountRef {
 		refDesc := strings.Join(anchorRefs, "，")
 		var prefix string
@@ -907,11 +939,51 @@ func buildMuseFollowupPromptWithAnchor(prompt string, duration int, aspectRatio,
 			prefix = "[锚定视频微调] 请仅针对当前锚定的目标短片进行微调并重新生成："
 		}
 		if body == "" {
-			return prefix
+			result = prefix
+		} else {
+			result = prefix + " " + body
 		}
-		return prefix + " " + body
 	}
-	return body
+
+	if wsClause := formatMuseWorkspaceDirective(anchor.WorkspaceDir, anchor.WorkspaceRefs); wsClause != "" {
+		if result == "" {
+			return wsClause
+		}
+		return wsClause + " " + result
+	}
+	return result
+}
+
+func formatMuseWorkspaceDirective(workspaceDir string, refs []string) string {
+	dirURI := ToSandboxWorkspaceURI(workspaceDir)
+	cleanRefs := make([]string, 0, len(refs))
+	seen := make(map[string]bool)
+	for _, r := range refs {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "/workspace/") || strings.HasPrefix(trimmed, "sandbox://") || strings.HasPrefix(trimmed, "workspace/") {
+			trimmed = ToSandboxWorkspaceURI(trimmed)
+		}
+		key := strings.ToLower(trimmed)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cleanRefs = append(cleanRefs, trimmed)
+	}
+	if dirURI == "" && len(cleanRefs) == 0 {
+		return ""
+	}
+	var parts []string
+	if dirURI != "" {
+		parts = append(parts, fmt.Sprintf("工作目录=%s", dirURI))
+	}
+	if len(cleanRefs) > 0 {
+		parts = append(parts, fmt.Sprintf("参考文件=[%s]", strings.Join(cleanRefs, ", ")))
+	}
+	return "[Workspace 上下文: " + strings.Join(parts, "；") + "]"
 }
 
 var (
@@ -1941,15 +2013,17 @@ func (p *MetaMuseProvider) StartMuseChatSend(accountID string, req MuseChatSendR
 	now := time.Now()
 	taskID := "mchat_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	task := &MuseChatSendTask{
-		TaskID:     taskID,
-		AccountID:  sess.SessionID,
-		SessionID:  strings.TrimSpace(req.SessionID),
-		Prompt:     strings.TrimSpace(req.Prompt),
-		Status:     "RUNNING",
-		Progress:   10,
-		StageLabel: "准备发送至 Muse Chat...",
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		TaskID:       taskID,
+		AccountID:    sess.SessionID,
+		SessionID:    strings.TrimSpace(req.SessionID),
+		BindingID:    strings.TrimSpace(req.BindingID),
+		WorkspaceDir: strings.TrimSpace(req.WorkspaceDir),
+		Prompt:       strings.TrimSpace(req.Prompt),
+		Status:       "RUNNING",
+		Progress:     10,
+		StageLabel:   "准备发送至 Muse Chat...",
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 
 	p.chatTasksMu.Lock()
@@ -1984,6 +2058,61 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 	defer cancel()
 
 	transport := p.getChatTransport()
+	activeBindingID := strings.TrimSpace(req.BindingID)
+	activeProtocolMode := ""
+
+	// ADR-0028: 若指定了 BindingID 或请求自动创建干净旁聊，解析目标会话与标准 Workspace 目录
+	if activeBindingID == "" && req.AutoCreateSideChat && strings.TrimSpace(req.ScopeKey) != "" {
+		if scRes, scErr := p.GetLifecycleManager().CreateCleanSideChat(ctx, sess, MuseCreateSideChatRequest{
+			ScopeKey:      req.ScopeKey,
+			WorkspaceDir:  req.WorkspaceDir,
+			WorkspaceRefs: req.WorkspaceRefs,
+			SeedVideoPath: req.AnchorVideoPath,
+			ParentTaskID:  req.ParentTaskID,
+			ForceNew:      true,
+		}); scErr == nil && scRes != nil && scRes.Binding != nil {
+			activeBindingID = scRes.Binding.ID
+			activeProtocolMode = scRes.Binding.ProtocolMode
+			if strings.TrimSpace(req.SessionID) == "" && scRes.Binding.UpstreamSessionID != "" {
+				req.SessionID = scRes.Binding.UpstreamSessionID
+			}
+			if strings.TrimSpace(req.WorkspaceDir) == "" {
+				req.WorkspaceDir = scRes.Binding.WorkspaceDir
+			}
+			if len(scRes.SeedWorkspaceRefs) > 0 {
+				req.WorkspaceRefs = append(append([]string(nil), scRes.SeedWorkspaceRefs...), req.WorkspaceRefs...)
+			}
+			p.updateMuseChatTask(taskID, func(t *MuseChatSendTask) {
+				t.BindingID = activeBindingID
+				t.ProtocolMode = activeProtocolMode
+				t.SessionID = req.SessionID
+				t.WorkspaceDir = req.WorkspaceDir
+			})
+		}
+	} else if activeBindingID != "" {
+		if store := p.getMuseStore(); store != nil {
+			if b, bErr := store.GetBindingByID(activeBindingID); bErr == nil && b != nil {
+				if b.Status == "archived" || b.Status == "rolled_over" {
+					p.updateMuseChatTask(taskID, func(t *MuseChatSendTask) {
+						now := time.Now()
+						t.Status = "FAILED"
+						t.StageLabel = "会话已只读归档"
+						t.Error = "当前绑定会话已归档（只读），请基于定稿新建干净旁聊继续微调"
+						t.CompletedAt = &now
+					})
+					return
+				}
+				activeProtocolMode = b.ProtocolMode
+				if strings.TrimSpace(req.SessionID) == "" && b.UpstreamSessionID != "" {
+					req.SessionID = b.UpstreamSessionID
+				}
+				if strings.TrimSpace(req.WorkspaceDir) == "" && b.WorkspaceDir != "" {
+					req.WorkspaceDir = b.WorkspaceDir
+				}
+			}
+		}
+	}
+
 	isPrimary := strings.TrimSpace(req.SessionID) == ""
 	if strings.TrimSpace(req.SessionID) != "" {
 		if sessions, sErr := transport.ListSessions(ctx, sess); sErr == nil {
@@ -2022,11 +2151,37 @@ func (p *MetaMuseProvider) runMuseChatSendTask(taskID string, sess *metaMuseSess
 	}
 
 	p.reportStatus(sessIdx, true, false, "")
+	suggestFresh := false
+	if activeBindingID != "" {
+		var maxSeq int64
+		msgDelta := 2
+		if outcome != nil && len(outcome.NewMessages) > 0 {
+			msgDelta = len(outcome.NewMessages)
+			for _, m := range outcome.NewMessages {
+				if m.Seq > maxSeq {
+					maxSeq = m.Seq
+				}
+			}
+		}
+		if _, sf, rErr := p.GetLifecycleManager().RecordBindingActivity(activeBindingID, msgDelta, maxSeq); rErr == nil {
+			suggestFresh = sf
+		}
+	}
 	p.updateMuseChatTask(taskID, func(t *MuseChatSendTask) {
 		now := time.Now()
 		t.Status = "SUCCEEDED"
 		t.Progress = 100
 		t.StageLabel = "已完成本轮回复"
+		if activeBindingID != "" {
+			t.BindingID = activeBindingID
+		}
+		if activeProtocolMode != "" {
+			t.ProtocolMode = activeProtocolMode
+		}
+		if req.WorkspaceDir != "" {
+			t.WorkspaceDir = req.WorkspaceDir
+		}
+		t.SuggestFreshSideChat = suggestFresh
 		if outcome != nil {
 			if outcome.SessionID != "" {
 				t.SessionID = outcome.SessionID
@@ -2560,6 +2715,60 @@ func (p *MetaMuseProvider) ConfirmMuseChat(ctx context.Context, accountID string
 		confirmedVideo = &cand
 	}
 
+	// ADR-0028: 定稿联动旁聊自动归档、manifest.md finals/ 更新与主聊 Rollover 检查
+	var archivedBinding *db.MuseSessionBindingRecord
+	archivedSideChat := false
+	finalWorkspacePath := ""
+	manifestVersion := 0
+	masterRolledOver := false
+	newMasterBindingID := ""
+
+	shouldArchive := true
+	if req.ArchiveSideChat != nil {
+		shouldArchive = *req.ArchiveSideChat
+	}
+	shouldWriteBack := true
+	if req.WriteBackFinal != nil {
+		shouldWriteBack = *req.WriteBackFinal
+	}
+	bindingID := strings.TrimSpace(req.BindingID)
+	if bindingID == "" && strings.TrimSpace(req.SessionID) != "" {
+		if store := p.getMuseStore(); store != nil {
+			if found, fErr := store.FindBindingByUpstreamSession(sess.SessionID, req.SessionID); fErr == nil && found != nil && found.Role == MuseRoleSideChat && found.Status == "active" {
+				bindingID = found.ID
+			}
+		}
+	}
+	if (bindingID != "" || strings.TrimSpace(req.ScopeKey) != "") && (shouldArchive || shouldWriteBack) {
+		confirmPath := strings.TrimSpace(req.VideoPath)
+		if confirmPath == "" && confirmedVideo != nil {
+			confirmPath = strings.TrimSpace(confirmedVideo.Path)
+		}
+		if lcRes, lcErr := p.GetLifecycleManager().ConfirmAndArchiveSideChat(ctx, sess, MuseConfirmBindingRequest{
+			BindingID:       bindingID,
+			ScopeKey:        req.ScopeKey,
+			SeriesID:        req.SeriesID,
+			ProjectID:       req.ProjectID,
+			EpisodeID:       req.EpisodeID,
+			ShotID:          req.ShotID,
+			BatchID:         req.BatchID,
+			RootTaskID:      req.RootTaskID,
+			ConfirmedTaskID: firstNonEmptyStr(req.ParentTaskID, req.RootTaskID),
+			SourceVideoPath: confirmPath,
+			DurationSec:     req.Duration,
+			Note:            truncateRunes(cleanMuseSingleLine(firstNonEmptyStr(req.Prompt, req.Label)), 36),
+			WriteBackFinal:  shouldWriteBack,
+			ArchiveSideChat: shouldArchive,
+		}); lcErr == nil && lcRes != nil {
+			archivedBinding = lcRes.Binding
+			archivedSideChat = lcRes.Archived
+			finalWorkspacePath = lcRes.FinalWorkspacePath
+			manifestVersion = lcRes.ManifestVersion
+			masterRolledOver = lcRes.MasterRolledOver
+			newMasterBindingID = lcRes.NewMasterBindingID
+		}
+	}
+
 	closeSess := true
 	if req.CloseSession != nil {
 		closeSess = *req.CloseSession
@@ -2575,15 +2784,24 @@ func (p *MetaMuseProvider) ConfirmMuseChat(ctx context.Context, accountID string
 	if confirmedVideo != nil && confirmedVideo.LocalURL != "" {
 		msg = "已确认最终视频结果并完成本轮交互"
 	}
+	if archivedSideChat {
+		msg += "，旁聊已自动归档"
+	}
 	return &MuseChatConfirmResult{
-		OK:            true,
-		AccountID:     sess.SessionID,
-		AccountEmail:  sess.Email,
-		SessionID:     strings.TrimSpace(req.SessionID),
-		MessageID:     strings.TrimSpace(req.MessageID),
-		Video:         confirmedVideo,
-		SessionClosed: closed,
-		Message:       msg,
+		OK:                 true,
+		AccountID:          sess.SessionID,
+		AccountEmail:       sess.Email,
+		SessionID:          strings.TrimSpace(req.SessionID),
+		MessageID:          strings.TrimSpace(req.MessageID),
+		Video:              confirmedVideo,
+		SessionClosed:      closed,
+		Binding:            archivedBinding,
+		ArchivedSideChat:   archivedSideChat,
+		FinalWorkspacePath: finalWorkspacePath,
+		ManifestVersion:    manifestVersion,
+		MasterRolledOver:   masterRolledOver,
+		NewMasterBindingID: newMasterBindingID,
+		Message:            msg,
 	}, nil
 }
 
@@ -3113,6 +3331,8 @@ func (t *cdpMuseChatTransport) SendAndWait(
 		VidID:           req.AnchorVidID,
 		HasRefVideo:     hasVid,
 		CrossAccountRef: req.CrossAccountRef,
+		WorkspaceDir:    req.WorkspaceDir,
+		WorkspaceRefs:   req.WorkspaceRefs,
 	})
 	sendSelector := `button[aria-label="发送"], button[aria-label="Send"]`
 	if err := chromedp.Do(bCtx,
@@ -3418,4 +3638,500 @@ func (t *cdpMuseChatTransport) materializeLocked(ctx context.Context, bCtx conte
 		return video, saveErr
 	}
 	return saved, nil
+}
+
+func parseMuseCreatedSessionJSON(raw []byte, fallbackTitle string, isThread bool) (MuseChatSession, error) {
+	var env struct {
+		OK        *bool            `json:"ok"`
+		SessionID string           `json:"session_id"`
+		ID        string           `json:"id"`
+		Title     string           `json:"title"`
+		Session   *MuseChatSession `json:"session"`
+		Thread    *MuseChatSession `json:"thread"`
+		Result    *struct {
+			SessionID string           `json:"session_id"`
+			ID        string           `json:"id"`
+			Title     string           `json:"title"`
+			Session   *MuseChatSession `json:"session"`
+			Thread    *MuseChatSession `json:"thread"`
+		} `json:"result"`
+		Error interface{} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return MuseChatSession{}, fmt.Errorf("解析 Muse 创建会话响应失败: %w", err)
+	}
+	if env.OK != nil && !*env.OK {
+		return MuseChatSession{}, fmt.Errorf("Muse 创建会话失败: %v", env.Error)
+	}
+	var out MuseChatSession
+	switch {
+	case env.Session != nil && strings.TrimSpace(env.Session.SessionID) != "":
+		out = *env.Session
+	case env.Thread != nil && strings.TrimSpace(env.Thread.SessionID) != "":
+		out = *env.Thread
+	case env.Result != nil && env.Result.Session != nil && strings.TrimSpace(env.Result.Session.SessionID) != "":
+		out = *env.Result.Session
+	case env.Result != nil && env.Result.Thread != nil && strings.TrimSpace(env.Result.Thread.SessionID) != "":
+		out = *env.Result.Thread
+	default:
+		sid := firstNonEmptyStr(env.SessionID, env.ID)
+		if sid == "" && env.Result != nil {
+			sid = firstNonEmptyStr(env.Result.SessionID, env.Result.ID)
+		}
+		title := firstNonEmptyStr(env.Title, fallbackTitle)
+		if title == "" && env.Result != nil {
+			title = env.Result.Title
+		}
+		out = MuseChatSession{
+			SessionID:       sid,
+			Title:           title,
+			IsPrimary:       false,
+			IsThread:        isThread,
+			CanSendMessages: true,
+			CreatedAtMs:     time.Now().UnixMilli(),
+			UpdatedAtMs:     time.Now().UnixMilli(),
+		}
+	}
+	if strings.TrimSpace(out.SessionID) == "" {
+		return MuseChatSession{}, errors.New("Muse 创建会话响应缺少 session_id")
+	}
+	if strings.TrimSpace(out.Title) == "" {
+		out.Title = firstNonEmptyStr(fallbackTitle, "会话 "+out.SessionID[:min(8, len(out.SessionID))])
+	}
+	out.CanSendMessages = true
+	return out, nil
+}
+
+func parseMuseWorkspaceListJSON(raw []byte, baseDir string) ([]MuseWorkspaceFile, error) {
+	type rawEntry struct {
+		Name      string `json:"name"`
+		Path      string `json:"path"`
+		URI       string `json:"uri"`
+		IsDir     bool   `json:"is_dir"`
+		Dir       bool   `json:"dir"`
+		Type      string `json:"type"`
+		Size      int64  `json:"size"`
+		SizeBytes int64  `json:"size_bytes"`
+		ModTimeMs int64  `json:"mtime_ms"`
+		UpdatedMs int64  `json:"updated_at_ms"`
+	}
+	var env struct {
+		OK      *bool      `json:"ok"`
+		Entries []rawEntry `json:"entries"`
+		Files   []rawEntry `json:"files"`
+		Items   []rawEntry `json:"items"`
+		Result  *struct {
+			Entries []rawEntry `json:"entries"`
+			Files   []rawEntry `json:"files"`
+			Items   []rawEntry `json:"items"`
+		} `json:"result"`
+		Error interface{} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("解析 Muse Workspace 文件列表失败: %w", err)
+	}
+	if env.OK != nil && !*env.OK {
+		return nil, fmt.Errorf("Muse fs.list 返回失败: %v", env.Error)
+	}
+	list := env.Entries
+	if len(list) == 0 {
+		list = env.Files
+	}
+	if len(list) == 0 {
+		list = env.Items
+	}
+	if len(list) == 0 && env.Result != nil {
+		list = env.Result.Entries
+		if len(list) == 0 {
+			list = env.Result.Files
+		}
+		if len(list) == 0 {
+			list = env.Result.Items
+		}
+	}
+	normBase := strings.TrimRight(normalizeMuseWorkspacePath(baseDir, ""), "/")
+	out := make([]MuseWorkspaceFile, 0, len(list))
+	for _, it := range list {
+		rawPath := firstNonEmptyStr(it.Path, it.URI)
+		if rawPath == "" && strings.TrimSpace(it.Name) != "" && normBase != "" {
+			rawPath = normBase + "/" + strings.TrimLeft(strings.TrimSpace(it.Name), "/")
+		}
+		np := normalizeMuseWorkspacePath(rawPath, "")
+		if np == "" {
+			continue
+		}
+		sz := it.Size
+		if sz == 0 {
+			sz = it.SizeBytes
+		}
+		mod := it.ModTimeMs
+		if mod == 0 {
+			mod = it.UpdatedMs
+		}
+		isDir := it.IsDir || it.Dir || strings.EqualFold(it.Type, "dir") || strings.EqualFold(it.Type, "directory")
+		name := strings.TrimSpace(it.Name)
+		if name == "" {
+			name = filepath.Base(np)
+		}
+		out = append(out, MuseWorkspaceFile{
+			Path:       np,
+			SandboxURI: ToSandboxWorkspaceURI(np),
+			Name:       name,
+			Group:      ClassifyMuseWorkspaceGroup(normBase, np),
+			IsDir:      isDir,
+			Size:       sz,
+			ModTimeMs:  mod,
+			Synced:     true,
+			Source:     MuseWorkspaceSourceNoiseFS,
+		})
+	}
+	return out, nil
+}
+
+func (t *cdpMuseChatTransport) CreateSession(ctx context.Context, sess *metaMuseSession, req MuseCreateSessionRequest) (MuseChatSession, error) {
+	bs := t.getOrCreateSession(sess)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+
+	bCtx, err := t.ensureReadyPage(ctx, bs, sess, "/")
+	if err != nil {
+		return MuseChatSession{}, err
+	}
+
+	methods := MuseRPCMethodCatalog.ThreadCreate
+	if req.IsSideChat {
+		methods = MuseRPCMethodCatalog.SideChatCreate
+	}
+	var lastErr error
+	allUnsupported := true
+	for _, method := range methods {
+		params := map[string]any{
+			"title":     strings.TrimSpace(req.Title),
+			"is_thread": true,
+		}
+		if req.IsSideChat {
+			params["kind"] = "sidechat"
+			params["is_sidechat"] = true
+		} else if strings.TrimSpace(req.Kind) != "" {
+			params["kind"] = strings.TrimSpace(req.Kind)
+		}
+		if pid := strings.TrimSpace(req.ParentSessionID); pid != "" {
+			params["parent_session_id"] = pid
+		}
+		if wd := strings.TrimSpace(req.WorkspaceDir); wd != "" {
+			params["workspace_dir"] = wd
+		}
+		raw, rpcErr := callMuseNoiseRPC(ctx, bCtx, method, params)
+		if rpcErr == nil {
+			created, parseErr := parseMuseCreatedSessionJSON(raw, req.Title, true)
+			if parseErr == nil && created.SessionID != "" {
+				return created, nil
+			}
+			lastErr = parseErr
+			allUnsupported = false
+			continue
+		}
+		lastErr = rpcErr
+		if !IsUnsupportedMuseRPCError(rpcErr) {
+			allUnsupported = false
+		}
+	}
+
+	// L2 独立 Thread DOM 兜底：若 Noise RPC 暂未命中且允许创建独立 Thread，尝试页面「新建对话/Thread」按钮
+	if !req.IsSideChat {
+		beforeRaw, _ := callMuseNoiseRPC(ctx, bCtx, "sessions.list", map[string]any{"include_peer_sidechats": true})
+		beforeList, _ := parseMuseChatSessionsJSON(beforeRaw)
+		beforeSet := make(map[string]bool, len(beforeList))
+		for _, s := range beforeList {
+			beforeSet[s.SessionID] = true
+		}
+		clicked, _ := chromedp.Run(bCtx, chromedp.Evaluate[bool](`(() => {
+			const selectors = [
+				'button[aria-label*="New chat"]',
+				'button[aria-label*="New thread"]',
+				'button[aria-label*="新建"]',
+				'a[href*="/thread/new"]',
+				'button[data-testid*="new-chat"]',
+				'button[data-testid*="new-thread"]'
+			];
+			for (const sel of selectors) {
+				const el = document.querySelector(sel);
+				if (el) { el.click(); return true; }
+			}
+			return false;
+		})()`))
+		if clicked {
+			time.Sleep(1500 * time.Millisecond)
+			curURL, _ := chromedp.Run(bCtx, chromedp.Location())
+			if idx := strings.Index(curURL, "/thread/"); idx >= 0 {
+				sid := strings.Trim(strings.SplitN(curURL[idx+len("/thread/"):], "?", 2)[0], "/")
+				if sid != "" && sid != "new" {
+					bs.currentRoute = "/thread/" + sid
+					return MuseChatSession{
+						SessionID:       sid,
+						Title:           firstNonEmptyStr(req.Title, "线程 "+sid[:min(8, len(sid))]),
+						IsPrimary:       false,
+						IsThread:        true,
+						CanSendMessages: true,
+						CreatedAtMs:     time.Now().UnixMilli(),
+						UpdatedAtMs:     time.Now().UnixMilli(),
+					}, nil
+				}
+			}
+			afterRaw, _ := callMuseNoiseRPC(ctx, bCtx, "sessions.list", map[string]any{"include_peer_sidechats": true})
+			afterList, _ := parseMuseChatSessionsJSON(afterRaw)
+			for _, s := range afterList {
+				if !beforeSet[s.SessionID] && !s.IsPrimary {
+					return s, nil
+				}
+			}
+		}
+	}
+
+	if allUnsupported {
+		if lastErr != nil {
+			return MuseChatSession{}, fmt.Errorf("%w: %v", ErrMuseMethodUnsupported, lastErr)
+		}
+		return MuseChatSession{}, ErrMuseMethodUnsupported
+	}
+	if lastErr != nil {
+		return MuseChatSession{}, lastErr
+	}
+	return MuseChatSession{}, ErrMuseMethodUnsupported
+}
+
+func (t *cdpMuseChatTransport) ArchiveSession(ctx context.Context, sess *metaMuseSession, upstreamSessionID string) error {
+	cleanID := strings.TrimSpace(upstreamSessionID)
+	if cleanID == "" {
+		return nil
+	}
+	bs := t.getOrCreateSession(sess)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+
+	bCtx, err := t.ensureReadyPage(ctx, bs, sess, bs.currentRoute)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	allUnsupported := true
+	for _, method := range MuseRPCMethodCatalog.SessionArchive {
+		params := map[string]any{
+			"id":         cleanID,
+			"session_id": cleanID,
+		}
+		if method == "sessions.update" {
+			params["archived"] = true
+		}
+		raw, rpcErr := callMuseNoiseRPC(ctx, bCtx, method, params)
+		if rpcErr == nil {
+			var env struct {
+				OK    *bool       `json:"ok"`
+				Error interface{} `json:"error"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.OK == nil || *env.OK {
+				return nil
+			}
+			rpcErr = fmt.Errorf("archive failed: %v", env.Error)
+		}
+		lastErr = rpcErr
+		if !IsUnsupportedMuseRPCError(rpcErr) {
+			allUnsupported = false
+		}
+	}
+	if allUnsupported {
+		if lastErr != nil {
+			return fmt.Errorf("%w: %v", ErrMuseMethodUnsupported, lastErr)
+		}
+		return ErrMuseMethodUnsupported
+	}
+	return lastErr
+}
+
+func (t *cdpMuseChatTransport) ListWorkspaceFiles(ctx context.Context, sess *metaMuseSession, workspaceDir string) ([]MuseWorkspaceFile, error) {
+	bs := t.getOrCreateSession(sess)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+
+	bCtx, err := t.ensureReadyPage(ctx, bs, sess, bs.currentRoute)
+	if err != nil {
+		return nil, err
+	}
+	normDir := strings.TrimRight(normalizeMuseWorkspacePath(workspaceDir, ""), "/")
+	if normDir == "" {
+		normDir = "/workspace"
+	}
+	var lastErr error
+	allUnsupported := true
+	for _, method := range MuseRPCMethodCatalog.FSList {
+		raw, rpcErr := callMuseNoiseRPC(ctx, bCtx, method, map[string]any{
+			"path":      normDir,
+			"recursive": true,
+		})
+		if rpcErr == nil {
+			files, parseErr := parseMuseWorkspaceListJSON(raw, normDir)
+			if parseErr == nil {
+				return files, nil
+			}
+			lastErr = parseErr
+			allUnsupported = false
+			continue
+		}
+		lastErr = rpcErr
+		if !IsUnsupportedMuseRPCError(rpcErr) {
+			allUnsupported = false
+		}
+	}
+	if allUnsupported {
+		if lastErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrMuseMethodUnsupported, lastErr)
+		}
+		return nil, ErrMuseMethodUnsupported
+	}
+	return nil, lastErr
+}
+
+func (t *cdpMuseChatTransport) StatWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string) (*MuseWorkspaceFile, error) {
+	bs := t.getOrCreateSession(sess)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+
+	bCtx, err := t.ensureReadyPage(ctx, bs, sess, bs.currentRoute)
+	if err != nil {
+		return nil, err
+	}
+	normPath := normalizeMuseWorkspacePath(workspacePath, "")
+	var lastErr error
+	allUnsupported := true
+	for _, method := range MuseRPCMethodCatalog.FSStat {
+		raw, rpcErr := callMuseNoiseRPC(ctx, bCtx, method, map[string]any{"path": normPath})
+		if rpcErr == nil {
+			var res struct {
+				OK        *bool       `json:"ok"`
+				Exists    *bool       `json:"exists"`
+				IsDir     bool        `json:"is_dir"`
+				Size      int64       `json:"size"`
+				SizeBytes int64       `json:"size_bytes"`
+				ModTimeMs int64       `json:"mtime_ms"`
+				Error     interface{} `json:"error"`
+			}
+			if json.Unmarshal(raw, &res) == nil {
+				if res.OK != nil && !*res.OK {
+					lastErr = fmt.Errorf("fs.stat failed: %v", res.Error)
+					allUnsupported = false
+					continue
+				}
+				if res.Exists != nil && !*res.Exists {
+					return nil, os.ErrNotExist
+				}
+				sz := res.Size
+				if sz == 0 {
+					sz = res.SizeBytes
+				}
+				return &MuseWorkspaceFile{
+					Path:       normPath,
+					SandboxURI: ToSandboxWorkspaceURI(normPath),
+					Name:       filepath.Base(normPath),
+					Group:      ClassifyMuseWorkspaceGroup("", normPath),
+					IsDir:      res.IsDir,
+					Size:       sz,
+					ModTimeMs:  res.ModTimeMs,
+					Synced:     true,
+					Source:     MuseWorkspaceSourceNoiseFS,
+				}, nil
+			}
+		}
+		lastErr = rpcErr
+		if !IsUnsupportedMuseRPCError(rpcErr) {
+			allUnsupported = false
+		}
+	}
+	if allUnsupported {
+		if lastErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrMuseMethodUnsupported, lastErr)
+		}
+		return nil, ErrMuseMethodUnsupported
+	}
+	return nil, lastErr
+}
+
+func (t *cdpMuseChatTransport) WriteWorkspaceFile(ctx context.Context, sess *metaMuseSession, workspacePath string, data []byte, mimeType string) error {
+	bs := t.getOrCreateSession(sess)
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+
+	bCtx, err := t.ensureReadyPage(ctx, bs, sess, bs.currentRoute)
+	if err != nil {
+		return err
+	}
+	normPath := normalizeMuseWorkspacePath(workspacePath, "")
+	if normPath == "" {
+		return errors.New("empty workspace path")
+	}
+	parentDir := strings.TrimRight(strings.ReplaceAll(filepath.Dir(normPath), "\\", "/"), "/")
+	if parentDir != "" && parentDir != "/" && parentDir != "/workspace" {
+		for _, mkMethod := range MuseRPCMethodCatalog.FSMkdir {
+			if _, mkErr := callMuseNoiseRPC(ctx, bCtx, mkMethod, map[string]any{
+				"path":      parentDir,
+				"recursive": true,
+			}); mkErr == nil {
+				break
+			}
+		}
+	}
+
+	const chunkSize = 1024 * 1024 // 1MB chunks to prevent OOM over CDP/Noise-XX
+	var lastErr error
+	allUnsupported := true
+	for _, writeMethod := range MuseRPCMethodCatalog.FSWrite {
+		writeOK := true
+		for offset := 0; offset < len(data) || (len(data) == 0 && offset == 0); offset += chunkSize {
+			end := offset + chunkSize
+			if end > len(data) {
+				end = len(data)
+			}
+			chunk := data[offset:end]
+			eof := end >= len(data)
+			params := map[string]any{
+				"path":        normPath,
+				"offset":      offset,
+				"data_base64": base64.StdEncoding.EncodeToString(chunk),
+				"append":      offset > 0,
+				"eof":         eof,
+				"mime_type":   strings.TrimSpace(mimeType),
+			}
+			raw, rpcErr := callMuseNoiseRPC(ctx, bCtx, writeMethod, params)
+			if rpcErr != nil {
+				lastErr = rpcErr
+				if !IsUnsupportedMuseRPCError(rpcErr) {
+					allUnsupported = false
+				}
+				writeOK = false
+				break
+			}
+			var env struct {
+				OK    *bool       `json:"ok"`
+				Error interface{} `json:"error"`
+			}
+			if json.Unmarshal(raw, &env) == nil && env.OK != nil && !*env.OK {
+				lastErr = fmt.Errorf("fs.write failed: %v", env.Error)
+				allUnsupported = false
+				writeOK = false
+				break
+			}
+			if len(data) == 0 {
+				break
+			}
+		}
+		if writeOK {
+			return nil
+		}
+	}
+	if allUnsupported {
+		if lastErr != nil {
+			return fmt.Errorf("%w: %v", ErrMuseMethodUnsupported, lastErr)
+		}
+		return ErrMuseMethodUnsupported
+	}
+	return lastErr
 }

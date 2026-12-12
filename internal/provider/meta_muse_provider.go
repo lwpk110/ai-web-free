@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/audit"
 	"ai-web-free/internal/config"
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/storage"
@@ -139,6 +140,14 @@ type MetaMuseProvider struct {
 	videoResolverMu sync.RWMutex
 	storageEngine   storage.StorageEngine
 	videoTaskLookup func() []MuseVideoTaskHint
+
+	capMu       sync.RWMutex
+	capCache    map[string]*MuseProtocolCapabilities
+	auditLogger *audit.RingBuffer
+
+	lifecycleMu  sync.Mutex
+	lifecycleMgr *MuseSessionManager
+	customStore  *db.MuseStore
 }
 
 // NewMetaMuseProvider 创建 Meta Muse Provider 实例
@@ -324,6 +333,54 @@ func (p *MetaMuseProvider) nextSession() (*metaMuseSession, int, error) {
 	}
 
 	return nil, -1, ErrNoMetaMuseSessionAvailable
+}
+
+// pickSessionWithAffinity 按 ADR-0028 账号亲和策略挑选活跃账号：
+// 优先命中显式 PreferredAccountID、BindingID 对应账号、或同 ScopeKey 最近活跃主聊绑定账号；
+// 若亲和账号限流/冷却/不可用，则自动平滑降级为常规 Round-Robin 轮询。
+func (p *MetaMuseProvider) pickSessionWithAffinity(route *MuseRouteOptions) (*metaMuseSession, int, error) {
+	p.loadFromDatabase()
+	preferred := ""
+	if route != nil {
+		preferred = strings.TrimSpace(route.PreferredAccountID)
+		if preferred == "" {
+			if store := p.getMuseStore(); store != nil {
+				if bid := strings.TrimSpace(route.BindingID); bid != "" {
+					if b, err := store.GetBindingByID(bid); err == nil && b != nil && strings.TrimSpace(b.AccountID) != "" {
+						preferred = strings.TrimSpace(b.AccountID)
+					}
+				}
+				if preferred == "" && (strings.TrimSpace(route.ScopeKey) != "" ||
+					strings.TrimSpace(route.SeriesID) != "" ||
+					strings.TrimSpace(route.ProjectID) != "" ||
+					strings.TrimSpace(route.EpisodeID) != "" ||
+					strings.TrimSpace(route.BatchID) != "" ||
+					strings.TrimSpace(route.RootTaskID) != "") {
+					sc := MuseScopeFromRoute(route, "")
+					if master, err := store.FindLatestActiveMasterByScope(sc.ScopeKey); err == nil && master != nil && strings.TrimSpace(master.AccountID) != "" {
+						preferred = strings.TrimSpace(master.AccountID)
+					}
+				}
+			}
+		}
+	}
+
+	if preferred != "" {
+		p.mu.RLock()
+		now := time.Now()
+		for idx, s := range p.sessions {
+			if s == nil || s.Status != "active" || !now.After(s.CooldownUntil) || s.Cookie == "" {
+				continue
+			}
+			if s.SessionID == preferred || strings.EqualFold(strings.TrimSpace(s.Email), preferred) {
+				p.mu.RUnlock()
+				return s, idx, nil
+			}
+		}
+		p.mu.RUnlock()
+	}
+
+	return p.nextSession()
 }
 
 func (p *MetaMuseProvider) reportStatus(idx int, success bool, isRateLimit bool, errMsg string) {
@@ -2146,7 +2203,7 @@ func (p *MetaMuseProvider) SubmitVideoTaskWithOptions(ctx context.Context, model
 	}
 
 	p.loadFromDatabase()
-	sess, sessIdx, err := p.nextSession()
+	sess, sessIdx, err := p.pickSessionWithAffinity(opts.MuseRoute)
 	// 如果没有配置 Session，返回内置仿真任务 ID
 	if err != nil {
 		mockID := fmt.Sprintf("mock-muse-%d", time.Now().UnixNano()%1000000)
@@ -2232,6 +2289,20 @@ func (p *MetaMuseProvider) SubmitVideoTaskWithOptions(ctx context.Context, model
 	// 真实生产环境：通过纯 Go 自动化 CDP 驱动官方 Web 渲染出片
 	taskID := fmt.Sprintf("muse_%s", uuid.New().String()[:8])
 	vidID := "VID-" + strings.ToUpper(strings.TrimPrefix(taskID, "muse_"))
+	initMeta := MuseUpstreamMeta{
+		VidID:        vidID,
+		AccountEmail: sess.Email,
+	}
+	if opts.MuseRoute != nil && !strings.EqualFold(strings.TrimSpace(opts.MuseRoute.SessionMode), "legacy") {
+		sc := MuseScopeFromRoute(opts.MuseRoute, taskID)
+		initMeta.MuseBindingID = strings.TrimSpace(opts.MuseRoute.BindingID)
+		initMeta.MuseWorkspaceDir = sc.WorkspaceDir
+		if strings.EqualFold(strings.TrimSpace(opts.MuseRoute.SessionMode), MuseRoleMaster) {
+			initMeta.MuseSessionRole = MuseRoleMaster
+		} else {
+			initMeta.MuseSessionRole = MuseRoleSideChat
+		}
+	}
 	vTask := &museVideoTask{
 		TaskID:       taskID,
 		VidID:        vidID,
@@ -2239,6 +2310,7 @@ func (p *MetaMuseProvider) SubmitVideoTaskWithOptions(ctx context.Context, model
 		Prompt:       prompt,
 		Status:       "RUNNING",
 		Progress:     15,
+		UpstreamMeta: initMeta,
 		CreatedAt:    time.Now(),
 	}
 
@@ -2521,6 +2593,25 @@ func buildMuseVideoPromptWithOptions(prompt, vidID string, duration int, hasRefI
 	if len(extras) > 0 {
 		extraClause = "（" + strings.Join(extras, "，") + "）"
 	}
+	if opts.MuseRoute != nil && !strings.EqualFold(strings.TrimSpace(opts.MuseRoute.SessionMode), "legacy") {
+		scope := MuseScopeFromRoute(opts.MuseRoute, "")
+		sandboxDir := scope.SandboxWorkspaceDir()
+		outputSubdir := sandboxDir + "/takes/"
+		if scope.ScopeType == MuseScopeTypeDramaEpisode {
+			shotSeg := SanitizeMuseWorkspaceSegment(firstNonEmptyStr(opts.MuseRoute.ShotID, scope.ShotID), "shot")
+			outputSubdir = fmt.Sprintf("%s/shots/%s/", sandboxDir, shotSeg)
+		}
+		wsDirective := ""
+		if len(opts.MuseRoute.WorkspaceRefs) > 0 {
+			if clause := formatMuseWorkspaceDirective(scope.WorkspaceDir, opts.MuseRoute.WorkspaceRefs); clause != "" {
+				wsDirective = " " + clause
+			}
+		}
+		return fmt.Sprintf(
+			"请在标准化工作空间 %s 中完成本次视频生成（过程产物请保存至 %s，严禁写入旧版 muse video 目录或跨目录引用）%s%s。画面要求：%s（注意：请在生成完成后的文字回复中必须原样包含视频ID：%s）",
+			sandboxDir, outputSubdir, extraClause, wsDirective, cleanPrompt, vidID,
+		)
+	}
 	return fmt.Sprintf(
 		"请在“muse video”工作空间中完成本次视频生成（若“muse video”工作空间尚不存在，请先创建名为“muse video”的工作空间，并确保所有生成产物均在该工作空间内完成与保存）%s。画面要求：%s（注意：请在生成完成后的文字回复中必须原样包含视频ID：%s）",
 		extraClause, cleanPrompt, vidID,
@@ -2684,6 +2775,86 @@ func prepareMuseReferenceMediaFile(ctx context.Context, rawURL, defaultExt strin
 	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
+func (p *MetaMuseProvider) resolveVideoRouteForGeneration(
+	ctx context.Context,
+	taskID string,
+	opts VideoSubmitOptions,
+	sess *metaMuseSession,
+) (targetURL string, binding *db.MuseSessionBindingRecord, resolvedOpts VideoSubmitOptions) {
+	baseURL := strings.TrimRight(strings.TrimSpace(p.loginURL), "/")
+	if baseURL == "" {
+		baseURL = "https://muse.ai"
+	}
+	defaultURL := baseURL + "/"
+	resolvedOpts = opts
+	if opts.MuseRoute == nil || strings.EqualFold(strings.TrimSpace(opts.MuseRoute.SessionMode), "legacy") {
+		return defaultURL, nil, resolvedOpts
+	}
+
+	routeCopy := *opts.MuseRoute
+	routeCopy.WorkspaceRefs = append([]string(nil), opts.MuseRoute.WorkspaceRefs...)
+	resolvedOpts.MuseRoute = &routeCopy
+
+	scope := MuseScopeFromRoute(&routeCopy, taskID)
+	routeCopy.ScopeType = scope.ScopeType
+	routeCopy.ScopeKey = scope.ScopeKey
+	routeCopy.WorkspaceDir = scope.WorkspaceDir
+
+	if store := p.getMuseStore(); store != nil && sess != nil {
+		if bid := strings.TrimSpace(routeCopy.BindingID); bid != "" {
+			if b, err := store.GetBindingByID(bid); err == nil && b != nil && b.Status != "archived" && b.Status != "rolled_over" {
+				binding = b
+			}
+		}
+		if binding == nil {
+			if strings.EqualFold(strings.TrimSpace(routeCopy.SessionMode), MuseRoleMaster) {
+				if master, _, err := p.GetLifecycleManager().EnsureActiveMaster(ctx, scope, sess); err == nil && master != nil {
+					binding = master
+				}
+			} else {
+				scRes, scErr := p.GetLifecycleManager().CreateCleanSideChat(ctx, sess, MuseCreateSideChatRequest{
+					ScopeType:     scope.ScopeType,
+					ScopeKey:      scope.ScopeKey,
+					SeriesID:      routeCopy.SeriesID,
+					ProjectID:     routeCopy.ProjectID,
+					ProjectTitle:  routeCopy.ProjectTitle,
+					EpisodeID:     routeCopy.EpisodeID,
+					EpisodeNumber: routeCopy.EpisodeNumber,
+					ShotID:        routeCopy.ShotID,
+					BatchID:       routeCopy.BatchID,
+					RootTaskID:    firstNonEmptyStr(routeCopy.RootTaskID, taskID),
+					WorkspaceDir:  scope.WorkspaceDir,
+					WorkspaceRefs: routeCopy.WorkspaceRefs,
+					ForceNew:      false,
+				})
+				if scErr == nil && scRes != nil && scRes.Binding != nil {
+					binding = scRes.Binding
+					if len(scRes.SeedWorkspaceRefs) > 0 {
+						routeCopy.WorkspaceRefs = buildSideChatSeedRefs(scope.ManifestPath, "", append(append([]string(nil), scRes.SeedWorkspaceRefs...), routeCopy.WorkspaceRefs...))
+					}
+				}
+			}
+		}
+	}
+
+	upstreamSessID := strings.TrimSpace(routeCopy.UpstreamSessionID)
+	isPrimary := false
+	if binding != nil {
+		routeCopy.BindingID = binding.ID
+		if upstreamSessID == "" {
+			upstreamSessID = strings.TrimSpace(binding.UpstreamSessionID)
+		}
+		if binding.ProtocolMode == MuseProtocolModeLegacyPrimary {
+			isPrimary = true
+		}
+	}
+	routePath := buildMuseChatRoutePath(upstreamSessID, isPrimary)
+	if routePath == "" || routePath == "/" {
+		return defaultURL, binding, resolvedOpts
+	}
+	return baseURL + routePath, binding, resolvedOpts
+}
+
 func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL, audioURL string, duration int, submitOpts VideoSubmitOptions, sess *metaMuseSession, sessIdx int) {
 	// 同一个 Muse 账号串行进入官网对话流，避免多提示词近距离并发时互相抢占同一会话与 WebSocket 出片
 	unlockSess := p.acquireSessionLock(sess.Email)
@@ -2695,6 +2866,21 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 		p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 		p.reportStatus(sessIdx, false, false, errMsg)
 		return
+	}
+
+	routeCtx, routeCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	targetURL, activeBinding, resolvedOpts := p.resolveVideoRouteForGeneration(routeCtx, taskID, submitOpts, sess)
+	routeCancel()
+
+	if activeBinding != nil {
+		p.setTaskUpstreamMeta(taskID, MuseUpstreamMeta{
+			VidID:             vidID,
+			AccountEmail:      sess.Email,
+			UpstreamSessionID: activeBinding.UpstreamSessionID,
+			MuseBindingID:     activeBinding.ID,
+			MuseSessionRole:   activeBinding.Role,
+			MuseWorkspaceDir:  activeBinding.WorkspaceDir,
+		})
 	}
 
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
@@ -2724,17 +2910,21 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 
 	p.updateCDPTask(taskID, "RUNNING", 20, "", "")
 
-	// 1. 先导航到 muse.ai 以设定 cookie 域
-	_, _ = chromedp.Run(ctx, chromedp.Navigate("https://muse.ai/"))
+	// 1. 先导航到 muse.ai 设定 cookie 域（路由至旁聊 /thread/<id> 时先走轻量 /about 避免主聊重加载）
+	bootstrapURL := targetURL
+	if !strings.HasSuffix(targetURL, "muse.ai/") {
+		bootstrapURL = "https://muse.ai/about"
+	}
+	_, _ = chromedp.Run(ctx, chromedp.Navigate(bootstrapURL))
 
 	// 2. 注入所有会话 Cookie（兼容 __Host- 前缀与 Secure 属性）
 	p.updateCDPTask(taskID, "RUNNING", 30, "", "")
 	injectMuseCookiesToCDP(ctx, sess.Cookie)
 
-	// 3. 载入已认证页面（提前注入协议级 Hook 拦截 Noise-XX 解密事件与 Blob 分配）
+	// 3. 载入已认证目标会话页面（主聊 / 或旁聊 /thread/<id>，提前注入协议级 Hook 拦截 Noise-XX 解密事件与 Blob 分配）
 	installMuseProtoHook(ctx)
 	p.updateCDPTask(taskID, "RUNNING", 40, "", "")
-	if _, err := chromedp.Run(ctx, chromedp.Navigate("https://muse.ai/")); err != nil {
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(targetURL)); err != nil {
 		errMsg := "载入已认证页面失败: " + err.Error()
 		p.updateCDPTask(taskID, "FAILED", 0, "", errMsg)
 		p.reportStatus(sessIdx, false, false, errMsg)
@@ -2774,12 +2964,22 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 	baseline := captureMuseProtoBaseline(ctx)
 	log.Printf("[MetaMuse CDP %s] 已锁定发送前基线 (session=%s, maxSeq=%d, msgs=%d, pres=%d, blobs=%d)",
 		taskID, baseline.SessionID, baseline.MaxSeq, len(baseline.MsgIDs), len(baseline.PresMsgIDs), len(baseline.BlobURLs))
-	if baseline.SessionID != "" {
-		p.setTaskUpstreamMeta(taskID, MuseUpstreamMeta{
+	if baseline.SessionID != "" || activeBinding != nil {
+		initSessID := baseline.SessionID
+		if initSessID == "" && activeBinding != nil {
+			initSessID = activeBinding.UpstreamSessionID
+		}
+		initMeta := MuseUpstreamMeta{
 			VidID:             vidID,
 			AccountEmail:      sess.Email,
-			UpstreamSessionID: baseline.SessionID,
-		})
+			UpstreamSessionID: initSessID,
+		}
+		if activeBinding != nil {
+			initMeta.MuseBindingID = activeBinding.ID
+			initMeta.MuseSessionRole = activeBinding.Role
+			initMeta.MuseWorkspaceDir = activeBinding.WorkspaceDir
+		}
+		p.setTaskUpstreamMeta(taskID, initMeta)
 	}
 	baselineSizes := make([]int64, 0, len(baseline.BlobSizes))
 	for sz := range baseline.BlobSizes {
@@ -2883,11 +3083,11 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 		return
 	}
 
-	// 5. 注入包含唯一动态视频ID的提示词（要求创建/使用 muse video 工作空间、指定时长，并在回复中必须包含该动态视频ID）
+	// 5. 注入包含唯一动态视频ID与标准化工作空间指令的提示词（要求在回复中必须原样包含该动态视频ID）
 	if vidID == "" {
 		vidID = "VID-" + strings.ToUpper(strings.TrimPrefix(taskID, "muse_"))
 	}
-	submitPrompt := buildMuseVideoPromptWithOptions(prompt, vidID, duration, hasRefImage, hasRefAudio, submitOpts)
+	submitPrompt := buildMuseVideoPromptWithOptions(prompt, vidID, duration, hasRefImage, hasRefAudio, resolvedOpts)
 
 	// 聚焦输入框并注入提示词，模拟点击发送（兼容中英文 aria-label）
 	sendSelector := `button[aria-label="发送"], button[aria-label="Send"]`
@@ -3095,6 +3295,11 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 			if matchedMeta.UpstreamSessionID == "" && baseline.SessionID != "" {
 				matchedMeta.UpstreamSessionID = baseline.SessionID
 			}
+			if activeBinding != nil {
+				matchedMeta.MuseBindingID = activeBinding.ID
+				matchedMeta.MuseSessionRole = activeBinding.Role
+				matchedMeta.MuseWorkspaceDir = activeBinding.WorkspaceDir
+			}
 			targetBlobURL := protoRes.BlobURL
 			if targetBlobURL != "" {
 				log.Printf("[MetaMuse CDP %s] 协议层精准命中新成片 (%s, seq=%d, bytes=%d, path=%q): %s",
@@ -3129,6 +3334,9 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 					continue
 				}
 				p.setTaskUpstreamMeta(taskID, matchedMeta)
+				if activeBinding != nil {
+					_, _, _ = p.GetLifecycleManager().RecordBindingActivity(activeBinding.ID, 2, matchedMeta.UpstreamSeq)
+				}
 				newVideoBase64 = acquiredB64
 				log.Printf("[MetaMuse CDP %s] 成功无损提取并认领真实成片 Base64 视频流 [VID=%s, path=%q]，大小: %d 字符",
 					taskID, vidID, matchedMeta.UpstreamAssetPath, len(newVideoBase64))
@@ -3153,6 +3361,11 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 					AccountEmail:      sess.Email,
 					UpstreamSessionID: baseline.SessionID,
 				}
+				if activeBinding != nil {
+					domMeta.MuseBindingID = activeBinding.ID
+					domMeta.MuseSessionRole = activeBinding.Role
+					domMeta.MuseWorkspaceDir = activeBinding.WorkspaceDir
+				}
 				dlCtx, dlCancel := context.WithTimeout(context.Background(), 90*time.Second)
 				acquiredB64, acqDetail, acqErr := p.acquireCompleteMuseVideoDataURL(dlCtx, ctx, sess, domBlobURL, domMeta)
 				dlCancel()
@@ -3168,6 +3381,9 @@ func (p *MetaMuseProvider) runCDPVideoGeneration(taskID, vidID, prompt, imageURL
 						continue
 					}
 					p.setTaskUpstreamMeta(taskID, domMeta)
+					if activeBinding != nil {
+						_, _, _ = p.GetLifecycleManager().RecordBindingActivity(activeBinding.ID, 2, 0)
+					}
 					newVideoBase64 = acquiredB64
 					log.Printf("[MetaMuse CDP %s] 通过 DOM 隔离模式成功无损提取并认领真实成片 Base64 视频流 [VID=%s]，大小: %d 字符", taskID, vidID, len(newVideoBase64))
 					break

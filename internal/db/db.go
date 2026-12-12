@@ -157,6 +157,9 @@ func CoreModels() []any {
 		&SystemSettingRecord{},
 		&AssetCollection{},
 		&UserAsset{},
+		&MuseSessionBindingRecord{},
+		&MuseWorkspaceSyncCacheRecord{},
+		&MuseWorkspaceManifestRecord{},
 	}
 }
 
