@@ -1878,65 +1878,43 @@ export const PoolConsole: React.FC<{
         </div>
       )}
 
-      {/* 数据库录入多模态免密与公共渠道池概览 */}
+      {/* Database backed channel health */}
       {dbChannels.length > 0 && (
-        <div className="p-card rounded-2xl border z-border p-4 shadow-xs space-y-3">
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+        <section className="p-card rounded-xl border z-border overflow-hidden" aria-labelledby="channel-health-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b z-border">
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <h3 className="text-xs font-semibold z-text">号池数据库录入的多模态渠道 (免登录 & 免费池)</h3>
-              <span className="px-2 py-0.2 rounded-full text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-mono">
-                {dbChannels.filter((c) => c.status === "active").length} 活跃可用 / 共 {dbChannels.length} 渠道
+              <span className="w-2 h-2 rounded-full bg-emerald-500" aria-hidden="true" />
+              <h3 id="channel-health-heading" className="text-xs font-semibold z-text">渠道健康</h3>
+              <span className="text-[11px] z-text-muted font-mono-num">
+                {dbChannels.filter((c) => c.status === "active").length} / {dbChannels.length} 可用
               </span>
             </div>
-            <span className="text-[11px] z-text-muted">
-              免密逆向已开箱即用；如需真实云端超大算力可随时提供 Free 账号/Key
-            </span>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          <div className="divide-y z-border">
             {dbChannels.map((ch) => (
-              <div
+              <button
                 key={ch.id}
-                onClick={() => {
-                  if (providers.some((p) => p.descriptor.id === ch.provider_id)) {
-                    setActiveProvider(ch.provider_id);
-                  }
-                }}
-                className={`p-3 rounded-xl border z-border transition-all cursor-pointer ${
-                  ch.status === "active"
-                    ? "bg-emerald-500/5 hover:border-emerald-500/40"
-                    : "bg-muted/20 hover:border-primary/30"
-                }`}
+                type="button"
+                onClick={() => providers.some((p) => p.descriptor.id === ch.provider_id) && setActiveProvider(ch.provider_id)}
+                disabled={!providers.some((p) => p.descriptor.id === ch.provider_id)}
+                aria-label={`${ch.channel_name}, ${ch.status === "active" ? "可用" : "待配置"}, ${ch.provider_id}`}
+                className="w-full text-left px-3.5 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 hover:bg-zinc-500/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 disabled:cursor-default"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium z-text truncate">{ch.channel_name}</span>
-                  <span
-                    className={`px-1.5 py-0.2 text-[10px] rounded font-mono ${
-                      ch.status === "active"
-                        ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                        : "bg-amber-500/10 text-amber-600 dark:text-amber-400"
-                    }`}
-                  >
-                    {ch.status === "active" ? "免密可用" : "待配置Free账号"}
-                  </span>
-                </div>
-                <p className="text-[11px] z-text-muted mt-1 line-clamp-2 leading-relaxed">
-                  {ch.description}
-                </p>
-                <div className="flex items-center justify-between mt-2 pt-1.5 border-t z-border text-[10px] z-text-muted font-mono">
-                  <span>{ch.provider_id}</span>
-                  <span className="capitalize">{ch.auth_type.replace("_", " ")}</span>
-                </div>
-              </div>
+                <span className="min-w-[8rem] text-xs font-medium z-text">{ch.channel_name}</span>
+                <span className={`text-[10px] ${ch.status === "active" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>
+                  {ch.status === "active" ? "可用" : "待配置账号"}
+                </span>
+                <span className="text-[10px] z-text-muted font-mono">{ch.provider_id} · {ch.auth_type.replace("_", " ")}</span>
+                {ch.description && <span className="basis-full sm:basis-auto sm:ml-auto text-[11px] z-text-muted truncate sm:max-w-[38%]" title={ch.description}>{ch.description}</span>}
+              </button>
             ))}
           </div>
-        </div>
+        </section>
       )}
 
       {/* Provider Tabs + Kami Queue */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b z-border text-xs">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex max-w-full items-center gap-1 overflow-x-auto" role="tablist" aria-label="供应商渠道">
           {providers.map((p) => {
             const active = p.descriptor.id === activeProvider;
             const enabled = p.descriptor.status === "enabled";
@@ -1945,7 +1923,9 @@ export const PoolConsole: React.FC<{
                 key={p.descriptor.id}
                 type="button"
                 onClick={() => setActiveProvider(p.descriptor.id)}
-                className={`pb-2.5 border-b-2 transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
+                role="tab"
+                aria-selected={active}
+                className={`shrink-0 px-2.5 py-2 border-b-2 transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
                   active
                     ? "border-current font-semibold z-text"
                     : "border-transparent z-text-muted hover:opacity-80"
@@ -2453,7 +2433,7 @@ export const PoolConsole: React.FC<{
           {/* Filter & Search Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="p-surface p-1 rounded-xl inline-flex flex-wrap gap-0.5">
+              <div className="p-surface p-1 rounded-xl inline-flex flex-nowrap max-w-full overflow-x-auto gap-0.5">
                 {[
                   { k: "", label: "全部" },
                   { k: "active", label: "在线" },
@@ -2476,7 +2456,7 @@ export const PoolConsole: React.FC<{
                     key={opt.k}
                     type="button"
                     onClick={() => setStatusFilter(opt.k)}
-                    className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                    className={`shrink-0 whitespace-nowrap px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
                       statusFilter === opt.k
                         ? "z-primary-btn font-medium"
                         : "z-text-muted z-ghost-btn"
@@ -2487,7 +2467,7 @@ export const PoolConsole: React.FC<{
                 ))}
               </div>
 
-              <div className="p-surface p-1 rounded-xl inline-flex gap-0.5">
+              <div className="p-surface p-1 rounded-xl inline-flex flex-nowrap max-w-full overflow-x-auto gap-0.5">
                 {(activeProvider === "gemini"
                   ? [
                       { k: "", label: "全部类型" },
@@ -2505,7 +2485,7 @@ export const PoolConsole: React.FC<{
                     key={t.k}
                     type="button"
                     onClick={() => setTypeFilter(t.k)}
-                    className={`px-2 py-1 rounded-lg cursor-pointer transition-colors ${
+                    className={`shrink-0 whitespace-nowrap px-2 py-1 rounded-lg cursor-pointer transition-colors ${
                       typeFilter === t.k
                         ? "z-primary-btn font-medium"
                         : "z-text-muted z-ghost-btn"
@@ -2559,8 +2539,9 @@ export const PoolConsole: React.FC<{
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
+                  aria-label="搜索账号"
                   placeholder="搜索邮箱 / 身份 / 备注 / 代理..."
-                  className="pl-8 pr-3 py-1.5 rounded-xl p-input w-56"
+                  className="pl-8 pr-3 py-1.5 rounded-xl p-input w-full sm:w-56"
                 />
               </div>
 
@@ -3349,17 +3330,6 @@ export const PoolConsole: React.FC<{
                               )}
                               <span>{isProbing ? "测活中" : "测活"}</span>
                             </button>
-                            {activeProvider === "gemini" && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenAuthInfo(acc)}
-                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-0.5 text-xs"
-                                title="查看认证信息、Cookie 键体检与按需显露/复制"
-                              >
-                                <ShieldCheck size={11} />
-                                <span>认证信息</span>
-                              </button>
-                            )}
                             {showPrimaryWebAuth && (
                               <button
                                 type="button"
@@ -3380,17 +3350,6 @@ export const PoolConsole: React.FC<{
                               >
                                 <KeyRound size={11} />
                                 <span>Web授权</span>
-                              </button>
-                            )}
-                            {activeProvider === "meta_muse" && (
-                              <button
-                                type="button"
-                                onClick={() => setMuseChatAccount(acc)}
-                                className="hover:underline cursor-pointer font-medium text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 text-xs"
-                                title="拉取 Muse Chat 历史消息并继续发送指令调整视频生成"
-                              >
-                                <MessageSquare size={11} />
-                                <span>对话调优</span>
                               </button>
                             )}
                             {showPrimaryKami &&
@@ -3490,7 +3449,11 @@ export const PoolConsole: React.FC<{
                         colSpan={8}
                         className="py-10 text-center z-text-muted"
                       >
-                        当前号池无匹配账号，可点击右上角「导入卡密 / JSON」添加账号。
+                        {loading
+                          ? "正在加载账号..."
+                          : accounts.length === 0 && !search && !statusFilter && !typeFilter
+                            ? "当前渠道暂无账号，可使用右上角导入入口添加账号。"
+                            : "没有符合当前搜索和筛选条件的账号。"}
                       </td>
                     </tr>
                   )}
