@@ -3,10 +3,13 @@ import {
   Activity,
   ArrowRight,
   Check,
+  ChevronDown,
   Copy,
   Cpu,
   Database,
   Download,
+  Layers,
+  Plus,
   RefreshCw,
   Server,
   Shield,
@@ -35,6 +38,17 @@ import {
   SparklineSVG,
   type RouteKey,
 } from "../components/ui";
+import {
+  aggregatePoolHealth,
+  CAPABILITY_META,
+  getChannelConfig,
+  getChannelDisplayName,
+  getProviderAbnormalCount,
+  getProviderCoolingCount,
+  getProviderHealthDotClass,
+  normalizeProviderCapabilities,
+  type CapabilityCategory,
+} from "../components/pool/poolChannelConfig";
 import { useModelsCatalog } from "../lib/models";
 
 function buildThroughputSeries(logs: AuditEntry[]) {
@@ -118,9 +132,11 @@ function formatUptime(seconds?: number): string {
 
 export const OverviewView: React.FC<{
   onNavigate: (route: RouteKey) => void;
+  onNavigatePools?: (providerId?: string) => void;
   onOpenExport: () => void;
-}> = ({ onNavigate, onOpenExport }) => {
+}> = ({ onNavigate, onNavigatePools, onOpenExport }) => {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [capFilter, setCapFilter] = useState<"all" | CapabilityCategory>("all");
   const [serverStatus, setServerStatus] = useState<ServerStatusReport | null>(
     null
   );
@@ -179,16 +195,29 @@ export const OverviewView: React.FC<{
     };
   }, []);
 
-  const chatgpt = overview?.providers?.find(
-    (p) => p.descriptor.id === "chatgpt"
+  const poolAgg = useMemo(
+    () => aggregatePoolHealth(overview?.providers || []),
+    [overview?.providers]
   );
-  const poolStats = chatgpt?.stats;
-  const activeCount = poolStats?.active ?? 0;
-  const totalCount = poolStats?.total ?? 0;
-  const imgLimited = poolStats?.image_limited ?? 0;
-  const imgReady = Math.max(0, activeCount - imgLimited);
-  const greenBarPct = totalCount > 0 ? (imgReady / totalCount) * 100 : 0;
-  const amberBarPct = totalCount > 0 ? (imgLimited / totalCount) * 100 : 0;
+
+  const filteredConfiguredProviders = useMemo(() => {
+    if (capFilter === "all") return poolAgg.configuredProviders;
+    return poolAgg.configuredProviders.filter((p) =>
+      normalizeProviderCapabilities(p).includes(capFilter)
+    );
+  }, [poolAgg.configuredProviders, capFilter]);
+
+  const jumpToProvider = (providerId?: string) => {
+    if (onNavigatePools) {
+      onNavigatePools(providerId);
+      return;
+    }
+    if (providerId) {
+      window.location.hash = `#/pools?provider=${encodeURIComponent(providerId)}`;
+    } else {
+      onNavigate("pools");
+    }
+  };
 
   const proxySum = overview?.proxies_summary ?? {
     total: overview?.proxies_count ?? 0,
@@ -364,57 +393,392 @@ export const OverviewView: React.FC<{
         />
       )}
 
-      {/* 4 Telemetry KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <div className="p-card rounded-2xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="z-text-muted">号池总可用率 (ChatGPT)</span>
-            <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${
-                activeCount > 0 ? "z-pill-success" : "z-pill-warn"
-              }`}
+      {/* Multi-Channel Pool Overview Section */}
+      <section className="p-card rounded-2xl p-4 sm:p-5 space-y-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-1.5">
+              <Layers size={15} />
+              <span>多渠道号池概览</span>
+            </h2>
+            <p className="text-xs z-text-muted mt-0.5">
+              实时聚合全部 Web / API Key / 内置免费渠道健康度，点击任意渠道卡片直达对应号池
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => jumpToProvider("all")}
+              className="px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
             >
-              <span
-                className={
-                  activeCount > 0 ? "status-dot-green" : "status-dot-amber"
-                }
-              />
-              <span>{activeCount > 0 ? "活跃" : "待补充"}</span>
-            </span>
-          </div>
-          <div className="flex items-baseline justify-between gap-2">
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold font-mono-num tracking-tight">
-                {poolStats ? activeCount : "--"}
-              </span>
-              <span className="font-mono-num z-text-muted">
-                / {poolStats ? totalCount : "--"}
-              </span>
-            </div>
-            <span className="font-mono-num z-text-muted">
-              429: {poolStats?.rate_limited ?? 0} · 过期{" "}
-              {poolStats?.expired ?? 0}
-            </span>
-          </div>
-          <div className="h-1.5 w-full rounded-full overflow-hidden flex gap-0.5 z-muted">
-            <div
-              className="h-full rounded-l-full"
-              style={{ width: `${greenBarPct}%`, background: "#10b981" }}
-            />
-            {amberBarPct > 0 && (
-              <div
-                className="h-full rounded-r-full"
-                style={{ width: `${amberBarPct}%`, background: "#f59e0b" }}
-              />
-            )}
-          </div>
-          <div className="flex items-center justify-between z-text-muted">
-            <span>对话可用 {activeCount}</span>
-            <span>
-              生图 {imgReady} · 冷却 {imgLimited}
-            </span>
+              全池异常巡检
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpToProvider()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
+            >
+              <span>进入号池管理</span>
+              <ArrowRight size={12} />
+            </button>
           </div>
         </div>
+
+        {/* 4 Pool KPI Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div
+            className="rounded-xl p-3.5 space-y-2"
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="z-text-muted">
+                全池总可用率 ({poolAgg.configuredProviders.length} 渠道)
+              </span>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${
+                  poolAgg.activeAccounts > 0 ? "z-pill-success" : "z-pill-warn"
+                }`}
+              >
+                <span className={poolAgg.overallDotClass} />
+                <span>{poolAgg.activeAccounts > 0 ? "就绪" : "待补充"}</span>
+              </span>
+            </div>
+            <div className="flex items-baseline gap-1.5 font-mono-num">
+              <span
+                className="text-xl font-semibold tracking-tight"
+                style={{
+                  color:
+                    poolAgg.activeAccounts > 0
+                      ? "var(--pill-success-text)"
+                      : "var(--text-primary)",
+                }}
+              >
+                {overview ? poolAgg.activeAccounts : "--"}
+              </span>
+              <span className="z-text-muted">
+                / {overview ? poolAgg.totalAccounts : "--"} ({poolAgg.healthPct}%)
+              </span>
+            </div>
+            <div
+              className="h-1.5 w-full rounded-full overflow-hidden flex gap-px z-muted"
+              title={`绿: 就绪 ${poolAgg.activeAccounts} | 黄: 冷却/限流 ${poolAgg.coolingAccounts} | 红: 过期/封禁 ${poolAgg.badAccounts}`}
+            >
+              {poolAgg.greenBarPct > 0 && (
+                <div
+                  className="h-full"
+                  style={{ width: `${poolAgg.greenBarPct}%`, background: "#10b981" }}
+                />
+              )}
+              {poolAgg.amberBarPct > 0 && (
+                <div
+                  className="h-full"
+                  style={{ width: `${poolAgg.amberBarPct}%`, background: "#f59e0b" }}
+                />
+              )}
+              {poolAgg.redBarPct > 0 && (
+                <div
+                  className="h-full opacity-80"
+                  style={{ width: `${poolAgg.redBarPct}%`, background: "#ef4444" }}
+                />
+              )}
+            </div>
+          </div>
+
+          <div
+            className="rounded-xl p-3.5 space-y-1.5"
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            <div className="z-text-muted">正常就绪渠道</div>
+            <div className="flex items-baseline gap-1.5 font-mono-num">
+              <span className="text-xl font-semibold tracking-tight">
+                {overview ? poolAgg.readyChannelsCount : "--"}
+              </span>
+              <span className="z-text-muted">
+                / {overview ? poolAgg.configuredProviders.length : "--"} 已接入
+              </span>
+            </div>
+            <div className="text-[11px] z-text-muted">
+              对话 {poolAgg.activeChatAccounts} · 生图 {poolAgg.activeImageAccounts} · 视频{" "}
+              {poolAgg.activeVideoAccounts} · 语音 {poolAgg.activeAudioAccounts}
+            </div>
+          </div>
+
+          <div
+            className="rounded-xl p-3.5 space-y-1.5"
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            <div className="z-text-muted">限流 / 冷却中</div>
+            <div
+              className="text-xl font-semibold font-mono-num tracking-tight"
+              style={{
+                color:
+                  poolAgg.coolingAccounts > 0
+                    ? "var(--pill-warn-text)"
+                    : "var(--text-primary)",
+              }}
+            >
+              {overview ? poolAgg.coolingAccounts : "--"}
+            </div>
+            <div className="text-[11px] z-text-muted">
+              含全局 429 与生图专池冷却，结束后自动回池
+            </div>
+          </div>
+
+          <div
+            className="rounded-xl p-3.5 space-y-1.5"
+            style={{
+              background: "var(--bg-input)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            <div className="z-text-muted">过期 / 封禁待处理</div>
+            <div
+              className="text-xl font-semibold font-mono-num tracking-tight"
+              style={{
+                color:
+                  poolAgg.badAccounts > 0
+                    ? "var(--pill-danger-text)"
+                    : "var(--text-primary)",
+              }}
+            >
+              {overview ? poolAgg.badAccounts : "--"}
+            </div>
+            <div className="text-[11px] z-text-muted font-mono-num">
+              过期 {poolAgg.expiredAccounts} · 封禁 {poolAgg.bannedAccounts} · 待激活{" "}
+              {poolAgg.pendingAccounts}
+            </div>
+          </div>
+        </div>
+
+        {/* Capability Filter Pills */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { k: "all", label: "全部" },
+                { k: "chat", label: "对话" },
+                { k: "image", label: "生图" },
+                { k: "video", label: "视频" },
+                { k: "audio", label: "语音" },
+              ] as const
+            ).map((item) => {
+              const active = capFilter === item.k;
+              const count =
+                item.k === "all"
+                  ? poolAgg.configuredProviders.length
+                  : poolAgg.configuredProviders.filter((p) =>
+                      normalizeProviderCapabilities(p).includes(item.k)
+                    ).length;
+              return (
+                <button
+                  key={item.k}
+                  type="button"
+                  onClick={() => setCapFilter(item.k)}
+                  className={`px-3 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                    active
+                      ? "p-chip-active"
+                      : "z-border z-surface z-text-sec z-ghost-btn"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  <span
+                    className={`font-mono-num text-[11px] ${
+                      active ? "opacity-85" : "z-text-muted"
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <span className="text-[11px] z-text-muted font-mono-num">
+            共显示 {filteredConfiguredProviders.length} 个活跃配置渠道
+          </span>
+        </div>
+
+        {/* Multi-Channel Health Cards Matrix */}
+        {filteredConfiguredProviders.length === 0 ? (
+          <div className="py-8 text-center rounded-xl border border-dashed z-border z-text-muted">
+            {poolAgg.configuredProviders.length === 0
+              ? "当前尚无已导入账号的渠道，可展开下方待配置渠道或前往号池页导入凭据。"
+              : "当前能力筛选下暂无已配置渠道，请切换其他能力标签查看。"}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+            {filteredConfiguredProviders.map((p) => {
+              const cfg = getChannelConfig(p);
+              const caps = normalizeProviderCapabilities(p);
+              const cooling = getProviderCoolingCount(p.stats);
+              const abnormal = getProviderAbnormalCount(p.stats);
+              const readyCount = Math.max(0, p.stats.active - (p.stats.image_limited ?? 0));
+              const greenW =
+                p.stats.total > 0 ? Math.min(100, (readyCount / p.stats.total) * 100) : 0;
+              const amberW =
+                p.stats.total > 0
+                  ? Math.min(Math.max(0, 100 - greenW), (cooling / p.stats.total) * 100)
+                  : 0;
+              const redW =
+                p.stats.total > 0
+                  ? Math.min(
+                      Math.max(0, 100 - greenW - amberW),
+                      ((p.stats.expired + p.stats.banned) / p.stats.total) * 100
+                    )
+                  : 0;
+              const pct =
+                p.stats.total > 0 ? Math.round((p.stats.active / p.stats.total) * 100) : 0;
+
+              return (
+                <button
+                  key={p.descriptor.id}
+                  type="button"
+                  onClick={() => jumpToProvider(p.descriptor.id)}
+                  className="p-card p-card-interactive rounded-xl p-3.5 text-left flex flex-col gap-2.5 cursor-pointer hover:-translate-y-0.5 transition-all"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[13px] flex items-center gap-1.5">
+                        <span className={getProviderHealthDotClass(p)} />
+                        <span className="truncate">{getChannelDisplayName(p)}</span>
+                      </div>
+                      <div className="text-[11px] z-text-muted mt-0.5 truncate">
+                        {cfg.groupLabel}
+                      </div>
+                    </div>
+                    <div className="text-right font-mono-num shrink-0">
+                      <div
+                        className="text-[13px] font-semibold"
+                        style={{
+                          color:
+                            pct >= 50
+                              ? "var(--pill-success-text)"
+                              : p.stats.active > 0
+                                ? "var(--pill-warn-text)"
+                                : "var(--pill-danger-text)",
+                        }}
+                      >
+                        {cfg.isBuiltinService && p.stats.total <= 1
+                          ? p.stats.active > 0
+                            ? "内置就绪"
+                            : "未就绪"
+                          : `${p.stats.active}/${p.stats.total}`}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Capability Tags */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {caps.map((cap) => (
+                      <span
+                        key={cap}
+                        className={`px-1.5 py-0.25 rounded-md border text-[10.5px] font-medium ${CAPABILITY_META[cap].badgeClass}`}
+                      >
+                        {CAPABILITY_META[cap].label}
+                      </span>
+                    ))}
+                  </div>
+
+                  {/* Segmented Bar */}
+                  <div className="h-1.5 w-full rounded-full overflow-hidden flex gap-px z-muted">
+                    {greenW > 0 && (
+                      <div
+                        className="h-full"
+                        style={{ width: `${greenW}%`, background: "#10b981" }}
+                      />
+                    )}
+                    {amberW > 0 && (
+                      <div
+                        className="h-full"
+                        style={{ width: `${amberW}%`, background: "#f59e0b" }}
+                      />
+                    )}
+                    {redW > 0 && (
+                      <div
+                        className="h-full opacity-80"
+                        style={{ width: `${redW}%`, background: "#ef4444" }}
+                      />
+                    )}
+                  </div>
+
+                  {/* Metrics Footer */}
+                  <div className="flex items-center justify-between gap-2 text-[11px] z-text-muted">
+                    <span className="truncate">
+                      冷却 {cooling} · 异常 {abnormal}
+                      {(p.stats.standby ?? 0) > 0 ? ` · 待命 ${p.stats.standby}` : ""}
+                    </span>
+                    <span className="font-mono-num shrink-0 inline-flex items-center gap-0.5">
+                      <span>调用 {p.stats.total_calls ?? 0}</span>
+                      <ArrowRight size={10} />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Collapsible 0-Account / Unconfigured Channels */}
+        {poolAgg.unconfiguredProviders.length > 0 && (
+          <details
+            className="rounded-xl border border-dashed z-border px-3.5 py-2.5 group"
+            style={{ background: "var(--bg-input)" }}
+          >
+            <summary className="cursor-pointer list-none flex flex-wrap items-center justify-between gap-2 text-xs z-text-sec select-none">
+              <span className="truncate">
+                未接入 / 0 账号待配置渠道 ({poolAgg.unconfiguredProviders.length}) —{" "}
+                <span className="z-text-muted">
+                  {poolAgg.unconfiguredProviders
+                    .map((p) => getChannelDisplayName(p))
+                    .join("、")}
+                </span>
+              </span>
+              <span
+                className="inline-flex items-center gap-1 font-medium shrink-0"
+                style={{ color: "var(--accent-indigo)" }}
+              >
+                <span>展开去配置</span>
+                <ChevronDown
+                  size={13}
+                  className="transition-transform group-open:rotate-180"
+                />
+              </span>
+            </summary>
+            <div className="mt-3 pt-2.5 border-t z-border flex flex-wrap gap-2">
+              {poolAgg.unconfiguredProviders.map((p) => {
+                const caps = normalizeProviderCapabilities(p);
+                return (
+                  <button
+                    key={p.descriptor.id}
+                    type="button"
+                    onClick={() => jumpToProvider(p.descriptor.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
+                  >
+                    <Plus size={12} />
+                    <span>接入 {getChannelDisplayName(p)}</span>
+                    {caps.length > 0 && (
+                      <span className="text-[10.5px] z-text-muted">
+                        ({caps.map((c) => CAPABILITY_META[c].label).join("/")})
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </details>
+        )}
+      </section>
+
+      {/* Gateway Telemetry KPI Cards (Success Rate, Proxies, Background Ops) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
 
         <div className="p-card rounded-2xl p-4 space-y-2.5 text-xs">
           <div className="flex items-center justify-between">
@@ -590,7 +954,10 @@ export const OverviewView: React.FC<{
               <button
                 type="button"
                 disabled={cancellingQueue}
-                onClick={() => handleCancelQueue("login")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCancelQueue("login");
+                }}
                 className="shrink-0 px-2 py-0.5 rounded-lg border z-border hover:underline cursor-pointer disabled:opacity-50"
                 style={{ color: "var(--pill-danger-text)" }}
               >
@@ -600,7 +967,10 @@ export const OverviewView: React.FC<{
               <button
                 type="button"
                 disabled={cancellingQueue}
-                onClick={() => handleCancelQueue("renew")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCancelQueue("renew");
+                }}
                 className="shrink-0 px-2 py-0.5 rounded-lg border z-border hover:underline cursor-pointer disabled:opacity-50"
                 style={{ color: "var(--pill-danger-text)" }}
               >
@@ -1173,8 +1543,14 @@ export const OverviewView: React.FC<{
               >
                 <div className="z-text-muted">对话 / Responses</div>
                 <div className="font-medium mt-1 flex items-center gap-1.5">
-                  <span className="status-dot-green" />
-                  <span>{activeCount} 账号</span>
+                  <span
+                    className={
+                      poolAgg.activeChatAccounts > 0
+                        ? "status-dot-green"
+                        : "status-dot-amber"
+                    }
+                  />
+                  <span>{poolAgg.activeChatAccounts} 账号</span>
                 </div>
               </div>
               <div
@@ -1184,27 +1560,16 @@ export const OverviewView: React.FC<{
                   border: "1px solid var(--hairline)",
                 }}
               >
-                <div className="z-text-muted">Tool Calling</div>
-                <div className="font-medium mt-1 flex items-center gap-1.5">
-                  <span className="status-dot-green" />
-                  <span>就绪</span>
-                </div>
-              </div>
-              <div
-                className="p-2.5 rounded-xl"
-                style={{
-                  background: "var(--bg-input)",
-                  border: "1px solid var(--hairline)",
-                }}
-              >
-                <div className="z-text-muted">GPT-Image / DALL-E</div>
+                <div className="z-text-muted">视频生成 (Video)</div>
                 <div className="font-medium mt-1 flex items-center gap-1.5">
                   <span
                     className={
-                      imgReady > 0 ? "status-dot-green" : "status-dot-amber"
+                      poolAgg.activeVideoAccounts > 0
+                        ? "status-dot-green"
+                        : "status-dot-amber"
                     }
                   />
-                  <span>{imgReady} 账号</span>
+                  <span>{poolAgg.activeVideoAccounts} 账号</span>
                 </div>
               </div>
               <div
@@ -1214,10 +1579,35 @@ export const OverviewView: React.FC<{
                   border: "1px solid var(--hairline)",
                 }}
               >
-                <div className="z-text-muted">TTS / Whisper STT</div>
+                <div className="z-text-muted">图像生成 (Image)</div>
                 <div className="font-medium mt-1 flex items-center gap-1.5">
-                  <span className="status-dot-green" />
-                  <span>{activeCount} 账号</span>
+                  <span
+                    className={
+                      poolAgg.activeImageAccounts > 0
+                        ? "status-dot-green"
+                        : "status-dot-amber"
+                    }
+                  />
+                  <span>{poolAgg.activeImageAccounts} 账号</span>
+                </div>
+              </div>
+              <div
+                className="p-2.5 rounded-xl"
+                style={{
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--hairline)",
+                }}
+              >
+                <div className="z-text-muted">语音合成 (TTS/STT)</div>
+                <div className="font-medium mt-1 flex items-center gap-1.5">
+                  <span
+                    className={
+                      poolAgg.activeAudioAccounts > 0
+                        ? "status-dot-green"
+                        : "status-dot-amber"
+                    }
+                  />
+                  <span>{poolAgg.activeAudioAccounts} 渠道/账号</span>
                 </div>
               </div>
               <div

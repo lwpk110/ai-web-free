@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   Check,
   Copy,
@@ -43,6 +43,11 @@ import {
   NAV_ITEMS,
   type RouteKey,
 } from "./components/ui";
+import { SidebarPoolPulse } from "./components/pool/SidebarPoolPulse";
+import {
+  aggregatePoolHealth,
+  buildPoolsHash,
+} from "./components/pool/poolChannelConfig";
 
 const GenerativeWorkbench = lazy(() =>
   import("./views/GenerativeWorkbench").then((m) => ({ default: m.GenerativeWorkbench }))
@@ -274,6 +279,17 @@ export const App: React.FC = () => {
     setMobileMenuOpen(false);
   };
 
+  const navigateToPools = (providerId?: string) => {
+    const targetHash = buildPoolsHash(providerId);
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    } else {
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    }
+    setRoute("pools");
+    setMobileMenuOpen(false);
+  };
+
   const handleCopyEndpoint = async () => {
     const endpoint = `${window.location.origin}/v1`;
     try {
@@ -285,21 +301,10 @@ export const App: React.FC = () => {
     }
   };
 
-  const chatgpt = overview?.providers?.find(
-    (p) => p.descriptor.id === "chatgpt"
+  const poolAgg = useMemo(
+    () => aggregatePoolHealth(overview?.providers || []),
+    [overview?.providers]
   );
-  const poolStats = chatgpt?.stats;
-  const activeCount = poolStats?.active ?? 0;
-  const totalCount = poolStats?.total ?? 0;
-  const imgLimitedCount = poolStats?.image_limited ?? 0;
-  const imgReadyCount = Math.max(0, activeCount - imgLimitedCount);
-  const healthPct =
-    totalCount > 0 ? Math.round((activeCount / totalCount) * 100) : 0;
-  const greenBarPct =
-    totalCount > 0 ? Math.max(0, (imgReadyCount / totalCount) * 100) : 0;
-  const amberBarPct =
-    totalCount > 0 ? Math.max(0, (imgLimitedCount / totalCount) * 100) : 0;
-  const queueLen = overview?.kami_worker?.queue_length ?? 0;
   const proxySum = overview?.proxies_summary;
 
   const [chatKeepAlive, setChatKeepAlive] = useState(route === "chat");
@@ -318,7 +323,9 @@ export const App: React.FC = () => {
   const portHint = window.location.port ? `:${window.location.port}/v1` : "/v1";
 
   const renderBadge = (id: RouteKey): string => {
-    if (id === "pools" && overview) return `${activeCount}/${totalCount}`;
+    if (id === "pools" && overview) {
+      return `${poolAgg.activeAccounts}/${poolAgg.totalAccounts}`;
+    }
     if (id === "network" && proxySum && proxySum.total > 0) {
       return `${proxySum.active}/${proxySum.total}`;
     }
@@ -458,89 +465,12 @@ export const App: React.FC = () => {
         </nav>
       </div>
 
-      {/* Bottom Pool Pulse Card */}
-      <div className="p-2.5 shrink-0 border-t z-border">
-        <button
-          type="button"
-          onClick={() => navigate("pools")}
-          title="查看号池健康状态"
-          className={`w-full rounded-xl p-surface cursor-pointer ${
-            collapsed
-              ? "p-2 flex items-center justify-center"
-              : "p-2.5 text-left"
-          }`}
-        >
-          <div
-            className={`flex items-center ${
-              collapsed ? "justify-center" : "justify-between gap-2"
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={
-                  activeCount > 0 ? "status-dot-green" : "status-dot-amber"
-                }
-              />
-              {!collapsed && (
-                <span className="text-xs font-medium truncate">
-                  {overview
-                    ? `${activeCount} / ${totalCount} 号池就绪`
-                    : "连接网关中..."}
-                </span>
-              )}
-            </div>
-            {!collapsed && overview && (
-              <span
-                className="font-mono-num text-xs"
-                style={{ color: "var(--pill-success-text)" }}
-              >
-                {healthPct}%
-              </span>
-            )}
-          </div>
-
-          {!collapsed && (
-            <>
-              <div className="mt-2 h-1.5 w-full rounded-full overflow-hidden flex gap-0.5 z-muted">
-                <div
-                  className="h-full rounded-l-full"
-                  style={{
-                    width: `${greenBarPct}%`,
-                    background: "#10b981",
-                  }}
-                />
-                {amberBarPct > 0 && (
-                  <div
-                    className="h-full rounded-r-full"
-                    style={{
-                      width: `${amberBarPct}%`,
-                      background: "#f59e0b",
-                    }}
-                  />
-                )}
-              </div>
-              <div className="mt-1.5 flex items-center justify-between text-xs z-text-muted gap-1">
-                <span className="truncate">
-                  {activeLoginTask
-                    ? `重登 ${activeLoginTask.completed}/${activeLoginTask.total}${activeLoginTask.current_phase_label ? ` · ${activeLoginTask.current_phase_label}` : ""}`
-                    : activeProbeTask
-                      ? `测活 ${activeProbeTask.probed}/${activeProbeTask.total}`
-                      : overview?.kami_worker?.running
-                        ? overview.kami_worker.running_phase_label || "自动续期中"
-                        : `对话 ${activeCount} · 生图 ${imgReadyCount}`}
-                </span>
-                <span className="shrink-0">
-                  {activeLoginTask
-                    ? `${activeLoginTask.queued_account_ids?.length ?? 0} 排队`
-                    : queueLen > 0
-                      ? `${queueLen} 续期`
-                      : `${imgLimitedCount} 冷却`}
-                </span>
-              </div>
-            </>
-          )}
-        </button>
-      </div>
+      {/* Bottom Multi-Channel Pool Pulse Card + Popover */}
+      <SidebarPoolPulse
+        overview={overview}
+        collapsed={collapsed}
+        onNavigatePools={navigateToPools}
+      />
     </div>
   );
 
@@ -723,10 +653,17 @@ export const App: React.FC = () => {
                     <ShortDramaStudio />
                   )
                 ) : (
-                <div className={route === "deals" ? "mx-auto w-full min-w-0 max-w-[1600px]" : "max-w-7xl mx-auto"}>
+                <div
+                  className={
+                    route === "deals" || route === "pools"
+                      ? "mx-auto w-full min-w-0 max-w-[1600px]"
+                      : "max-w-7xl mx-auto"
+                  }
+                >
                   {route === "overview" && (
                     <OverviewView
                       onNavigate={navigate}
+                      onNavigatePools={navigateToPools}
                       onOpenExport={() => setExportProvider("chatgpt")}
                     />
                   )}
