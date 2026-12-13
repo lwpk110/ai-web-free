@@ -33,6 +33,7 @@ import {
   deleteCustomProxyProfile,
   deleteProxyNode,
   fetchMihomoStatus,
+  saveMihomoExecutablePath,
   selectMihomoDeployment,
   fetchProxies,
   probeProxies,
@@ -237,6 +238,8 @@ export const NetworkView: React.FC<{
   // Multiport / Mihomo / Clash Sync states
   const [mihomoStatus, setMihomoStatus] = useState<MihomoStatus | null>(null);
   const [mihomoLaunch, setMihomoLaunch] = useState<MihomoLaunchStatus | null>(null);
+  const [mihomoPathInput, setMihomoPathInput] = useState("");
+  const mihomoPathEditedRef = useRef(false);
   const [startingMihomo, setStartingMihomo] = useState(false);
   const [selectingMihomo, setSelectingMihomo] = useState(false);
   const [mihomoStatusError, setMihomoStatusError] = useState("");
@@ -378,6 +381,12 @@ export const NetworkView: React.FC<{
     mihomoStatusRef.current = res.mihomo;
     setMihomoStatus(res.mihomo);
     setMihomoLaunch(res.launch || null);
+    if (!mihomoPathEditedRef.current) {
+      const persistedPath = res.launch?.custom_path || res.launch?.executable || "";
+      if (persistedPath) {
+        setMihomoPathInput(persistedPath);
+      }
+    }
     setMihomoStatusError("");
   }, []);
 
@@ -425,9 +434,32 @@ export const NetworkView: React.FC<{
     setMihomoAction({ text: "正在保存 Mihomo 部署…" });
     try {
       await selectMihomoDeployment(id);
+      mihomoPathEditedRef.current = false;
       setMihomoAction({ text: "Mihomo 部署已保存" });
     } catch (err) {
       setMihomoAction({ error: true, text: err instanceof Error ? err.message : "保存 Mihomo 部署失败" });
+    } finally {
+      mihomoRequestInFlight.current = false;
+      setSelectingMihomo(false);
+      await refreshMihomo();
+    }
+  };
+
+  const saveMihomoPath = async () => {
+    const trimmed = mihomoPathInput.trim();
+    if (!trimmed || mihomoRequestInFlight.current) return;
+    mihomoRequestInFlight.current = true;
+    setSelectingMihomo(true);
+    setMihomoAction({ text: "正在校验并保存 Mihomo 可执行文件路径…" });
+    try {
+      const res = await saveMihomoExecutablePath(trimmed);
+      mihomoPathEditedRef.current = false;
+      if (res.launch?.executable) {
+        setMihomoPathInput(res.launch.executable);
+      }
+      setMihomoAction({ text: "Mihomo 可执行文件路径已保存" });
+    } catch (err) {
+      setMihomoAction({ error: true, text: err instanceof Error ? err.message : "保存 Mihomo 可执行文件路径失败" });
     } finally {
       mihomoRequestInFlight.current = false;
       setSelectingMihomo(false);
@@ -1854,22 +1886,81 @@ export const NetworkView: React.FC<{
                 多端节点 {clashNodesInView.length} · 受影响绑定 {clashBoundCountInView} 号 · 手动备用节点{" "}
                 {manualNodesInView.length}
               </div>
-              <div className="flex max-w-full flex-col items-start gap-1">
+              <div className="flex max-w-full flex-col items-start gap-2 w-full sm:w-auto sm:min-w-[340px]">
                 {mihomoLaunch?.supported && (
                   <>
-                    <label className="flex flex-col gap-1 text-xs min-w-0">
+                    <label className="flex flex-col gap-1 text-xs min-w-0 w-full">
                       可信 Mihomo 部署
-                      <select className="z-surface border z-border rounded px-2 py-1 w-full" value={selectedDeployment?.id ?? ""}
-                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
-                        onChange={(event) => void saveMihomoDeployment(event.target.value)}>
-                        <option value="" disabled>{mihomoLaunch.selected_id ? "已选部署不可用" : "请选择部署"}</option>
-                        {mihomoCandidates.map(({ id, path }) => <option key={id} value={id}>{path}</option>)}
+                      <select
+                        className="z-surface border z-border rounded px-2 py-1 w-full"
+                        value={selectedDeployment?.id ?? ""}
+                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select || mihomoCandidates.length === 0}
+                        onChange={(event) => void saveMihomoDeployment(event.target.value)}
+                      >
+                        <option value="" disabled>
+                          {mihomoCandidates.length === 0
+                            ? "暂无自动发现的候选部署（请在下方指定路径）"
+                            : mihomoLaunch.selected_id
+                              ? "已选部署不可用"
+                              : "请选择部署"}
+                        </option>
+                        {mihomoCandidates.map(({ id, path, source }) => (
+                          <option key={id} value={id}>
+                            {source === "custom" ? `[手动指定] ${path}` : path}
+                          </option>
+                        ))}
                       </select>
                     </label>
+                    <div className="flex flex-col gap-1 text-xs min-w-0 w-full">
+                      <label htmlFor="mihomo-custom-path-input" className="z-text-sec">
+                        指定本机 Mihomo 可执行文件路径
+                      </label>
+                      <div className="flex items-center gap-1.5 w-full">
+                        <input
+                          id="mihomo-custom-path-input"
+                          type="text"
+                          className="z-surface border z-border rounded px-2 py-1 flex-1 min-w-0 text-xs font-mono-num"
+                          value={mihomoPathInput}
+                          placeholder="例如 D:\programs\clash verge\verge-mihomo.exe"
+                          disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
+                          onChange={(event) => {
+                            mihomoPathEditedRef.current = true;
+                            setMihomoPathInput(event.target.value);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              void saveMihomoPath();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="z-btn z-btn-secondary text-xs shrink-0"
+                          disabled={
+                            mihomoBusy ||
+                            !!mihomoStatusError ||
+                            !mihomoLaunch.can_select ||
+                            !mihomoPathInput.trim()
+                          }
+                          onClick={() => void saveMihomoPath()}
+                        >
+                          {selectingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
+                          <span>保存路径</span>
+                        </button>
+                      </div>
+                      <span className="text-[11px] z-text-muted">
+                        仅允许本机绝对路径常规文件：mihomo.exe / verge-mihomo.exe / verge-mihomo-alpha.exe
+                      </span>
+                    </div>
                     {selectedDeployment && <code className="text-[11px] break-all">{selectedDeployment.path}</code>}
                     {!mihomoLaunch.can_select && mihomoLaunch.select_reason && <p className="text-[11px]">{mihomoLaunch.select_reason}</p>}
-                    <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo(selectedDeployment?.id ?? "")} disabled={!!disableMihomoStart || !selectedDeployment}
-                      aria-describedby={disableMihomoStart ? "mihomo-start-reason" : undefined}>
+                    <button
+                      className="z-btn z-btn-secondary text-xs"
+                      onClick={() => void launchMihomo(selectedDeployment?.id ?? "")}
+                      disabled={!!disableMihomoStart || !selectedDeployment}
+                      aria-describedby={disableMihomoStart ? "mihomo-start-reason" : undefined}
+                    >
                       {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
                       {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
                     </button>

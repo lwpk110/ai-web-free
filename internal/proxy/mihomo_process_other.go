@@ -2,7 +2,12 @@
 
 package proxy
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 func startMihomoProcess(_, _, _ string) (<-chan error, error) { return nil, errUnsupported }
-func localMihomoProcessExists() (bool, error)                 { return false, errors.New("unsupported platform") }
+func localMihomoProcessExists(_ context.Context, _, _ string) (bool, error) {
+	return false, errors.New("unsupported platform")
+}

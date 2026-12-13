@@ -31,6 +31,7 @@ type MihomoLaunchStatus struct {
 	State             MihomoLaunchState `json:"state"`
 	Supported         bool              `json:"supported"`
 	Executable        string            `json:"executable,omitempty"`
+	CustomPath        string            `json:"custom_path,omitempty"`
 	ConfigPath        string            `json:"config_path,omitempty"`
 	WorkingDir        string            `json:"working_dir,omitempty"`
 	CanStart          bool              `json:"can_start"`
@@ -44,27 +45,32 @@ type MihomoLaunchStatus struct {
 }
 
 type MihomoLauncher struct {
-	mu              sync.Mutex
-	selectionFile   string
-	pendingUntil    time.Time
-	childExit       <-chan error
-	lastState       MihomoLaunchState
-	lastMessage     string
-	supported       func() bool
-	discover        func() []MihomoCandidate
-	configUsable    func(string) bool
-	processExists   func() (bool, error)
-	startProcess    func(string, string, string) (<-chan error, error)
-	controllerReady func(context.Context, string, string) bool
+	mu                 sync.Mutex
+	selectionFile      string
+	runtimeDir         string
+	pendingUntil       time.Time
+	childExit          <-chan error
+	lastState          MihomoLaunchState
+	lastMessage        string
+	supported          func() bool
+	discover           func() []MihomoCandidate
+	validateExe        func(string) (string, error)
+	configUsable       func(string) bool
+	processExists      func(ctx context.Context, runtimeDir, configPath string) (bool, error)
+	controllerPortBusy func(ctx context.Context, apiURL string) bool
+	startProcess       func(string, string, string) (<-chan error, error)
+	controllerReady    func(context.Context, string, string) bool
 }
 
 func NewMihomoLauncher() *MihomoLauncher {
 	return &MihomoLauncher{
-		supported:     func() bool { return runtime.GOOS == "windows" },
-		discover:      discoverMihomoCandidates,
-		configUsable:  func(path string) bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() },
-		processExists: localMihomoProcessExists,
-		startProcess:  startMihomoProcess,
+		supported:          func() bool { return runtime.GOOS == "windows" },
+		discover:           discoverMihomoCandidates,
+		validateExe:        ValidateMihomoExecutablePath,
+		configUsable:       func(path string) bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() },
+		processExists:      localMihomoProcessExists,
+		controllerPortBusy: controllerPortListening,
+		startProcess:       startMihomoProcess,
 		controllerReady: func(ctx context.Context, apiURL, secret string) bool {
 			return CheckMihomoStatus(ctx, apiURL, secret, "", nil).Reachable
 		},
@@ -74,6 +80,27 @@ func NewMihomoLauncher() *MihomoLauncher {
 func (l *MihomoLauncher) WithSelectionFile(path string) *MihomoLauncher {
 	l.selectionFile = path
 	return l
+}
+
+func (l *MihomoLauncher) WithRuntimeDir(dir string) *MihomoLauncher {
+	l.runtimeDir = dir
+	return l
+}
+
+func (l *MihomoLauncher) resolveWorkingDir(exePath, configPath string) string {
+	if strings.TrimSpace(l.runtimeDir) != "" {
+		return filepath.Clean(strings.TrimSpace(l.runtimeDir))
+	}
+	if strings.TrimSpace(l.selectionFile) != "" {
+		return filepath.Join(filepath.Dir(strings.TrimSpace(l.selectionFile)), "mihomo-runtime")
+	}
+	if strings.TrimSpace(configPath) != "" && filepath.IsAbs(strings.TrimSpace(configPath)) {
+		return filepath.Dir(filepath.Clean(strings.TrimSpace(configPath)))
+	}
+	if strings.TrimSpace(exePath) != "" {
+		return filepath.Dir(filepath.Clean(strings.TrimSpace(exePath)))
+	}
+	return ""
 }
 
 func (l *MihomoLauncher) Status(ctx context.Context, apiURL, secret, configPath string) MihomoLaunchStatus {
@@ -107,7 +134,8 @@ func (l *MihomoLauncher) status(ctx context.Context, apiURL, configPath string, 
 		st.ConfigPath = ""
 		return st
 	}
-	selectionReason := l.resolveSelection(&st)
+	selectionReason := l.resolveSelection(&st, configPath)
+	runtimeDir := l.resolveWorkingDir(st.Executable, configPath)
 	defer func() {
 		if selectionReason != "" {
 			st.Message = strings.TrimPrefix(st.Message+"；"+selectionReason, "；")
@@ -148,20 +176,36 @@ func (l *MihomoLauncher) status(ctx context.Context, apiURL, configPath string, 
 			}
 		}
 	}()
-	processRunning, err := l.processExists()
-	if err != nil || ctx.Err() != nil {
-		st.State, st.Message = MihomoLaunchUnresponsive, "无法确认 Mihomo 进程状态，已禁用启动"
-		st.SelectReason = "无法确认 Mihomo 已停止，不能切换部署"
-		return st
-	}
-	if processRunning || l.childExit != nil {
-		st.State, st.Message = MihomoLaunchUnresponsive, "Mihomo 进程存在但控制器无法连接"
+	if l.childExit != nil {
+		st.State, st.Message = MihomoLaunchUnresponsive, "本实例 Mihomo 进程正在运行但控制器无法连接"
 		st.SelectReason = "Mihomo 正在运行，不能切换部署"
 		return st
 	}
-	st.CanSelect = l.selectionFile != "" && len(st.Candidates) > 0
+	processRunning, err := l.processExists(ctx, runtimeDir, configPath)
+	if err != nil || ctx.Err() != nil {
+		st.State, st.Message = MihomoLaunchUnresponsive, "无法确认本实例 Mihomo 进程状态，已禁用启动"
+		st.SelectReason = "无法确认 Mihomo 已停止，不能切换部署"
+		return st
+	}
+	if processRunning {
+		st.State, st.Message = MihomoLaunchUnresponsive, "本实例 Mihomo 进程正在运行但控制器无法连接"
+		st.SelectReason = "Mihomo 正在运行，不能切换部署"
+		return st
+	}
+	if l.controllerPortBusy != nil && l.controllerPortBusy(ctx, apiURL) {
+		addr, _ := controllerHostPort(apiURL)
+		st.State = MihomoLaunchUnresponsive
+		if addr != "" {
+			st.Message = fmt.Sprintf("Mihomo 控制器端口 (%s) 已被占用但无法连接，请检查端口冲突或 API 密钥", addr)
+		} else {
+			st.Message = "Mihomo 控制器端口已被占用但无法连接，请检查端口冲突或 API 密钥"
+		}
+		st.SelectReason = "Mihomo 控制器端口已被占用，不能切换部署"
+		return st
+	}
+	st.CanSelect = l.selectionFile != ""
 	if !st.CanSelect {
-		st.SelectReason = "没有可选部署或后端未配置选择存储"
+		st.SelectReason = "后端未配置选择存储"
 	}
 	st.State = MihomoLaunchNotRunning
 	if selectionReason != "" {
@@ -206,7 +250,7 @@ func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath, 
 		return st
 	}
 	if l.selectionFile != "" && st.implicitSelection {
-		if err := saveMihomoSelection(l.selectionFile, st.SelectedID); err != nil {
+		if err := saveMihomoSelection(l.selectionFile, mihomoSelectionRecord{SelectedID: st.SelectedID, CustomPath: st.CustomPath}); err != nil {
 			st.State, st.CanStart, st.Message = MihomoLaunchFailed, false, "无法保存默认 Mihomo 部署选择："+err.Error()
 			return st
 		}
@@ -228,7 +272,7 @@ func defaultMihomoCandidatePaths() []string {
 	var candidates []string
 	for _, root := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("PROGRAMFILES"), os.Getenv("PROGRAMFILES(X86)")} {
 		if root != "" {
-			for _, bin := range []string{"mihomo.exe", "verge-mihomo.exe"} {
+			for _, bin := range []string{"mihomo.exe", "verge-mihomo.exe", "verge-mihomo-alpha.exe"} {
 				candidates = append(candidates,
 					filepath.Join(root, "Clash Verge", "resources", bin),
 					filepath.Join(root, "Clash Verge", bin),

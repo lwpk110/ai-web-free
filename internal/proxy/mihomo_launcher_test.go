@@ -3,9 +3,11 @@ package proxy
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,7 +20,8 @@ func testLauncher(process *bool, starts *atomic.Int32, gate chan struct{}) *Miho
 		return []MihomoCandidate{{ID: "first", Path: filepath.Join("trusted", "mihomo.exe")}}
 	}
 	l.configUsable = func(string) bool { return true }
-	l.processExists = func() (bool, error) { return *process, nil }
+	l.processExists = func(context.Context, string, string) (bool, error) { return *process, nil }
+	l.controllerPortBusy = func(context.Context, string) bool { return false }
 	l.controllerReady = func(context.Context, string, string) bool { return false }
 	l.startProcess = func(_, _, _ string) (<-chan error, error) {
 		starts.Add(1)
@@ -124,7 +127,7 @@ func TestMihomoSelectionPersistsAndMissingSelectionDoesNotFallBack(t *testing.T)
 	if err := restarted.Select(ctx, controller, "", "config", first.ID); err == nil {
 		t.Fatal("selection allowed while running")
 	}
-	restarted.processExists = func() (bool, error) { return false, errors.New("cannot inspect") }
+	restarted.processExists = func(context.Context, string, string) (bool, error) { return false, errors.New("cannot inspect") }
 	if err := restarted.Select(ctx, controller, "", "config", first.ID); err == nil {
 		t.Fatal("selection allowed with unknown process status")
 	}
@@ -139,15 +142,255 @@ func TestMihomoCandidatePathsAreAbsoluteExistingLocalFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(base, "mihomo.exe")
+	alphaExe := filepath.Join(base, "verge-mihomo-alpha.exe")
 	wrongName := filepath.Join(base, "other.exe")
-	for _, path := range []string{exe, wrongName} {
+	for _, path := range []string{exe, alphaExe, wrongName} {
 		if err := os.WriteFile(path, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got := mihomoCandidates([]string{exe, "mihomo.exe", exe, filepath.Join(base, "missing", "mihomo.exe"), wrongName})
-	if len(got) != 1 || got[0].Path != exe || got[0].ID == "" {
+	got := mihomoCandidates([]string{
+		exe,
+		alphaExe,
+		"mihomo.exe",
+		exe,
+		filepath.Join(base, "missing", "mihomo.exe"),
+		wrongName,
+		`\\server\share\mihomo.exe`,
+		`//server/share/mihomo.exe`,
+	})
+	if len(got) != 2 || got[0].Path != exe || got[1].Path != alphaExe || got[0].ID == "" || got[1].ID == "" {
 		t.Fatalf("unexpected candidates: %+v", got)
+	}
+}
+
+func TestValidateMihomoExecutablePathStrictRules(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mihomoExe := filepath.Join(base, "mihomo.exe")
+	vergeExe := filepath.Join(base, "verge-mihomo.exe")
+	alphaExe := filepath.Join(base, "verge-mihomo-alpha.exe")
+	cmdExe := filepath.Join(base, "cmd.exe")
+	for _, p := range []string{mihomoExe, vergeExe, alphaExe, cmdExe} {
+		if err := os.WriteFile(p, []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirAsExe := filepath.Join(base, "dir-as-exe", "mihomo.exe")
+	if err := os.MkdirAll(dirAsExe, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid whitelisted binaries (including quoted path)
+	for _, valid := range []string{mihomoExe, vergeExe, alphaExe, `"` + alphaExe + `"`} {
+		resolved, err := ValidateMihomoExecutablePath(valid)
+		if err != nil {
+			t.Fatalf("expected valid path %q, got error: %v", valid, err)
+		}
+		if resolved == "" {
+			t.Fatalf("expected non-empty resolved path for %q", valid)
+		}
+	}
+
+	// Rejected paths
+	invalidCases := []struct {
+		name string
+		path string
+	}{
+		{"empty", "   "},
+		{"nul", mihomoExe + "\x00"},
+		{"newline", mihomoExe + "\n"},
+		{"relative_name", "mihomo.exe"},
+		{"relative_dot", filepath.Join(".", "mihomo.exe")},
+		{"unc_backslash", `\\127.0.0.1\c$\mihomo.exe`},
+		{"unc_slash", `//server/share/verge-mihomo.exe`},
+		{"device_path", `\\?\C:\mihomo.exe`},
+		{"disallowed_name", cmdExe},
+		{"missing_file", filepath.Join(base, "missing", "mihomo.exe")},
+		{"directory", dirAsExe},
+	}
+	for _, tc := range invalidCases {
+		if got, err := ValidateMihomoExecutablePath(tc.path); err == nil {
+			t.Fatalf("case %s (%q): expected error, got %q", tc.name, tc.path, got)
+		} else if !errors.Is(err, ErrInvalidMihomoPath) {
+			t.Fatalf("case %s (%q): error does not wrap ErrInvalidMihomoPath: %v", tc.name, tc.path, err)
+		}
+	}
+
+	// Symlink pointing to another file must be rejected (best-effort on hosts allowing symlinks)
+	symPath := filepath.Join(base, "symlink-dir", "mihomo.exe")
+	if err := os.MkdirAll(filepath.Dir(symPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cmdExe, symPath); err == nil {
+		if got, vErr := ValidateMihomoExecutablePath(symPath); vErr == nil {
+			t.Fatalf("symlink to cmd.exe was accepted: %q", got)
+		} else if !errors.Is(vErr, ErrInvalidMihomoPath) {
+			t.Fatalf("symlink error does not wrap ErrInvalidMihomoPath: %v", vErr)
+		}
+	}
+}
+
+func TestMihomoSelectPathPersistsAndAllowsLaunchWithoutDiscoveredCandidates(t *testing.T) {
+	ctx := context.Background()
+	const controller = "http://127.0.0.1:9"
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	customExe := filepath.Join(base, "custom", "verge-mihomo-alpha.exe")
+	if err := os.MkdirAll(filepath.Dir(customExe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customExe, []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selectionFile := filepath.Join(base, "data", "mihomo-selection")
+	runtimeDir := filepath.Join(base, "data", "mihomo-runtime")
+	configFile := filepath.Join(base, "data", "mihomo.yaml")
+
+	var starts atomic.Int32
+	var startedExe, startedDir, startedCfg string
+	running := false
+	l := testLauncher(&running, &starts, nil).WithSelectionFile(selectionFile).WithRuntimeDir(runtimeDir)
+	l.discover = func() []MihomoCandidate { return nil }
+	l.startProcess = func(exe, dir, cfg string) (<-chan error, error) {
+		starts.Add(1)
+		startedExe, startedDir, startedCfg = exe, dir, cfg
+		return nil, nil
+	}
+
+	// Initially no discovered candidates, but admin MUST still be allowed to enter custom path.
+	initial := l.Status(ctx, controller, "", configFile)
+	if initial.State != MihomoLaunchNotFound || !initial.CanSelect || initial.CanStart {
+		t.Fatalf("expected CanSelect=true when no candidates exist: %+v", initial)
+	}
+
+	// Invalid path rejected without modifying selection.
+	if _, err := l.SelectPath(ctx, controller, "", configFile, filepath.Join(base, "cmd.exe")); !errors.Is(err, ErrInvalidMihomoPath) {
+		t.Fatalf("expected ErrInvalidMihomoPath, got %v", err)
+	}
+
+	// Valid custom path persists and unlocks launch with isolated runtimeDir.
+	updated, err := l.SelectPath(ctx, controller, "", configFile, customExe)
+	if err != nil {
+		t.Fatalf("SelectPath valid exe failed: %v", err)
+	}
+	if !updated.CanStart || updated.Executable != customExe || updated.CustomPath != customExe {
+		t.Fatalf("unexpected status after SelectPath: %+v", updated)
+	}
+	if updated.WorkingDir != runtimeDir {
+		t.Fatalf("working_dir = %q, want isolated runtimeDir %q", updated.WorkingDir, runtimeDir)
+	}
+	if len(updated.Candidates) != 1 || updated.Candidates[0].Source != "custom" || updated.Candidates[0].ID != updated.SelectedID {
+		t.Fatalf("custom candidate missing from candidates: %+v", updated.Candidates)
+	}
+
+	// Simulated restart restores persisted custom path.
+	restarted := testLauncher(&running, &starts, nil).WithSelectionFile(selectionFile).WithRuntimeDir(runtimeDir)
+	restarted.discover = func() []MihomoCandidate { return nil }
+	restarted.startProcess = l.startProcess
+	restored := restarted.Status(ctx, controller, "", configFile)
+	if !restored.CanStart || restored.SelectedID != updated.SelectedID || restored.Executable != customExe {
+		t.Fatalf("restarted launcher did not restore custom path: %+v", restored)
+	}
+
+	// Launching uses isolated runtimeDir (not exe directory).
+	started := restarted.Start(ctx, controller, "", configFile, restored.SelectedID)
+	if started.State != MihomoLaunchStarting || starts.Load() != 1 {
+		t.Fatalf("Start failed: %+v starts=%d", started, starts.Load())
+	}
+	if startedExe != customExe || startedDir != runtimeDir || startedCfg != configFile {
+		t.Fatalf("unexpected launch args: exe=%q dir=%q cfg=%q", startedExe, startedDir, startedCfg)
+	}
+
+	// If custom binary disappears from disk, launcher must NOT auto-fallback to discovered candidate.
+	restarted.pendingUntil = time.Time{}
+	restarted.childExit = nil
+	restarted.lastState, restarted.lastMessage = "", ""
+	otherExe := filepath.Join(base, "other", "mihomo.exe")
+	if err := os.MkdirAll(filepath.Dir(otherExe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherExe, []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted.discover = func() []MihomoCandidate { return mihomoCandidates([]string{otherExe}) }
+	if err := os.Remove(customExe); err != nil {
+		t.Fatal(err)
+	}
+	afterDelete := restarted.Status(ctx, controller, "", configFile)
+	if afterDelete.CanStart || afterDelete.SelectedID != updated.SelectedID || afterDelete.CustomPath != customExe {
+		t.Fatalf("missing custom binary should block start without fallback: %+v", afterDelete)
+	}
+}
+
+func TestMihomoProcessMatchingIgnoresDesktopClashVergeAndMatchesOwnInstance(t *testing.T) {
+	runtimeDir := `D:\workspace\orca\ai-web-free\minnow\data\mihomo-runtime`
+	configPath := `D:\workspace\orca\ai-web-free\minnow\data\mihomo.yaml`
+
+	desktopClashVergeOnly := []mihomoProcessInfo{
+		// Elevated Clash Verge Windows Service (CommandLine unreadable by standard user)
+		{PID: 5588, Name: "verge-mihomo.exe", CommandLine: ""},
+		// Desktop Clash Verge named-pipe mode
+		{PID: 6120, Name: "verge-mihomo.exe", CommandLine: `"D:\programs\clash verge\verge-mihomo.exe" -d "C:\Users\alice\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev" --ext-ctl-pipe \\.\pipe\verge-mihomo`},
+		// Separate standalone Mihomo instance using a different directory
+		{PID: 37048, Name: "verge-mihomo.exe", CommandLine: `"D:\programs\clash verge\verge-mihomo.exe" -d C:\Users\alice\AppData\Local\ai-web-free\mihomo-standalone\68df7fc976f24963888586849adc2ffb`},
+		// Unrelated executable referencing same directory
+		{PID: 9999, Name: "notepad.exe", CommandLine: `notepad.exe -d "` + runtimeDir + `"`},
+	}
+	if matchesInstanceMihomoProcess(desktopClashVergeOnly, runtimeDir, configPath) {
+		t.Fatal("desktop Clash Verge or unrelated Mihomo process must not be treated as this instance")
+	}
+
+	// Match by own runtimeDir (-d) with case/slash variations
+	ownByDir := append(desktopClashVergeOnly, mihomoProcessInfo{
+		PID:         42001,
+		Name:        "verge-mihomo-alpha.exe",
+		CommandLine: `"D:\programs\clash verge\verge-mihomo-alpha.exe" -d "d:/workspace/orca/ai-web-free/minnow/data/mihomo-runtime/" -f "D:\other\temp.yaml"`,
+	})
+	if !matchesInstanceMihomoProcess(ownByDir, runtimeDir, configPath) {
+		t.Fatal("expected match for own Mihomo process via -d runtimeDir")
+	}
+
+	// Match by own configPath (-f=...)
+	ownByCfg := append(desktopClashVergeOnly, mihomoProcessInfo{
+		PID:         42002,
+		Name:        "mihomo.exe",
+		CommandLine: `"C:\tools\mihomo.exe" -d "C:\other" -f="D:\workspace\orca\ai-web-free\minnow\data\mihomo.yaml"`,
+	})
+	if !matchesInstanceMihomoProcess(ownByCfg, runtimeDir, configPath) {
+		t.Fatal("expected match for own Mihomo process via -f configPath")
+	}
+}
+
+func TestMihomoLauncherControllerPortBusyBlocksStartAndSelect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	controllerURL := "http://" + ln.Addr().String()
+	process := false
+	var starts atomic.Int32
+	l := testLauncher(&process, &starts, nil).WithSelectionFile(filepath.Join(t.TempDir(), "selection"))
+	l.controllerPortBusy = controllerPortListening
+
+	st := l.Status(context.Background(), controllerURL, "", "config")
+	if st.State != MihomoLaunchUnresponsive || st.CanStart || st.CanSelect {
+		t.Fatalf("occupied controller port must block start and select: %+v", st)
+	}
+	if !strings.Contains(st.Message, "控制器端口") {
+		t.Fatalf("expected controller port reason in message, got %q", st.Message)
+	}
+
+	_ = ln.Close()
+	afterClose := l.Status(context.Background(), controllerURL, "", "config")
+	if afterClose.State != MihomoLaunchNotRunning || !afterClose.CanStart || !afterClose.CanSelect {
+		t.Fatalf("closed controller port should allow start and select: %+v", afterClose)
 	}
 }
 
