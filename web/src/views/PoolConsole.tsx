@@ -10,6 +10,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  UserPlus,
 } from "lucide-react";
 import {
   bulkAccountAction,
@@ -32,6 +33,7 @@ import {
   type AccountView,
   type BulkActionTask,
   type GrokImageQuota,
+  type GuidedSignupTask,
   type KamiLoginTask,
   type KamiWorkerStats,
   type PoolStats,
@@ -60,6 +62,7 @@ import { PoolTaskBanner } from "../components/pool/PoolTaskBanner";
 import { PoolAccountTable } from "../components/pool/PoolAccountTable";
 import { PoolAccountDrawer } from "../components/pool/PoolAccountDrawer";
 import { PoolImportModal } from "../components/pool/PoolImportModal";
+import { PoolSignupModal } from "../components/pool/PoolSignupModal";
 import {
   BulkDeleteConfirmModal,
   BulkEditModal,
@@ -157,6 +160,10 @@ export const PoolConsole: React.FC<{
   >("batch");
   const [importTargetAccount, setImportTargetAccount] =
     useState<AccountView | null>(null);
+
+  // 引导式注册：控制台持有最近一次任务，弹窗关闭后仍可持续轮询并在收尾时刷新号池
+  const [showSignup, setShowSignup] = useState(false);
+  const [signupTask, setSignupTask] = useState<GuidedSignupTask | null>(null);
 
   const [showBulkEdit, setShowBulkEdit] = useState(false);
   const [bulkEditTab, setBulkEditTab] = useState<"state" | "proxy" | "danger">(
@@ -1338,6 +1345,37 @@ export const PoolConsole: React.FC<{
     setShowImport(true);
   };
 
+  const signupTaskActive = Boolean(
+    signupTask &&
+      (signupTask.status === "running" || signupTask.status === "cancelling")
+  );
+
+  const handleSignupSettled = useCallback(
+    async (settled: GuidedSignupTask) => {
+      if (settled.status === "completed") {
+        setNotice({
+          type: settled.probe && !settled.probe.ok ? "info" : "success",
+          text:
+            settled.probe && !settled.probe.ok
+              ? `${settled.email} 注册完成并已入池，但测活未通过：${settled.probe.message || settled.account_status || "未知原因"}`
+              : `${settled.email} 注册完成，账号 ${settled.account_id || ""} 已入池并测活通过`,
+        });
+      } else if (settled.status === "failed") {
+        setNotice({
+          type: "error",
+          text: `${settled.email} 注册失败：${settled.error || "未知原因"}`,
+        });
+      } else {
+        setNotice({
+          type: "info",
+          text: `${settled.email} 的注册已取消，未写入账号`,
+        });
+      }
+      await loadData(true);
+    },
+    [loadData]
+  );
+
   return (
     <div className="space-y-4">
       {notice && (
@@ -1469,6 +1507,18 @@ export const PoolConsole: React.FC<{
                     >
                       <Plus size={13} />
                       <span>导入账号</span>
+                    </button>
+                  )}
+
+                  {activeChannelCfg.supportsGuidedSignup && !isPlannedProvider && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSignup(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300 font-medium cursor-pointer hover:bg-violet-500/15"
+                      title="人工在环的引导式注册：打开官方注册页并预填邮箱，人机验证与邮箱验证由你本人完成"
+                    >
+                      <UserPlus size={12} />
+                      <span>{signupTaskActive ? "注册中…" : "注册账号"}</span>
                     </button>
                   )}
 
@@ -1862,6 +1912,21 @@ export const PoolConsole: React.FC<{
           }
           await loadData(false);
         }}
+        onNotice={setNotice}
+      />
+
+      {/* Human-in-the-loop Guided Signup (Grok) */}
+      <PoolSignupModal
+        open={showSignup}
+        providerId={activeProvider}
+        providerName={activeProviderDisplayName}
+        useProxy={grokUseProxy}
+        proxyBlocked={effectiveProxyBlocked}
+        existingAccounts={accounts}
+        task={signupTask}
+        onClose={() => setShowSignup(false)}
+        onTaskChange={setSignupTask}
+        onSettled={handleSignupSettled}
         onNotice={setNotice}
       />
 

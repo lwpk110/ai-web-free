@@ -1,6 +1,6 @@
 # `scripts/` 目录指南
 
-本目录存放 `ai-web-free` 的开发联调、VPS 部署与内网穿透、数据同步与号池运维、外置自动注册机以及 Python 单元测试脚本。所有脚本按职责分目录维护，避免根目录堆积临时调试代码。
+本目录存放 `ai-web-free` 的开发联调、VPS 部署与内网穿透、数据同步与号池辅助工具、仅存档的自动注册机脚手架（`registrar/`，不采用）以及 Python 单元测试脚本。所有脚本按职责分目录维护，避免根目录堆积临时调试代码。
 
 ## 目录结构
 
@@ -18,7 +18,7 @@ scripts/
 │   ├── sync_qiniu.go                          # 七牛云全量/增量备份与跨机恢复
 │   ├── pull_local_tts.sh / pull_local_tts.ps1 # 启动本地 Kokoro TTS 并预拉取音色与试听样音
 │   └── kami_login.py                          # ChatGPT 卡密自动登录、Token 提取与 TOTP 工具
-├── registrar/                                 # 外置自动注册机（独立 Go 模块与测试）
+├── registrar/                                 # 自动注册机脚手架（不采用、仅存档，见 ADR-0029）
 │   ├── cmd/main.go                            # CLI 入口（支持 Grok / ChatGPT 注册推入号池）
 │   ├── registrar.go                           # 注册流程与网关导入封装
 │   ├── mail_provider.go                       # 临时邮箱适配器（Mail.tm / Mock）
@@ -133,9 +133,11 @@ python3 scripts/ops/kami_login.py --mode totp --file kami_accounts.txt
 
 ---
 
-## 4. `registrar/` — 独立外置自动注册机
+## 4. `registrar/` — 自动注册机脚手架（不采用、仅存档）
 
-基于 ADR-0015 设计的独立外置注册机原型（Go package：`ai-web-free/scripts/registrar`），面向家宽/住宅代理环境运行，注册完成后通过 `POST /admin/api/v1/accounts/import` 推入主网关号池。
+> **状态：不采用、仅存档。** [ADR-0029](../docs/adr/ADR-0029-20261213-人工在环的-grok-引导式注册-取代-adr-0015-自动注册路线.md) 以人工在环的引导式注册取代了 ADR-0015 的自动注册路线（号池页 Grok 渠道的「注册账号」）。本目录不接入应用、不再扩展；其中的临时邮箱客户端（`mail_provider.go`）与打码客户端（`captcha_solver.go`）不得使用。保留代码只为存档，不删除。
+
+ADR-0015 时期的自动注册机原型（Go package：`ai-web-free/scripts/registrar`，位于主模块内而非独立模块），设计上面向家宽/住宅代理环境运行，注册完成后经 `POST /admin/api/v1/accounts/import` 推入主网关号池（该路径并非网关的真实路由）。包内流程为 Mock：唯一的 x.ai 请求只是传给打码器的页面地址，产出是本地拼出的假凭据。
 
 ```bash
 # 模拟演练（使用本地 Mock 邮箱与打码，不向网关提交）
@@ -159,7 +161,7 @@ python3 -m unittest discover -s scripts -p "test_*.py" -v
 
 ## 维护规范
 
-1. **按职责归类**：新增脚本请放入 `dev/`、`deploy/`、`ops/`、`registrar/` 或 `tests/`，不要直接堆放在 `scripts/` 根目录。
+1. **按职责归类**：新增脚本请放入 `dev/`、`deploy/`、`ops/` 或 `tests/`，不要直接堆放在 `scripts/` 根目录；`registrar/` 仅存档，不再向其中新增脚本。
 2. **禁止提交一次性调试脚本**：临时验证脚本（如 `e2e_*_demo.go`、`test_*.go`）请勿提交到仓库；`*.py` 默认被 `.gitignore` 忽略，若需纳入版本控制请在 `.gitignore` 中显式放行并补充单测。
 3. **路径解析稳健**：脚本位于二级子目录（`scripts/<category>/`），定位仓库根目录时应向上跳转两级（`../..`）。
 4. **同步文档**：新增、重命名或移除脚本后，请同步更新本 `scripts/README.md` 以及关联的 `Makefile` / CI Workflow。

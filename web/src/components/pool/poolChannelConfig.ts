@@ -54,6 +54,8 @@ export interface ChannelConfig {
   supportsProxyBinding?: boolean;
   supportsKamiBatchLogin?: boolean;
   supportsOAuthWizard?: boolean;
+  /** 人工在环的引导式注册：程序只打开官方注册页并预填邮箱，验证由本人完成。 */
+  supportsGuidedSignup?: boolean;
   isBuiltinService?: boolean;
   defaultCaps?: CapabilityCategory[];
 }
@@ -88,6 +90,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     supportsImport: true,
     supportsProxyBinding: true,
     supportsKamiBatchLogin: true,
+    supportsGuidedSignup: true,
     defaultCaps: ["chat", "image", "video"],
   },
   gemini: {

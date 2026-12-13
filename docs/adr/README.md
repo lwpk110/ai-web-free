@@ -34,3 +34,4 @@
 | ADR-0026 | 引入 `cut` 抽象组件层以接入外部剪辑 MCP（如 `agent-cut`） | Proposed | 2026-12-08 | [ADR-0026-20261208-cut-abstraction-component-for-editing-mcp.md](./ADR-0026-20261208-cut-abstraction-component-for-editing-mcp.md) |
 | ADR-0027 | 图片/视频工坊舞台布局与作品血缘归类架构 | Proposed | 2026-12-08 | [ADR-0027-20261208-studio-stage-layout-and-work-lineage.md](./ADR-0027-20261208-studio-stage-layout-and-work-lineage.md) |
 | ADR-0028 | Meta Muse 双场景旁聊隔离、标准化 Workspace、跨账号懒同步与主聊自动 Rollover 架构 | Accepted | 2026-12-12 | [ADR-0028-20261212-muse-sidechat-workspace-and-rollover-architecture.md](./ADR-0028-20261212-muse-sidechat-workspace-and-rollover-architecture.md) |
+| ADR-0029 | 人工在环的 Grok 引导式注册（取代 ADR-0015 自动注册路线） | Proposed | 2026-12-13 | [ADR-0029-20261213-人工在环的-grok-引导式注册-取代-adr-0015-自动注册路线.md](./ADR-0029-20261213-人工在环的-grok-引导式注册-取代-adr-0015-自动注册路线.md) |

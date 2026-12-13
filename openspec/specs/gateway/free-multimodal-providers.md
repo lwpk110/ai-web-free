@@ -299,3 +299,28 @@ type ProviderDescriptor struct {
 - CLI 与管理端批量登录默认无头运行；遇到必须人工完成的挑战时，管理员可显式选择有头模式。输出文件使用同目录临时文件原子替换，并设置为仅当前用户可读写（Windows 上权限语义由文件系统决定）。
 - 管理端 Grok 供应商支持 `auto`、`kami` 与 `cookie` 三种导入格式；`auto` 为默认值并逐行识别同一批混合凭据（`|` 卡密、`----` 卡密、旧版 `email----SSO`、纯 SSO Cookie）。确定性解析失败的行可在显式开启 `GROK_CREDENTIAL_LLM_ENABLED` 后批量交给 SiliconFlow 低成本模型归一化；LLM 输出必须重新通过 Grok 格式校验与“所有敏感值必须来自原始行”的防幻觉校验，未通过行仍按失败处理，且原始行与 LLM 响应不得写入日志。LLM 成功后会将原行与标准行双双脱敏为占位符模板，并保存到数据库 `credential_format_pattern_records`；后续相同格式直接离线渲染与校验，不再调用外部模型，模板连续误判 3 次后自动停用。卡密导入后创建异步串行 SSO 提取任务，成功后写回 Cookie、激活账号并持久化；已有 SSO Cookie 直接导入。任务状态、排队位置、取消排队与结果横幅复用 ChatGPT 卡密任务模型。
 - Linux 服务器执行浏览器登录时必须提供外部 Chrome/Chromium（推荐 `CHROME_PATH` 指向可执行文件）；网关二进制仍保持零 CGO / distroless 静态部署，不内嵌浏览器。
+
+### 7.4 引导式注册（人工在环）
+
+> 关联 [ADR-0029: 人工在环的 Grok 引导式注册（取代 ADR-0015 自动注册路线）](../../docs/adr/ADR-0029-20261213-人工在环的-grok-引导式注册-取代-adr-0015-自动注册路线.md)。`scripts/registrar/` 脚手架**不采用、仅存档**：其中的临时邮箱与打码客户端不属于本规范，也不得接入应用。
+
+- **定位**：在 Grok 有头登录之上提供的单账号引导式注册。程序打开 x.ai 官方注册页并预填邮箱；人机验证、邮箱验证码以及之后的每一步（包括点击提交）都由操作者本人在弹出的可见 Chrome 窗口里完成；程序检测到登录完成后提取 `sso` / `sso-rw` Cookie、测活并写入号池。
+- **硬边界**：不求解、不绕过、不代点 Turnstile 等人机验证（遇到只上报「等待本人完成」）；不接入打码平台；不使用临时邮箱，不读取任何邮箱；只允许有头模式并显式拒绝 `headless` 参数，不用屏外窗口；不伪装指纹或 UA，不做代理轮换；不做批量、队列、无人值守或按水位自动触发，一次任务一个浏览器会话，由本人在界面上手动发起。
+- **渠道扩展方式**：`internal/provider/signup.go` 定义可选接口 `SignupProvider`（`StartSignup` / `SignupTaskSnapshot` / `CancelSignup`）与阶段常量。管理端按可选接口断言能力：哪个渠道插件实现了它，哪个渠道就有注册入口；未实现的渠道调用下述接口返回 `400`。前端由 `poolChannelConfig.ts` 的 `supportsGuidedSignup` 控制「注册账号」按钮（当前仅 Grok 打开，按钮位于渠道级动作区）。
+- **阶段**：`open_signup`（打开官方注册页）→ `prefill_email`（已预填邮箱，里程碑事件）→ `wait_human`（等待本人完成注册）→ `extract_credentials`（提取登录凭据）→ `verify_pool`（校验并入池）→ `signup_completed` / `signup_failed` / `signup_cancelled`。阶段只前进不后退，中文标签统一维护在 `KamiPhaseLabel`。
+- **程序在页面上的动作白名单**：复用有头登录的隔离世界填表能力（`grokCDPCommonJS`、`buildGrokCDPFillInputJS`，不发送 `Runtime.enable` / `Console.enable` / `Network.enable`）。x.ai 注册首页是注册方式选择页，邮箱输入框要选中「使用邮箱注册」才出现，因此填表器只在该入口按钮上做有上限的点击：精确文案匹配「使用邮箱注册」/ `Sign up with email`，必须恰好一个可见、可用、非提交类型、不在页面头尾导航与人机验证容器内的按钮；点击后邮箱输入框没有出现才间隔重试，整场最多 4 次。预填后在下一轮复核输入框的值，核实后才上报里程碑并立即断开与页面的 CDP 连接。程序绝不点击「注册」等提交按钮、社交登录入口与 Cookie 同意横幅，本人已自行填写邮箱时不覆盖。
+- **复用的有头登录实现**：启动层 `buildGrokNativeChromeArgsForOS`、`resolveGrokLoginProfileDir`、`acquireGrokProfileLock`、`startPersistentVisibleChromeProcess`、`allocateLoopbackPort`、`resolveGrokLoginProxy`；观察层 `waitGrokLoginViaHTTPTargets`（经可注入的 `grokAutofillRunner` 注入注册专用填表器，登录逻辑不变）；提取入池层 `probeGrokCookieFromDebugEndpoint`、`extractGrokSSOCookieFromRawCookies`、`ImportCredentials`、`executeGrokProbe`。代理选择由 `resolveGrokLoginProxyForTask` 与有头重登共用（`use_proxy=false` 时本机直连，否则依次取号池健康节点、任意节点、本机自动探测，全程只用一个代理）。注册使用的独立 profile 与该账号日后有头重登的 profile 一致。
+- **管理端接口**（均受 `ADMIN_TOKEN` 保护）：
+
+  | 方法与路径 | 说明 |
+  | :--- | :--- |
+  | `POST /admin/api/v1/providers/:provider/signup` | 发起注册。请求体 `email`、`password`（必填）、`use_proxy`（可选，缺省沿用有头登录默认值）；携带 `headless: true` 返回 `400`。成功返回 `202` 与脱敏任务快照；同渠道已有任务在进行时返回 `409` 并在响应体的 `task` 中携带运行中的任务，便于界面接续 |
+  | `GET /admin/api/v1/providers/:provider/signup/tasks/:taskID` | 查询任务快照（`Cache-Control: no-store`），不存在返回 `404` |
+  | `POST /admin/api/v1/providers/:provider/signup/cancel` | 取消进行中的任务（请求体 `task_id`）。任务先进入 `cancelling`，浏览器关闭后以 `cancelled` 收尾；任务已结束返回 `409` |
+  | `POST /admin/api/v1/providers/:provider/accounts/:id/action` | 既有路由新增 `update_password` 动作（请求体 `action`、`password`），用于把本人在注册页实际设置的密码写回号池账号，不改动 Cookie 与账号状态 |
+
+- **时限与收尾**：等待本人完成的时限为 10 分钟（`GrokSignupDefaultTimeout`）。失败、超时、取消都会关闭浏览器（先 `Browser.close` 优雅退出，超时再强制结束进程），且不写入任何账号；成功时浏览器由观察循环在提取 Cookie 后关闭。
+- **凭据入池**：以 `邮箱|密码|sso=…; sso-rw=…` 调 `ImportCredentials`（新邮箱新建账号并激活，同邮箱原地更新密码与 Cookie），参照 `applyGrokLoginResult` 回写账号动作状态并显式持久化，再对新账号执行 `executeGrokProbe`。测活未通过时账号仍保留在号池（状态由测活结果决定），任务为 `completed` 并在 `probe` 中如实显示未通过原因。密码必须满足卡密行格式约束（8–128 位，不含 `|`、换行与控制字符，首尾无空白）。
+- **审计与脱敏**：审计事件 `signup_started`、`signup_start_rejected`、`signup_start_failed`、`signup_cancel_requested`、`signup_cancel_failed`、`signup_completed`、`signup_failed`、`signup_cancelled` 只记录邮箱与结果；任务快照、日志与审计中不出现密码和 Cookie。内存中保留最近 10 个任务供收尾后查询。
+- **前端**：`web/src/components/pool/PoolSignupModal.tsx` 负责邮箱与密码表单（密码默认生成、可复制、可改填）、步骤条与「需要你本人完成」清单、取消，以及完成后的账号与测活展示；任务收尾时刷新号池表格。弹窗关闭后任务与浏览器窗口继续保留，可随时点「注册账号」查看进度。请求函数为 `startGuidedSignup`、`fetchGuidedSignupTask`、`cancelGuidedSignup`。
+- **已知约束**：有头流程要求网关所在主机安装桌面版 Chrome，distroless 容器与无桌面 VPS 上不可用；注册页的结构依赖选择器与按钮文案，页面改版或其他界面语言下程序不会点到任何东西，任务如实显示「未能自动预填」并由本人手动继续。
