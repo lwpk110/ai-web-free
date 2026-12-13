@@ -27,9 +27,9 @@ const (
 	grokSignupPrefillDelay  = 2 * time.Second
 	grokSignupPrefillLimit  = 5
 	// grokSignupEmailEntryClickLimit / grokSignupEmailEntryRetryDelay 约束「使用邮箱注册」入口的点击：
-	// 页面刚渲染、尚未完成水合时的点击会被忽略，所以点击后邮箱输入框没出现时间隔一段时间重试，
-	// 但整场会话最多点这么多次。
-	grokSignupEmailEntryClickLimit = 4
+	// 实测页面刚渲染出来时点击有时不生效（早期演练里单次点击后邮箱输入框没有出现），所以点击后
+	// 邮箱输入框没出现时间隔一段时间重试，但整场会话最多点这么多次；邮箱表单一经出现就不再点击。
+	grokSignupEmailEntryClickLimit = 6
 	grokSignupEmailEntryRetryDelay = 3 * time.Second
 	// grokSignupProfileLockWait 是等待独立 profile 目录锁的最长时间（同一邮箱账号可能正在有头重登）。
 	grokSignupProfileLockWait = 5 * time.Second
@@ -360,6 +360,11 @@ type grokSignupAutofillRunner struct {
 	lastEntryAt     time.Time
 	entryClickLimit int
 	entryRetryDelay time.Duration
+	// prefilled 表示已在下一轮复核到输入框里是程序写入的邮箱。
+	prefilled bool
+	// emailFormSeen 表示邮箱表单已经出现过。之后本人若点「返回」回到注册方式选择页，
+	// 那是有意换一种注册方式，程序不再替他点「使用邮箱注册」。
+	emailFormSeen bool
 }
 
 func newGrokSignupAutofillRunner(email string, opts *grokAutofillOptions) *grokSignupAutofillRunner {
@@ -375,8 +380,9 @@ func newGrokSignupAutofillRunner(email string, opts *grokAutofillOptions) *grokS
 
 // canClickEmailEntry 判断这一轮是否可以点击「使用邮箱注册」入口：首次直接点；
 // 之后只有在上一次点击没有带出邮箱输入框、且间隔足够时才重试，并受总次数上限约束。
+// 邮箱表单出现过之后就再也不点（本人可能点了「返回」想换别的注册方式）。
 func (r *grokSignupAutofillRunner) canClickEmailEntry(now time.Time) bool {
-	if r.entryClicks >= r.entryClickLimit {
+	if r.emailFormSeen || r.entryClicks >= r.entryClickLimit {
 		return false
 	}
 	return r.entryClicks == 0 || !r.lastEntryAt.After(now.Add(-r.entryRetryDelay))
@@ -428,22 +434,26 @@ func (r *grokSignupAutofillRunner) Step(ctx context.Context, target chromeDebugT
 	}
 
 	current := strings.TrimSpace(state.EmailValue)
+	if state.EmailVisible {
+		r.emailFormSeen = true
+	}
 	if r.awaitVerify {
 		r.awaitVerify = false
 		if strings.EqualFold(current, r.email) {
 			// 复核通过：输入框里确实是我们写入的邮箱。
+			r.prefilled = true
 			report(SignupPhasePrefillEmail)
 			r.finish()
 			return nil
 		}
 	}
 	if !state.EmailVisible {
-		if r.attempts > 0 {
-			// 已经写过邮箱而输入框又不见了，说明流程已进入下一步，不再打扰。
+		if r.attempts > 0 || r.emailFormSeen {
+			// 邮箱表单出现过又不见了：要么流程已进入下一步，要么本人点了「返回」，都不再打扰。
 			r.finish()
 			return nil
 		}
-		// 注册方式选择页：邮箱输入框要点「使用邮箱注册」才出现。页面在 React 完成水合之前会忽略点击，
+		// 注册方式选择页：邮箱输入框要点「使用邮箱注册」才出现。页面刚渲染出来时点击有时不生效，
 		// 所以点击后若邮箱输入框一直没出现，间隔一段时间后重试，总次数有上限；
 		// 人机验证页等没有该按钮的页面自然不会点到任何东西。
 		if r.canClickEmailEntry(now) {
@@ -491,6 +501,8 @@ func (r *grokSignupAutofillRunner) Step(ctx context.Context, target chromeDebugT
 func (r *grokSignupAutofillRunner) finish() {
 	r.settled.Store(true)
 	r.Disconnect()
+	// 运维诊断用：页面忽略了几次入口点击、写了几次邮箱、最终是否核实到预填结果（不含任何凭据）。
+	log.Printf("[grok-signup] autofill settled email_prefilled=%t entry_clicks=%d fill_attempts=%d", r.prefilled, r.entryClicks, r.attempts)
 }
 
 var _ grokAutofillRunner = (*grokSignupAutofillRunner)(nil)

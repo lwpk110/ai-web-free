@@ -161,6 +161,10 @@ func TestGrokSignupRejectsHeadlessAndInvalidInput(t *testing.T) {
 		"pipe password":    {Email: "demo@example.com", Password: "pass|word123"},
 		"padded password":  {Email: "demo@example.com", Password: " password123 "},
 		"newline password": {Email: "demo@example.com", Password: "password\n1234"},
+		// Go 正则的 \s 只覆盖 ASCII：不换行空格与控制字符要单独拦下。
+		"email with no-break space": {Email: "demo" + string(rune(0x00A0)) + "@example.com", Password: "Signup-Pass-123"},
+		"email with control char":   {Email: "demo" + string(rune(0x0001)) + "@example.com", Password: "Signup-Pass-123"},
+		"password with C1 control":  {Email: "demo@example.com", Password: "password" + string(rune(0x0085)) + "1234"},
 	} {
 		if _, err := p.StartSignup(opts); err == nil {
 			t.Errorf("%s: expected validation error", name)
@@ -193,7 +197,7 @@ type grokSignupMockPage struct {
 	mu sync.Mutex
 	// chooserEntries 是注册方式选择页上「使用邮箱注册」入口按钮的数量：0 表示当前页面没有该入口。
 	chooserEntries int
-	// swallowEntryClicks 是被页面忽略的点击次数（模拟 React 尚未完成水合时点击不生效）。
+	// swallowEntryClicks 是没有生效的点击次数（模拟页面刚渲染出来时点击不生效）。
 	swallowEntryClicks int
 	emailVisible       bool
 	emailValue         string
@@ -509,7 +513,7 @@ func newClockedSignupRunner(t *testing.T, clock *time.Time) *grokSignupAutofillR
 }
 
 func TestGrokSignupAutofillRunnerRetriesEmailEntryWhenPageSwallowsClick(t *testing.T) {
-	// 页面在 React 完成水合之前会忽略点击：第一次点击没有带出邮箱输入框，间隔一段时间后应重试。
+	// 页面刚渲染出来时点击可能不生效：第一次点击没有带出邮箱输入框，间隔一段时间后应重试。
 	page := &grokSignupMockPage{chooserEntries: 1, swallowEntryClicks: 1}
 	srv := newMockCDPServer(t, page.handleCDP, nil)
 	clock := time.Unix(1700000000, 0)
@@ -585,6 +589,44 @@ func TestGrokSignupAutofillRunnerStopsClickingEmailEntryAfterLimit(t *testing.T)
 	}
 	if _, clicks := page.entryStats(); clicks != grokSignupEmailEntryClickLimit {
 		t.Fatalf("no clicks are allowed after the runner settled, clicks=%d", clicks)
+	}
+	srv.assertZeroForbiddenMethods(t)
+}
+
+func TestGrokSignupAutofillRunnerLeavesTheChooserAloneAfterOperatorBacksOut(t *testing.T) {
+	// 邮箱表单出现后本人点了「返回」：那是有意换一种注册方式，程序不能再替他点「使用邮箱注册」。
+	page := &grokSignupMockPage{chooserEntries: 1}
+	srv := newMockCDPServer(t, page.handleCDP, nil)
+	clock := time.Unix(1700000000, 0)
+	runner := newClockedSignupRunner(t, &clock)
+	report, phases := signupReportCollector()
+	target := chromeDebugTarget{
+		ID: "tab-signup", Type: "page", URL: grokSignUpURL, WebSocketDebuggerURL: srv.wsURL("/devtools/page/tab-signup"),
+	}
+	step := func() {
+		t.Helper()
+		if err := runner.Step(context.Background(), target, report); err != nil {
+			t.Fatalf("step failed: %v", err)
+		}
+	}
+	// 入口点击生效、邮箱表单出现、程序写入邮箱。
+	step()
+	step()
+	if _, fills, _, value := page.snapshot(); fills != 1 || value != "demo@example.com" {
+		t.Fatalf("expected the email to be filled once the form appeared, fills=%d value=%q", fills, value)
+	}
+	// 复核之前本人点了「返回」：程序就此停手，不再点击入口，也不宣称已预填。
+	page.setEmail(false, "")
+	clock = clock.Add(grokSignupEmailEntryRetryDelay + time.Second)
+	for i := 0; i < 3; i++ {
+		step()
+	}
+	attempts, clicks := page.entryStats()
+	if clicks != 1 || !runner.settled.Load() {
+		t.Fatalf("runner must stop instead of re-selecting the email form: attempts=%d clicks=%d settled=%v", attempts, clicks, runner.settled.Load())
+	}
+	if got := phases(); strings.Contains(strings.Join(got, ","), SignupPhasePrefillEmail) {
+		t.Fatalf("prefill must not be claimed when the field disappeared before verification: %v", got)
 	}
 	srv.assertZeroForbiddenMethods(t)
 }
@@ -1174,6 +1216,83 @@ func TestGrokSignupTaskKeepsAccountWhenProbeRejectsCookie(t *testing.T) {
 	}
 }
 
+func TestGrokSignupTaskCancelLandingBeforeImportWritesNothing(t *testing.T) {
+	p, probeCookies := newGrokSignupProbeServer(t, http.StatusOK)
+	release := make(chan struct{})
+	var probes atomic.Int32
+	p.SetGrokSignupHooks(GrokSignupHooks{
+		Probe: func(string) (map[string]interface{}, error) {
+			probes.Add(1)
+			return map[string]interface{}{"ok": true}, nil
+		},
+		RunSession: func(context.Context, GrokSignupSession) (string, bool, error) {
+			// 模拟竞态：浏览器会话已经拿到 Cookie，但取消请求先一步到达。
+			<-release
+			return "sso=raced_sso; sso-rw=raced_rw", true, nil
+		},
+	})
+	task, err := p.StartSignup(SignupOptions{Email: "demo@example.com", Password: "Signup-Pass-123", UseProxy: boolPtr(false)})
+	if err != nil {
+		t.Fatalf("StartSignup failed: %v", err)
+	}
+	if _, err := p.CancelSignup(task.ID); err != nil {
+		t.Fatalf("CancelSignup failed: %v", err)
+	}
+	close(release)
+
+	done := waitForGrokSignupSettled(t, p, task.ID)
+	if done.Status != SignupStatusCancelled || done.AccountID != "" || !strings.Contains(done.Error, "未写入账号") {
+		t.Fatalf("a cancel that lands before the import must win over the import: %+v", done)
+	}
+	if stats := p.Stats(); stats.Total != 0 || probes.Load() != 0 || len(probeCookies()) != 0 {
+		t.Fatalf("nothing may be written or probed after cancel: stats=%+v probes=%d http=%v", stats, probes.Load(), probeCookies())
+	}
+	if got := strings.Join(signupPhaseKeys(done), ","); strings.Contains(got, SignupPhaseVerifyPool) {
+		t.Fatalf("the task must not enter verify_pool once cancel was requested: %q", got)
+	}
+}
+
+func TestGrokSignupTaskNeverProbesAnotherAccountOnIDCollision(t *testing.T) {
+	p, probeCookies := newGrokSignupProbeServer(t, http.StatusOK)
+	// 号池按「邮箱 @ 前部分」生成账号 ID：不同域名、相同本地部分的两个邮箱会撞 ID。
+	p.AddAccounts([]string{"demo@example.com|First-Pass-123|JBSWY3DPEHPK3PXP"}, false)
+	var probes atomic.Int32
+	p.SetGrokSignupHooks(GrokSignupHooks{
+		Probe: func(string) (map[string]interface{}, error) {
+			probes.Add(1)
+			return map[string]interface{}{"ok": true, "status": "active"}, nil
+		},
+		RunSession: func(context.Context, GrokSignupSession) (string, bool, error) {
+			return "sso=second_sso; sso-rw=second_rw", true, nil
+		},
+	})
+	task, err := p.StartSignup(SignupOptions{Email: "demo@example.org", Password: "Signup-Pass-123", UseProxy: boolPtr(false)})
+	if err != nil {
+		t.Fatalf("StartSignup failed: %v", err)
+	}
+	done := waitForGrokSignupSettled(t, p, task.ID)
+	if done.Status != SignupStatusCompleted || done.AccountID != "grok-demo" || done.AccountStatus != "active" {
+		t.Fatalf("the registered account must still be written: %+v", done)
+	}
+	if done.Probe == nil || done.Probe.OK || done.Probe.Status != "id_conflict" {
+		t.Fatalf("the probe must be skipped and explained when the account ID is ambiguous: %+v", done.Probe)
+	}
+	if probes.Load() != 0 || len(probeCookies()) != 0 {
+		t.Fatalf("probing by a colliding ID would act on another account: probes=%d http=%v", probes.Load(), probeCookies())
+	}
+
+	p.mu.RLock()
+	firstEmail, firstPassword, firstCookie := p.accounts[0].Email, p.accounts[0].Password, p.accounts[0].Cookie
+	secondEmail, secondPassword, secondCookie := p.accounts[1].Email, p.accounts[1].Password, p.accounts[1].Cookie
+	p.mu.RUnlock()
+	if len(p.accounts) != 2 || firstEmail != "demo@example.com" || firstPassword != "First-Pass-123" || firstCookie != "" {
+		t.Fatalf("the pre-existing account must be left alone: %d accounts, first=%s/%s/%q", len(p.accounts), firstEmail, firstPassword, firstCookie)
+	}
+	if secondEmail != "demo@example.org" || secondPassword != "Signup-Pass-123" || secondCookie != "sso=second_sso; sso-rw=second_rw" {
+		t.Fatalf("the signed-up account was not imported correctly: %s/%s/%q", secondEmail, secondPassword, secondCookie)
+	}
+}
+
 func TestGrokSignupTaskSingleSessionConflict(t *testing.T) {
 	p, _ := newGrokSignupProbeServer(t, http.StatusOK)
 	var holdFirstSession atomic.Bool
@@ -1233,9 +1352,12 @@ func TestGrokSignupTaskCancelClosesBrowserAndWritesNothing(t *testing.T) {
 	p, probeCookies := newGrokSignupProbeServer(t, http.StatusOK)
 	var sessionClosed atomic.Int32
 	started := make(chan struct{})
+	// release 把「任务收尾」挡在测试完成重复取消之后，避免用例依赖两个协程的调度先后。
+	release := make(chan struct{})
 	p.SetGrokSignupHooks(GrokSignupHooks{RunSession: func(ctx context.Context, session GrokSignupSession) (string, bool, error) {
 		close(started)
 		<-ctx.Done()
+		<-release
 		// 模拟默认会话的收尾：先关闭浏览器，再回报取消。
 		sessionClosed.Add(1)
 		session.OnPhase(SignupPhaseWaitHuman)
@@ -1266,6 +1388,7 @@ func TestGrokSignupTaskCancelClosesBrowserAndWritesNothing(t *testing.T) {
 	if _, found := p.SignupTaskSnapshot("missing-task"); found {
 		t.Fatalf("unknown task should not be found")
 	}
+	close(release)
 
 	done := waitForGrokSignupSettled(t, p, task.ID)
 	if done.Status != SignupStatusCancelled || done.Phase != SignupPhaseCancelled || !done.BrowserClosed {

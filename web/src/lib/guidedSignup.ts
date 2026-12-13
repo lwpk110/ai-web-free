@@ -111,23 +111,22 @@ export function generateSignupPassword(
   return chars.join("");
 }
 
-const SIGNUP_EMAIL_PATTERN = /^[^\s@|#]+@[^\s@|#]+\.[^\s@|#]{2,}$/;
+const SIGNUP_EMAIL_PATTERN = /^[^\s@|#]+@[^\s@|#]+\.[^\s@|#]{2,}$/u;
+// C0 / C1 控制字符，与 Go 侧 unicode.IsControl 的范围一致。
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/u;
 
 /** 与后端校验规则一致：返回第一条错误文案，校验通过返回 null。 */
 export function validateGuidedSignupInput(input: { email: string; password: string }): string | null {
   const email = input.email.trim();
   if (!email) return "请填写你本人的邮箱地址";
-  if (email.length > 254 || !SIGNUP_EMAIL_PATTERN.test(email)) {
+  // \s 已覆盖不换行空格等 Unicode 空白；再单独拦下其余控制字符。
+  if (email.length > 254 || CONTROL_CHAR_PATTERN.test(email) || !SIGNUP_EMAIL_PATTERN.test(email)) {
     return "邮箱格式无效，请填写你本人可正常收信的邮箱地址";
   }
   const password = input.password;
   if (!password) return "请提供登录密码（可使用自动生成的密码）";
   if (password !== password.trim()) return "密码首尾不能包含空白字符";
-  const hasControlChar = Array.from(password).some((char) => {
-    const code = char.charCodeAt(0);
-    return code < 0x20 || code === 0x7f;
-  });
-  if (/[|\r\n\t]/.test(password) || hasControlChar) {
+  if (password.includes("|") || CONTROL_CHAR_PATTERN.test(password)) {
     return "密码不能包含 | 、换行或控制字符";
   }
   const length = Array.from(password).length;

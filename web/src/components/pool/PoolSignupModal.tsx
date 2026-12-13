@@ -306,6 +306,9 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
       await executeAccountAction(taskProvider, task.account_id, "update_password", {
         password: actualPassword,
       });
+      // 号池里现在是实际密码：界面展示与复制的也同步成它。
+      setPassword(actualPassword);
+      setActualPassword("");
       setPasswordSaved(true);
       onNotice({ type: "success", text: "已把实际设置的密码写回号池账号" });
     } catch (e: any) {
@@ -315,12 +318,13 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
     }
   };
 
-  const copyButton = (key: string, text: string) => (
+  const copyButton = (key: string, text: string, label: string) => (
     <button
       type="button"
       onClick={() => void handleCopy(key, text)}
       className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border z-border z-surface z-ghost-btn cursor-pointer"
-      aria-label="复制"
+      aria-label={label}
+      title={label}
     >
       {copiedKey === key ? <Check size={11} /> : <Copy size={11} />}
       <span>{copiedKey === key ? "已复制" : "复制"}</span>
@@ -332,7 +336,7 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
       <div className="flex items-center gap-2">
         <span className="w-8 shrink-0 z-text-muted">邮箱</span>
         <code className="flex-1 min-w-0 truncate px-2 py-1 rounded-lg z-muted font-mono-num">{task?.email}</code>
-        {copyButton("signup-email", task?.email || "")}
+        {copyButton("signup-email", task?.email || "", "复制邮箱")}
       </div>
       <div className="flex items-center gap-2">
         <span className="w-8 shrink-0 z-text-muted">密码</span>
@@ -349,7 +353,7 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
             >
               {showPassword ? <EyeOff size={12} /> : <Eye size={12} />}
             </button>
-            {copyButton("signup-password", password)}
+            {copyButton("signup-password", password, "复制密码")}
           </>
         )}
       </div>
@@ -419,7 +423,7 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
               {showPassword ? <EyeOff size={12} /> : <Eye size={12} />}
             </button>
           </div>
-          {copyButton("signup-password", password)}
+          {copyButton("signup-password", password, "复制密码")}
           <button
             type="button"
             onClick={() => setPassword(generateSignupPassword())}
@@ -592,7 +596,9 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
               className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300"
               role="status"
             >
-              账号已保留在号池，状态由测活结果决定；可以稍后在号池表格里重新测活。
+              {probe.status === "id_conflict"
+                ? "账号已入池，但没有自动测活：号池里另一个账号与本账号的 ID 相同（邮箱 @ 前部分一致），按 ID 测活会作用到那个账号上。"
+                : "账号已保留在号池，状态由测活结果决定；可以稍后在号池表格里重新测活。"}
             </div>
           )}
 
@@ -611,13 +617,13 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
                 }}
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="与上面显示的一致就不用填"
-                className="flex-1 min-w-0 px-3 py-1.5 rounded-xl p-input font-mono-num text-xs focus:outline-none"
+                placeholder={passwordOwned ? "与上面显示的一致就不用填" : "此任务不是在本页发起的，无法核对原密码"}
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-xl p-input font-mono-num text-xs focus:outline-none disabled:opacity-55"
                 disabled={!passwordOwned}
               />
               <button
                 type="button"
-                disabled={!actualPasswordChanged || savingPassword}
+                disabled={!passwordOwned || !actualPasswordChanged || savingPassword}
                 onClick={() => void handleSaveActualPassword()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
               >
@@ -626,7 +632,9 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
               </button>
             </div>
             <p className="z-text-muted leading-relaxed">
-              如果你在浏览器里用的是另一个密码，把它填在这里并写回，日后的有头重登才会用对密码。
+              {passwordOwned
+                ? "如果你在浏览器里用的是另一个密码，把它填在这里并写回，日后的有头重登才会用对密码。"
+                : "这次注册不是在本页发起的，这里看不到当时提交的密码；需要的话请到号池里核对。"}
             </p>
           </div>
         </>
@@ -651,7 +659,8 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
         </div>
         {task?.error && <p className="break-words leading-relaxed">原因：{task.error}</p>}
         <p className="z-text-muted leading-relaxed">
-          {task?.browser_closed ? "浏览器已关闭，" : ""}没有向号池写入任何账号。你可以修正问题后再试一次。
+          {task?.browser_closed ? "浏览器已关闭，" : ""}没有向号池写入任何账号。
+          {failed ? "你可以修正问题后再试一次。" : "需要的话可以重新发起。"}
         </p>
       </div>
     );

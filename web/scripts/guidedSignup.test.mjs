@@ -75,6 +75,10 @@ test("signup input validation mirrors the backend rules", () => {
     [{ email: "demo@example.com", password: "pass|word123" }, "密码不能包含"],
     [{ email: "demo@example.com", password: "password\n1234" }, "密码不能包含"],
     [{ email: "demo@example.com", password: " password123 " }, "首尾"],
+    // 与后端一致：不换行空格、控制字符不能混进邮箱；C1 控制字符不能混进密码。
+    [{ email: `demo${String.fromCharCode(0x00a0)}@example.com`, password: "Signup-Pass-123" }, "邮箱格式无效"],
+    [{ email: `demo${String.fromCharCode(0x0001)}@example.com`, password: "Signup-Pass-123" }, "邮箱格式无效"],
+    [{ email: "demo@example.com", password: `password${String.fromCharCode(0x0085)}1234` }, "密码不能包含"],
   ];
   for (const [input, expected] of cases) {
     const error = validateGuidedSignupInput(input);

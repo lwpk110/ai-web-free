@@ -225,14 +225,18 @@ func (p *GrokProvider) runGrokSignupTask(state *grokSignupState, hooks GrokSignu
 		p.settleGrokSignup(taskID, SignupStatusFailed, "未提取到 Grok SSO Cookie，未写入账号", nil, onSettled)
 		return
 	}
+	if p.grokSignupCancelRequested(taskID) {
+		// 取消请求恰好落在「Cookie 已提取、尚未入池」的窗口：尊重取消，不写入账号。
+		p.settleGrokSignup(taskID, SignupStatusCancelled, grokSignupCancelledReason(errGrokSignupCancelled), nil, onSettled)
+		return
+	}
 
 	p.reportGrokSignupPhase(taskID, SignupPhaseVerifyPool)
-	accountID, probe, importErr := p.importGrokSignupCredentials(email, password, cookie, hooks.Probe)
+	accountID, accountStatus, probe, importErr := p.importGrokSignupCredentials(email, password, cookie, hooks.Probe)
 	if importErr != nil {
 		p.settleGrokSignup(taskID, SignupStatusFailed, importErr.Error(), nil, onSettled)
 		return
 	}
-	accountStatus := p.grokAccountStatusByID(accountID)
 	p.settleGrokSignup(taskID, SignupStatusCompleted, "", func(view *SignupTask) {
 		view.AccountID = accountID
 		view.AccountStatus = accountStatus
@@ -242,9 +246,18 @@ func (p *GrokProvider) runGrokSignupTask(state *grokSignupState, hooks GrokSignu
 	}, onSettled)
 }
 
-// grokSignupCancelledReason 统一取消原因文案：会话实现若只返回裸的 context.Canceled，也补成面向操作者的说明。
+// grokSignupCancelRequested 判断任务是否已收到取消请求但尚未收尾。
+func (p *GrokProvider) grokSignupCancelRequested(taskID string) bool {
+	p.grokSignupMu.Lock()
+	defer p.grokSignupMu.Unlock()
+	state := p.grokSignupTasks[taskID]
+	return state != nil && state.view.Status == SignupStatusCancelling
+}
+
+// grokSignupCancelledReason 统一取消原因文案：无论会话返回的是裸的 context.Canceled 还是内部哨兵错误，
+// 对外都补成「已取消、浏览器已关闭、未写入账号」的完整说明。
 func grokSignupCancelledReason(err error) string {
-	if errors.Is(err, errGrokSignupCancelled) || strings.Contains(err.Error(), "未写入账号") {
+	if err != nil && strings.Contains(err.Error(), "未写入账号") {
 		return err.Error()
 	}
 	return errGrokSignupCancelled.Error() + "，浏览器已关闭，未写入账号"
@@ -330,30 +343,39 @@ func (p *GrokProvider) settleGrokSignup(taskID, status, errText string, decorate
 
 // importGrokSignupCredentials 把「邮箱|密码|SSO Cookie」交给 ImportCredentials 入池：
 // 新邮箱新建账号，同邮箱账号原地更新密码与 Cookie。随后参照有头重登的回填写法标记账号并测活。
-func (p *GrokProvider) importGrokSignupCredentials(email, password, cookie string, probeFn func(string) (map[string]interface{}, error)) (string, *SignupProbeResult, error) {
+func (p *GrokProvider) importGrokSignupCredentials(email, password, cookie string, probeFn func(string) (map[string]interface{}, error)) (string, string, *SignupProbeResult, error) {
 	result, err := p.ImportCredentials(ImportRequest{
 		CredentialType: "kami",
 		Tokens:         []string{email + "|" + password + "|" + cookie},
 		Persist:        true,
 	})
 	if err != nil {
-		return "", nil, fmt.Errorf("凭据写入号池失败: %w", err)
+		return "", "", nil, fmt.Errorf("凭据写入号池失败: %w", err)
 	}
 	if result.Added == 0 && result.Failed > 0 {
-		return "", nil, errors.New("提取到的凭据未被号池接受，未写入账号")
+		return "", "", nil, errors.New("提取到的凭据未被号池接受，未写入账号")
 	}
-	accountID := p.markGrokAccountSignedUp(email)
-	if accountID == "" {
-		return "", nil, errors.New("提取到的凭据未能写入号池：找不到对应账号")
+	account := p.markGrokAccountSignedUp(email)
+	if account.id == "" {
+		return "", "", nil, errors.New("提取到的凭据未能写入号池：找不到对应账号")
 	}
 	// 同邮箱账号的原地更新不会触发 ImportCredentials 的持久化，这里显式落盘。
 	go p.persistToDisk()
+
+	if !account.idUnique {
+		// 号池按「邮箱 @ 前部分」生成账号 ID：不同域名、相同本地部分的两个邮箱会撞 ID，
+		// 此时按 ID 测活会作用到另一个账号上，所以跳过并如实说明。
+		return account.id, account.status, &SignupProbeResult{
+			Status:  "id_conflict",
+			Message: "号池里另一个账号与本账号的 ID 相同（邮箱 @ 前部分一致），未执行测活",
+		}, nil
+	}
 
 	if probeFn == nil {
 		probeFn = p.executeGrokProbe
 	}
 	probe := SignupProbeResult{}
-	if probeRes, probeErr := probeFn(accountID); probeErr != nil {
+	if probeRes, probeErr := probeFn(account.id); probeErr != nil {
 		probe.Message = probeErr.Error()
 	} else {
 		probe.OK, _ = probeRes["ok"].(bool)
@@ -365,30 +387,37 @@ func (p *GrokProvider) importGrokSignupCredentials(email, password, cookie strin
 			probe.Message, _ = probeRes["error"].(string)
 		}
 	}
-	return accountID, &probe, nil
+	return account.id, p.grokAccountStatusByID(account.id), &probe, nil
 }
 
-// markGrokAccountSignedUp 参照 applyGrokLoginResult 回写账号的动作状态（Cookie 与激活状态已由导入完成）。
-func (p *GrokProvider) markGrokAccountSignedUp(email string) string {
+// grokSignupAccount 是注册凭据入池后定位到的号池账号。
+type grokSignupAccount struct {
+	id     string
+	status string
+	// idUnique 表示按 ID 定位到的是不是本账号自己（即号池里没有更靠前的同 ID 账号）。
+	idUnique bool
+}
+
+// markGrokAccountSignedUp 参照 applyGrokLoginResult 回写账号的「最近一次动作」。
+// 排队与进行中字段（ActiveAction 等）归登录 / 续期任务自己维护，这里不改。
+func (p *GrokProvider) markGrokAccountSignedUp(email string) grokSignupAccount {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, account := range p.accounts {
 		if account.Email == "" || !strings.EqualFold(account.Email, email) {
 			continue
 		}
-		account.ActiveAction = ""
-		account.ActionPhase = ""
-		account.ActionPhaseLabel = ""
-		account.ActionQueuePos = 0
-		account.ActionTaskID = ""
-		account.ActionStartedAt = time.Time{}
 		account.LastAction = "signup"
 		account.LastActionOK = true
 		account.LastActionSummary = "引导式注册完成，邮箱、密码与 SSO Cookie 已入库"
 		account.LastActionAt = time.Now()
-		return account.ID
+		return grokSignupAccount{
+			id:       account.ID,
+			status:   account.Status.String(),
+			idUnique: p.findGrokAccountLocked(account.ID) == account,
+		}
 	}
-	return ""
+	return grokSignupAccount{}
 }
 
 func (p *GrokProvider) grokAccountStatusByID(id string) string {
