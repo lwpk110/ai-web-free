@@ -257,6 +257,16 @@ func Catalog() []SettingSpec {
 			ProfileOverridable: true,
 		},
 		{
+			Key:                "MIHOMO_INTERFACE_NAME",
+			Label:              "Mihomo 出站网卡绑定 (TUN 绕过)",
+			Description:        "留空或 auto 时自动检测本机 Clash Verge 等 TUN 代理并绑定物理出口网卡绕过嵌套代理；填具体网卡名（如 WLAN / 以太网 / eth0）强制指定；填 none 禁用自动绕过。",
+			GroupTitle:         "Mihomo 内核联动",
+			Placeholder:        "auto（留空自动绕过 TUN）",
+			Category:           "proxy",
+			Type:               "string",
+			ProfileOverridable: true,
+		},
+		{
 			Key:                "PROXY_BREAKER_FAIL_THRESHOLD",
 			Label:              "代理熔断连续失败阈值",
 			Description:        "单个出口代理连续传输失败达到该次数后触发熔断冷却（默认 3 次，范围 1~20）。",
@@ -819,6 +829,8 @@ func ExtractCurrentValue(cfg *Config, key string) string {
 		return cfg.MihomoAPIURL
 	case "MIHOMO_API_SECRET":
 		return cfg.MihomoAPISecret
+	case "MIHOMO_INTERFACE_NAME":
+		return cfg.MihomoInterfaceName
 	case "CLASH_SYNC_INTERVAL_HOURS":
 		return strconv.Itoa(cfg.ClashSyncIntervalHours)
 	case "PROXY_BREAKER_FAIL_THRESHOLD":
@@ -982,6 +994,8 @@ func ApplyEffectiveMap(cfg *Config, effective map[string]string) {
 			cfg.MihomoAPIURL = strings.TrimSpace(val)
 		case "MIHOMO_API_SECRET":
 			cfg.MihomoAPISecret = strings.TrimSpace(val)
+		case "MIHOMO_INTERFACE_NAME":
+			cfg.MihomoInterfaceName = strings.TrimSpace(val)
 		case "CLASH_SYNC_INTERVAL_HOURS":
 			cfg.ClashSyncIntervalHours = parseInt(val, cfg.ClashSyncIntervalHours)
 		case "PROXY_BREAKER_FAIL_THRESHOLD":

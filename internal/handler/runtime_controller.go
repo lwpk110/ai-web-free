@@ -441,6 +441,7 @@ func clashSyncSignature(cfg config.Config) string {
 		strings.TrimSpace(cfg.MihomoConfigPath),
 		strings.TrimSpace(cfg.MihomoAPIURL),
 		strings.TrimSpace(cfg.MihomoAPISecret),
+		strings.TrimSpace(cfg.MihomoInterfaceName),
 	}, "\x00")
 }
 
@@ -551,6 +552,7 @@ func (c *RuntimeController) startClashSync(snap config.Config, sig string) {
 			ConfigPath:      config.ResolveMihomoConfigPath(snap.MihomoConfigPath, snap.DataRoot),
 			MihomoAPIURL:    snap.MihomoAPIURL,
 			MihomoAPISecret: snap.MihomoAPISecret,
+			InterfaceName:   snap.MihomoInterfaceName,
 			WriteConfig:     true,
 			ReloadMihomo:    true,
 			ExistingPorts:   existingPorts,

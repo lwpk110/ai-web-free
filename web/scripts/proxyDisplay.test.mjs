@@ -89,7 +89,13 @@ test("a refused proxy dial is explained as a local port that is not listening", 
 });
 
 test("other probe failures get their own cause and unknown ones get none", () => {
-  assert.equal(explainProxyError(UPSTREAM_EOF).kind, "upstream");
+  const eofExplained = explainProxyError(UPSTREAM_EOF);
+  assert.equal(eofExplained.kind, "upstream");
+  assert.match(eofExplained.hint, /EOF/);
+  assert.match(eofExplained.hint, /TUN/);
+  const plainUpstream = explainProxyError('upstream reachability failed: Get "https://chatgpt.com/cdn-cgi/trace": context deadline exceeded');
+  assert.equal(plainUpstream.kind, "upstream");
+  assert.match(plainUpstream.hint, /出口不可用或网络受限/);
   assert.equal(explainProxyError("upstream WAF/Cloudflare blocked (HTTP 403)").kind, "waf");
   assert.equal(explainProxyError('invalid proxy url: "not-a-url"').kind, "invalid_url");
   assert.equal(explainProxyError("proxy dial failed: dial tcp 1.2.3.4:1: i/o timeout").kind, "dial_timeout");
