@@ -341,3 +341,13 @@ listeners:
 4. **测试收尾**：
    - 停止测试内核并重新打开桌面版 Clash Verge，在管理台将当前运行环境切回 `home`（`127.0.0.1:10809`）即可恢复日常开发。
 
+### Windows 本机 Mihomo 启动与部署选择
+
+启动和切换必须配置并提供有效的后台管理令牌；未配置时仍可查看控制器连通性，不公开本地部署候选。
+
+- 仅 Windows 且 `MIHOMO_API_URL` 为回环地址支持启动和切换；后台重新验证控制器及本机进程，运行中、启动中或无法确认停止时拒绝切换。此功能不停止、替换或重启正在运行的 Mihomo。
+- 候选来自受信任的 Clash Verge 安装目录，或由部署者通过 `MIHOMO_TRUSTED_EXECUTABLES` 指定的分号分隔绝对本地路径（仅 `mihomo.exe` / `verge-mihomo.exe`）。管理端不接受任意路径或参数；`-d`、`-f` 由后端根据部署路径和 `MIHOMO_CONFIG_PATH` 决定。
+- `GET /admin/api/v1/proxies/mihomo/status` 返回候选 ID、完整显示路径、选择和启动限制。`PUT .../mihomo/selection` 与 `POST .../mihomo/start` 仅接受 `{"id":"候选 ID"}`，走管理鉴权。ID 与当前选择不符或候选启动前失效则拒绝执行。
+- 选择保存在实例数据根的 `data/mihomo-selection`，不按代理 Profile 变化，也不跨机器同步。仅一个候选且未保存过选择时默认选中，首次启动时写入；已保存候选消失时不会自动回退。
+- 启动响应仅表示已接受或已就绪。管理台继续检测控制器，显示状态错误、进程提前退出或等待超时；控制器可达才显示就绪。
+

@@ -134,6 +134,43 @@ func TestAdminAuthStatusAndOverviewProtection(t *testing.T) {
 	}
 }
 
+func TestMihomoRoutesRequireAdminAuthorizationAndOnlyAcceptCandidateID(t *testing.T) {
+	router, _, _, _ := setupTestAdminRouter(t, "mihomo-admin-token", nil)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "status"}, {http.MethodPost, "start"}, {http.MethodPut, "selection"},
+	} {
+		request := func(token string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(route.method, "/admin/api/v1/proxies/mihomo/"+route.path, strings.NewReader(`{"id":"candidate","executable":"untrusted.exe"}`))
+			req.Header.Set("X-Admin-Token", token)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			return w
+		}
+		if w := request(""); w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s without authorization: %d %s", route.path, w.Code, w.Body.String())
+		}
+		if route.method != http.MethodGet {
+			if w := request("mihomo-admin-token"); w.Code != http.StatusBadRequest {
+				t.Fatalf("%s accepted executable: %d %s", route.path, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
+func TestMihomoMutationsRequireConfiguredAdminToken(t *testing.T) {
+	router, _, _, _ := setupTestAdminRouter(t, "", nil)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "start"}, {http.MethodPut, "selection"},
+	} {
+		req := httptest.NewRequest(route.method, "/admin/api/v1/proxies/mihomo/"+route.path, strings.NewReader(`{"id":"candidate"}`))
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s without configured token = %d, want 403, body=%s", route.path, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestMihomoStartRequiresAdminAuthorization(t *testing.T) {
 	router, _, _, _ := setupTestAdminRouter(t, "mihomo-admin-token", nil)
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/proxies/mihomo/start", strings.NewReader(`{"executable":"C:\\evil.exe"}`))
@@ -1788,11 +1825,11 @@ func TestAdminGrokCancelKamiLoginQueueAndProviderIsolation(t *testing.T) {
 		t.Fatalf("expected 200 on GET grok accounts, got %d body=%s", w.Code, w.Body.String())
 	}
 	var grokListResp struct {
-		Accounts []accounts.AccountSnapshot `json:"accounts"`
-		LoginTask *provider.KamiLoginTask   `json:"login_task"`
-		ProbeTask *provider.ProbeTask       `json:"probe_task"`
-		KamiWorker *provider.KamiWorkerStats `json:"kami_worker"`
-		BulkTask *BulkActionTask            `json:"bulk_task"`
+		Accounts   []accounts.AccountSnapshot `json:"accounts"`
+		LoginTask  *provider.KamiLoginTask    `json:"login_task"`
+		ProbeTask  *provider.ProbeTask        `json:"probe_task"`
+		KamiWorker *provider.KamiWorkerStats  `json:"kami_worker"`
+		BulkTask   *BulkActionTask            `json:"bulk_task"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &grokListResp); err != nil {
 		t.Fatalf("unmarshal grok accounts: %v", err)

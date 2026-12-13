@@ -322,6 +322,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/proxies/multiport/toggle", adminHandler.ToggleMultiportProxies)
 		adminGroup.GET("/proxies/mihomo/status", adminHandler.GetMihomoStatus)
 		adminGroup.POST("/proxies/mihomo/start", adminHandler.StartMihomo)
+		adminGroup.PUT("/proxies/mihomo/selection", adminHandler.SelectMihomoDeployment)
 		adminGroup.POST("/proxies/nodes", adminHandler.CreateProxyNode)
 		adminGroup.PUT("/proxies/nodes/:id", adminHandler.UpdateProxyNode)
 		adminGroup.PATCH("/proxies/nodes/:id", adminHandler.UpdateProxyNode)

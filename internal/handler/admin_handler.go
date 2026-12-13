@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,12 +47,16 @@ type AdminHandler struct {
 }
 
 func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.Config) *AdminHandler {
+	selectionFile := ""
+	if cfg != nil && cfg.DataRoot != "" {
+		selectionFile = filepath.Join(cfg.DataRoot, "data", "mihomo-selection")
+	}
 	return &AdminHandler{
 		registry:       reg,
 		proxyPool:      proxyPool,
 		cfg:            cfg,
 		startedAt:      time.Now(),
-		mihomoLauncher: proxy.NewMihomoLauncher(),
+		mihomoLauncher: proxy.NewMihomoLauncher().WithSelectionFile(selectionFile),
 	}
 }
 
