@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+test("both pool selectors retain channel order, counts and accessible selection", async () => {
+  const vite = await createServer({ server: { middlewareMode: true, ws: false } });
+  try {
+    const { PoolChannelNav } = await vite.ssrLoadModule("/src/components/pool/PoolChannelNav.tsx");
+    const provider = (id, name, status, active, total) => ({
+      descriptor: { id, name, status },
+      stats: { active, total },
+    });
+    const markup = renderToStaticMarkup(createElement(PoolChannelNav, {
+      providers: [
+        provider("claude", "Claude Web", "planned", 0, 0),
+        provider("edge_tts", "Edge TTS", "enabled", 1, 1),
+        provider("jianying", "Disabled channel", "disabled", 0, 0),
+        provider("chatgpt", "ChatGPT", "enabled", 2, 3),
+      ],
+      activeProvider: "chatgpt",
+      onSelectProvider() {},
+    }));
+
+    const selectors = markup.split("<aside");
+    assert.equal(selectors.length, 2);
+    for (const selector of selectors) {
+      const buttons = [...selector.matchAll(/<button\b([^>]*)>(.*?)<\/button>/g)];
+      assert.equal(buttons.length, 4);
+      assert.deepEqual(buttons.map(([, attrs]) => attrs.includes('aria-pressed="true"')), [false, true, false, false]);
+      assert.match(buttons[0][2], /全池总览.*3\/4/);
+      assert.match(buttons[1][2], /(?:ChatGPT|GPT).*2\/3/);
+      assert.match(buttons[2][2], /Edge\s?TTS.*内置/);
+      assert.match(buttons[3][2], /Claude.*Planned/);
+      for (const [, , content] of buttons) {
+        assert.match(content, /aria-hidden="true"[^>]+pointer-events-none/);
+        assert.doesNotMatch(content, /<img[^>]+alt="[^"]+"/);
+      }
+    }
+    assert.match(selectors[1], /Web \/ Cookie 号池.*内置免费服务.*架构预留渠道/);
+  } finally {
+    await vite.close();
+  }
+});
