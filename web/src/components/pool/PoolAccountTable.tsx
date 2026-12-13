@@ -18,7 +18,6 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -124,6 +123,8 @@ export interface PoolAccountTableProps {
   cancellingSelected: boolean;
   loginTaskActive: boolean;
   proxyUnavailable: boolean;
+  /** Grok 生图额度行内胶囊按需开关（仅存在可用额度或付费号时开启） */
+  showGrokImageQuota?: boolean;
   onToggleSelectAll: () => void;
   onToggleSelect: (id: string) => void;
   onClearSelection: () => void;
@@ -147,7 +148,6 @@ export interface PoolAccountTableProps {
   onLoginSelectedKami: () => void;
   onCancelSelectedQueued: () => void;
   onOpenBulkProxy: () => void;
-  onOpenBulkEdit: () => void;
   onOpenBulkDelete: () => void;
 }
 
@@ -178,6 +178,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
   cancellingSelected,
   loginTaskActive,
   proxyUnavailable,
+  showGrokImageQuota = false,
   onToggleSelectAll,
   onToggleSelect,
   onClearSelection,
@@ -200,7 +201,6 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
   onLoginSelectedKami,
   onCancelSelectedQueued,
   onOpenBulkProxy,
-  onOpenBulkEdit,
   onOpenBulkDelete,
 }) => {
   const channelCfg = getChannelConfig(activeProvider);
@@ -1009,7 +1009,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                             {renewCool ? `退避 ${renewCool}` : ""}
                           </div>
                         )}
-                        {activeProvider === "grok" && (() => {
+                        {activeProvider === "grok" && showGrokImageQuota && (() => {
                           const cooling = Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs;
                           const status = acc.image_quota_probe_failed
                             ? "探测失败"
@@ -1123,115 +1123,159 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
       </div>
 
       {/* Floating Bulk Action Bar (visible when >= 1 row selected) */}
-      {selectedCount > 0 && (
-        <div
-          role="region"
-          aria-label="批量操作栏"
-          className="sticky bottom-3 z-30 mt-3 flex justify-center pointer-events-none"
-        >
-          <div className="pointer-events-auto flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-2xl p-surface border border-indigo-500/45 shadow-2xl text-xs">
-            <span className="inline-flex items-center gap-1.5 font-semibold pr-1">
-              <span className="status-dot-indigo" />
-              <span>
-                已选 <span className="font-mono-num">{selectedCount}</span> 个账号
+      {selectedCount > 0 && (() => {
+        const bulkBusy = Boolean(bulkOperatingAction) || updatingProxy || loggingInKami;
+        const bulkMoreSections: ActionMenuSection[] = [
+          {
+            key: "lifecycle",
+            items: [
+              {
+                key: "enable",
+                label: bulkOperatingAction === "enable" ? "启用中..." : "启用所选",
+                icon: <Play size={12} />,
+                disabled: bulkBusy,
+                loading: bulkOperatingAction === "enable",
+                onClick: () => onBulkAction("enable"),
+              },
+              {
+                key: "disable",
+                label: bulkOperatingAction === "disable" ? "停用中..." : "停用所选",
+                icon: <Pause size={12} />,
+                disabled: bulkBusy,
+                loading: bulkOperatingAction === "disable",
+                onClick: () => onBulkAction("disable"),
+              },
+            ],
+          },
+          {
+            key: "danger",
+            items: [
+              {
+                key: "delete",
+                label: `删除所选 (${selectedCount})`,
+                icon: <Trash2 size={12} />,
+                danger: true,
+                disabled: bulkBusy,
+                onClick: onOpenBulkDelete,
+              },
+            ],
+          },
+        ];
+
+        return (
+          <div
+            role="region"
+            aria-label="批量操作栏"
+            className="sticky bottom-3 z-30 mt-3 flex justify-center pointer-events-none"
+          >
+            <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-2xl p-surface border border-indigo-500/45 shadow-2xl text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold px-1">
+                <span className="status-dot-indigo" />
+                <span>
+                  已选 <span className="font-mono-num">{selectedCount}</span> 个
+                </span>
               </span>
-            </span>
 
-            <button
-              type="button"
-              onClick={() => onBulkAction("probe")}
-              disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-            >
-              <Activity
-                size={12}
-                className={bulkOperatingAction === "probe" ? "animate-spin" : ""}
+              <span
+                aria-hidden="true"
+                className="h-4 w-px mx-0.5"
+                style={{ background: "var(--hairline-strong)" }}
               />
-              <span>{bulkOperatingAction === "probe" ? "测活中..." : "批量测活"}</span>
-            </button>
 
-            {selectedHasKami && (
               <button
                 type="button"
-                onClick={onLoginSelectedKami}
-                disabled={
-                  loggingInKami ||
-                  updatingProxy ||
-                  Boolean(bulkOperatingAction) ||
-                  proxyUnavailable
+                onClick={() => onBulkAction("probe")}
+                disabled={bulkBusy}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+              >
+                <Activity
+                  size={12}
+                  className={bulkOperatingAction === "probe" ? "animate-spin" : ""}
+                />
+                <span>{bulkOperatingAction === "probe" ? "测活中..." : "测活"}</span>
+              </button>
+
+              {selectedHasKami && (
+                <button
+                  type="button"
+                  onClick={onLoginSelectedKami}
+                  disabled={bulkBusy || proxyUnavailable}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <LogIn size={12} />
+                  <span>
+                    {loggingInKami
+                      ? "提交中..."
+                      : loginTaskActive
+                        ? "追加重登"
+                        : "重登"}
+                  </span>
+                </button>
+              )}
+
+              {selectedQueuedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onCancelSelectedQueued}
+                  disabled={cancellingSelected || loggingInKami || Boolean(bulkOperatingAction)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                  style={{ color: "var(--pill-warn-text)" }}
+                >
+                  <span>
+                    {cancellingSelected
+                      ? "取消中..."
+                      : `取消排队 (${selectedQueuedCount})`}
+                  </span>
+                </button>
+              )}
+
+              {channelCfg.supportsProxyBinding && (
+                <button
+                  type="button"
+                  onClick={onOpenBulkProxy}
+                  disabled={bulkBusy}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <Globe size={12} />
+                  <span>改代理</span>
+                </button>
+              )}
+
+              <ActionMenu
+                sections={bulkMoreSections}
+                triggerLabel="更多"
+                triggerIcon={null}
+                showChevron
+                preferredPlacement="top"
+                ariaLabel="更多批量操作"
+                busy={
+                  bulkOperatingAction === "enable" ||
+                  bulkOperatingAction === "disable"
                 }
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
-              >
-                <LogIn size={12} />
-                <span>
-                  {loggingInKami
-                    ? "提交中..."
-                    : loginTaskActive
-                      ? "追加重登"
-                      : "批量重登"}
-                </span>
-              </button>
-            )}
+                disabled={bulkBusy}
+                triggerClassName="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer"
+              />
 
-            {selectedQueuedCount > 0 && (
+              <span
+                aria-hidden="true"
+                className="h-4 w-px mx-0.5"
+                style={{ background: "var(--hairline-strong)" }}
+              />
+
               <button
                 type="button"
-                onClick={onCancelSelectedQueued}
-                disabled={cancellingSelected || loggingInKami || Boolean(bulkOperatingAction)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-                style={{ color: "var(--pill-warn-text)" }}
+                onClick={onClearSelection}
+                disabled={bulkBusy}
+                aria-label="取消选择"
+                title="取消选择 (Esc)"
+                className="p-1.5 rounded-lg z-text-muted z-ghost-btn cursor-pointer disabled:opacity-50"
               >
-                <span>
-                  {cancellingSelected
-                    ? "取消中..."
-                    : `取消排队 (${selectedQueuedCount})`}
-                </span>
+                <X size={13} />
               </button>
-            )}
-
-            {channelCfg.supportsProxyBinding && (
-              <button
-                type="button"
-                onClick={onOpenBulkProxy}
-                disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-              >
-                <Globe size={12} />
-                <span>修改代理</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onOpenBulkEdit}
-              disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-            >
-              <SlidersHorizontal size={12} />
-              <span>更多编辑</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenBulkDelete}
-              disabled={Boolean(bulkOperatingAction) || updatingProxy || loggingInKami}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 font-medium cursor-pointer disabled:opacity-50"
-            >
-              <Trash2 size={12} />
-              <span>删除</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onClearSelection}
-              disabled={Boolean(bulkOperatingAction) || loggingInKami || updatingProxy}
-              className="px-2 py-1 rounded-lg z-text-muted z-ghost-btn cursor-pointer"
-            >
-              取消选择
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

@@ -1,24 +1,18 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  Activity,
   Check,
   Dices,
   ExternalLink,
   Globe,
   Layers,
   Loader2,
-  Pause,
   Pencil,
-  Play,
-  ShieldAlert,
   Shuffle,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import type {
-  AccountActionType,
   AccountView,
   PoolStats,
   ProxyNodeStatus,
@@ -32,11 +26,9 @@ import {
 
 export type BulkProxyAssignMode = "fixed" | "random_multiport" | "distribute";
 
-export interface BulkEditModalProps {
+export interface BulkProxyModalProps {
   open: boolean;
-  tab: "state" | "proxy" | "danger";
   selectedCount: number;
-  supportsProxyBinding?: boolean;
   proxyNodes: ProxyNodeStatus[];
   activeProfile?: string;
   multiportEnabled?: boolean;
@@ -49,26 +41,20 @@ export interface BulkEditModalProps {
   nowMs?: number;
   bulkProxyUrl: string;
   updatingProxy: boolean;
-  bulkOperatingAction: string | null;
   isPlannedProvider: boolean;
-  onChangeTab: (tab: "state" | "proxy" | "danger") => void;
   onChangeProxyUrl: (url: string) => void;
-  onBulkAction: (action: AccountActionType) => void;
   onBulkProxyUpdate: (options?: {
     mode?: BulkProxyAssignMode;
     regions?: string[];
   }) => void;
   onEnableMultiport?: () => Promise<void>;
   onRefreshProxies?: () => Promise<void>;
-  onOpenBulkDelete: () => void;
   onClose: () => void;
 }
 
-export const BulkEditModal: React.FC<BulkEditModalProps> = ({
+export const BulkProxyModal: React.FC<BulkProxyModalProps> = ({
   open,
-  tab,
   selectedCount,
-  supportsProxyBinding = true,
   proxyNodes,
   activeProfile = "home",
   multiportEnabled = false,
@@ -81,15 +67,11 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   nowMs = Date.now(),
   bulkProxyUrl,
   updatingProxy,
-  bulkOperatingAction,
   isPlannedProvider,
-  onChangeTab,
   onChangeProxyUrl,
-  onBulkAction,
   onBulkProxyUpdate,
   onEnableMultiport,
   onRefreshProxies,
-  onOpenBulkDelete,
   onClose,
 }) => {
   const [assignMode, setAssignMode] = useState<BulkProxyAssignMode>(initialProxyMode);
@@ -152,7 +134,7 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   };
 
   if (!open) return null;
-  const busy = updatingProxy || Boolean(bulkOperatingAction);
+  const busy = updatingProxy;
 
   return (
     <div
@@ -161,16 +143,19 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
     >
       <div
         className="p-surface z-text rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4 text-xs"
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量修改出口代理"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between pb-3 border-b z-border">
           <div>
             <h3 className="text-sm font-semibold flex items-center gap-1.5">
-              <SlidersHorizontal size={15} />
-              <span>批量编辑与管理账号</span>
+              <Globe size={15} />
+              <span>批量修改出口代理</span>
             </h3>
             <p className="z-text-muted mt-0.5">
-              已选择 {selectedCount} 个账号进行批量操作
+              为已选的 {selectedCount} 个账号分配或切换粘性出口代理节点
             </p>
           </div>
           <button
@@ -178,103 +163,13 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
             disabled={busy}
             onClick={onClose}
             className="p-1 rounded-lg border z-border z-ghost-btn cursor-pointer"
-            aria-label="关闭批量编辑"
+            aria-label="关闭批量修改代理"
           >
             <X size={14} />
           </button>
         </div>
 
-        <div className="flex border-b z-border gap-4 font-medium">
-          {(
-            [
-              { k: "state", label: "状态与健康" },
-              ...(supportsProxyBinding ? [{ k: "proxy" as const, label: "出口代理绑定" }] : []),
-              { k: "danger", label: "清理与移除" },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.k}
-              type="button"
-              onClick={() => onChangeTab(t.k)}
-              className={`pb-2 -mb-px border-b-2 cursor-pointer transition-colors ${
-                tab === t.k
-                  ? t.k === "danger"
-                    ? "border-red-500 text-red-500"
-                    : "border-current z-text"
-                  : "border-transparent z-text-muted hover:z-text"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        {tab === "state" && (
-          <div className="space-y-2.5 py-1">
-            <div className="flex items-center justify-between p-3 rounded-xl border z-border">
-              <div>
-                <div className="font-medium flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
-                  <Play size={13} />
-                  <span>批量启用所选账号</span>
-                </div>
-                <p className="z-text-muted text-[11px] mt-0.5">
-                  清除冷却与限流标记，恢复选中的 {selectedCount} 个账号参与调度。
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onBulkAction("enable")}
-                className="px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium cursor-pointer shrink-0 disabled:opacity-50"
-              >
-                {bulkOperatingAction === "enable" ? "启用中..." : "立即启用"}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between p-3 rounded-xl border z-border">
-              <div>
-                <div className="font-medium flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
-                  <Pause size={13} />
-                  <span>批量停用所选账号</span>
-                </div>
-                <p className="z-text-muted text-[11px] mt-0.5">
-                  将所选账号标记为已停用，暂停分发请求。
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onBulkAction("disable")}
-                className="px-3 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 font-medium cursor-pointer shrink-0 disabled:opacity-50"
-              >
-                {bulkOperatingAction === "disable" ? "停用中..." : "立即停用"}
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between p-3 rounded-xl border z-border">
-              <div>
-                <div className="font-medium flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
-                  <Activity size={13} />
-                  <span>批量探测与测活</span>
-                </div>
-                <p className="z-text-muted text-[11px] mt-0.5">
-                  向所选账号并发发起上游健康检测并同步模型。
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onBulkAction("probe")}
-                className="px-3 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium cursor-pointer shrink-0 disabled:opacity-50"
-              >
-                {bulkOperatingAction === "probe" ? "测活中..." : "开始测活"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {tab === "proxy" && supportsProxyBinding && (
-          <div className="space-y-3 py-1">
+        <div className="space-y-3 py-1">
             {/* 当前激活 Profile 与 Mihomo 多端节点连通状态条 */}
             <div className="rounded-xl border z-border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ background: "var(--bg-input)" }}>
               <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -571,7 +466,15 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
               </div>
             )}
 
-            <div className="flex justify-end pt-2">
+            <div className="flex items-center justify-end gap-2 pt-3 border-t z-border">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onClose}
+                className="px-3.5 py-1.5 rounded-lg border z-border z-ghost-btn font-medium cursor-pointer"
+              >
+                取消
+              </button>
               <button
                 type="button"
                 disabled={
@@ -601,42 +504,6 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
               </button>
             </div>
           </div>
-        )}
-
-        {tab === "danger" && (
-          <div className="space-y-3 py-1">
-            <div className="p-3.5 rounded-xl border border-red-500/30 bg-red-500/5 space-y-2.5">
-              <div className="font-semibold text-red-600 dark:text-red-400 flex items-center gap-1.5">
-                <ShieldAlert size={14} />
-                <span>危险操作：彻底移除账号</span>
-              </div>
-              <p className="z-text-muted text-[11px] leading-relaxed">
-                从号池与持久化数据库中永久删除所选的 {selectedCount} 个账号凭据与配置，移除后无法撤销。
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenBulkDelete();
-                }}
-                className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium cursor-pointer"
-              >
-                前往确认批量移除 ({selectedCount} 个)
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="flex justify-end pt-2 border-t z-border">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onClose}
-            className="px-3.5 py-1.5 rounded-lg border z-border z-ghost-btn font-medium cursor-pointer"
-          >
-            关闭
-          </button>
-        </div>
       </div>
     </div>
   );
