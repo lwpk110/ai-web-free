@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -58,6 +59,7 @@ type MihomoLauncher struct {
 	configUsable       func(string) bool
 	processExists      func(ctx context.Context, runtimeDir, configPath string) (bool, error)
 	controllerPortBusy func(ctx context.Context, apiURL string) bool
+	prepareConfig      func(configPath, explicitIface string) (bool, error)
 	startProcess       func(exe, dir, config, extCtl string) (<-chan error, error)
 	controllerReady    func(context.Context, string, string) bool
 }
@@ -70,6 +72,7 @@ func NewMihomoLauncher() *MihomoLauncher {
 		configUsable:       isUsableLocalMihomoConfigPath,
 		processExists:      localMihomoProcessExists,
 		controllerPortBusy: controllerPortListening,
+		prepareConfig:      ReconcileMihomoConfigForLaunch,
 		startProcess:       startMihomoProcess,
 		controllerReady: func(ctx context.Context, apiURL, secret string) bool {
 			return CheckMihomoStatus(ctx, apiURL, secret, "", nil).Reachable
@@ -237,6 +240,10 @@ func isLoopbackController(rawURL string) bool {
 }
 
 func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath, expectedID string) MihomoLaunchStatus {
+	return l.StartWithInterface(ctx, apiURL, secret, configPath, expectedID, "")
+}
+
+func (l *MihomoLauncher) StartWithInterface(ctx context.Context, apiURL, secret, configPath, expectedID, explicitInterface string) MihomoLaunchStatus {
 	if !l.mu.TryLock() {
 		return l.busy(apiURL)
 	}
@@ -259,6 +266,13 @@ func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath, 
 		if err := saveMihomoSelection(l.selectionFile, mihomoSelectionRecord{SelectedID: st.SelectedID, CustomPath: st.CustomPath}); err != nil {
 			st.State, st.CanStart, st.Message = MihomoLaunchFailed, false, "无法保存默认 Mihomo 部署选择："+err.Error()
 			return st
+		}
+	}
+	if l.prepareConfig != nil {
+		if updated, err := l.prepareConfig(configPath, explicitInterface); err != nil {
+			log.Printf("[mihomo] reconcile outbound interface before launch failed (%s): %v", configPath, err)
+		} else if updated {
+			log.Printf("[mihomo] reconciled outbound interface-name/dns in %s before launch", configPath)
 		}
 	}
 	extCtl, _ := controllerHostPort(apiURL)

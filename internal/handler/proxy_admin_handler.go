@@ -913,7 +913,11 @@ func (h *AdminHandler) StartMihomo(c *gin.Context) {
 		return
 	}
 	apiURL, secret, cfgPath := h.mihomoSettings()
-	launch := h.mihomoLauncher.Start(c.Request.Context(), apiURL, secret, cfgPath, id)
+	ifaceName := ""
+	if h.cfg != nil {
+		ifaceName = strings.TrimSpace(h.cfg.MihomoInterfaceName)
+	}
+	launch := h.mihomoLauncher.StartWithInterface(c.Request.Context(), apiURL, secret, cfgPath, id, ifaceName)
 	code := http.StatusOK
 	if launch.State != proxy.MihomoLaunchStarting && launch.State != proxy.MihomoLaunchReady {
 		code = http.StatusConflict

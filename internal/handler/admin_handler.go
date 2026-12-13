@@ -1906,6 +1906,7 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		ConfigPath        string `json:"config_path"`
 		MihomoAPIURL      string `json:"mihomo_api_url"`
 		MihomoAPISecret   string `json:"mihomo_api_secret"`
+		InterfaceName     string `json:"interface_name"`
 		SyncIntervalHours *int   `json:"sync_interval_hours"`
 		WriteConfig       *bool  `json:"write_config"`
 		ReloadMihomo      *bool  `json:"reload_mihomo"`
@@ -1932,6 +1933,7 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		ConfigPath:      strings.TrimSpace(body.ConfigPath),
 		MihomoAPIURL:    strings.TrimSpace(body.MihomoAPIURL),
 		MihomoAPISecret: strings.TrimSpace(body.MihomoAPISecret),
+		InterfaceName:   strings.TrimSpace(body.InterfaceName),
 		WriteConfig:     true,
 		ReloadMihomo:    true,
 	}
@@ -1968,6 +1970,9 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		}
 		if opts.MihomoAPISecret == "" {
 			opts.MihomoAPISecret = h.cfg.MihomoAPISecret
+		}
+		if opts.InterfaceName == "" {
+			opts.InterfaceName = h.cfg.MihomoInterfaceName
 		}
 	}
 	if opts.TargetProfile == "" {
@@ -2062,6 +2067,9 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 			}
 			if strings.TrimSpace(body.MihomoAPISecret) != "" {
 				addOpt("MIHOMO_API_SECRET", body.MihomoAPISecret, true)
+			}
+			if strings.TrimSpace(body.InterfaceName) != "" {
+				addOpt("MIHOMO_INTERFACE_NAME", body.InterfaceName, false)
 			}
 			if body.SyncIntervalHours != nil && *body.SyncIntervalHours >= 0 {
 				addOpt("CLASH_SYNC_INTERVAL_HOURS", strconv.Itoa(*body.SyncIntervalHours), false)

@@ -73,6 +73,7 @@ type Config struct {
 	MihomoConfigPath           string
 	MihomoAPIURL               string
 	MihomoAPISecret            string
+	MihomoInterfaceName        string
 	ClashSyncIntervalHours     int
 	ProxyBreakerFailThreshold  int
 	ProxyBreakerCooldownSec    int
@@ -192,6 +193,7 @@ func Load() Config {
 		MihomoConfigPath:           getEnv("MIHOMO_CONFIG_PATH", DefaultMihomoConfigPath()),
 		MihomoAPIURL:               getEnv("MIHOMO_API_URL", "http://127.0.0.1:9090"),
 		MihomoAPISecret:            strings.TrimSpace(os.Getenv("MIHOMO_API_SECRET")),
+		MihomoInterfaceName:        strings.TrimSpace(os.Getenv("MIHOMO_INTERFACE_NAME")),
 		ClashSyncIntervalHours:     getIntEnv("CLASH_SYNC_INTERVAL_HOURS", 12),
 		ProxyBreakerFailThreshold:  getIntEnv("PROXY_BREAKER_FAIL_THRESHOLD", 3),
 		ProxyBreakerCooldownSec:    getIntEnv("PROXY_BREAKER_COOLDOWN_SEC", 60),

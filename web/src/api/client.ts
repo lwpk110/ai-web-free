@@ -322,6 +322,9 @@ export interface ClashSyncResult {
   mihomo_reloaded: boolean;
   reload_method?: string;
   reload_warning?: string;
+  interface_name?: string;
+  tun_bypass_active?: boolean;
+  tun_bypass_notice?: string;
   generated_config?: string;
   synced_at: string;
 }

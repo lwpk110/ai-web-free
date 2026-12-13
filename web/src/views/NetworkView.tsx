@@ -985,7 +985,9 @@ export const NetworkView: React.FC<{
         type: res.result.reload_warning ? "info" : "success",
         text: `Clash 多端口同步完成：入库 ${res.result.mapped_count} 个节点 (${res.result.start_port}..${res.result.end_port}) 至 [${res.result.target_profile}]${
           clashSaveSettings ? "，参数已回写系统配置中心" : ""
-        }${res.result.reload_warning ? `；Mihomo 重载提示：${res.result.reload_warning}` : ""}`,
+        }${res.result.tun_bypass_notice ? `；${res.result.tun_bypass_notice}` : ""}${
+          res.result.reload_warning ? `；Mihomo 重载提示：${res.result.reload_warning}` : ""
+        }`,
       });
       await loadProxies(res.result.target_profile || viewProfile);
       void refreshMihomo();

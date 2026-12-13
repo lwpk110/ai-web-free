@@ -182,6 +182,12 @@ export function explainProxyError(lastError?: string): ProxyErrorExplanation {
     return { kind: "waf", hint: "代理入口可达，但出口 IP 被 Cloudflare 风控拦截" };
   }
   if (lower.includes("upstream reachability failed")) {
+    if (lower.includes(": eof") || lower.includes("unexpected eof")) {
+      return {
+        kind: "upstream",
+        hint: "代理入口可达，但上游连接被中断（EOF）。若本机开启了 Clash Verge 等 TUN 代理，请重新同步或重启 Mihomo 以绑定物理出口网卡绕过嵌套代理",
+      };
+    }
     return { kind: "upstream", hint: "代理入口可达，但经该代理访问校验端点失败（出口不可用或网络受限）" };
   }
   return { kind: "", hint: "" };
