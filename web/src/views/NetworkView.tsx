@@ -32,6 +32,7 @@ import {
   deleteCustomProxyProfile,
   deleteProxyNode,
   fetchMihomoStatus,
+  startMihomo,
   fetchProxies,
   probeProxies,
   probeSingleProxyNode,
@@ -46,6 +47,7 @@ import {
   type ClashConfigSummary,
   type ClashSyncResult,
   type MihomoStatus,
+  type MihomoLaunchStatus,
   type ProxyBreakerPolicy,
   type ProxyNodeStatus,
   type ProxyProfileSummary,
@@ -233,6 +235,8 @@ export const NetworkView: React.FC<{
 
   // Multiport / Mihomo / Clash Sync states
   const [mihomoStatus, setMihomoStatus] = useState<MihomoStatus | null>(null);
+  const [mihomoLaunch, setMihomoLaunch] = useState<MihomoLaunchStatus | null>(null);
+  const [startingMihomo, setStartingMihomo] = useState(false);
   const mihomoStatusRef = useRef<MihomoStatus | null>(null);
   const [checkingMihomo, setCheckingMihomo] = useState<boolean>(false);
   const [togglingMultiport, setTogglingMultiport] = useState<boolean>(false);
@@ -364,12 +368,25 @@ export const NetworkView: React.FC<{
       const res = await fetchMihomoStatus();
       mihomoStatusRef.current = res.mihomo;
       setMihomoStatus(res.mihomo);
+      setMihomoLaunch(res.launch || null);
     } catch {
       // ignore
     } finally {
       setCheckingMihomo(false);
     }
   }, []);
+
+  const launchMihomo = useCallback(async () => {
+    setStartingMihomo(true);
+    try {
+      const res = await startMihomo();
+      setMihomoLaunch(res.launch);
+      setNotice({ type: "info", text: res.launch.message || "Mihomo 启动请求已提交" });
+      await refreshMihomo();
+    } catch (err: any) {
+      setNotice({ type: "error", text: err?.message || "启动 Mihomo 失败" });
+    } finally { setStartingMihomo(false); }
+  }, [refreshMihomo]);
 
   // 上一次判定 Mihomo 未运行时，在测活 / 切换等操作后重新检测，使用户启动 Mihomo 后提示条能自动消失
   const reconcileMihomoAfterAction = useCallback(() => {
@@ -1762,7 +1779,7 @@ export const NetworkView: React.FC<{
                     )}
                   </div>
                   <div className="text-[11px] z-text-muted mt-0.5">
-                    {mihomoStatus
+                    {mihomoStatus && mihomoLaunch?.supported
                       ? mihomoStatus.config_exists
                         ? `配置文件已就绪：${mihomoStatus.config_path}${
                             mihomoStatus.config_updated_at
@@ -1770,14 +1787,28 @@ export const NetworkView: React.FC<{
                               : ""
                           }`
                         : `配置文件尚未生成：${mihomoStatus.config_path || clashConfigPath}`
-                      : "点击右侧「检测 Mihomo 状态」校验本地控制器与配置文件"}
+                      : !mihomoStatus && "点击右侧「检测 Mihomo 状态」校验控制器连接"}
                     {mihomoStatus?.error ? ` · ${mihomoStatus.error}` : ""}
                   </div>
+                  {mihomoLaunch?.message && (
+                    <div className="text-[11px] break-words" role="status">{mihomoLaunch.message}</div>
+                  )}
                 </div>
               </div>
               <div className="font-mono-num text-[11px] z-text-sec shrink-0">
                 多端节点 {clashNodesInView.length} · 受影响绑定 {clashBoundCountInView} 号 · 手动备用节点{" "}
                 {manualNodesInView.length}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {mihomoLaunch?.supported && (
+                  <>
+                    {mihomoLaunch.executable && <code className="text-[10px] z-text-muted max-w-[260px] truncate" title={mihomoLaunch.executable}>{mihomoLaunch.executable}</code>}
+                    <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo()} disabled={startingMihomo || checkingMihomo || !mihomoLaunch.can_start}>
+                      {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
+                      {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

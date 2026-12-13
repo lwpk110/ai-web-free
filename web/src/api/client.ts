@@ -271,6 +271,17 @@ export interface MihomoStatus {
   error?: string;
 }
 
+export interface MihomoLaunchStatus {
+  state: string;
+  supported: boolean;
+  executable?: string;
+  config_path?: string;
+  working_dir?: string;
+  can_start: boolean;
+  message?: string;
+  checked_at: string;
+}
+
 export interface BoundAccountBrief {
   id: string;
   email: string;
@@ -1621,12 +1632,19 @@ export async function resetSingleProxyNode(
   return data;
 }
 
-export async function fetchMihomoStatus(): Promise<{ mihomo: MihomoStatus }> {
+export async function fetchMihomoStatus(): Promise<{ mihomo: MihomoStatus; launch?: MihomoLaunchStatus }> {
   const res = await adminFetch("/admin/api/v1/proxies/mihomo/status");
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Fetch Mihomo status failed: HTTP ${res.status}`);
   }
+  return data;
+}
+
+export async function startMihomo(): Promise<{ launch: MihomoLaunchStatus }> {
+  const res = await adminFetch("/admin/api/v1/proxies/mihomo/start", { method: "POST" });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error?.message || data?.launch?.message || `Start Mihomo failed: HTTP ${res.status}`);
   return data;
 }
 
