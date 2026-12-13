@@ -6,11 +6,89 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"ai-web-free/internal/accounts"
 )
+
+func TestGrokQuotaProbeFailureKeepsConfirmedQuota(t *testing.T) {
+	const marker = "never-publish-this-synthetic-value"
+	var challenge atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if challenge.Load() {
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, marker)
+			return
+		}
+		fmt.Fprintf(w, `{"imagePro":{"remaining":2,"message":%q}}`, marker)
+	}))
+	defer upstream.Close()
+	p := NewGrokProvider(nil, upstream.URL, "", accounts.PoolPolicy{})
+	p.AddAccounts([]string{"sso=quota-probe-test"}, false)
+	id := p.ImageQuotaSnapshots()[0].ID
+	changes, stop := p.SubscribeImageQuota()
+	defer stop()
+	refresh := func() (map[string]interface{}, error) {
+		t.Helper()
+		result, err := p.RefreshImageQuota(context.Background(), id)
+		select {
+		case <-changes:
+		default:
+			t.Fatal("quota update not published")
+		}
+		return result, err
+	}
+	if result, err := refresh(); err != nil || result["reason"] != "" {
+		t.Fatalf("initial result = %v; err = %v", result, err)
+	}
+	confirmed := p.ImageQuotaSnapshots()[0]
+	challenge.Store(true)
+	_, err := refresh()
+	got := p.ImageQuotaSnapshots()[0]
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403：Cloudflare") || strings.Contains(err.Error(), marker) || !got.ProbeFailed || got.Reason != err.Error() {
+		t.Fatalf("unexpected diagnostic: %v; snapshot: %+v", err, got)
+	}
+	if got.Available == nil || !*got.Available || got.Remaining == nil || *got.Remaining != 2 || !got.CheckedAt.Equal(*confirmed.CheckedAt) {
+		t.Fatalf("failure changed confirmed quota: %+v", got)
+	}
+	challenge.Store(false)
+	if _, err := refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.ImageQuotaSnapshots()[0]; got.ProbeFailed || got.Reason != "" {
+		t.Fatalf("successful refresh retained failed state: %+v", got)
+	}
+}
+
+func TestGrokQuotaDiagnosticClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status                      int
+		body, challengeHeader, want string
+	}{
+		{403, `<html>Cloudflare: Sorry, you have been blocked</html>`, "", "Cloudflare"},
+		{200, `<html>Challenge</html>`, "challenge", "Cloudflare"},
+		{401, `{"error":{"code":"invalid_token","message":"sensitive"}}`, "", "明确拒绝凭据"},
+		{403, `{"error":"session_expired"}`, "", "明确拒绝凭据"},
+		{401, `{"error":"unauthorized"}`, "", "无法确认凭据失效"},
+		{403, `{"message":"sensitive"}`, "", "无法确认凭据失效"},
+		{501, `Not Implemented`, "", "未实现此额度请求（Not Implemented）"},
+		{501, `{"code":12,"message":"Method Not Allowed: sensitive"}`, "", "额度接口不接受当前请求方法（Method Not Allowed）"},
+		{407, "", "", "代理要求认证"},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}}
+		resp.Header.Set("Cf-Mitigated", tc.challengeHeader)
+		if got := grokQuotaHTTPReason(resp, []byte(tc.body)); !strings.Contains(got, tc.want) || strings.Contains(got, "sensitive") {
+			t.Errorf("HTTP %d: got %q, want %q", tc.status, got, tc.want)
+		}
+	}
+	if got := grokQuotaNetworkReason(true, errors.New(`proxyconnect tcp: dial tcp sensitive: connection refused`)); got != "经代理请求失败：连接被拒绝" {
+		t.Errorf("proxy diagnostic: %q", got)
+	}
+}
 
 func TestGrokBackgroundProbeAndRequestPublishQuota(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

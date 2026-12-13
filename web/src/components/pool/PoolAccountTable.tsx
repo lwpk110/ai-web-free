@@ -1011,17 +1011,19 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                         )}
                         {activeProvider === "grok" && (() => {
                           const cooling = Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs;
-                          const status = cooling
+                          const status = acc.image_quota_probe_failed
+                            ? "探测失败"
+                            : cooling
                             ? "冷却中"
                             : acc.image_quota_available === undefined
                               ? acc.image_quota_checked_at ? "待复查" : "未探测"
                               : acc.image_quota_available ? "可用" : "无额度";
-                          const tone = status === "可用" ? "success" : status === "无额度" ? "danger" : status === "冷却中" ? "warn" : "muted";
+                          const tone = status === "可用" ? "success" : status === "无额度" ? "danger" : status === "冷却中" || status === "探测失败" ? "warn" : "muted";
                           const details = [
                             typeof acc.image_quota_remaining === "number" ? `剩余次数：${acc.image_quota_remaining}` : "剩余次数：未知",
                             acc.image_quota_reset_at ? `重置时间：${new Date(acc.image_quota_reset_at).toLocaleString()}` : "重置时间：未知",
                             `原因：${acc.image_quota_reason || "无"}`,
-                            acc.image_quota_checked_at ? `探测时间：${new Date(acc.image_quota_checked_at).toLocaleString()}` : "探测时间：未探测",
+                            acc.image_quota_checked_at ? `上次确认：${new Date(acc.image_quota_checked_at).toLocaleString()}` : "上次确认：无",
                             acc.image_quota_cooldown_until ? `冷却截止：${new Date(acc.image_quota_cooldown_until).toLocaleString()}` : "冷却截止：无",
                           ].join("\n");
                           return (
@@ -1031,7 +1033,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                                 borderColor: tone === "success" ? "var(--pill-success-border, var(--border))" : tone === "danger" ? "var(--pill-danger-border, var(--border))" : tone === "warn" ? "var(--pill-warn-border, var(--border))" : "var(--border)",
                                 background: tone === "success" ? "var(--pill-success-bg, transparent)" : tone === "danger" ? "var(--pill-danger-bg, transparent)" : tone === "warn" ? "var(--pill-warn-bg, transparent)" : "transparent",
                               }}>
-                                生图 {status}{typeof acc.image_quota_remaining === "number" ? ` · ${acc.image_quota_remaining}` : ""}
+                                生图 {status}{!acc.image_quota_probe_failed && typeof acc.image_quota_remaining === "number" ? ` · ${acc.image_quota_remaining}` : ""}
                               </span>
                             </div>
                           );

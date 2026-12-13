@@ -93,6 +93,7 @@ export const PoolConsole: React.FC<{
         image_quota_reset_at: quota.image_quota_reset_at,
         image_quota_checked_at: quota.image_quota_checked_at,
         image_quota_reason: quota.image_quota_reason,
+        image_quota_probe_failed: quota.image_quota_probe_failed,
         image_quota_cooldown_until: quota.image_quota_cooldown_until,
       };
     });
@@ -823,6 +824,7 @@ export const PoolConsole: React.FC<{
         type: "error",
         text: `操作失败: ${e?.message || "未知错误"}`,
       });
+      if (action === "refresh_quota") await loadData(true);
     } finally {
       setActionLoadingKey(null);
     }
@@ -831,20 +833,28 @@ export const PoolConsole: React.FC<{
   const handleRefreshAllGrokQuotas = async () => {
     const grokAccounts = accounts.filter((account) => account.status !== "disabled");
     setRefreshingAllGrokQuotas(true);
+    let available = 0;
+    let unavailable = 0;
     let failed = 0;
+    const reasons = new Map<string, number>();
     for (const account of grokAccounts) {
       setActionLoadingKey(`${account.id}:refresh_quota`);
       try {
-        await executeAccountAction("grok", account.id, "refresh_quota");
-      } catch {
+        const { result } = await executeAccountAction("grok", account.id, "refresh_quota");
+        if (typeof result?.available !== "boolean") throw new Error("未返回额度结果");
+        if (result.available) available += 1;
+        else unavailable += 1;
+      } catch (error) {
         failed += 1;
+        const reason = error instanceof Error ? error.message : "未知错误";
+        reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
       }
     }
     setActionLoadingKey(null);
     setRefreshingAllGrokQuotas(false);
     setNotice({
       type: failed ? "info" : "success",
-      text: `额度刷新已触发 ${grokAccounts.length - failed}/${grokAccounts.length} 个账号${failed ? `，${failed} 个失败` : ""}`,
+      text: `额度刷新 ${available + unavailable}/${grokAccounts.length} 成功（可用 ${available}，无额度 ${unavailable}）${failed ? `；失败 ${failed}：${Array.from(reasons, ([reason, count]) => `${reason} × ${count}`).join("；")}` : ""}`,
     });
     await loadData(true);
   };

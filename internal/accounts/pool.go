@@ -733,6 +733,7 @@ type AccountSnapshot struct {
 	ImageQuotaResetAt   string   `json:"image_quota_reset_at,omitempty"`
 	ImageQuotaCheckedAt string   `json:"image_quota_checked_at,omitempty"`
 	ImageQuotaReason    string   `json:"image_quota_reason,omitempty"`
+	QuotaProbeFailed    bool     `json:"image_quota_probe_failed,omitempty"`
 	Proxy               string   `json:"proxy"`
 	TLSProfile          string   `json:"tls_profile"`
 	TotalCalls          int64    `json:"total_calls"`

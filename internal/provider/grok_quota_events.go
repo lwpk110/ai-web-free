@@ -17,11 +17,19 @@ type GrokImageQuotaSnapshot struct {
 	ResetAt       *time.Time `json:"image_quota_reset_at,omitempty"`
 	CheckedAt     *time.Time `json:"image_quota_checked_at,omitempty"`
 	Reason        string     `json:"image_quota_reason,omitempty"`
+	ProbeFailed   bool       `json:"image_quota_probe_failed,omitempty"`
 	CooldownUntil *time.Time `json:"image_quota_cooldown_until,omitempty"`
 }
 
 func (a *grokAccount) imageQuotaLimited(now time.Time) bool {
 	return now.Before(a.ImageQuotaCooldownUntil) || (a.ImageQuotaAvailable != nil && !*a.ImageQuotaAvailable)
+}
+
+func (a *grokAccount) imageQuotaDisplayReason() string {
+	if a.imageQuotaProbeError != "" {
+		return a.imageQuotaProbeError
+	}
+	return a.ImageQuotaReason
 }
 
 func isGrokImagePlanLimit(detail string) bool {
@@ -40,6 +48,7 @@ func (p *GrokProvider) updateGrokCookieLocked(a *grokAccount, cookie string) {
 	a.imageQuotaLastAttempt = time.Time{}
 	a.ImageQuotaCooldownUntil = time.Time{}
 	a.ImageQuotaReason = ""
+	a.imageQuotaProbeError = ""
 	p.notifyImageQuotaLocked()
 }
 
@@ -52,6 +61,7 @@ func (p *GrokProvider) recordImageQuotaLimit(lease *grokAccountLease, detail str
 	}
 	now := time.Now()
 	a.ImageQuotaCheckedAt = now
+	a.imageQuotaProbeError = ""
 	a.ImageQuotaRemaining = nil
 	a.ImageQuotaResetAt = time.Time{}
 	if isGrokImagePlanLimit(detail) || (a.ImageQuotaAvailable != nil && !*a.ImageQuotaAvailable && isGrokImagePlanLimit(a.ImageQuotaReason)) {
@@ -99,7 +109,7 @@ func (p *GrokProvider) ImageQuotaSnapshots() []GrokImageQuotaSnapshot {
 	for _, a := range p.accounts {
 		out = append(out, GrokImageQuotaSnapshot{
 			ID: a.ID, Available: a.ImageQuotaAvailable, Remaining: a.ImageQuotaRemaining,
-			Reason: a.ImageQuotaReason, ResetAt: quotaTime(a.ImageQuotaResetAt),
+			Reason: a.imageQuotaDisplayReason(), ProbeFailed: a.imageQuotaProbeError != "", ResetAt: quotaTime(a.ImageQuotaResetAt),
 			CheckedAt: quotaTime(a.ImageQuotaCheckedAt), CooldownUntil: quotaTime(a.ImageQuotaCooldownUntil),
 		})
 	}
