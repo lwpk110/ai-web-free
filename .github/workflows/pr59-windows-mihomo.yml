@@ -3,14 +3,14 @@ name: PR 59 Windows Mihomo Acceptance
 on:
   pull_request:
     branches: [main]
-    types: [synchronize]
+    types: [opened, synchronize]
 
 permissions:
   contents: read
 
 jobs:
   windows-mihomo:
-    if: github.event.pull_request.number == 59 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'lwpk110/mihomo-local-launch'
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'validation/mihomo-windows-59'
     runs-on: windows-2022
     timeout-minutes: 20
     steps:

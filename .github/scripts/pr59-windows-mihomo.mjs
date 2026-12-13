@@ -69,7 +69,9 @@ try {
   const base = `http://127.0.0.1:${appPort.port}`;
   const ctl = `http://127.0.0.1:${ctlPort.port}`;
   const api = `${base}/admin/api/v1/proxies/mihomo`;
-  await writeFile(config, `allow-lan: false\nmode: direct\nexternal-controller: 127.0.0.1:${ctlPort.port}\nproxies: []\nproxy-groups: []\nrules: [MATCH,DIRECT]\n`);
+  await writeFile(config, `allow-lan: false\nmode: direct\nexternal-controller: 127.0.0.1:${ctlPort.port}\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n`);
+  run(exe, ['-t', '-d', deployment, '-f', config], { cwd: deployment, timeout: 30_000 });
+  console.log(`Official Mihomo ${version} configuration preflight passed`);
   await appPort.close();
   await ctlPort.close();
   app = spawn(appExe, [], {
@@ -110,11 +112,15 @@ try {
   ]);
   assert.equal(clicked.status(), 200);
   assert.equal((await clicked.json()).launch.state, 'starting');
+  console.log('Browser click returned HTTP 200 / starting');
+  const launched = await poll('Windows Mihomo child', () => mihomo().find((p) => p.ParentProcessId === app.pid && p.ExecutablePath?.toLowerCase() === exe.toLowerCase()));
+  console.log(`Observed launched Windows PID ${launched.ProcessId}`);
   const runningVersion = await poll('Mihomo /version', () => json(`${ctl}/version`));
   assert.equal(runningVersion.version, version);
   const active = mihomo();
   assert.equal(active.length, 1);
   const pid = active[0].ProcessId;
+  assert.equal(pid, launched.ProcessId);
   assert.equal(active[0].ParentProcessId, app.pid);
   assert.equal(active[0].ExecutablePath.toLowerCase(), exe.toLowerCase());
   assert.equal(owner(ctlPort.port), pid);
@@ -133,6 +139,16 @@ try {
   assert.deepEqual(mihomo().map((p) => p.ProcessId), [pid]);
   assert.equal(owner(ctlPort.port), pid);
   console.log(`Two repeated POSTs returned controller_ready; the only Mihomo PID remains ${pid}`);
+} catch (error) {
+  if (app?.pid) {
+    try {
+      const childPids = mihomo().filter((p) => p.ParentProcessId === app.pid && p.ExecutablePath?.toLowerCase() === exe.toLowerCase()).map((p) => p.ProcessId);
+      console.error('Failure snapshot:', JSON.stringify({ appPid: app.pid, appExitCode: app.exitCode, childPids }));
+    } catch {
+      console.error('Failure snapshot unavailable: Windows process query failed');
+    }
+  }
+  throw error;
 } finally {
   try {
     await browser?.close();
