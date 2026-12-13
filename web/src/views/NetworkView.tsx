@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { mihomoStartupSignal, waitForMihomo } from "../lib/mihomoStartup";
 import {
   Activity,
   AlertTriangle,
@@ -32,7 +33,7 @@ import {
   deleteCustomProxyProfile,
   deleteProxyNode,
   fetchMihomoStatus,
-  startMihomo,
+  selectMihomoDeployment,
   fetchProxies,
   probeProxies,
   probeSingleProxyNode,
@@ -237,6 +238,11 @@ export const NetworkView: React.FC<{
   const [mihomoStatus, setMihomoStatus] = useState<MihomoStatus | null>(null);
   const [mihomoLaunch, setMihomoLaunch] = useState<MihomoLaunchStatus | null>(null);
   const [startingMihomo, setStartingMihomo] = useState(false);
+  const [selectingMihomo, setSelectingMihomo] = useState(false);
+  const [mihomoStatusError, setMihomoStatusError] = useState("");
+  const [mihomoAction, setMihomoAction] = useState<{ error?: boolean; text: string } | null>(null);
+  const mihomoRequestInFlight = useRef(false);
+  const mihomoUnmount = useRef<AbortController | null>(null);
   const mihomoStatusRef = useRef<MihomoStatus | null>(null);
   const [checkingMihomo, setCheckingMihomo] = useState<boolean>(false);
   const [togglingMultiport, setTogglingMultiport] = useState<boolean>(false);
@@ -362,31 +368,72 @@ export const NetworkView: React.FC<{
     }
   }, []);
 
-  const refreshMihomo = useCallback(async () => {
-    setCheckingMihomo(true);
-    try {
-      const res = await fetchMihomoStatus();
-      mihomoStatusRef.current = res.mihomo;
-      setMihomoStatus(res.mihomo);
-      setMihomoLaunch(res.launch || null);
-    } catch {
-      // ignore
-    } finally {
-      setCheckingMihomo(false);
-    }
+  useEffect(() => {
+    const controller = new AbortController();
+    mihomoUnmount.current = controller;
+    return () => controller.abort();
   }, []);
 
-  const launchMihomo = useCallback(async () => {
-    setStartingMihomo(true);
+  const applyMihomoStatus = useCallback((res: Awaited<ReturnType<typeof fetchMihomoStatus>>) => {
+    mihomoStatusRef.current = res.mihomo;
+    setMihomoStatus(res.mihomo);
+    setMihomoLaunch(res.launch || null);
+    setMihomoStatusError("");
+  }, []);
+
+  const refreshMihomo = useCallback(async () => {
+    if (mihomoRequestInFlight.current) return;
+    mihomoRequestInFlight.current = true;
+    setCheckingMihomo(true);
+    const unmount = mihomoUnmount.current?.signal;
     try {
-      const res = await startMihomo();
-      setMihomoLaunch(res.launch);
-      setNotice({ type: "info", text: res.launch.message || "Mihomo 启动请求已提交" });
+      applyMihomoStatus(await fetchMihomoStatus(AbortSignal.any([AbortSignal.timeout(8_000), ...(unmount ? [unmount] : [])])));
+    } catch (err) {
+      if (!unmount?.aborted) setMihomoStatusError(err instanceof Error && err.name === "TimeoutError" ? "检测 Mihomo 状态超时" : `无法取得 Mihomo 状态：${err instanceof Error ? err.message : "未知错误"}`);
+    } finally {
+      mihomoRequestInFlight.current = false;
+      setCheckingMihomo(false);
+    }
+  }, [applyMihomoStatus]);
+
+  const launchMihomo = useCallback(async (id: string) => {
+    if (!id || mihomoRequestInFlight.current) return;
+    mihomoRequestInFlight.current = true;
+    setStartingMihomo(true);
+    setMihomoAction({ text: "正在请求启动 Mihomo，等待控制器就绪…" });
+    const deadline = mihomoStartupSignal();
+    const unmount = mihomoUnmount.current?.signal;
+    const signal = unmount ? AbortSignal.any([deadline, unmount]) : deadline;
+    try {
+      await waitForMihomo(id, signal, applyMihomoStatus);
+      setMihomoAction({ text: "Mihomo Controller 已就绪" });
+    } catch (err) {
+      if (!unmount?.aborted) {
+        setMihomoAction({ error: true, text: deadline.aborted ? "等待 Mihomo Controller 就绪超时，请检查状态或日志" : err instanceof Error ? err.message : "启动 Mihomo 失败" });
+        setMihomoStatusError("请重新检测 Mihomo 状态后再操作");
+      }
+    } finally {
+      mihomoRequestInFlight.current = false;
+      setStartingMihomo(false);
+    }
+  }, [applyMihomoStatus]);
+
+  const saveMihomoDeployment = async (id: string) => {
+    if (!id || mihomoRequestInFlight.current) return;
+    mihomoRequestInFlight.current = true;
+    setSelectingMihomo(true);
+    setMihomoAction({ text: "正在保存 Mihomo 部署…" });
+    try {
+      await selectMihomoDeployment(id);
+      setMihomoAction({ text: "Mihomo 部署已保存" });
+    } catch (err) {
+      setMihomoAction({ error: true, text: err instanceof Error ? err.message : "保存 Mihomo 部署失败" });
+    } finally {
+      mihomoRequestInFlight.current = false;
+      setSelectingMihomo(false);
       await refreshMihomo();
-    } catch (err: any) {
-      setNotice({ type: "error", text: err?.message || "启动 Mihomo 失败" });
-    } finally { setStartingMihomo(false); }
-  }, [refreshMihomo]);
+    }
+  };
 
   // 上一次判定 Mihomo 未运行时，在测活 / 切换等操作后重新检测，使用户启动 Mihomo 后提示条能自动消失
   const reconcileMihomoAfterAction = useCallback(() => {
@@ -992,6 +1039,14 @@ export const NetworkView: React.FC<{
   // 当前 Profile 含 Clash 多端口节点且 Mihomo Controller 已检测为不可达时，在节点列表上方给出明确提示
   const mihomoDown = clashNodesInView.length > 0 && isMihomoUnreachable(mihomoStatus);
   const multiportRange = describeMultiportRange(clashNodesInView);
+  const mihomoBusy = checkingMihomo || startingMihomo || selectingMihomo;
+  const mihomoCandidates = mihomoLaunch?.candidates ?? [];
+  const selectedDeployment = mihomoCandidates.find(({ id }) => id === mihomoLaunch?.selected_id);
+  const disableMihomoStart = startingMihomo ? "正在等待控制器就绪"
+    : selectingMihomo ? "正在保存部署"
+    : checkingMihomo ? "正在检测状态"
+    : mihomoStatusError ? "请重新检测状态"
+    : !mihomoLaunch?.can_start || !selectedDeployment ? mihomoLaunch?.message || "尚未确认可以启动" : "";
 
   return (
     <div className="space-y-4 pb-10">
@@ -1435,7 +1490,7 @@ export const NetworkView: React.FC<{
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={checkingMihomo}
+                  disabled={mihomoBusy}
                   onClick={() => void refreshMihomo()}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 font-medium cursor-pointer hover:bg-amber-500/20 disabled:opacity-50"
                 >
@@ -1790,7 +1845,7 @@ export const NetworkView: React.FC<{
                       : !mihomoStatus && "点击右侧「检测 Mihomo 状态」校验控制器连接"}
                     {mihomoStatus?.error ? ` · ${mihomoStatus.error}` : ""}
                   </div>
-                  {mihomoLaunch?.message && (
+                  {mihomoLaunch?.message && !mihomoLaunch.supported && (
                     <div className="text-[11px] break-words" role="status">{mihomoLaunch.message}</div>
                   )}
                 </div>
@@ -1799,16 +1854,30 @@ export const NetworkView: React.FC<{
                 多端节点 {clashNodesInView.length} · 受影响绑定 {clashBoundCountInView} 号 · 手动备用节点{" "}
                 {manualNodesInView.length}
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex max-w-full flex-col items-start gap-1">
                 {mihomoLaunch?.supported && (
                   <>
-                    {mihomoLaunch.executable && <code className="text-[10px] z-text-muted max-w-[260px] truncate" title={mihomoLaunch.executable}>{mihomoLaunch.executable}</code>}
-                    <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo()} disabled={startingMihomo || checkingMihomo || !mihomoLaunch.can_start}>
+                    <label className="flex flex-col gap-1 text-xs min-w-0">
+                      可信 Mihomo 部署
+                      <select className="z-surface border z-border rounded px-2 py-1 w-full" value={selectedDeployment?.id ?? ""}
+                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
+                        onChange={(event) => void saveMihomoDeployment(event.target.value)}>
+                        <option value="" disabled>{mihomoLaunch.selected_id ? "已选部署不可用" : "请选择部署"}</option>
+                        {mihomoCandidates.map(({ id, path }) => <option key={id} value={id}>{path}</option>)}
+                      </select>
+                    </label>
+                    {selectedDeployment && <code className="text-[11px] break-all">{selectedDeployment.path}</code>}
+                    {!mihomoLaunch.can_select && mihomoLaunch.select_reason && <p className="text-[11px]">{mihomoLaunch.select_reason}</p>}
+                    <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo(selectedDeployment?.id ?? "")} disabled={!!disableMihomoStart || !selectedDeployment}
+                      aria-describedby={disableMihomoStart ? "mihomo-start-reason" : undefined}>
                       {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
                       {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
                     </button>
+                    {disableMihomoStart && <p id="mihomo-start-reason" className="text-[11px] break-words">{disableMihomoStart}</p>}
                   </>
                 )}
+                {mihomoStatusError && <p role="alert" className="text-xs break-words">{mihomoStatusError}</p>}
+                {mihomoAction && <p role={mihomoAction.error ? "alert" : "status"} className="text-xs break-words">{mihomoAction.text}</p>}
               </div>
             </div>
           </div>

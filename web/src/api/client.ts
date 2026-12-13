@@ -278,6 +278,10 @@ export interface MihomoLaunchStatus {
   config_path?: string;
   working_dir?: string;
   can_start: boolean;
+  candidates?: { id: string; path: string }[];
+  selected_id?: string;
+  can_select: boolean;
+  select_reason?: string;
   message?: string;
   checked_at: string;
 }
@@ -1760,20 +1764,30 @@ export async function resetSingleProxyNode(
   return data;
 }
 
-export async function fetchMihomoStatus(): Promise<{ mihomo: MihomoStatus; launch?: MihomoLaunchStatus }> {
-  const res = await adminFetch("/admin/api/v1/proxies/mihomo/status");
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Fetch Mihomo status failed: HTTP ${res.status}`);
+async function mihomoRequest<T>(route: string, action: string, init?: RequestInit): Promise<T> {
+  const res = await adminFetch(`/admin/api/v1/proxies/mihomo/${route}`, init);
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data == null) {
+    const reason = data?.error?.message || data?.launch?.message || (res.ok ? "响应不是有效 JSON" : "");
+    throw new Error(`${action}：失败（HTTP ${res.status}）${reason ? `：${reason}` : ""}`);
   }
   return data;
 }
 
-export async function startMihomo(): Promise<{ launch: MihomoLaunchStatus }> {
-  const res = await adminFetch("/admin/api/v1/proxies/mihomo/start", { method: "POST" });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || data?.launch?.message || `Start Mihomo failed: HTTP ${res.status}`);
-  return data;
+export function fetchMihomoStatus(signal?: AbortSignal): Promise<{ mihomo: MihomoStatus; launch?: MihomoLaunchStatus }> {
+  return mihomoRequest("status", "检测 Mihomo 状态", { signal, cache: "no-store" });
+}
+
+export function startMihomo(id: string, signal?: AbortSignal): Promise<{ launch: MihomoLaunchStatus }> {
+  return mihomoRequest("start", "启动 Mihomo", {
+    method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }),
+  });
+}
+
+export function selectMihomoDeployment(id: string): Promise<{ ok: boolean }> {
+  return mihomoRequest("selection", "保存 Mihomo 部署", {
+    method: "PUT", signal: AbortSignal.timeout(8_000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }),
+  });
 }
 
 export async function toggleMultiportProxies(params: {

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/proxy"
+	"ai-web-free/middlewares"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -882,9 +885,31 @@ func (h *AdminHandler) ResetAllCoolingProxies(c *gin.Context) {
 
 // GetMihomoStatus 检测本机 Mihomo External Controller 运行状态与配置文件状态。
 func (h *AdminHandler) GetMihomoStatus(c *gin.Context) {
-	apiURL := "http://127.0.0.1:9090"
-	secret := ""
-	cfgPath := "/etc/mihomo/config.yaml"
+	apiURL, secret, cfgPath := h.mihomoSettings()
+	status := proxy.CheckMihomoStatus(c.Request.Context(), apiURL, secret, cfgPath, nil)
+	launch := proxy.MihomoLaunchStatus{State: proxy.MihomoLaunchUnsupported, Message: mihomoAdminRequired}
+	if h.hasMihomoAdminToken() {
+		launch = h.mihomoLauncher.StatusWithProbe(c.Request.Context(), apiURL, cfgPath, status.Reachable)
+	}
+	c.JSON(http.StatusOK, gin.H{"mihomo": status, "launch": launch})
+}
+
+const mihomoAdminRequired = "请在服务端配置 ADMIN_TOKEN 后使用 Mihomo 启动和部署选择"
+
+func (h *AdminHandler) hasMihomoAdminToken() bool {
+	return h.cfg != nil && strings.TrimSpace(h.cfg.AdminToken) != ""
+}
+
+func (h *AdminHandler) requireMihomoAdmin(c *gin.Context) bool {
+	if h.hasMihomoAdminToken() && middlewares.MatchAdminToken(h.cfg.AdminToken, middlewares.ExtractAdminToken(c)) {
+		return true
+	}
+	c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"message": mihomoAdminRequired}})
+	return false
+}
+
+func (h *AdminHandler) mihomoSettings() (apiURL, secret, cfgPath string) {
+	apiURL, cfgPath = "http://127.0.0.1:9090", "/etc/mihomo/config.yaml"
 	if h.cfg != nil {
 		if strings.TrimSpace(h.cfg.MihomoAPIURL) != "" {
 			apiURL = h.cfg.MihomoAPIURL
@@ -894,40 +919,54 @@ func (h *AdminHandler) GetMihomoStatus(c *gin.Context) {
 			cfgPath = h.cfg.MihomoConfigPath
 		}
 	}
-	status := proxy.CheckMihomoStatus(c.Request.Context(), apiURL, secret, cfgPath, nil)
-	launch := h.mihomoLauncher.Status(c.Request.Context(), apiURL, secret, cfgPath)
-	if status.Reachable {
-		launch.State = proxy.MihomoLaunchReady
-		launch.CanStart = false
-		launch.Message = "Mihomo Controller 已就绪"
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"mihomo": status,
-		"launch": launch,
-	})
+	return
 }
 
 // StartMihomo starts the trusted local Windows deployment once after a final status recheck.
 func (h *AdminHandler) StartMihomo(c *gin.Context) {
-	if h.mihomoLauncher == nil {
-		h.mihomoLauncher = proxy.NewMihomoLauncher()
+	if !h.requireMihomoAdmin(c) {
+		return
 	}
-	apiURL, secret, cfgPath := "http://127.0.0.1:9090", "", "/etc/mihomo/config.yaml"
-	if h.cfg != nil {
-		if strings.TrimSpace(h.cfg.MihomoAPIURL) != "" {
-			apiURL = h.cfg.MihomoAPIURL
-		}
-		secret = h.cfg.MihomoAPISecret
-		if strings.TrimSpace(h.cfg.MihomoConfigPath) != "" {
-			cfgPath = h.cfg.MihomoConfigPath
-		}
+	id, ok := readMihomoCandidateID(c)
+	if !ok {
+		return
 	}
-	launch := h.mihomoLauncher.Start(c.Request.Context(), apiURL, secret, cfgPath)
+	apiURL, secret, cfgPath := h.mihomoSettings()
+	launch := h.mihomoLauncher.Start(c.Request.Context(), apiURL, secret, cfgPath, id)
 	code := http.StatusOK
-	if launch.State == proxy.MihomoLaunchFailed {
+	if launch.State != proxy.MihomoLaunchStarting && launch.State != proxy.MihomoLaunchReady {
 		code = http.StatusConflict
 	}
 	c.JSON(code, gin.H{"launch": launch})
+}
+
+func (h *AdminHandler) SelectMihomoDeployment(c *gin.Context) {
+	if !h.requireMihomoAdmin(c) {
+		return
+	}
+	id, ok := readMihomoCandidateID(c)
+	if !ok {
+		return
+	}
+	apiURL, secret, cfgPath := h.mihomoSettings()
+	if err := h.mihomoLauncher.Select(c.Request.Context(), apiURL, secret, cfgPath, id); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func readMihomoCandidateID(c *gin.Context) (string, bool) {
+	var input struct {
+		ID string `json:"id"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1024))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || input.ID == "" || decoder.Decode(new(any)) != io.EOF {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "仅接受 Mihomo 部署候选 ID"}})
+		return "", false
+	}
+	return input.ID, true
 }
 
 // ToggleMultiportProxies 显式启用或停用指定 Profile 的多端代理池（Clash/Mihomo 多端口节点），并处理跨渠道绑定迁移。
