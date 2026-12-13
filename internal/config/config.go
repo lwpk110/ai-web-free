@@ -2,6 +2,8 @@ package config
 
 import (
 	"os"
+	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -187,7 +189,7 @@ func Load() Config {
 		ClashMultiportMax:          getIntEnv("CLASH_MULTIPORT_MAX", 40),
 		ClashExcludeRegex:          getEnv("CLASH_EXCLUDE_REGEX", `(?i)(剩余|流量|到期|官网|重置|群|套餐|网址|失联|维护|测试|CN|中国|HK|香港|MO|澳门|RU|俄罗斯|BY|白俄罗斯|IR|伊朗|KP|朝鲜)`),
 		ClashPriorityRegions:       getEnv("CLASH_PRIORITY_REGIONS", "US,JP,SG,TW,KR,DE,UK,NL,CA,AU"),
-		MihomoConfigPath:           getEnv("MIHOMO_CONFIG_PATH", "/etc/mihomo/config.yaml"),
+		MihomoConfigPath:           getEnv("MIHOMO_CONFIG_PATH", DefaultMihomoConfigPath()),
 		MihomoAPIURL:               getEnv("MIHOMO_API_URL", "http://127.0.0.1:9090"),
 		MihomoAPISecret:            strings.TrimSpace(os.Getenv("MIHOMO_API_SECRET")),
 		ClashSyncIntervalHours:     getIntEnv("CLASH_SYNC_INTERVAL_HOURS", 12),
@@ -208,6 +210,80 @@ func NormalizeProfile(raw string) string {
 		return "home"
 	}
 	return p
+}
+
+// DefaultMihomoConfigPath 返回当前操作系统的默认 Mihomo 配置文件路径：
+// Windows 默认 data/mihomo.yaml（经 RuntimePaths 锚定至 <DataRoot>\data\mihomo.yaml），
+// Linux/macOS 等类 Unix 系统保持 /etc/mihomo/config.yaml。
+func DefaultMihomoConfigPath() string {
+	return defaultMihomoConfigPathForOS(runtime.GOOS)
+}
+
+func defaultMihomoConfigPathForOS(goos string) string {
+	if goos == "windows" {
+		return "data/mihomo.yaml"
+	}
+	return "/etc/mihomo/config.yaml"
+}
+
+// IsPOSIXDriveRelativeOnWindows 判断路径是否为 Windows 上无盘符的 POSIX 根路径（如 /etc/mihomo/config.yaml）。
+// 在 Windows 上这类路径会隐式解析到当前工作目录所在盘符（例如 D:\etc\mihomo\config.yaml），不应视为本地有效配置路径。
+func IsPOSIXDriveRelativeOnWindows(raw string) bool {
+	return isPOSIXDriveRelativeForOS(runtime.GOOS, raw)
+}
+
+func isPOSIXDriveRelativeForOS(goos, raw string) bool {
+	if goos != "windows" {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+		return false
+	}
+	return strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`)
+}
+
+// ResolveMihomoConfigPath 将 Mihomo 配置文件路径解析为当前平台安全可用的本地路径：
+// - Windows 下空路径或 Linux 风格路径（如 /etc/mihomo/config.yaml）自动回退到 data/mihomo.yaml；
+// - 相对路径在提供 dataRoot 时锚定到 dataRoot。
+func ResolveMihomoConfigPath(rawPath, dataRoot string) string {
+	return resolveMihomoConfigPathForOS(runtime.GOOS, rawPath, dataRoot)
+}
+
+func resolveMihomoConfigPathForOS(goos, rawPath, dataRoot string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || isPOSIXDriveRelativeForOS(goos, trimmed) {
+		trimmed = defaultMihomoConfigPathForOS(goos)
+	}
+	if goos != "windows" && strings.HasPrefix(trimmed, "/") {
+		return path.Clean(trimmed)
+	}
+	root := strings.TrimSpace(dataRoot)
+	if root != "" {
+		if goos == "windows" {
+			if !isWindowsAbsPath(trimmed) {
+				return filepath.Join(filepath.Clean(root), filepath.FromSlash(trimmed))
+			}
+			return filepath.Clean(trimmed)
+		}
+		if !filepath.IsAbs(trimmed) {
+			return filepath.Join(filepath.Clean(root), trimmed)
+		}
+	}
+	if goos == "windows" {
+		return filepath.Clean(filepath.FromSlash(trimmed))
+	}
+	return filepath.Clean(trimmed)
+}
+
+func isWindowsAbsPath(p string) bool {
+	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
 }
 
 func getEnv(key, defaultVal string) string {

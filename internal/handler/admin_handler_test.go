@@ -453,6 +453,45 @@ func TestMihomoSelectionCustomPathAndStartFlowWithoutAdminTokenWindows(t *testin
 	}
 }
 
+func TestMihomoStatusResolvesWindowsDefaultConfigPathInsteadOfPOSIX(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only Mihomo default config path test")
+	}
+	gin.SetMode(gin.TestMode)
+	base := t.TempDir()
+	wantCfg := filepath.Join(base, "data", "mihomo.yaml")
+
+	router := RegisterRouterWithDeps(RouterDeps{
+		AccountPool: accounts.NewPool(nil),
+		ProxyPool:   proxy.NewPool(nil),
+		Config: &config.Config{
+			DataRoot:         base,
+			MihomoAPIURL:     "http://127.0.0.1:9",
+			MihomoConfigPath: "/etc/mihomo/config.yaml",
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/v1/proxies/mihomo/status", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Mihomo proxy.MihomoStatus       `json:"mihomo"`
+		Launch proxy.MihomoLaunchStatus `json:"launch"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if resp.Mihomo.ConfigPath != wantCfg || resp.Launch.ConfigPath != wantCfg {
+		t.Fatalf("expected Windows fallback config path %q, got mihomo=%q launch=%q", wantCfg, resp.Mihomo.ConfigPath, resp.Launch.ConfigPath)
+	}
+	if resp.Mihomo.ConfigExists {
+		t.Fatalf("expected config_exists=false before %q is created, got true", wantCfg)
+	}
+}
+
 func TestBulkUpdateAccountProxyRebindsSelectedAccounts(t *testing.T) {
 	router, pool, _, auditLog := setupTestAdminRouter(t, "", []string{
 		"http://127.0.0.1:8888",

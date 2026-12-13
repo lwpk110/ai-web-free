@@ -250,7 +250,22 @@ func (l *MihomoLauncher) SelectPath(ctx context.Context, apiURL, secret, configP
 		return st, fmt.Errorf("无法保存 Mihomo 可执行文件路径: %w", err)
 	}
 	l.lastState, l.lastMessage = "", ""
-	updated := l.status(ctx, apiURL, configPath, func() bool { return false })
+	updated := MihomoLaunchStatus{
+		Supported:  true,
+		CheckedAt:  st.CheckedAt,
+		ConfigPath: configPath,
+		CanSelect:  l.selectionFile != "",
+	}
+	selectionReason := l.resolveSelection(&updated, configPath)
+	updated.State = MihomoLaunchNotRunning
+	if selectionReason != "" {
+		updated.State = MihomoLaunchNotFound
+		updated.Message = selectionReason
+	} else if configPath == "" || !l.configUsable(configPath) {
+		updated.Message = "Mihomo 配置文件尚未生成，请先在下方同步订阅生成配置"
+	} else {
+		updated.CanStart = true
+	}
 	return updated, nil
 }
 

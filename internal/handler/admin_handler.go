@@ -1668,12 +1668,14 @@ func (h *AdminHandler) buildClashConfigSummary() gin.H {
 	maxPorts := 40
 	excludeRegex := proxy.DefaultClashExcludeRegex
 	priorityRegions := proxy.DefaultClashPriorityRegions
-	configPath := "/etc/mihomo/config.yaml"
+	rawConfigPath := ""
+	dataRoot := ""
 	mihomoAPI := "http://127.0.0.1:9090"
 	mihomoSecretConfigured := false
 	syncIntervalHours := 12
 
 	if h.cfg != nil {
+		dataRoot = h.cfg.DataRoot
 		if raw := strings.TrimSpace(h.cfg.ClashSubURL); raw != "" {
 			subConfigured = true
 			if len(raw) > 24 {
@@ -1701,7 +1703,7 @@ func (h *AdminHandler) buildClashConfigSummary() gin.H {
 			priorityRegions = h.cfg.ClashPriorityRegions
 		}
 		if h.cfg.MihomoConfigPath != "" {
-			configPath = h.cfg.MihomoConfigPath
+			rawConfigPath = h.cfg.MihomoConfigPath
 		}
 		if h.cfg.MihomoAPIURL != "" {
 			mihomoAPI = h.cfg.MihomoAPIURL
@@ -1709,6 +1711,7 @@ func (h *AdminHandler) buildClashConfigSummary() gin.H {
 		mihomoSecretConfigured = strings.TrimSpace(h.cfg.MihomoAPISecret) != ""
 		syncIntervalHours = h.cfg.ClashSyncIntervalHours
 	}
+	configPath := config.ResolveMihomoConfigPath(rawConfigPath, dataRoot)
 
 	h.clashMu.RLock()
 	lastSync := h.lastClashSync
@@ -1933,7 +1936,9 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		ReloadMihomo:    true,
 	}
 
+	dataRoot := ""
 	if h.cfg != nil {
+		dataRoot = h.cfg.DataRoot
 		if opts.SubURL == "" {
 			opts.SubURL = h.cfg.ClashSubURL
 		}
@@ -1969,6 +1974,7 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		opts.TargetProfile = "vps"
 	}
 	opts.TargetProfile = db.NormalizeProfileName(opts.TargetProfile)
+	opts.ConfigPath = config.ResolveMihomoConfigPath(opts.ConfigPath, dataRoot)
 	if body.WriteConfig != nil {
 		opts.WriteConfig = *body.WriteConfig
 	}
@@ -2049,7 +2055,7 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 				addOpt("CLASH_PRIORITY_REGIONS", body.PriorityRegions, false)
 			}
 			if strings.TrimSpace(body.ConfigPath) != "" {
-				addOpt("MIHOMO_CONFIG_PATH", body.ConfigPath, false)
+				addOpt("MIHOMO_CONFIG_PATH", config.ResolveMihomoConfigPath(body.ConfigPath, dataRoot), false)
 			}
 			if strings.TrimSpace(body.MihomoAPIURL) != "" {
 				addOpt("MIHOMO_API_URL", body.MihomoAPIURL, false)

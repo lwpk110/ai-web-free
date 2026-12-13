@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { mihomoStartupSignal, waitForMihomo } from "../lib/mihomoStartup";
+import {
+  formatMihomoDiagnostic,
+  getMihomoStartControlState,
+  mihomoStartupSignal,
+  saveAndWaitForMihomo,
+} from "../lib/mihomoStartup";
 import {
   Activity,
   AlertTriangle,
@@ -263,7 +268,7 @@ export const NetworkView: React.FC<{
   const [clashExcludeRegex, setClashExcludeRegex] = useState<string>(
     "(?i)(剩余|流量|到期|官网|重置|群|套餐|网址|失联|维护|测试|CN|中国|HK|香港|MO|澳门|RU|俄罗斯|BY|白俄罗斯|IR|伊朗|KP|朝鲜)"
   );
-  const [clashConfigPath, setClashConfigPath] = useState<string>("/etc/mihomo/config.yaml");
+  const [clashConfigPath, setClashConfigPath] = useState<string>("");
   const [clashMihomoAPI, setClashMihomoAPI] = useState<string>("http://127.0.0.1:9090");
   const [clashMihomoSecret, setClashMihomoSecret] = useState<string>("");
   const [clashSyncInterval, setClashSyncInterval] = useState<number>(12);
@@ -405,32 +410,70 @@ export const NetworkView: React.FC<{
     }
   }, [applyMihomoStatus]);
 
-  const launchMihomo = useCallback(async (id: string) => {
-    if (!id || mihomoRequestInFlight.current) return;
+  const launchMihomo = useCallback(async () => {
+    if (mihomoRequestInFlight.current) return;
     mihomoRequestInFlight.current = true;
     setStartingMihomo(true);
-    setMihomoAction({ text: "正在请求启动 Mihomo，等待控制器就绪…" });
+    setMihomoStatusError("");
+    const currentCandidates = mihomoLaunch?.candidates ?? [];
+    const currentSelected = currentCandidates.find(({ id }) => id === mihomoLaunch?.selected_id);
+    const trimmedInput = mihomoPathInput.trim();
+    const needsSave =
+      Boolean(trimmedInput) &&
+      Boolean(mihomoLaunch?.can_select) &&
+      (!currentSelected || currentSelected.path.toLowerCase() !== trimmedInput.toLowerCase());
+    setMihomoAction({
+      text: needsSave
+        ? "正在保存可执行文件路径并启动 Mihomo，等待控制器就绪…"
+        : "正在启动 Mihomo，等待控制器就绪…",
+    });
     const deadline = mihomoStartupSignal();
     const unmount = mihomoUnmount.current?.signal;
     const signal = unmount ? AbortSignal.any([deadline, unmount]) : deadline;
+    let shouldRefreshAfter = false;
     try {
-      await waitForMihomo(id, signal, applyMihomoStatus);
-      setMihomoAction({ text: "Mihomo Controller 已就绪" });
+      await saveAndWaitForMihomo({
+        selectedDeployment: currentSelected,
+        inputPath: mihomoPathInput,
+        canSelect: Boolean(mihomoLaunch?.can_select),
+        signal,
+        onSaved: (savedLaunch) => {
+          mihomoPathEditedRef.current = false;
+          setMihomoLaunch(savedLaunch);
+          if (savedLaunch.executable) {
+            setMihomoPathInput(savedLaunch.executable);
+          }
+          setMihomoAction({ text: "路径已校验保存，正在启动 Mihomo 并等待控制器就绪…" });
+        },
+        onStatus: applyMihomoStatus,
+      });
+      setMihomoAction({ text: "Mihomo Controller 已启动并就绪" });
     } catch (err) {
+      shouldRefreshAfter = true;
       if (!unmount?.aborted) {
-        setMihomoAction({ error: true, text: deadline.aborted ? "等待 Mihomo Controller 就绪超时，请检查状态或日志" : err instanceof Error ? err.message : "启动 Mihomo 失败" });
-        setMihomoStatusError("请重新检测 Mihomo 状态后再操作");
+        setMihomoAction({
+          error: true,
+          text: deadline.aborted
+            ? "等待 Mihomo Controller 就绪超时，请检查配置或日志"
+            : err instanceof Error
+              ? err.message
+              : "启动 Mihomo 失败",
+        });
       }
     } finally {
       mihomoRequestInFlight.current = false;
       setStartingMihomo(false);
+      if (shouldRefreshAfter && !unmount?.aborted) {
+        await refreshMihomo();
+      }
     }
-  }, [applyMihomoStatus]);
+  }, [applyMihomoStatus, mihomoLaunch, mihomoPathInput, refreshMihomo]);
 
   const saveMihomoDeployment = async (id: string) => {
     if (!id || mihomoRequestInFlight.current) return;
     mihomoRequestInFlight.current = true;
     setSelectingMihomo(true);
+    setMihomoStatusError("");
     setMihomoAction({ text: "正在保存 Mihomo 部署…" });
     try {
       await selectMihomoDeployment(id);
@@ -450,14 +493,22 @@ export const NetworkView: React.FC<{
     if (!trimmed || mihomoRequestInFlight.current) return;
     mihomoRequestInFlight.current = true;
     setSelectingMihomo(true);
+    setMihomoStatusError("");
     setMihomoAction({ text: "正在校验并保存 Mihomo 可执行文件路径…" });
     try {
       const res = await saveMihomoExecutablePath(trimmed);
       mihomoPathEditedRef.current = false;
-      if (res.launch?.executable) {
-        setMihomoPathInput(res.launch.executable);
+      if (res.launch) {
+        setMihomoLaunch(res.launch);
+        if (res.launch.executable) {
+          setMihomoPathInput(res.launch.executable);
+        }
       }
-      setMihomoAction({ text: "Mihomo 可执行文件路径已保存" });
+      setMihomoAction({
+        text: res.launch?.can_start
+          ? "可执行文件路径已保存，可点击「一键启动 Mihomo」"
+          : res.launch?.message || "可执行文件路径已保存",
+      });
     } catch (err) {
       setMihomoAction({ error: true, text: err instanceof Error ? err.message : "保存 Mihomo 可执行文件路径失败" });
     } finally {
@@ -937,6 +988,7 @@ export const NetworkView: React.FC<{
         }${res.result.reload_warning ? `；Mihomo 重载提示：${res.result.reload_warning}` : ""}`,
       });
       await loadProxies(res.result.target_profile || viewProfile);
+      void refreshMihomo();
       dispatchProxyUpdated();
     } catch (err: any) {
       setNotice({
@@ -1074,11 +1126,17 @@ export const NetworkView: React.FC<{
   const mihomoBusy = checkingMihomo || startingMihomo || selectingMihomo;
   const mihomoCandidates = mihomoLaunch?.candidates ?? [];
   const selectedDeployment = mihomoCandidates.find(({ id }) => id === mihomoLaunch?.selected_id);
-  const disableMihomoStart = startingMihomo ? "正在等待控制器就绪"
-    : selectingMihomo ? "正在保存部署"
-    : checkingMihomo ? "正在检测状态"
-    : mihomoStatusError ? "请重新检测状态"
-    : !mihomoLaunch?.can_start || !selectedDeployment ? mihomoLaunch?.message || "尚未确认可以启动" : "";
+  const mihomoStartControl = getMihomoStartControlState({
+    mihomoStatus,
+    mihomoLaunch,
+    selectedDeployment,
+    mihomoPathInput,
+    mihomoStatusError,
+    checkingMihomo,
+    startingMihomo,
+    selectingMihomo,
+  });
+  const mihomoDiagnostic = formatMihomoDiagnostic(mihomoStatus?.error);
 
   return (
     <div className="space-y-4 pb-10">
@@ -1838,105 +1896,193 @@ export const NetworkView: React.FC<{
               </div>
             </div>
 
-            {/* Mihomo 存活探测状态条 */}
+            {/* Mihomo 存活探测与独立启动控制台 */}
             <div
-              className="rounded-xl p-3 flex flex-wrap items-center justify-between gap-3"
+              className="rounded-xl p-4 space-y-3.5"
               style={{ background: "var(--bg-input)", border: "1px solid var(--hairline)" }}
             >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  className={
-                    mihomoStatus?.reachable ? "status-dot-green shrink-0" : "status-dot-amber shrink-0"
-                  }
-                />
-                <div className="min-w-0">
-                  <div className="font-medium flex flex-wrap items-center gap-2">
-                    <span>
-                      Mihomo External Controller：
-                      {mihomoStatus
-                        ? mihomoStatus.reachable
-                          ? `在线 (${mihomoStatus.version || "已连接"})`
-                          : "不可达 / 未启动"
-                        : "未检测"}
+              {/* 顶部：Controller 状态、API 地址与多端统计 */}
+              <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={
+                        mihomoStatus?.reachable
+                          ? "status-dot-green shrink-0"
+                          : startingMihomo || mihomoLaunch?.state === "starting"
+                            ? "status-dot-amber shrink-0 animate-pulse"
+                            : "status-dot-amber shrink-0"
+                      }
+                    />
+                    <span className="font-semibold text-[13px] z-text">Mihomo External Controller</span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[11px] font-medium ${
+                        mihomoStatus?.reachable
+                          ? "z-pill-success"
+                          : startingMihomo || mihomoLaunch?.state === "starting"
+                            ? "z-pill-info"
+                            : mihomoStatus
+                              ? "z-pill-warn"
+                              : "z-muted z-border z-text-muted"
+                      }`}
+                    >
+                      {mihomoStatus?.reachable
+                        ? `运行中${mihomoStatus.version ? ` (${mihomoStatus.version})` : ""}`
+                        : startingMihomo || mihomoLaunch?.state === "starting"
+                          ? "启动中…"
+                          : mihomoStatus
+                            ? "未启动 / 不可达"
+                            : "未检测"}
                     </span>
                     {mihomoStatus?.api_url && (
-                      <code className="font-mono-num text-[11px] z-text-muted">
+                      <code className="px-2 py-0.5 rounded-md border z-border z-surface font-mono-num text-[11px] z-text-sec">
                         {mihomoStatus.api_url}
                       </code>
                     )}
                   </div>
-                  <div className="text-[11px] z-text-muted mt-0.5">
-                    {mihomoStatus && mihomoLaunch?.supported
-                      ? mihomoStatus.config_exists
-                        ? `配置文件已就绪：${mihomoStatus.config_path}${
-                            mihomoStatus.config_updated_at
-                              ? ` · 更新于 ${formatClockTime(mihomoStatus.config_updated_at)}`
-                              : ""
-                          }`
-                        : `配置文件尚未生成：${mihomoStatus.config_path || clashConfigPath}`
-                      : !mihomoStatus && "点击右侧「检测 Mihomo 状态」校验控制器连接"}
-                    {mihomoStatus?.error ? ` · ${mihomoStatus.error}` : ""}
+
+                  {/* 配置文件状态行 */}
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] z-text-muted pl-4">
+                    {mihomoStatus ? (
+                      <>
+                        <FileCode2 size={12} className="shrink-0 opacity-75" />
+                        {mihomoStatus.config_exists ? (
+                          <>
+                            <span className="font-medium text-emerald-700 dark:text-emerald-400">配置文件已就绪</span>
+                            <code className="font-mono-num z-text-sec break-all">
+                              {mihomoStatus.config_path}
+                            </code>
+                            {mihomoStatus.config_updated_at && (
+                              <span className="shrink-0">
+                                · 更新于 {formatClockTime(mihomoStatus.config_updated_at)}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-medium text-amber-700 dark:text-amber-400">配置文件尚未生成</span>
+                            {(mihomoStatus.config_path || clashConfigPath) && (
+                              <code className="font-mono-num z-text-sec break-all">
+                                {mihomoStatus.config_path || clashConfigPath}
+                              </code>
+                            )}
+                            <span>· 请在下方拉取订阅生成配置</span>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <span>点击上方「检测 Mihomo 状态」校验本地控制器与配置文件</span>
+                    )}
                   </div>
+
+                  {/* 简洁的连接诊断（折叠展示原始错误，避免信息挤爆） */}
+                  {!mihomoStatus?.reachable && mihomoDiagnostic && (
+                    <div className="pl-4 flex flex-wrap items-center gap-1.5 text-[11px] z-text-muted">
+                      <AlertTriangle size={12} className="shrink-0 text-amber-500" />
+                      <span className="z-text-sec">{mihomoDiagnostic.summary}</span>
+                      <span
+                        className="font-mono-num opacity-75 truncate max-w-[420px]"
+                        title={mihomoDiagnostic.detail}
+                      >
+                        ({mihomoDiagnostic.detail})
+                      </span>
+                    </div>
+                  )}
+
                   {mihomoLaunch?.message && !mihomoLaunch.supported && (
-                    <div className="text-[11px] break-words" role="status">{mihomoLaunch.message}</div>
+                    <div className="pl-4 text-[11px] z-text-muted break-words" role="status">
+                      {mihomoLaunch.message}
+                    </div>
                   )}
                 </div>
+
+                {/* 右侧统计摘要 */}
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0 font-mono-num text-[11px]">
+                  <span className="px-2 py-1 rounded-lg border z-border z-surface z-text-sec">
+                    多端节点 <strong className="z-text">{clashNodesInView.length}</strong>
+                  </span>
+                  <span className="px-2 py-1 rounded-lg border z-border z-surface z-text-sec">
+                    绑定账号 <strong className="z-text">{clashBoundCountInView}</strong>
+                  </span>
+                  <span className="px-2 py-1 rounded-lg border z-border z-surface z-text-sec">
+                    手动备用 <strong className="z-text">{manualNodesInView.length}</strong>
+                  </span>
+                </div>
               </div>
-              <div className="font-mono-num text-[11px] z-text-sec shrink-0">
-                多端节点 {clashNodesInView.length} · 受影响绑定 {clashBoundCountInView} 号 · 手动备用节点{" "}
-                {manualNodesInView.length}
-              </div>
-              <div className="flex max-w-full flex-col items-start gap-2 w-full sm:w-auto sm:min-w-[340px]">
-                {mihomoLaunch?.supported && (
-                  <>
-                    <label className="flex flex-col gap-1 text-xs min-w-0 w-full">
-                      可信 Mihomo 部署
+
+              {/* 底部：Windows 本机 Mihomo 路径配置与一键启动区 */}
+              {mihomoLaunch?.supported && (
+                <div className="pt-3 border-t z-border space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="font-medium z-text">Windows 本机独立实例启动</div>
+                      <div className="text-[11px] z-text-muted">
+                        使用独立运行目录隔离拉起内核，仅监听配置的多端口与 Controller，不干扰桌面 Clash Verge。
+                      </div>
+                    </div>
+                    {mihomoStartControl.isRunning && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border z-pill-success font-medium">
+                        <Check size={12} />
+                        <span>Controller 已运行</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 已发现 / 已保存候选下拉（仅当有多个候选时展示，或有候选时快速切换） */}
+                  {mihomoCandidates.length > 0 && (
+                    <div className="space-y-1">
+                      <label htmlFor="mihomo-deployment-select" className="block text-[11.5px] font-medium z-text-sec">
+                        已保存 / 自动发现的 Mihomo 部署
+                      </label>
                       <select
-                        className="z-surface border z-border rounded px-2 py-1 w-full"
+                        id="mihomo-deployment-select"
+                        className="w-full px-3 py-1.5 rounded-xl p-input font-mono-num text-xs disabled:opacity-50 disabled:cursor-not-allowed"
                         value={selectedDeployment?.id ?? ""}
-                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select || mihomoCandidates.length === 0}
+                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
                         onChange={(event) => void saveMihomoDeployment(event.target.value)}
                       >
-                        <option value="" disabled>
-                          {mihomoCandidates.length === 0
-                            ? "暂无自动发现的候选部署（请在下方指定路径）"
-                            : mihomoLaunch.selected_id
-                              ? "已选部署不可用"
-                              : "请选择部署"}
-                        </option>
+                        {!selectedDeployment && (
+                          <option value="" disabled>
+                            {mihomoLaunch.selected_id ? "已选部署不可用，请重新选择或更新下方路径" : "请选择要启动的部署"}
+                          </option>
+                        )}
                         {mihomoCandidates.map(({ id, path, source }) => (
                           <option key={id} value={id}>
-                            {source === "custom" ? `[手动指定] ${path}` : path}
+                            {source === "custom" ? `[手动指定] ${path}` : `[自动发现] ${path}`}
                           </option>
                         ))}
                       </select>
+                    </div>
+                  )}
+
+                  {/* 可执行文件路径输入 + 保存路径 + 一键启动操作行 */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="mihomo-custom-path-input" className="block text-[11.5px] font-medium z-text-sec">
+                      本机 Mihomo 可执行文件路径
                     </label>
-                    <div className="flex flex-col gap-1 text-xs min-w-0 w-full">
-                      <label htmlFor="mihomo-custom-path-input" className="z-text-sec">
-                        指定本机 Mihomo 可执行文件路径
-                      </label>
-                      <div className="flex items-center gap-1.5 w-full">
-                        <input
-                          id="mihomo-custom-path-input"
-                          type="text"
-                          className="z-surface border z-border rounded px-2 py-1 flex-1 min-w-0 text-xs font-mono-num"
-                          value={mihomoPathInput}
-                          placeholder="例如 D:\programs\clash verge\verge-mihomo.exe"
-                          disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
-                          onChange={(event) => {
-                            mihomoPathEditedRef.current = true;
-                            setMihomoPathInput(event.target.value);
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              void saveMihomoPath();
-                            }
-                          }}
-                        />
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        id="mihomo-custom-path-input"
+                        type="text"
+                        className="flex-1 min-w-0 px-3 py-1.5 rounded-xl p-input font-mono-num text-xs disabled:opacity-50 disabled:cursor-not-allowed"
+                        value={mihomoPathInput}
+                        placeholder="例如 D:\programs\clash verge\verge-mihomo.exe"
+                        disabled={mihomoBusy || !!mihomoStatusError || !mihomoLaunch.can_select}
+                        onChange={(event) => {
+                          mihomoPathEditedRef.current = true;
+                          setMihomoPathInput(event.target.value);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void saveMihomoPath();
+                          }
+                        }}
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          className="z-btn z-btn-secondary text-xs shrink-0"
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                           disabled={
                             mihomoBusy ||
                             !!mihomoStatusError ||
@@ -1948,28 +2094,86 @@ export const NetworkView: React.FC<{
                           {selectingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
                           <span>保存路径</span>
                         </button>
+                        {!mihomoStartControl.isRunning && (
+                          <button
+                            type="button"
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                            onClick={() => void launchMihomo()}
+                            disabled={mihomoStartControl.disabled}
+                            aria-describedby={mihomoStartControl.reason ? "mihomo-start-reason" : undefined}
+                            title={mihomoStartControl.reason || "使用隔离运行目录启动 Mihomo"}
+                          >
+                            {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
+                            <span>
+                              {startingMihomo
+                                ? "启动中..."
+                                : mihomoStartControl.needsSaveBeforeStart
+                                  ? "保存并一键启动"
+                                  : "一键启动 Mihomo"}
+                            </span>
+                          </button>
+                        )}
                       </div>
-                      <span className="text-[11px] z-text-muted">
-                        仅允许本机绝对路径常规文件：mihomo.exe / verge-mihomo.exe / verge-mihomo-alpha.exe
-                      </span>
                     </div>
-                    {selectedDeployment && <code className="text-[11px] break-all">{selectedDeployment.path}</code>}
-                    {!mihomoLaunch.can_select && mihomoLaunch.select_reason && <p className="text-[11px]">{mihomoLaunch.select_reason}</p>}
-                    <button
-                      className="z-btn z-btn-secondary text-xs"
-                      onClick={() => void launchMihomo(selectedDeployment?.id ?? "")}
-                      disabled={!!disableMihomoStart || !selectedDeployment}
-                      aria-describedby={disableMihomoStart ? "mihomo-start-reason" : undefined}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] z-text-muted">
+                      <span>仅允许本机绝对路径常规文件：mihomo.exe / verge-mihomo.exe / verge-mihomo-alpha.exe</span>
+                      {mihomoLaunch.working_dir && (
+                        <span className="font-mono-num truncate max-w-full" title={mihomoLaunch.working_dir}>
+                          运行目录：{mihomoLaunch.working_dir}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 状态 / 禁用原因 / 操作反馈提示条 */}
+                  {!mihomoLaunch.can_select && mihomoLaunch.select_reason && !mihomoStartControl.isRunning && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300">
+                      {mihomoLaunch.select_reason}
+                    </div>
+                  )}
+                  {mihomoStartControl.reason && !mihomoStartControl.isRunning && !startingMihomo && !selectingMihomo && !checkingMihomo && (
+                    <div
+                      id="mihomo-start-reason"
+                      className="rounded-lg border z-border z-surface px-3 py-2 text-[11.5px] z-text-sec flex items-center gap-2"
                     >
-                      {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
-                      {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
-                    </button>
-                    {disableMihomoStart && <p id="mihomo-start-reason" className="text-[11px] break-words">{disableMihomoStart}</p>}
-                  </>
-                )}
-                {mihomoStatusError && <p role="alert" className="text-xs break-words">{mihomoStatusError}</p>}
-                {mihomoAction && <p role={mihomoAction.error ? "alert" : "status"} className="text-xs break-words">{mihomoAction.text}</p>}
-              </div>
+                      <AlertTriangle size={13} className="shrink-0 text-amber-500" />
+                      <span className="break-words">{mihomoStartControl.reason}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 状态错误与操作结果提示 */}
+              {mihomoStatusError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-700 dark:text-rose-300 flex items-center gap-2"
+                >
+                  <AlertTriangle size={13} className="shrink-0" />
+                  <span className="break-words">{mihomoStatusError}</span>
+                </div>
+              )}
+              {mihomoAction && (
+                <div
+                  role={mihomoAction.error ? "alert" : "status"}
+                  className={`rounded-lg border px-3 py-2 text-[11.5px] flex items-center gap-2 ${
+                    mihomoAction.error
+                      ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      : mihomoStatus?.reachable && !startingMihomo
+                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "z-border z-surface z-text-sec"
+                  }`}
+                >
+                  {mihomoAction.error ? (
+                    <AlertTriangle size={13} className="shrink-0" />
+                  ) : startingMihomo || selectingMihomo ? (
+                    <Loader2 size={13} className="shrink-0 animate-spin" />
+                  ) : (
+                    <Check size={13} className="shrink-0 text-emerald-500" />
+                  )}
+                  <span className="break-words">{mihomoAction.text}</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -2088,6 +2292,7 @@ export const NetworkView: React.FC<{
                   type="text"
                   value={clashConfigPath}
                   onChange={(e) => setClashConfigPath(e.target.value)}
+                  placeholder="留空按系统默认（Windows: data/mihomo.yaml）"
                   className="w-full px-3 py-1.5 rounded-xl p-input font-mono-num"
                 />
               </div>

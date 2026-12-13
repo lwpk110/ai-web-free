@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -71,6 +72,9 @@ proxies:
 	}
 	if !strings.Contains(string(written), "pool-in-20001") || !strings.Contains(string(written), "type: mixed") {
 		t.Fatalf("generated mihomo yaml missing listeners: %s", string(written))
+	}
+	if runtime.GOOS == "windows" && strings.Contains(string(written), "mixed-port: 7890") {
+		t.Fatalf("windows generated mihomo yaml should omit mixed-port 7890 to avoid Clash Verge conflict: %s", string(written))
 	}
 
 	// 验证 ExistingPorts 保持同节点名端口号稳定不漂移

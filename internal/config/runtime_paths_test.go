@@ -258,6 +258,47 @@ func TestRuntimePaths_ResolvePathAndApplyIdempotent(t *testing.T) {
 	}
 }
 
+func TestResolveMihomoConfigPath_CrossPlatformDefaults(t *testing.T) {
+	if got := defaultMihomoConfigPathForOS("windows"); got != "data/mihomo.yaml" {
+		t.Fatalf("windows default = %q, want data/mihomo.yaml", got)
+	}
+	if got := defaultMihomoConfigPathForOS("linux"); got != "/etc/mihomo/config.yaml" {
+		t.Fatalf("linux default = %q, want /etc/mihomo/config.yaml", got)
+	}
+	if !isPOSIXDriveRelativeForOS("windows", "/etc/mihomo/config.yaml") {
+		t.Fatal("expected /etc/mihomo/config.yaml to be detected as POSIX drive-relative on Windows")
+	}
+	if isPOSIXDriveRelativeForOS("linux", "/etc/mihomo/config.yaml") {
+		t.Fatal("expected /etc/mihomo/config.yaml not to be flagged on Linux")
+	}
+
+	winRoot := filepath.Join(t.TempDir(), "win-root")
+	wantWinDefault := filepath.Join(winRoot, "data", "mihomo.yaml")
+	for _, raw := range []string{"", "   ", "/etc/mihomo/config.yaml", `\etc\mihomo\config.yaml`} {
+		got := resolveMihomoConfigPathForOS("windows", raw, winRoot)
+		if filepath.ToSlash(got) != filepath.ToSlash(wantWinDefault) {
+			t.Fatalf("resolveMihomoConfigPathForOS(windows, %q) = %q, want %q", raw, got, wantWinDefault)
+		}
+	}
+	customRel := resolveMihomoConfigPathForOS("windows", "data/mihomo_test.yaml", winRoot)
+	if filepath.ToSlash(customRel) != filepath.ToSlash(filepath.Join(winRoot, "data", "mihomo_test.yaml")) {
+		t.Fatalf("windows relative path = %q", customRel)
+	}
+	customWinAbs := resolveMihomoConfigPathForOS("windows", `D:\custom\mihomo.yaml`, winRoot)
+	if filepath.ToSlash(customWinAbs) != "D:/custom/mihomo.yaml" && customWinAbs != `D:\custom\mihomo.yaml` {
+		t.Fatalf("windows absolute path = %q", customWinAbs)
+	}
+
+	linuxDefault := resolveMihomoConfigPathForOS("linux", "", "/opt/ai-web-free")
+	if linuxDefault != "/etc/mihomo/config.yaml" {
+		t.Fatalf("linux empty default = %q, want /etc/mihomo/config.yaml", linuxDefault)
+	}
+	linuxExplicit := resolveMihomoConfigPathForOS("linux", "/etc/mihomo/config.yaml", "/opt/ai-web-free")
+	if linuxExplicit != "/etc/mihomo/config.yaml" {
+		t.Fatalf("linux explicit = %q, want /etc/mihomo/config.yaml", linuxExplicit)
+	}
+}
+
 func TestInstanceLock_MutualExclusionAndRelease(t *testing.T) {
 	clearRuntimeEnv(t)
 	dataRoot := filepath.Join(t.TempDir(), "shared-root")

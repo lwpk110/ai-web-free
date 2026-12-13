@@ -6,7 +6,12 @@ import {
   selectMihomoDeployment,
   startMihomo,
 } from "../src/api/client.ts";
-import { waitForMihomo } from "../src/lib/mihomoStartup.ts";
+import {
+  formatMihomoDiagnostic,
+  getMihomoStartControlState,
+  saveAndWaitForMihomo,
+  waitForMihomo,
+} from "../src/lib/mihomoStartup.ts";
 
 const starting = { launch: { state: "starting" } };
 
@@ -168,4 +173,109 @@ test("mihomo status, custom path, selection, and start work without ADMIN_TOKEN 
   await waitForMihomo("cand-custom", AbortSignal.timeout(3_000), () => {});
   assert.ok(seenHeaders.length >= 4);
   assert.ok(seenHeaders.every((h) => h === null), `expected no X-Admin-Token header, got ${JSON.stringify(seenHeaders)}`);
+});
+
+test("saveAndWaitForMihomo auto-saves an entered custom path before launching by ID", async (t) => {
+  const customPath = "D:\\programs\\clash verge\\verge-mihomo.exe";
+  const calls = [];
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, method: init?.method || "GET", body: init?.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/proxies/mihomo/selection")) {
+      return Response.json({
+        ok: true,
+        launch: {
+          state: "not_running",
+          supported: true,
+          executable: customPath,
+          custom_path: customPath,
+          candidates: [{ id: "cand-saved", path: customPath, source: "custom" }],
+          selected_id: "cand-saved",
+          can_select: true,
+          can_start: true,
+          checked_at: "2026-12-13T12:00:00Z",
+        },
+      });
+    }
+    if (url.endsWith("/proxies/mihomo/start")) {
+      assert.deepEqual(JSON.parse(init.body), { id: "cand-saved" });
+      return Response.json({ launch: { state: "starting", supported: true } });
+    }
+    if (url.endsWith("/proxies/mihomo/status")) {
+      return Response.json({
+        mihomo: { reachable: true, api_url: "http://127.0.0.1:19090", version: "v1.19.33", config_exists: true },
+        launch: { state: "controller_ready", supported: true, selected_id: "cand-saved", can_start: false, can_select: false },
+      });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  });
+
+  let savedLaunch = null;
+  let readyObserved = false;
+  await saveAndWaitForMihomo({
+    selectedDeployment: undefined,
+    inputPath: customPath,
+    canSelect: true,
+    signal: AbortSignal.timeout(3_000),
+    onSaved: (launch) => { savedLaunch = launch; },
+    onStatus: (res) => { readyObserved = Boolean(res.mihomo?.reachable); },
+  });
+
+  assert.equal(savedLaunch?.selected_id, "cand-saved");
+  assert.equal(readyObserved, true);
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url.split("/").pop()}`),
+    ["PUT selection", "POST start", "GET status"],
+  );
+});
+
+test("getMihomoStartControlState distinguishes unsaved path, missing config, and running states", () => {
+  const customPath = "D:\\programs\\clash verge\\verge-mihomo.exe";
+
+  // 1. Config exists, no saved deployment yet, user typed path -> enabled with auto-save
+  const unsavedReady = getMihomoStartControlState({
+    mihomoStatus: { reachable: false, api_url: "http://127.0.0.1:9090", config_exists: true, checked_at: "" },
+    mihomoLaunch: { state: "not_found", supported: true, can_select: true, can_start: false, checked_at: "" },
+    selectedDeployment: undefined,
+    mihomoPathInput: customPath,
+    mihomoStatusError: "",
+    checkingMihomo: false,
+    startingMihomo: false,
+    selectingMihomo: false,
+  });
+  assert.equal(unsavedReady.disabled, false);
+  assert.equal(unsavedReady.needsSaveBeforeStart, true);
+
+  // 2. Config missing -> disabled with clear reason even if path entered
+  const missingCfg = getMihomoStartControlState({
+    mihomoStatus: { reachable: false, api_url: "http://127.0.0.1:9090", config_exists: false, checked_at: "" },
+    mihomoLaunch: { state: "not_found", supported: true, can_select: true, can_start: false, checked_at: "" },
+    selectedDeployment: undefined,
+    mihomoPathInput: customPath,
+    mihomoStatusError: "",
+    checkingMihomo: false,
+    startingMihomo: false,
+    selectingMihomo: false,
+  });
+  assert.equal(missingCfg.disabled, true);
+  assert.match(missingCfg.reason, /配置文件尚未生成/);
+
+  // 3. Running -> isRunning=true
+  const running = getMihomoStartControlState({
+    mihomoStatus: { reachable: true, api_url: "http://127.0.0.1:9090", config_exists: true, checked_at: "" },
+    mihomoLaunch: { state: "controller_ready", supported: true, can_select: false, can_start: false, checked_at: "" },
+    selectedDeployment: { id: "cand-1", path: customPath, source: "custom" },
+    mihomoPathInput: customPath,
+    mihomoStatusError: "",
+    checkingMihomo: false,
+    startingMihomo: false,
+    selectingMihomo: false,
+  });
+  assert.equal(running.isRunning, true);
+
+  // 4. Diagnostic formatter summarizes raw Windows connectex errors cleanly
+  const diag = formatMihomoDiagnostic(
+    '无法连接 Mihomo Controller (http://127.0.0.1:9090): Get "http://127.0.0.1:9090/version": dial tcp 127.0.0.1:9090: connectex: No connection could be made because the target machine actively refused it.',
+  );
+  assert.equal(diag?.summary, "本地控制器端口未监听（连接被拒绝）");
 });

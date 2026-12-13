@@ -271,6 +271,12 @@ export interface MihomoStatus {
   error?: string;
 }
 
+export interface MihomoCandidate {
+  id: string;
+  path: string;
+  source?: string;
+}
+
 export interface MihomoLaunchStatus {
   state: string;
   supported: boolean;
@@ -279,7 +285,7 @@ export interface MihomoLaunchStatus {
   config_path?: string;
   working_dir?: string;
   can_start: boolean;
-  candidates?: { id: string; path: string; source?: string }[];
+  candidates?: MihomoCandidate[];
   selected_id?: string;
   can_select: boolean;
   select_reason?: string;

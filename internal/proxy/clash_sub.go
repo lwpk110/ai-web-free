@@ -88,7 +88,7 @@ type mihomoListener struct {
 }
 
 type mihomoGeneratedConfig struct {
-	MixedPort          int              `yaml:"mixed-port"`
+	MixedPort          int              `yaml:"mixed-port,omitempty"`
 	AllowLan           bool             `yaml:"allow-lan"`
 	BindAddress        string           `yaml:"bind-address"`
 	Mode               string           `yaml:"mode"`
@@ -301,8 +301,15 @@ func SyncClashSubscription(ctx context.Context, opts ClashSyncOptions) (*ClashSy
 		}
 	}
 
+	// Windows 上多端代理池已通过独立 listeners 暴露全部映射端口，省略默认 mixed-port: 7890
+	// 以避免与桌面版 Clash Verge / Clash 客户端端口冲突。
+	mixedPort := 7890
+	if runtime.GOOS == "windows" && len(listeners) > 0 {
+		mixedPort = 0
+	}
+
 	cfgDoc := mihomoGeneratedConfig{
-		MixedPort:          7890,
+		MixedPort:          mixedPort,
 		AllowLan:           false,
 		BindAddress:        opts.ListenHost,
 		Mode:               "rule",
@@ -929,6 +936,28 @@ type MihomoStatus struct {
 	Error           string `json:"error,omitempty"`
 }
 
+var mihomoLoopbackHTTPClient = &http.Client{
+	Timeout: 2 * time.Second,
+	Transport: &http.Transport{
+		Proxy: nil,
+	},
+}
+
+func isUsableLocalMihomoConfigPath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	// Windows 上 /etc/mihomo/config.yaml 这类无盘符 POSIX 路径会隐式落到当前工作目录所在盘符（如 D:\etc\mihomo\config.yaml），
+	// 不应作为本地就绪配置文件。
+	if runtime.GOOS == "windows" && !strings.HasPrefix(trimmed, `\\`) && !strings.HasPrefix(trimmed, `//`) &&
+		(strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`)) {
+		return false
+	}
+	fi, err := os.Stat(trimmed)
+	return err == nil && !fi.IsDir()
+}
+
 // CheckMihomoStatus 探测 Mihomo External Controller (/version) 存活状态与本地配置文件落盘状态。
 func CheckMihomoStatus(ctx context.Context, apiURL, secret, configPath string, client *http.Client) MihomoStatus {
 	if ctx == nil {
@@ -943,14 +972,18 @@ func CheckMihomoStatus(ctx context.Context, apiURL, secret, configPath string, c
 		ConfigPath: strings.TrimSpace(configPath),
 		CheckedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
-	if status.ConfigPath != "" {
+	if isUsableLocalMihomoConfigPath(status.ConfigPath) {
 		if fi, err := os.Stat(status.ConfigPath); err == nil && !fi.IsDir() {
 			status.ConfigExists = true
 			status.ConfigUpdatedAt = fi.ModTime().UTC().Format(time.RFC3339)
 		}
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
+		if isLoopbackController(cleanAPI) {
+			client = mihomoLoopbackHTTPClient
+		} else {
+			client = &http.Client{Timeout: 2 * time.Second}
+		}
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()

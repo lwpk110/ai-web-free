@@ -548,7 +548,7 @@ func (c *RuntimeController) startClashSync(snap config.Config, sig string) {
 			MaxPorts:        snap.ClashMultiportMax,
 			ExcludeRegex:    snap.ClashExcludeRegex,
 			PriorityRegions: snap.ClashPriorityRegions,
-			ConfigPath:      snap.MihomoConfigPath,
+			ConfigPath:      config.ResolveMihomoConfigPath(snap.MihomoConfigPath, snap.DataRoot),
 			MihomoAPIURL:    snap.MihomoAPIURL,
 			MihomoAPISecret: snap.MihomoAPISecret,
 			WriteConfig:     true,

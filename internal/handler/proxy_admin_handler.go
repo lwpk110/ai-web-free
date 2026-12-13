@@ -892,16 +892,17 @@ func (h *AdminHandler) GetMihomoStatus(c *gin.Context) {
 }
 
 func (h *AdminHandler) mihomoSettings() (apiURL, secret, cfgPath string) {
-	apiURL, cfgPath = "http://127.0.0.1:9090", "/etc/mihomo/config.yaml"
+	apiURL = "http://127.0.0.1:9090"
+	rawCfgPath, dataRoot := "", ""
 	if h.cfg != nil {
 		if strings.TrimSpace(h.cfg.MihomoAPIURL) != "" {
 			apiURL = h.cfg.MihomoAPIURL
 		}
 		secret = h.cfg.MihomoAPISecret
-		if strings.TrimSpace(h.cfg.MihomoConfigPath) != "" {
-			cfgPath = h.cfg.MihomoConfigPath
-		}
+		rawCfgPath = h.cfg.MihomoConfigPath
+		dataRoot = h.cfg.DataRoot
 	}
+	cfgPath = config.ResolveMihomoConfigPath(rawCfgPath, dataRoot)
 	return
 }
 
@@ -1012,16 +1013,7 @@ func (h *AdminHandler) ToggleMultiportProxies(c *gin.Context) {
 	// 检测 Mihomo 进程状态（开启前提供存活状态参考）
 	var mihomoStatus *proxy.MihomoStatus
 	if body.Enabled {
-		apiURL, apiSecret, cfgPath := "http://127.0.0.1:9090", "", "/etc/mihomo/config.yaml"
-		if h.cfg != nil {
-			if h.cfg.MihomoAPIURL != "" {
-				apiURL = h.cfg.MihomoAPIURL
-			}
-			apiSecret = h.cfg.MihomoAPISecret
-			if h.cfg.MihomoConfigPath != "" {
-				cfgPath = h.cfg.MihomoConfigPath
-			}
-		}
+		apiURL, apiSecret, cfgPath := h.mihomoSettings()
 		st := proxy.CheckMihomoStatus(c.Request.Context(), apiURL, apiSecret, cfgPath, nil)
 		mihomoStatus = &st
 	}
