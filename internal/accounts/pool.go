@@ -731,6 +731,7 @@ type AccountSnapshot struct {
 	ImageQuotaAvailable *bool    `json:"image_quota_available,omitempty"`
 	ImageQuotaRemaining *int64   `json:"image_quota_remaining,omitempty"`
 	ImageQuotaResetAt   string   `json:"image_quota_reset_at,omitempty"`
+	QuotaResetEstimated bool     `json:"image_quota_reset_estimated,omitempty"`
 	ImageQuotaCheckedAt string   `json:"image_quota_checked_at,omitempty"`
 	ImageQuotaReason    string   `json:"image_quota_reason,omitempty"`
 	QuotaProbeFailed    bool     `json:"image_quota_probe_failed,omitempty"`

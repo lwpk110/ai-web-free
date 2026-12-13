@@ -91,6 +91,7 @@ export const PoolConsole: React.FC<{
         image_quota_available: quota.image_quota_available,
         image_quota_remaining: quota.image_quota_remaining,
         image_quota_reset_at: quota.image_quota_reset_at,
+        image_quota_reset_estimated: quota.image_quota_reset_estimated,
         image_quota_checked_at: quota.image_quota_checked_at,
         image_quota_reason: quota.image_quota_reason,
         image_quota_probe_failed: quota.image_quota_probe_failed,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,15 +17,26 @@ import (
 
 func TestGrokQuotaProbeFailureKeepsConfirmedQuota(t *testing.T) {
 	const marker = "never-publish-this-synthetic-value"
-	var challenge atomic.Bool
+	var responseMode atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if challenge.Load() {
+		body, err := io.ReadAll(r.Body)
+		origin := "http://" + r.Host
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/rest/media/imagine/quota_info" || string(body) != "{}" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != origin || r.Referer() != origin+"/imagine" {
+			t.Error("unexpected quota probe method, path, body or headers")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch responseMode.Load() {
+		case 1:
 			w.Header().Set("Cf-Mitigated", "challenge")
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, marker)
 			return
+		case 2:
+			fmt.Fprint(w, `{"imagePro":{"available":true,"remainingQueries":"malformed"}}`)
+			return
 		}
-		fmt.Fprintf(w, `{"imagePro":{"remaining":2,"message":%q}}`, marker)
+		fmt.Fprintf(w, `{"imagePro":{"available":true,"remainingQueries":2,"windowSizeSeconds":60,"message":%q},"image":null,"imageEdit":null,"video":null,"video720p":null}`, marker)
 	}))
 	defer upstream.Close()
 	p := NewGrokProvider(nil, upstream.URL, "", accounts.PoolPolicy{})
@@ -46,7 +58,7 @@ func TestGrokQuotaProbeFailureKeepsConfirmedQuota(t *testing.T) {
 		t.Fatalf("initial result = %v; err = %v", result, err)
 	}
 	confirmed := p.ImageQuotaSnapshots()[0]
-	challenge.Store(true)
+	responseMode.Store(1)
 	_, err := refresh()
 	got := p.ImageQuotaSnapshots()[0]
 	if err == nil || !strings.Contains(err.Error(), "HTTP 403：Cloudflare") || strings.Contains(err.Error(), marker) || !got.ProbeFailed || got.Reason != err.Error() {
@@ -55,7 +67,13 @@ func TestGrokQuotaProbeFailureKeepsConfirmedQuota(t *testing.T) {
 	if got.Available == nil || !*got.Available || got.Remaining == nil || *got.Remaining != 2 || !got.CheckedAt.Equal(*confirmed.CheckedAt) {
 		t.Fatalf("failure changed confirmed quota: %+v", got)
 	}
-	challenge.Store(false)
+	responseMode.Store(2)
+	_, err = refresh()
+	got = p.ImageQuotaSnapshots()[0]
+	if err == nil || !got.ProbeFailed || got.Remaining == nil || *got.Remaining != 2 || !got.CheckedAt.Equal(*confirmed.CheckedAt) || !got.ResetEstimated || got.ResetAt == nil || confirmed.ResetAt == nil || !got.ResetAt.Equal(*confirmed.ResetAt) {
+		t.Fatalf("malformed response erased confirmed quota: %v; %+v", err, got)
+	}
+	responseMode.Store(0)
 	if _, err := refresh(); err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +93,10 @@ func TestGrokQuotaDiagnosticClassification(t *testing.T) {
 		{403, `{"error":"session_expired"}`, "", "明确拒绝凭据"},
 		{401, `{"error":"unauthorized"}`, "", "无法确认凭据失效"},
 		{403, `{"message":"sensitive"}`, "", "无法确认凭据失效"},
-		{501, `Not Implemented`, "", "未实现此额度请求（Not Implemented）"},
-		{501, `{"code":12,"message":"Method Not Allowed: sensitive"}`, "", "额度接口不接受当前请求方法（Method Not Allowed）"},
+		{404, "", "", "额度接口协议不匹配（路径不存在）"},
+		{405, "", "", "额度接口协议不匹配（不接受当前请求方法）"},
+		{501, `Not Implemented`, "", "额度接口协议不匹配（上游未实现此请求；Not Implemented）"},
+		{501, `{"code":12,"message":"Method Not Allowed: sensitive"}`, "", "额度接口协议不匹配（Method Not Allowed）"},
 		{407, "", "", "代理要求认证"},
 	} {
 		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}}

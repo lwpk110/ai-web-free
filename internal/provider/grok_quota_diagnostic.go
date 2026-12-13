@@ -44,13 +44,15 @@ func grokQuotaHTTPReason(resp *http.Response, body []byte) string {
 		return fmt.Sprintf("HTTP %d：上游拒绝访问，无法确认凭据失效（%s）", code, grokQuotaBodyKind(resp, body))
 	case http.StatusProxyAuthRequired:
 		return fmt.Sprintf("HTTP %d：代理要求认证", code)
+	case http.StatusNotFound:
+		return fmt.Sprintf("HTTP %d：额度接口协议不匹配（路径不存在）", code)
 	case http.StatusMethodNotAllowed:
-		return fmt.Sprintf("HTTP %d：额度接口不接受当前请求方法", code)
+		return fmt.Sprintf("HTTP %d：额度接口协议不匹配（不接受当前请求方法）", code)
 	case http.StatusNotImplemented:
 		if strings.Contains(strings.ToLower(payload.Message), "method not allowed") {
-			return fmt.Sprintf("HTTP %d：额度接口不接受当前请求方法（Method Not Allowed）", code)
+			return fmt.Sprintf("HTTP %d：额度接口协议不匹配（Method Not Allowed）", code)
 		}
-		return fmt.Sprintf("HTTP %d：上游未实现此额度请求（%s）", code, grokQuotaBodyKind(resp, body))
+		return fmt.Sprintf("HTTP %d：额度接口协议不匹配（上游未实现此请求；%s）", code, grokQuotaBodyKind(resp, body))
 	default:
 		return fmt.Sprintf("HTTP %d：额度接口请求失败（%s）", code, grokQuotaBodyKind(resp, body))
 	}

@@ -19,8 +19,40 @@ import (
 )
 
 func TestParseGrokImageQuota(t *testing.T) {
-	available, remaining, reset, reason, err := ParseGrokImageQuota([]byte(`{"imagePro":{"available":false,"remaining":0,"resetAt":"2026-12-14T00:00:00Z","reason":"IMAGINE_USAGE_REASON_NOT_IN_PLAN"}}`))
-	if err != nil || available || remaining == nil || *remaining != 0 || reset.IsZero() || reason == "" { t.Fatalf("unexpected quota parse: %v %v %v %v %v", available, remaining, reset, reason, err) }
+	observed := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, body           string
+		available, estimated bool
+		remaining            int64 // -1 means unknown
+		reset                time.Time
+	}{
+		{"explicit and canonical", `{"image":{"available":false},"image_pro":{"available":false},"imagePro":{"available":true,"remainingQueries":8,"remaining":0,"nextAvailableAt":"2026-12-14T00:00:00Z","windowSizeSeconds":60},"imageEdit":null,"video":null,"video720p":null}`, true, false, 8, observed.Add(12 * time.Hour)},
+		{"estimated without count", `{"image":null,"imagePro":{"available":true,"remainingQueries":null,"windowSizeSeconds":60,"nextAvailableAt":null},"imageEdit":null,"video":null,"video720p":null}`, true, true, -1, observed.Add(time.Minute)},
+		{"legacy priority", `{"imagePro":null,"image_pro":{"isAvailable":true,"remainingCount":3},"image":{"available":false}}`, true, false, 3, time.Time{}},
+		{"legacy exhausted", `{"image":{"available":false,"remaining":0,"resetAt":"2026-12-14T00:00:00Z"}}`, false, false, 0, observed.Add(12 * time.Hour)},
+		{"flat legacy", `{"remaining":2}`, true, false, 2, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseGrokImageQuota([]byte(tc.body), observed)
+			remaining := int64(-1)
+			if got.remaining != nil {
+				remaining = *got.remaining
+			}
+			if err != nil || got.available != tc.available || remaining != tc.remaining || got.resetEstimated != tc.estimated || !got.reset.Equal(tc.reset) {
+				t.Fatalf("quota = %+v remaining=%d err=%v", got, remaining, err)
+			}
+		})
+	}
+	for _, bad := range []string{
+		`{"image":null,"imagePro":null,"imageEdit":null,"video":null,"video720p":null}`,
+		`{"imagePro":{},"image":{"available":true}}`,
+		`{"imagePro":{"available":true,"remainingQueries":"8"}}`,
+		`{"imagePro":{"available":true,"nextAvailableAt":"invalid"}}`,
+	} {
+		if _, err := parseGrokImageQuota([]byte(bad), observed); err == nil {
+			t.Errorf("accepted malformed or missing image quota: %s", bad)
+		}
+	}
 }
 
 func TestGrokLeaseAccountPrioritizesHealthyAndSkipsExpired(t *testing.T) {

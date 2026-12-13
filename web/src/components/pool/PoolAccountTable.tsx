@@ -1021,7 +1021,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                           const tone = status === "可用" ? "success" : status === "无额度" ? "danger" : status === "冷却中" || status === "探测失败" ? "warn" : "muted";
                           const details = [
                             typeof acc.image_quota_remaining === "number" ? `剩余次数：${acc.image_quota_remaining}` : "剩余次数：未知",
-                            acc.image_quota_reset_at ? `重置时间：${new Date(acc.image_quota_reset_at).toLocaleString()}` : "重置时间：未知",
+                            acc.image_quota_reset_at ? `重置时间${acc.image_quota_reset_estimated ? "（估算）" : ""}：${new Date(acc.image_quota_reset_at).toLocaleString()}` : "重置时间：未知",
                             `原因：${acc.image_quota_reason || "无"}`,
                             acc.image_quota_checked_at ? `上次确认：${new Date(acc.image_quota_checked_at).toLocaleString()}` : "上次确认：无",
                             acc.image_quota_cooldown_until ? `冷却截止：${new Date(acc.image_quota_cooldown_until).toLocaleString()}` : "冷却截止：无",

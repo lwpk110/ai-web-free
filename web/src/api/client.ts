@@ -621,6 +621,7 @@ export interface GrokImageQuota {
   image_quota_available?: boolean;
   image_quota_remaining?: number;
   image_quota_reset_at?: string;
+  image_quota_reset_estimated?: boolean;
   image_quota_checked_at?: string;
   image_quota_reason?: string;
   image_quota_probe_failed?: boolean;
