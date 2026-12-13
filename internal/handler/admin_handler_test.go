@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -179,6 +180,107 @@ func TestMihomoStartRequiresAdminAuthorization(t *testing.T) {
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthorized launch status = %d, want 401, body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestMihomoSelectionInputValidationAndStartRejectsPath(t *testing.T) {
+	router, _, _, _ := setupTestAdminRouter(t, "mihomo-admin-token", nil)
+
+	// /start must still only accept candidate id (never raw path).
+	startWithPath := httptest.NewRequest(http.MethodPost, "/admin/api/v1/proxies/mihomo/start", strings.NewReader(`{"path":"C:\\mihomo.exe"}`))
+	startWithPath.Header.Set("X-Admin-Token", "mihomo-admin-token")
+	wStart := httptest.NewRecorder()
+	router.ServeHTTP(wStart, startWithPath)
+	if wStart.Code != http.StatusBadRequest {
+		t.Fatalf("start with path status = %d, want 400, body=%s", wStart.Code, wStart.Body.String())
+	}
+
+	// /selection must reject empty payload and mutually-inclusive id+path.
+	for _, payload := range []string{`{}`, `{"id":"","path":""}`, `{"id":"abc","path":"C:\\mihomo.exe"}`} {
+		req := httptest.NewRequest(http.MethodPut, "/admin/api/v1/proxies/mihomo/selection", strings.NewReader(payload))
+		req.Header.Set("X-Admin-Token", "mihomo-admin-token")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("selection %s status = %d, want 400, body=%s", payload, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestMihomoSelectionCustomPathRouteWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only local mihomo selection route test")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(base, "verge-mihomo.exe")
+	if err := os.WriteFile(exePath, []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badExePath := filepath.Join(base, "cmd.exe")
+	if err := os.WriteFile(badExePath, []byte("stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		AdminToken:       "mihomo-admin-token",
+		DataRoot:         base,
+		MihomoAPIURL:     "http://127.0.0.1:9",
+		MihomoConfigPath: filepath.Join(base, "data", "mihomo.yaml"),
+	}
+	reg := provider.NewRegistry()
+	router := RegisterRouterWithDeps(RouterDeps{
+		ProxyPool: proxy.NewPool(nil),
+		Registry:  reg,
+		Config:    cfg,
+	})
+
+	// Disallowed executable name -> 400 Bad Request
+	badBody, _ := json.Marshal(map[string]string{"path": badExePath})
+	reqBad := httptest.NewRequest(http.MethodPut, "/admin/api/v1/proxies/mihomo/selection", bytes.NewReader(badBody))
+	reqBad.Header.Set("X-Admin-Token", "mihomo-admin-token")
+	wBad := httptest.NewRecorder()
+	router.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("disallowed exe status = %d, want 400, body=%s", wBad.Code, wBad.Body.String())
+	}
+
+	// UNC path -> 400 Bad Request
+	reqUNC := httptest.NewRequest(http.MethodPut, "/admin/api/v1/proxies/mihomo/selection", strings.NewReader(`{"path":"\\\\server\\share\\mihomo.exe"}`))
+	reqUNC.Header.Set("X-Admin-Token", "mihomo-admin-token")
+	wUNC := httptest.NewRecorder()
+	router.ServeHTTP(wUNC, reqUNC)
+	if wUNC.Code != http.StatusBadRequest {
+		t.Fatalf("UNC path status = %d, want 400, body=%s", wUNC.Code, wUNC.Body.String())
+	}
+
+	// Valid whitelisted path -> 200 OK and reflected in GET /status
+	okBody, _ := json.Marshal(map[string]string{"path": exePath})
+	reqOK := httptest.NewRequest(http.MethodPut, "/admin/api/v1/proxies/mihomo/selection", bytes.NewReader(okBody))
+	reqOK.Header.Set("X-Admin-Token", "mihomo-admin-token")
+	wOK := httptest.NewRecorder()
+	router.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("valid exe status = %d, want 200, body=%s", wOK.Code, wOK.Body.String())
+	}
+
+	reqStatus := httptest.NewRequest(http.MethodGet, "/admin/api/v1/proxies/mihomo/status", nil)
+	reqStatus.Header.Set("X-Admin-Token", "mihomo-admin-token")
+	wStatus := httptest.NewRecorder()
+	router.ServeHTTP(wStatus, reqStatus)
+	if wStatus.Code != http.StatusOK {
+		t.Fatalf("status route = %d, want 200, body=%s", wStatus.Code, wStatus.Body.String())
+	}
+	var statusResp struct {
+		Launch proxy.MihomoLaunchStatus `json:"launch"`
+	}
+	if err := json.Unmarshal(wStatus.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("unmarshal status failed: %v", err)
+	}
+	if statusResp.Launch.Executable != exePath || statusResp.Launch.CustomPath != exePath || !statusResp.Launch.CanSelect {
+		t.Fatalf("unexpected persisted launch status: %+v", statusResp.Launch)
 	}
 }
 

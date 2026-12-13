@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchMihomoStatus, startMihomo } from "../src/api/client.ts";
+import {
+  fetchMihomoStatus,
+  saveMihomoExecutablePath,
+  selectMihomoDeployment,
+  startMihomo,
+} from "../src/api/client.ts";
 import { waitForMihomo } from "../src/lib/mihomoStartup.ts";
 
 const starting = { launch: { state: "starting" } };
@@ -42,4 +47,51 @@ test("the launch deadline aborts a hung status request", async (t) => {
   const waiting = waitForMihomo("candidate", abort.signal, () => assert.fail("unexpected status"));
   setTimeout(() => abort.abort(new DOMException("timeout", "TimeoutError")), 20);
   await assert.rejects(waiting, { name: "TimeoutError" });
+});
+
+test("saveMihomoExecutablePath sends path to selection endpoint and surfaces validation errors", async (t) => {
+  const customPath = "D:\\programs\\clash verge\\verge-mihomo.exe";
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.ok(url.endsWith("/proxies/mihomo/selection"));
+    assert.equal(init.method, "PUT");
+    const parsed = JSON.parse(init.body);
+    if (parsed.path === customPath) {
+      return Response.json({
+        ok: true,
+        launch: {
+          state: "not_running",
+          supported: true,
+          executable: customPath,
+          custom_path: customPath,
+          selected_id: "abc",
+          can_start: true,
+          can_select: true,
+        },
+      });
+    }
+    return Response.json(
+      { error: { message: "仅允许指定 mihomo.exe、verge-mihomo.exe 或 verge-mihomo-alpha.exe" } },
+      { status: 400 },
+    );
+  });
+
+  const okRes = await saveMihomoExecutablePath(customPath);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.launch?.executable, customPath);
+
+  await assert.rejects(
+    saveMihomoExecutablePath("C:\\Windows\\System32\\cmd.exe"),
+    /HTTP 400.*仅允许指定 mihomo\.exe/,
+  );
+});
+
+test("selectMihomoDeployment sends candidate id to selection endpoint", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.ok(url.endsWith("/proxies/mihomo/selection"));
+    assert.equal(init.method, "PUT");
+    assert.deepEqual(JSON.parse(init.body), { id: "cand-1" });
+    return Response.json({ ok: true });
+  });
+  const res = await selectMihomoDeployment("cand-1");
+  assert.equal(res.ok, true);
 });

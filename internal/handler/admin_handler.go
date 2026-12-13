@@ -49,15 +49,17 @@ type AdminHandler struct {
 
 func NewAdminHandler(reg *provider.Registry, proxyPool *proxy.Pool, cfg *config.Config) *AdminHandler {
 	selectionFile := ""
+	runtimeDir := ""
 	if cfg != nil && cfg.DataRoot != "" {
 		selectionFile = filepath.Join(cfg.DataRoot, "data", "mihomo-selection")
+		runtimeDir = filepath.Join(cfg.DataRoot, "data", "mihomo-runtime")
 	}
 	return &AdminHandler{
 		registry:       reg,
 		proxyPool:      proxyPool,
 		cfg:            cfg,
 		startedAt:      time.Now(),
-		mihomoLauncher: proxy.NewMihomoLauncher().WithSelectionFile(selectionFile),
+		mihomoLauncher: proxy.NewMihomoLauncher().WithSelectionFile(selectionFile).WithRuntimeDir(runtimeDir),
 	}
 }
 
