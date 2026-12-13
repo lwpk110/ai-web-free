@@ -15,7 +15,6 @@ import (
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/provider"
 	"ai-web-free/internal/proxy"
-	"ai-web-free/middlewares"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -888,25 +887,8 @@ func (h *AdminHandler) ResetAllCoolingProxies(c *gin.Context) {
 func (h *AdminHandler) GetMihomoStatus(c *gin.Context) {
 	apiURL, secret, cfgPath := h.mihomoSettings()
 	status := proxy.CheckMihomoStatus(c.Request.Context(), apiURL, secret, cfgPath, nil)
-	launch := proxy.MihomoLaunchStatus{State: proxy.MihomoLaunchUnsupported, Message: mihomoAdminRequired}
-	if h.hasMihomoAdminToken() {
-		launch = h.mihomoLauncher.StatusWithProbe(c.Request.Context(), apiURL, cfgPath, status.Reachable)
-	}
+	launch := h.mihomoLauncher.StatusWithProbe(c.Request.Context(), apiURL, cfgPath, status.Reachable)
 	c.JSON(http.StatusOK, gin.H{"mihomo": status, "launch": launch})
-}
-
-const mihomoAdminRequired = "请在服务端配置 ADMIN_TOKEN 后使用 Mihomo 启动和部署选择"
-
-func (h *AdminHandler) hasMihomoAdminToken() bool {
-	return h.cfg != nil && strings.TrimSpace(h.cfg.AdminToken) != ""
-}
-
-func (h *AdminHandler) requireMihomoAdmin(c *gin.Context) bool {
-	if h.hasMihomoAdminToken() && middlewares.MatchAdminToken(h.cfg.AdminToken, middlewares.ExtractAdminToken(c)) {
-		return true
-	}
-	c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"message": mihomoAdminRequired}})
-	return false
 }
 
 func (h *AdminHandler) mihomoSettings() (apiURL, secret, cfgPath string) {
@@ -925,9 +907,6 @@ func (h *AdminHandler) mihomoSettings() (apiURL, secret, cfgPath string) {
 
 // StartMihomo starts the trusted local Windows deployment once after a final status recheck.
 func (h *AdminHandler) StartMihomo(c *gin.Context) {
-	if !h.requireMihomoAdmin(c) {
-		return
-	}
 	id, ok := readMihomoCandidateID(c)
 	if !ok {
 		return
@@ -942,9 +921,6 @@ func (h *AdminHandler) StartMihomo(c *gin.Context) {
 }
 
 func (h *AdminHandler) SelectMihomoDeployment(c *gin.Context) {
-	if !h.requireMihomoAdmin(c) {
-		return
-	}
 	input, ok := readMihomoSelectionInput(c)
 	if !ok {
 		return
