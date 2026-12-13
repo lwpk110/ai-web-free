@@ -56,6 +56,7 @@ import {
   normalizeProviderCapabilities,
   parsePoolsHashProvider,
 } from "../components/pool/poolChannelConfig";
+import { ChannelMark } from "../components/branding/ChannelMark";
 import { PoolChannelNav } from "../components/pool/PoolChannelNav";
 import { PoolAllSummaryView } from "../components/pool/PoolAllSummaryView";
 import { PoolTaskBanner } from "../components/pool/PoolTaskBanner";
@@ -1430,6 +1431,7 @@ export const PoolConsole: React.FC<{
               <div className="p-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
+                    <ChannelMark channel={activeProvider} />
                     <h1 className="text-base font-semibold tracking-tight">
                       {activeProviderDisplayName}
                     </h1>

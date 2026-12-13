@@ -70,3 +70,44 @@ test("studio video trigger uses the same mark as the pool and falls back for an 
     await vite.close();
   }
 });
+
+test("every known pool channel including deepseek renders a dedicated vector brand mark instead of fallback", async () => {
+  const vite = await createServer({ optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  try {
+    const { ChannelMark } = await vite.ssrLoadModule("/src/components/branding/ChannelMark.tsx");
+    const render = (channel) => renderToStaticMarkup(createElement(ChannelMark, { channel }))
+      .replace(/^<link[^>]*>/, "");
+    const fallbackMarkup = render("unregistered-channel");
+
+    const channels = [
+      "all",
+      "chatgpt",
+      "grok",
+      "gemini",
+      "meta_muse",
+      "jimeng",
+      "dashscope",
+      "siliconflow",
+      "edge_tts",
+      "local_tts",
+      "claude",
+      "deepseek",
+    ];
+    const seen = new Set();
+    for (const channel of channels) {
+      const html = render(channel);
+      assert.notEqual(html, fallbackMarkup, `channel "${channel}" should not fall back to generic Layers icon`);
+      assert.match(html, /aria-hidden="true"[^>]+pointer-events-none/);
+      assert.doesNotMatch(html, /\.png\b|data:image\/(?:png|jpeg)/i, `channel "${channel}" should use crisp vector SVG rather than raster artwork`);
+      assert.ok(!seen.has(html), `channel "${channel}" should have a distinct brand mark`);
+      seen.add(html);
+    }
+
+    // DeepSeek specifically uses its dedicated blue whale brand mark & #4D6BFE palette.
+    const deepseekHtml = render("deepseek");
+    assert.match(deepseekHtml, /#4D6BFE/i);
+    assert.match(deepseekHtml, /deepseek\.svg|data:image\/svg\+xml.*(?:%23|#)?4D6BFE/i);
+  } finally {
+    await vite.close();
+  }
+});
