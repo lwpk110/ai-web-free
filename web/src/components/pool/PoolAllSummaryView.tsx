@@ -12,6 +12,7 @@ import {
   type AccountView,
   type ProviderSummary,
 } from "../../api/client";
+import { ChannelMark } from "../branding/ChannelMark";
 import { StatusBadge } from "../ui";
 import {
   aggregatePoolHealth,
@@ -214,16 +215,17 @@ export const PoolAllSummaryView: React.FC<PoolAllSummaryViewProps> = ({
               className="p-card p-card-interactive rounded-xl p-3 text-left flex flex-col gap-2 cursor-pointer"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold min-w-0">
-                  <span className={getProviderHealthDotClass(p)} />
+                <div className="flex items-center gap-2 font-semibold min-w-0">
+                  <ChannelMark channel={p.descriptor.id} />
                   <span className="truncate">{getChannelDisplayName(p)}</span>
                 </div>
-                <span className="font-mono-num font-semibold shrink-0">
+                <span className="inline-flex items-center gap-1 font-mono-num font-semibold shrink-0">
                   {cfg.isBuiltinService && p.stats.total <= 1
                     ? p.stats.active > 0
                       ? "内置"
                       : "未配"
                     : `${p.stats.active}/${p.stats.total}`}
+                  <span aria-hidden="true" className={getProviderHealthDotClass(p)} />
                 </span>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-1">
