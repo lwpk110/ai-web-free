@@ -1779,7 +1779,7 @@ export const NetworkView: React.FC<{
                     )}
                   </div>
                   <div className="text-[11px] z-text-muted mt-0.5">
-                    {mihomoStatus
+                    {mihomoStatus && mihomoLaunch?.supported
                       ? mihomoStatus.config_exists
                         ? `配置文件已就绪：${mihomoStatus.config_path}${
                             mihomoStatus.config_updated_at
@@ -1787,9 +1787,12 @@ export const NetworkView: React.FC<{
                               : ""
                           }`
                         : `配置文件尚未生成：${mihomoStatus.config_path || clashConfigPath}`
-                      : "点击右侧「检测 Mihomo 状态」校验本地控制器与配置文件"}
+                      : !mihomoStatus && "点击右侧「检测 Mihomo 状态」校验控制器连接"}
                     {mihomoStatus?.error ? ` · ${mihomoStatus.error}` : ""}
                   </div>
+                  {mihomoLaunch?.message && (
+                    <div className="text-[11px] break-words" role="status">{mihomoLaunch.message}</div>
+                  )}
                 </div>
               </div>
               <div className="font-mono-num text-[11px] z-text-sec shrink-0">
@@ -1797,11 +1800,15 @@ export const NetworkView: React.FC<{
                 {manualNodesInView.length}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {mihomoLaunch?.executable && <code className="text-[10px] z-text-muted max-w-[260px] truncate" title={mihomoLaunch.executable}>{mihomoLaunch.executable}</code>}
-                <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo()} disabled={startingMihomo || !mihomoLaunch?.can_start}>
-                  {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
-                  {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
-                </button>
+                {mihomoLaunch?.supported && (
+                  <>
+                    {mihomoLaunch.executable && <code className="text-[10px] z-text-muted max-w-[260px] truncate" title={mihomoLaunch.executable}>{mihomoLaunch.executable}</code>}
+                    <button className="z-btn z-btn-secondary text-xs" onClick={() => void launchMihomo()} disabled={startingMihomo || checkingMihomo || !mihomoLaunch.can_start}>
+                      {startingMihomo ? <Loader2 size={12} className="animate-spin" /> : <Power size={12} />}
+                      {startingMihomo ? "启动中..." : "一键启动 Mihomo"}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>
