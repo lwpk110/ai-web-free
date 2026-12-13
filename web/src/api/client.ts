@@ -1098,6 +1098,61 @@ export async function executeAccountAction(
   return data;
 }
 
+export interface ModelPermission {
+  model: string;
+  name: string;
+  inference: boolean;
+  fine_tune: boolean;
+  deploy: boolean;
+}
+
+export interface ModelPermissionPage {
+  workspace_id: string;
+  scope: "AUTHORIZED" | "AUTHORIZABLE";
+  total: number;
+  page_no: number;
+  page_size: number;
+  permissions: ModelPermission[];
+}
+
+export async function fetchAccountModelPermissions(
+  provider: string,
+  accountId: string,
+  scope: "AUTHORIZED" | "AUTHORIZABLE",
+  name = ""
+): Promise<ModelPermissionPage> {
+  const qs = new URLSearchParams({ scope, page_size: "200" });
+  if (name.trim()) qs.set("name", name.trim());
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/model-permissions?${qs}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `查询模型权限失败: HTTP ${res.status}`);
+  }
+  return data.result as ModelPermissionPage;
+}
+
+export async function updateAccountModelPermissions(
+  provider: string,
+  accountId: string,
+  models: { model: string; inference: boolean }[]
+): Promise<{ ok: boolean; updated: number; message: string }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/accounts/${encodeURIComponent(accountId)}/model-permissions`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ models }),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `更新模型权限失败: HTTP ${res.status}`);
+  }
+  return data.result as { ok: boolean; updated: number; message: string };
+}
+
 export async function updateAccountRemark(
   provider: string,
   accountId: string,

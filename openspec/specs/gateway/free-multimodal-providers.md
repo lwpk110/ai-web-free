@@ -324,3 +324,23 @@ type ProviderDescriptor struct {
 - **审计与脱敏**：审计事件 `signup_started`、`signup_start_rejected`、`signup_start_failed`、`signup_cancel_requested`、`signup_cancel_failed`、`signup_completed`、`signup_failed`、`signup_cancelled` 只记录邮箱与结果；任务快照、日志与审计中不出现密码和 Cookie。内存中保留最近 10 个任务供收尾后查询。
 - **前端**：`web/src/components/pool/PoolSignupModal.tsx` 负责邮箱与密码表单（密码默认生成、可复制、可改填）、步骤条与「需要你本人完成」清单、取消，以及完成后的账号与测活展示；任务收尾时刷新号池表格。弹窗关闭后任务与浏览器窗口继续保留，可随时点「注册账号」查看进度。请求函数为 `startGuidedSignup`、`fetchGuidedSignupTask`、`cancelGuidedSignup`。
 - **已知约束**：有头流程要求网关所在主机安装桌面版 Chrome，distroless 容器与无桌面 VPS 上不可用；注册页的结构依赖选择器与按钮文案，页面改版或其他界面语言下程序不会点到任何东西，任务如实显示「未能自动预填」并由本人手动继续。
+
+## 8. 阿里云百炼号池插件规范 (`provider: dashscope`)
+
+### 8.1 API Key 获取引导
+
+- `web/src/components/DashscopeApiKeyGuide.tsx` 在「导入账号」（`PoolImportModal`）与「云端密钥配置」（`CloudKeyConfigModal`）的 dashscope 分支展示分步说明与直达外链：API-KEY 管理页 `https://bailian.console.aliyun.com/?apiKey=1`、业务空间管理页 `https://bailian.console.aliyun.com/settings/workspace`。
+
+### 8.2 模型调用权限管理
+
+- **权限维度**：百炼模型调用权限按**业务空间**授予，API Key 继承其所属业务空间的权限，不存在「单个 API Key 单独开通模型」的设置。默认业务空间可调用部署范围内全部模型且不可设置限制；子业务空间需由超级管理员为具体模型开通「模型调用」。
+- **上游接口**（官方文档「查询模型权限」/「更新模型权限」，API Key Bearer 鉴权）：`GET /api/v1/models/permissions`（`authorization_scope=AUTHORIZED|AUTHORIZABLE`、`action=INFERENCE`、`page_size≤200`）与 `POST /api/v1/models/permissions`（`models[]` 1–20 项，`inference` 为 `true` 授权、`false` 取消）。Key 带 `#workspaceId` 且使用默认 Base URL 时请求 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/models/permissions`（`WorkspaceId` 仅允许 `[A-Za-z0-9-]`），否则请求 `<Base URL>/models/permissions`；同时携带 `X-DashScope-WorkSpace` 头。
+- **管理端接口**（均受 `ADMIN_TOKEN` 保护，仅实现了该能力的供应商可用，其他供应商返回 `400`）：
+
+  | 方法与路径 | 说明 |
+  | :--- | :--- |
+  | `GET /admin/api/v1/providers/:provider/accounts/:id/model-permissions` | 查询参数 `scope`（`AUTHORIZED` 默认 / `AUTHORIZABLE`）、`name`、`page_no`、`page_size`；返回 `result.{workspace_id, scope, total, page_no, page_size, permissions[]}`，`permissions[]` 含 `model`、`name`、`inference`、`fine_tune`、`deploy` |
+  | `POST /admin/api/v1/providers/:provider/accounts/:id/model-permissions` | 请求体 `models: [{model, inference}]`（去重后 1–20 项），仅变更模型调用权限；成功记录审计事件 `model_permissions_updated` |
+
+  上游失败统一返回 `502` 并透传上游 `code`/`message`；`401/403` 附带「请由超级管理员在控制台操作」提示。
+- **前端**：`web/src/components/pool/DashscopeModelPermissionsPanel.tsx` 在 dashscope 账号详情抽屉中展示「已启用 / 全部可授权」模型，勾选后批量保存；接口不可用时显示错误与控制台手动开通指引。
