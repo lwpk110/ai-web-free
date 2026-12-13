@@ -13,6 +13,7 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Download,
@@ -1377,11 +1378,16 @@ export interface ActionMenuItem {
   disabled?: boolean;
   loading?: boolean;
   danger?: boolean;
+  checked?: boolean;
+  active?: boolean;
+  badge?: string | number;
+  keepOpen?: boolean;
   title?: string;
 }
 
 export interface ActionMenuSection {
   key: string;
+  title?: string;
   items: ActionMenuItem[];
 }
 
@@ -1392,16 +1398,32 @@ export interface ActionMenuSection {
 export const ActionMenu: React.FC<{
   sections: ActionMenuSection[];
   triggerLabel?: string;
+  triggerIcon?: React.ReactNode;
+  showChevron?: boolean;
+  triggerClassName?: string;
+  triggerTitle?: string;
+  triggerBadge?: React.ReactNode;
   ariaLabel?: string;
   busy?: boolean;
   disabled?: boolean;
+  preferredPlacement?: "bottom" | "top";
+  align?: "left" | "right";
+  menuMinWidthClass?: string;
   onOpenChange?: (open: boolean) => void;
 }> = ({
   sections,
   triggerLabel = "更多",
+  triggerIcon,
+  showChevron = false,
+  triggerClassName,
+  triggerTitle,
+  triggerBadge,
   ariaLabel = "更多操作",
   busy = false,
   disabled = false,
+  preferredPlacement = "bottom",
+  align = "right",
+  menuMinWidthClass = "min-w-[176px]",
   onOpenChange,
 }) => {
   const [open, setOpenState] = useState(false);
@@ -1438,7 +1460,7 @@ export const ActionMenu: React.FC<{
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
     const menuEl = menuRef.current;
-    const menuWidth = menuEl?.offsetWidth || 176;
+    const menuWidth = menuEl?.offsetWidth || 184;
     const menuHeight = menuEl?.offsetHeight || 200;
     const margin = 8;
     const gap = 6;
@@ -1446,7 +1468,9 @@ export const ActionMenu: React.FC<{
     const spaceBelow = window.innerHeight - rect.bottom - margin;
     const spaceAbove = rect.top - margin;
     const openUpward =
-      spaceBelow < menuHeight + gap && spaceAbove > spaceBelow;
+      preferredPlacement === "top"
+        ? spaceAbove >= menuHeight + gap || spaceAbove >= spaceBelow
+        : spaceBelow < menuHeight + gap && spaceAbove > spaceBelow;
 
     const top = openUpward
       ? Math.max(margin, rect.top - gap - menuHeight)
@@ -1454,13 +1478,14 @@ export const ActionMenu: React.FC<{
           rect.bottom + gap,
           Math.max(margin, window.innerHeight - menuHeight - margin)
         );
+    const rawLeft = align === "left" ? rect.left : rect.right - menuWidth;
     const left = Math.max(
       margin,
-      Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - margin)
+      Math.min(rawLeft, window.innerWidth - menuWidth - margin)
     );
 
     setCoords({ top, left });
-  }, []);
+  }, [align, preferredPlacement]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -1508,6 +1533,12 @@ export const ActionMenu: React.FC<{
 
   if (visibleSections.length === 0) return null;
 
+  const resolvedTriggerClass = triggerClassName
+    ? `${triggerClassName} disabled:opacity-50`
+    : `inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md z-text-sec hover:z-text hover:bg-zinc-500/10 cursor-pointer disabled:opacity-50 transition-colors ${
+        open ? "bg-zinc-500/10 z-text" : ""
+      }`;
+
   return (
     <>
       <button
@@ -1518,17 +1549,26 @@ export const ActionMenu: React.FC<{
         aria-expanded={open}
         aria-label={ariaLabel}
         onClick={() => setOpen(!open)}
-        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md z-text-sec hover:z-text hover:bg-zinc-500/10 cursor-pointer disabled:opacity-50 transition-colors ${
-          open ? "bg-zinc-500/10 z-text" : ""
-        }`}
-        title={ariaLabel}
+        className={resolvedTriggerClass}
+        title={triggerTitle || ariaLabel}
       >
         {busy ? (
           <Loader2 size={12} className="animate-spin shrink-0" />
+        ) : triggerIcon !== undefined ? (
+          triggerIcon
         ) : (
           <MoreHorizontal size={13} className="shrink-0" />
         )}
         {triggerLabel && <span>{triggerLabel}</span>}
+        {triggerBadge}
+        {showChevron && (
+          <ChevronDown
+            size={12}
+            className={`shrink-0 opacity-75 transition-transform ${
+              open ? "rotate-180" : ""
+            }`}
+          />
+        )}
       </button>
       {open &&
         typeof document !== "undefined" &&
@@ -1537,7 +1577,7 @@ export const ActionMenu: React.FC<{
             ref={menuRef}
             role="menu"
             style={{ top: `${coords.top}px`, left: `${coords.left}px` }}
-            className="fixed z-50 min-w-[172px] py-1.5 rounded-xl p-surface z-text shadow-xl text-xs select-none"
+            className={`fixed z-50 ${menuMinWidthClass} py-1.5 rounded-xl p-surface z-text shadow-xl text-xs select-none`}
           >
             {visibleSections.map((section, sectionIdx) => (
               <React.Fragment key={section.key}>
@@ -1545,39 +1585,70 @@ export const ActionMenu: React.FC<{
                   <div className="my-1 border-t z-border" role="separator" />
                 )}
                 <div className="px-1">
-                  {section.items.map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      role="menuitem"
-                      disabled={item.disabled}
-                      title={item.title}
-                      onClick={() => {
-                        if (item.disabled) return;
-                        setOpen(false);
-                        item.onClick();
-                      }}
-                      className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                        item.danger
-                          ? "hover:bg-rose-500/10"
-                          : "z-text-sec hover:bg-zinc-500/10 hover:z-text"
-                      }`}
-                      style={
-                        item.danger
-                          ? { color: "var(--pill-danger-text)" }
-                          : undefined
-                      }
-                    >
-                      <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
-                        {item.loading ? (
-                          <Loader2 size={12} className="animate-spin" />
-                        ) : (
-                          item.icon
+                  {section.title && (
+                    <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold tracking-wide z-text-muted">
+                      {section.title}
+                    </div>
+                  )}
+                  {section.items.map((item) => {
+                    const isCheckable = item.checked !== undefined;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role={isCheckable ? "menuitemcheckbox" : "menuitem"}
+                        aria-checked={isCheckable ? item.checked : undefined}
+                        disabled={item.disabled}
+                        title={item.title}
+                        onClick={() => {
+                          if (item.disabled) return;
+                          if (!item.keepOpen) setOpen(false);
+                          item.onClick();
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                          item.danger
+                            ? "hover:bg-rose-500/10"
+                            : item.active
+                              ? "bg-zinc-500/12 z-text font-medium"
+                              : "z-text-sec hover:bg-zinc-500/10 hover:z-text"
+                        }`}
+                        style={
+                          item.danger
+                            ? { color: "var(--pill-danger-text)" }
+                            : undefined
+                        }
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                            {item.loading ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : isCheckable ? (
+                              <span
+                                aria-hidden="true"
+                                className={`w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center ${
+                                  item.checked
+                                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                    : "z-border"
+                                }`}
+                              >
+                                {item.checked && <Check size={10} strokeWidth={3} />}
+                              </span>
+                            ) : item.active ? (
+                              <Check size={12} className="shrink-0" />
+                            ) : (
+                              item.icon
+                            )}
+                          </span>
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {item.badge !== undefined && (
+                          <span className="font-mono-num text-[10.5px] px-1.5 py-0.25 rounded-md z-muted z-text-muted shrink-0">
+                            {item.badge}
+                          </span>
                         )}
-                      </span>
-                      <span className="truncate">{item.label}</span>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               </React.Fragment>
             ))}

@@ -10,8 +10,10 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Upload,
   UserPlus,
 } from "lucide-react";
 import {
@@ -44,7 +46,13 @@ import {
   type ProviderSummary,
   type ProxyNodeStatus,
 } from "../api/client";
-import { NoticeBanner, TotpRingModal } from "../components/ui";
+import {
+  ActionMenu,
+  NoticeBanner,
+  TotpRingModal,
+  type ActionMenuItem,
+  type ActionMenuSection,
+} from "../components/ui";
 import { MuseChatModal } from "../components/MuseChatModal";
 import { seedModelsCatalogFromSlugs } from "../lib/models";
 import {
@@ -69,8 +77,13 @@ import { PoolAccountDrawer } from "../components/pool/PoolAccountDrawer";
 import { PoolImportModal } from "../components/pool/PoolImportModal";
 import { PoolSignupModal } from "../components/pool/PoolSignupModal";
 import {
+  buildPoolStatusFilterLayout,
+  getChannelAddAccountOptions,
+  summarizeGrokImageQuota,
+} from "../components/pool/poolConsoleHelpers";
+import {
   BulkDeleteConfirmModal,
-  BulkEditModal,
+  BulkProxyModal,
   CleanBannedModal,
   DeleteAccountModal,
   EditCookieModal,
@@ -177,14 +190,15 @@ export const PoolConsole: React.FC<{
   const [showSignup, setShowSignup] = useState(false);
   const [signupTask, setSignupTask] = useState<GuidedSignupTask | null>(null);
 
-  const [showBulkEdit, setShowBulkEdit] = useState(false);
-  const [bulkEditTab, setBulkEditTab] = useState<"state" | "proxy" | "danger">(
-    "state"
-  );
+  const [showBulkProxy, setShowBulkProxy] = useState(false);
   const [bulkOperatingAction, setBulkOperatingAction] = useState<string | null>(
     null
   );
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  const [cachedFullPoolCounts, setCachedFullPoolCounts] = useState<{
+    renewing: number;
+    proxyIssue: number;
+  }>({ renewing: 0, proxyIssue: 0 });
 
   const [showCleanBannedConfirm, setShowCleanBannedConfirm] = useState(false);
   const [cleaningBanned, setCleaningBanned] = useState(false);
@@ -473,6 +487,7 @@ export const PoolConsole: React.FC<{
     setWorkerStats(null);
     setBulkTask(null);
     setTypeFilter("");
+    setCachedFullPoolCounts({ renewing: 0, proxyIssue: 0 });
   }, [activeProvider]);
 
   const refreshProxies = useCallback(async () => {
@@ -656,6 +671,110 @@ export const PoolConsole: React.FC<{
     multiportEnabled,
   ]);
 
+  const liveRenewingCount = useMemo(
+    () =>
+      accounts.filter(
+        (a) =>
+          Boolean(a.active_action) ||
+          a.renew_state === "queued" ||
+          a.renew_state === "running"
+      ).length,
+    [accounts]
+  );
+
+  const isClientOnlyStatusFilter =
+    statusFilter === "" ||
+    statusFilter === "image_limited" ||
+    statusFilter === "renewing" ||
+    statusFilter === "proxy_issue";
+
+  useEffect(() => {
+    if (!isClientOnlyStatusFilter) return;
+    setCachedFullPoolCounts({
+      renewing: liveRenewingCount,
+      proxyIssue: proxyIssueAccounts.length,
+    });
+  }, [isClientOnlyStatusFilter, liveRenewingCount, proxyIssueAccounts.length]);
+
+  const effectiveRenewingCount = isClientOnlyStatusFilter
+    ? liveRenewingCount
+    : cachedFullPoolCounts.renewing;
+  const effectiveProxyIssueCount = isClientOnlyStatusFilter
+    ? proxyIssueAccounts.length
+    : cachedFullPoolCounts.proxyIssue;
+
+  const statusFilterLayout = useMemo(
+    () =>
+      buildPoolStatusFilterLayout({
+        channelCfg: activeChannelCfg,
+        stats,
+        totalFallback: accounts.length,
+        renewingCount: effectiveRenewingCount,
+        proxyIssueCount: effectiveProxyIssueCount,
+        activeStatusFilter: statusFilter,
+        hasSearch: Boolean(search.trim()),
+      }),
+    [
+      activeChannelCfg,
+      stats,
+      accounts.length,
+      effectiveRenewingCount,
+      effectiveProxyIssueCount,
+      statusFilter,
+      search,
+    ]
+  );
+
+  const addAccountOptions = useMemo(
+    () => getChannelAddAccountOptions(activeProvider, activeChannelCfg),
+    [activeProvider, activeChannelCfg]
+  );
+
+  // Esc 清空勾选（仅当无弹窗、抽屉、行内编辑且未聚焦输入控件时生效）
+  useEffect(() => {
+    if (selectedAccountIds.size === 0) return;
+    const anyOverlayOpen =
+      showImport ||
+      showSignup ||
+      showBulkProxy ||
+      showBulkDeleteConfirm ||
+      showCleanBannedConfirm ||
+      Boolean(editingCookieAccount) ||
+      Boolean(deleteTarget) ||
+      Boolean(totpInfo) ||
+      Boolean(museChatAccount) ||
+      Boolean(drawerAccountId) ||
+      Boolean(editingRemarkId);
+    if (anyOverlayOpen) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (bulkOperatingAction || loggingInKami || updatingProxy) return;
+      setSelectedAccountIds(new Set());
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    selectedAccountIds.size,
+    showImport,
+    showSignup,
+    showBulkProxy,
+    showBulkDeleteConfirm,
+    showCleanBannedConfirm,
+    editingCookieAccount,
+    deleteTarget,
+    totpInfo,
+    museChatAccount,
+    drawerAccountId,
+    editingRemarkId,
+    bulkOperatingAction,
+    loggingInKami,
+    updatingProxy,
+  ]);
+
   const usableMultiportCount = useMemo(
     () =>
       proxyNodes.filter(
@@ -812,19 +931,7 @@ export const PoolConsole: React.FC<{
 
   const grokQuotaSummary = useMemo(() => {
     if (activeProvider !== "grok") return null;
-    const cooling = (account: AccountView) =>
-      Date.parse(account.image_quota_cooldown_until ?? "") > nowMs;
-    const usable = accounts.filter(
-      (account) => account.image_quota_available === true && !cooling(account)
-    ).length;
-    const noQuota = accounts.filter(
-      (account) => account.image_quota_available === false && !cooling(account)
-    ).length;
-    const coolingCount = accounts.filter(cooling).length;
-    const unprobed = accounts.filter(
-      (account) => account.image_quota_available === undefined && !account.image_quota_checked_at && !cooling(account)
-    ).length;
-    return { usable, total: accounts.length, noQuota, cooling: coolingCount, unprobed };
+    return summarizeGrokImageQuota(accounts, nowMs);
   }, [activeProvider, accounts, nowMs]);
 
   const isPlannedProvider =
@@ -1223,7 +1330,7 @@ export const PoolConsole: React.FC<{
         }
       }
       if (action === "delete") setShowBulkDeleteConfirm(false);
-      setShowBulkEdit(false);
+      setShowBulkProxy(false);
       setSelectedAccountIds(new Set());
       await loadData(true);
     } catch (e: any) {
@@ -1262,7 +1369,7 @@ export const PoolConsole: React.FC<{
               ? `按地区自动均分代理完成：${res.result.updated}/${res.result.total} 个账号已分配并重建客户端`
               : `代理更新完成：${res.result.updated}/${res.result.total} 个账号已重建客户端`,
       });
-      setShowBulkEdit(false);
+      setShowBulkProxy(false);
       setSelectedAccountIds(new Set());
       await loadData(false);
       await refreshProxies();
@@ -1281,8 +1388,7 @@ export const PoolConsole: React.FC<{
     if (proxyIssueAccounts.length === 0) return;
     setSelectedAccountIds(new Set(proxyIssueAccounts.map((acc) => acc.id)));
     setBulkInitialProxyMode(usableMultiportCount > 0 ? "random_multiport" : "distribute");
-    setBulkEditTab("proxy");
-    setShowBulkEdit(true);
+    setShowBulkProxy(true);
     void refreshProxies();
   };
 
@@ -1497,7 +1603,7 @@ export const PoolConsole: React.FC<{
             />
           ) : (
             <>
-              {grokQuotaSummary && (
+              {grokQuotaSummary?.shouldShow && (
                 <div className="p-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span className="font-semibold">Grok 可生图账号 {grokQuotaSummary.usable} / {grokQuotaSummary.total}</span>
@@ -1579,147 +1685,207 @@ export const PoolConsole: React.FC<{
                   )}
                 </div>
 
-                {/* Primary Workspace Actions */}
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  {activeChannelCfg.supportsImport && !isPlannedProvider && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openImportModal(
-                          activeProvider === "gemini"
-                            ? "chrome"
-                            : activeProvider === "meta_muse"
-                              ? "wizard"
-                              : "batch",
-                          null
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
-                    >
-                      <Plus size={13} />
-                      <span>导入账号</span>
-                    </button>
-                  )}
+                {/* Primary Workspace Actions (converged to <= 3 visual anchors) */}
+                {!isPlannedProvider && (() => {
+                  const addMenuSections: ActionMenuSection[] = [
+                    {
+                      key: "add",
+                      items: addAccountOptions.map((opt) => ({
+                        key: opt.kind,
+                        label: opt.label,
+                        title: opt.title,
+                        icon:
+                          opt.kind === "signup" ? (
+                            <UserPlus size={12} />
+                          ) : opt.kind === "chrome" ? (
+                            <Sparkles size={12} />
+                          ) : opt.kind === "wizard" ? (
+                            <KeyRound size={12} />
+                          ) : (
+                            <Upload size={12} />
+                          ),
+                        badge:
+                          opt.kind === "signup" && signupTaskActive
+                            ? "进行中"
+                            : undefined,
+                        onClick: () => {
+                          if (opt.kind === "signup") {
+                            setShowSignup(true);
+                          } else {
+                            openImportModal(opt.kind, null);
+                          }
+                        },
+                      })),
+                    },
+                  ];
 
-                  {activeChannelCfg.supportsGuidedSignup && !isPlannedProvider && (
-                    <button
-                      type="button"
-                      onClick={() => setShowSignup(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300 font-medium cursor-pointer hover:bg-violet-500/15"
-                      title="人工在环的引导式注册：打开官方注册页并预填邮箱，人机验证与邮箱验证由你本人完成"
-                    >
-                      <UserPlus size={12} />
-                      <span>{signupTaskActive ? "注册中…" : "注册账号"}</span>
-                    </button>
-                  )}
+                  const opsActivationItems: ActionMenuItem[] = [];
+                  if (activeChannelCfg.supportsKamiBatchLogin) {
+                    opsActivationItems.push({
+                      key: "login_kami",
+                      label: loggingInKami
+                        ? "提交重登中..."
+                        : loginTaskActive
+                          ? "追加待激活重登"
+                          : "重登全部待激活 / 过期",
+                      icon: <LogIn size={12} />,
+                      disabled: loggingInKami || effectiveProxyBlocked,
+                      loading: loggingInKami,
+                      title: effectiveProxyBlocked
+                        ? "当前代理池无健康节点，请先在代理页恢复或切换本机直连"
+                        : "将全部待激活/过期卡密账号加入后台串行重登队列",
+                      onClick: () => void handleLoginKami(),
+                    });
+                  }
+                  if (activeProvider === "grok") {
+                    opsActivationItems.push({
+                      key: "refresh_all_quotas",
+                      label: refreshingAllGrokQuotas
+                        ? "刷新生图额度中..."
+                        : "刷新全部生图额度",
+                      icon: <RefreshCw size={12} />,
+                      disabled: refreshingAllGrokQuotas || accounts.length === 0,
+                      loading: refreshingAllGrokQuotas,
+                      title: "按需探测当前 Grok 号池的 Imagine 生图额度",
+                      onClick: () => void handleRefreshAllGrokQuotas(),
+                    });
+                  }
 
-                  {activeChannelCfg.supportsOAuthWizard && !isPlannedProvider && (
-                    <button
-                      type="button"
-                      onClick={() => openImportModal("wizard", null)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium cursor-pointer hover:bg-blue-500/15"
-                    >
-                      <KeyRound size={12} />
-                      <span>Web 授权</span>
-                    </button>
-                  )}
+                  const opsOptionItems: ActionMenuItem[] = [];
+                  if (activeChannelCfg.supportsKamiBatchLogin) {
+                    if (activeProvider === "grok") {
+                      opsOptionItems.push({
+                        key: "grok_use_proxy",
+                        label: "浏览器使用号池代理",
+                        checked: grokUseProxy,
+                        keepOpen: true,
+                        disabled: loggingInKami || updatingProxy,
+                        badge: grokUseProxy ? "代理" : "直连",
+                        title:
+                          "勾选后使用号池/账号绑定代理启动原生 Chrome；未勾选则跟随本机系统网络直连（与引导式注册弹窗同源）",
+                        onClick: () => setGrokUseProxy((v) => !v),
+                      });
+                    } else {
+                      opsOptionItems.push({
+                        key: "headless_login",
+                        label: "无头模式登录",
+                        checked: headlessLogin,
+                        keepOpen: true,
+                        disabled: loggingInKami || updatingProxy,
+                        title: "开启后以无头模式执行卡密重登浏览器流程",
+                        onClick: () => setHeadlessLogin((v) => !v),
+                      });
+                    }
+                  }
 
-                  <button
-                    type="button"
-                    onClick={() => void handleProbeAll()}
-                    disabled={probingAll || probeTaskActive || isPlannedProvider}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    {probingAll || probeTaskActive ? (
-                      <Loader2 size={12} className="animate-spin" />
-                    ) : (
-                      <Activity size={12} />
-                    )}
-                    <span>
-                      {probeTaskActive && probeTask
-                        ? `测活中 (${probeTask.probed}/${probeTask.total})`
-                        : "全量测活"}
-                    </span>
-                  </button>
+                  const opsDataItems: ActionMenuItem[] = [];
+                  if (!activeChannelCfg.isBuiltinService) {
+                    opsDataItems.push({
+                      key: "export",
+                      label: "导出号池配置",
+                      icon: <Download size={12} />,
+                      onClick: () => onOpenExport(activeProvider),
+                    });
+                  }
+                  if ((stats?.banned ?? 0) > 0) {
+                    opsDataItems.push({
+                      key: "clean_banned",
+                      label: `清理封禁账号 (${stats?.banned})`,
+                      icon: <Trash2 size={12} />,
+                      danger: true,
+                      disabled: cleaningBanned,
+                      loading: cleaningBanned,
+                      onClick: () => void handleOpenCleanBannedModal(),
+                    });
+                  }
 
-                  {activeChannelCfg.supportsKamiBatchLogin && !isPlannedProvider && (
-                    <>
+                  const opsSections: ActionMenuSection[] = [
+                    {
+                      key: "activation",
+                      title: "激活与维护",
+                      items: opsActivationItems,
+                    },
+                    {
+                      key: "options",
+                      title: "登录选项",
+                      items: opsOptionItems,
+                    },
+                    {
+                      key: "data",
+                      title: "数据与清理",
+                      items: opsDataItems,
+                    },
+                  ];
+
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      {addAccountOptions.length === 1 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openImportModal(
+                              addAccountOptions[0].kind === "signup"
+                                ? "batch"
+                                : addAccountOptions[0].kind,
+                              null
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
+                        >
+                          <Plus size={13} />
+                          <span>{addAccountOptions[0].label}</span>
+                        </button>
+                      ) : addAccountOptions.length > 1 ? (
+                        <ActionMenu
+                          sections={addMenuSections}
+                          triggerLabel="添加账号"
+                          triggerIcon={<Plus size={13} />}
+                          showChevron
+                          triggerBadge={
+                            activeProvider === "grok" && signupTaskActive ? (
+                              <span
+                                className="status-dot-amber"
+                                title="引导式注册进行中"
+                              />
+                            ) : undefined
+                          }
+                          ariaLabel="添加账号方式"
+                          menuMinWidthClass="min-w-[200px]"
+                          triggerClassName="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl z-primary-btn font-medium cursor-pointer"
+                        />
+                      ) : null}
+
                       <button
                         type="button"
-                        onClick={() => void handleLoginKami()}
-                        disabled={loggingInKami || effectiveProxyBlocked}
+                        onClick={() => void handleProbeAll()}
+                        disabled={probingAll || probeTaskActive}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
                       >
-                        <LogIn size={12} />
+                        {probingAll || probeTaskActive ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Activity size={12} />
+                        )}
                         <span>
-                          {loggingInKami
-                            ? "提交中..."
-                            : loginTaskActive
-                              ? "追加待激活"
-                              : "批量重登"}
+                          {probeTaskActive && probeTask
+                            ? `测活中 (${probeTask.probed}/${probeTask.total})`
+                            : "全量测活"}
                         </span>
                       </button>
-                      {activeProvider === "grok" ? (
-                        <>
-                          <label
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border z-border rounded-xl z-text-sec cursor-pointer select-none"
-                            title="勾选后使用号池/账号绑定代理启动原生 Chrome；取消勾选则跟随本机系统网络直连"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={grokUseProxy}
-                              onChange={(e) => setGrokUseProxy(e.target.checked)}
-                              disabled={loggingInKami || updatingProxy}
-                            />
-                            <span>{grokUseProxy ? "号池代理" : "本机直连"}</span>
-                          </label>
-                          <button
-                            type="button"
-                            onClick={() => openImportModal("chrome", null)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium cursor-pointer hover:bg-emerald-500/15"
-                            title="从本机 Chrome 调试端口或 Profile 提取 Grok SSO Cookie"
-                          >
-                            <Sparkles size={12} />
-                            <span>Chrome 提取</span>
-                          </button>
-                        </>
-                      ) : (
-                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border z-border rounded-xl z-text-sec cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={headlessLogin}
-                            onChange={(e) => setHeadlessLogin(e.target.checked)}
-                            disabled={loggingInKami || updatingProxy}
-                          />
-                          <span>无头</span>
-                        </label>
-                      )}
-                    </>
-                  )}
 
-                  {!isPlannedProvider && (stats?.banned ?? 0) > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenCleanBannedModal()}
-                      disabled={cleaningBanned}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-red-500/30 bg-red-500/8 text-red-600 dark:text-red-400 hover:bg-red-500/15 font-medium cursor-pointer disabled:opacity-50"
-                    >
-                      <Trash2 size={12} />
-                      <span>清理封禁 ({stats?.banned})</span>
-                    </button>
-                  )}
-
-                  {!isPlannedProvider && !activeChannelCfg.isBuiltinService && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenExport(activeProvider)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
-                    >
-                      <Download size={12} />
-                      <span>导出</span>
-                    </button>
-                  )}
-                </div>
+                      <ActionMenu
+                        sections={opsSections}
+                        triggerLabel="运维"
+                        triggerIcon={<SlidersHorizontal size={12} />}
+                        showChevron
+                        busy={loggingInKami || refreshingAllGrokQuotas || cleaningBanned}
+                        ariaLabel="号池运维操作"
+                        menuMinWidthClass="min-w-[210px]"
+                        triggerClassName="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
+                      />
+                    </div>
+                  );
+                })()}
               </div>
 
               {effectiveProxyBlocked && activeChannelCfg.supportsKamiBatchLogin && (
@@ -1771,105 +1937,150 @@ export const PoolConsole: React.FC<{
                 </div>
               ) : (
                 <>
-                  {/* Compact Filter & Search Toolbar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {[
-                        { k: "", label: "全部" },
-                        { k: "active", label: "就绪" },
-                        { k: "image_limited", label: "生图冷却" },
-                        { k: "rate_limited", label: "全局429" },
-                        { k: "renewing", label: "续期中" },
-                        { k: "expired", label: "过期" },
-                        { k: "pending", label: "待激活" },
-                        { k: "standby", label: "待命" },
-                        {
-                          k: "banned",
-                          label:
-                            (stats?.banned ?? 0) > 0
-                              ? `封禁 (${stats?.banned})`
-                              : "封禁",
-                        },
-                        { k: "disabled", label: "停用" },
-                        ...(activeChannelCfg.supportsProxyBinding
-                          ? [
-                              {
-                                k: "proxy_issue",
-                                label:
-                                  proxyIssueAccounts.length > 0
-                                    ? `代理失效/未绑定 (${proxyIssueAccounts.length})`
-                                    : "代理失效/未绑定",
-                              },
-                            ]
-                          : []),
-                      ].map((opt) => (
-                        <button
-                          key={opt.k}
-                          type="button"
-                          onClick={() => setStatusFilter(opt.k)}
-                          className={`px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
-                            statusFilter === opt.k
-                              ? "p-chip-active font-medium"
-                              : opt.k === "proxy_issue" && proxyIssueAccounts.length > 0
-                                ? "border-amber-500/35 bg-amber-500/8 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15"
-                                : "z-border z-surface z-text-sec z-ghost-btn"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                      {activeChannelCfg.supportsProxyBinding &&
-                        proxyIssueAccounts.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={handleQuickRebindProxyIssues}
-                            disabled={updatingProxy}
-                            title="一键全选代理失效或未绑定账号，并直接进入随机/均分重绑"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 font-medium cursor-pointer disabled:opacity-50"
-                          >
-                            {usableMultiportCount > 0 ? (
-                              <Dices size={11} />
-                            ) : (
-                              <AlertTriangle size={11} />
-                            )}
-                            <span>
-                              快捷重绑 ({proxyIssueAccounts.length})
-                            </span>
-                          </button>
-                        )}
-                    </div>
+                  {/* Compact Filter & Search Toolbar (hidden for single-record builtin services) */}
+                  {!statusFilterLayout.hideToolbar && (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {statusFilterLayout.visibleTabs.map((opt) => {
+                          const isActive = statusFilter === opt.key;
+                          const toneClass = isActive
+                            ? "p-chip-active font-medium"
+                            : opt.key === "proxy_issue" && opt.count > 0
+                              ? "border-amber-500/35 bg-amber-500/8 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15"
+                              : opt.tone === "danger" && opt.count > 0
+                                ? "border-red-500/30 bg-red-500/6 text-red-600 dark:text-red-400 hover:bg-red-500/12"
+                                : "z-border z-surface z-text-sec z-ghost-btn";
+                          return (
+                            <button
+                              key={opt.key || "all"}
+                              type="button"
+                              onClick={() => setStatusFilter(opt.key)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${toneClass}`}
+                            >
+                              <span>{opt.label}</span>
+                              <span className="font-mono-num text-[11px] opacity-80">
+                                {opt.count}
+                              </span>
+                            </button>
+                          );
+                        })}
 
-                    <div className="flex items-center gap-2">
-                      <div className="relative">
-                        <Search
-                          size={13}
-                          className="absolute left-2.5 top-2 z-text-muted pointer-events-none"
-                        />
-                        <input
-                          type="text"
-                          value={search}
-                          onChange={(e) => setSearch(e.target.value)}
-                          placeholder="搜索邮箱 / 备注 / 代理..."
-                          className="pl-8 pr-3 py-1.5 rounded-xl p-input w-52 text-xs"
-                        />
+                        {statusFilterLayout.moreTabs.length > 0 && (
+                          <ActionMenu
+                            sections={[
+                              {
+                                key: "more_statuses",
+                                items: statusFilterLayout.moreTabs.map((opt) => ({
+                                  key: opt.key,
+                                  label: opt.label,
+                                  badge: opt.count,
+                                  active: statusFilter === opt.key,
+                                  onClick: () => setStatusFilter(opt.key),
+                                })),
+                              },
+                            ]}
+                            triggerLabel={
+                              statusFilterLayout.activeMoreTab
+                                ? `${statusFilterLayout.activeMoreTab.label} ${statusFilterLayout.activeMoreTab.count}`
+                                : "更多状态"
+                            }
+                            triggerIcon={null}
+                            showChevron
+                            align="left"
+                            ariaLabel="筛选更多账号状态"
+                            triggerClassName={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                              statusFilterLayout.activeMoreTab
+                                ? "p-chip-active font-medium"
+                                : "z-border z-surface z-text-sec z-ghost-btn"
+                            }`}
+                          />
+                        )}
                       </div>
-                      <span className="z-text-muted font-mono-num hidden sm:inline">
-                        {filteredAccounts.length} 项
-                      </span>
+
+                      <div className="flex items-center gap-2">
+                        <div className="relative">
+                          <Search
+                            size={13}
+                            className="absolute left-2.5 top-2 z-text-muted pointer-events-none"
+                          />
+                          <input
+                            type="text"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            placeholder="搜索邮箱 / 备注 / 代理..."
+                            className="pl-8 pr-3 py-1.5 rounded-xl p-input w-52 text-xs"
+                          />
+                        </div>
+                        <span className="z-text-muted font-mono-num hidden sm:inline">
+                          {filteredAccounts.length} 项
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void loadData(false)}
+                          disabled={loading}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border z-border z-surface z-ghost-btn cursor-pointer"
+                          title="刷新账号列表"
+                        >
+                          <RefreshCw
+                            size={12}
+                            className={loading ? "animate-spin" : ""}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Contextual Compact Strip: Proxy Issue Quick Rebind */}
+                  {statusFilter === "proxy_issue" &&
+                    activeChannelCfg.supportsProxyBinding &&
+                    proxyIssueAccounts.length > 0 && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AlertTriangle size={14} className="shrink-0" />
+                          <span>
+                            当前有{" "}
+                            <strong className="font-mono-num">
+                              {proxyIssueAccounts.length}
+                            </strong>{" "}
+                            个账号代理失效或未绑定，可一键批量重绑健康出口。
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleQuickRebindProxyIssues}
+                          disabled={updatingProxy}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          <Dices size={12} />
+                          <span>快捷重绑 ({proxyIssueAccounts.length})</span>
+                        </button>
+                      </div>
+                    )}
+
+                  {/* Contextual Compact Strip: Banned Accounts Quick Clean */}
+                  {statusFilter === "banned" && (stats?.banned ?? 0) > 0 && (
+                    <div className="rounded-xl border border-red-500/30 bg-red-500/6 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Trash2 size={14} className="shrink-0" />
+                        <span>
+                          当前渠道共有{" "}
+                          <strong className="font-mono-num">
+                            {stats?.banned}
+                          </strong>{" "}
+                          个已封禁账号，可一键彻底清理。
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => void loadData(false)}
-                        disabled={loading}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border z-border z-surface z-ghost-btn cursor-pointer"
-                        title="刷新账号列表"
+                        onClick={() => void handleOpenCleanBannedModal()}
+                        disabled={cleaningBanned}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 hover:bg-red-500/20 font-medium cursor-pointer disabled:opacity-50 shrink-0"
                       >
-                        <RefreshCw
-                          size={12}
-                          className={loading ? "animate-spin" : ""}
-                        />
+                        <Trash2 size={12} />
+                        <span>一键清理封禁 ({stats?.banned})</span>
                       </button>
                     </div>
-                  </div>
+                  )}
 
                   {/* Unified 6-Column Account Table + Floating Bulk Action Bar */}
                   <PoolAccountTable
@@ -1901,6 +2112,7 @@ export const PoolConsole: React.FC<{
                     cancellingSelected={cancellingSelected}
                     loginTaskActive={loginTaskActive}
                     proxyUnavailable={effectiveProxyBlocked}
+                    showGrokImageQuota={Boolean(grokQuotaSummary?.shouldShow)}
                     onToggleSelectAll={() => {
                       setSelectedAccountIds((curr) => {
                         const next = new Set(curr);
@@ -1973,14 +2185,7 @@ export const PoolConsole: React.FC<{
                     }
                     onOpenBulkProxy={() => {
                       setBulkInitialProxyMode("fixed");
-                      setBulkEditTab("proxy");
-                      setShowBulkEdit(true);
-                      void refreshProxies();
-                    }}
-                    onOpenBulkEdit={() => {
-                      setBulkInitialProxyMode("fixed");
-                      setBulkEditTab("state");
-                      setShowBulkEdit(true);
+                      setShowBulkProxy(true);
                       void refreshProxies();
                     }}
                     onOpenBulkDelete={() => setShowBulkDeleteConfirm(true)}
@@ -2053,6 +2258,7 @@ export const PoolConsole: React.FC<{
         providerId={activeProvider}
         providerName={activeProviderDisplayName}
         useProxy={grokUseProxy}
+        onChangeUseProxy={setGrokUseProxy}
         proxyBlocked={effectiveProxyBlocked}
         existingAccounts={accounts}
         task={signupTask}
@@ -2062,12 +2268,10 @@ export const PoolConsole: React.FC<{
         onNotice={setNotice}
       />
 
-      {/* Bulk Edit / Delete / Clean Banned / Edit Cookie / Delete Modals */}
-      <BulkEditModal
-        open={showBulkEdit}
-        tab={bulkEditTab}
+      {/* Bulk Proxy / Delete / Clean Banned / Edit Cookie / Delete Modals */}
+      <BulkProxyModal
+        open={showBulkProxy}
         selectedCount={selectedAccountIds.size}
-        supportsProxyBinding={Boolean(activeChannelCfg.supportsProxyBinding)}
         proxyNodes={proxyNodes}
         activeProfile={activeProxyProfile}
         multiportEnabled={multiportEnabled}
@@ -2080,16 +2284,12 @@ export const PoolConsole: React.FC<{
         nowMs={nowMs}
         bulkProxyUrl={bulkProxyUrl}
         updatingProxy={updatingProxy}
-        bulkOperatingAction={bulkOperatingAction}
         isPlannedProvider={isPlannedProvider}
-        onChangeTab={setBulkEditTab}
         onChangeProxyUrl={setBulkProxyUrl}
-        onBulkAction={(act) => void handleBulkAction(act)}
         onBulkProxyUpdate={(opts) => void handleBulkProxyUpdate(opts)}
         onEnableMultiport={handleEnableMultiportInActiveProfile}
         onRefreshProxies={refreshProxies}
-        onOpenBulkDelete={() => setShowBulkDeleteConfirm(true)}
-        onClose={() => setShowBulkEdit(false)}
+        onClose={() => setShowBulkProxy(false)}
       />
 
       <BulkDeleteConfirmModal
