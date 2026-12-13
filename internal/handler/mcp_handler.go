@@ -761,7 +761,7 @@ func (h *MCPHandler) registerDramaTools() {
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
-			if err := dh.engine.SaveProjectState(p.ProjectID, updated, layout); err != nil {
+			if err := dh.engine.SaveProjectState(p.ProjectID, proj.Revision, updated, layout); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "%v", err)
 			}
 			return updated, nil

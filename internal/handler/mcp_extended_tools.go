@@ -157,7 +157,7 @@ func (h *MCPHandler) registerExtendedDramaTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "drama_retry_node",
-		Description: "强制重试指定短剧工程的单个节点或单镜（如 image.keyframe:shot-1 / video.clip:shot-2），不影响已锁定的其他节点",
+		Description: "重试指定短剧工程的单个节点。首帧、配音或视频已有生效素材时，只为该镜生成候选，使用 drama_select_asset 手动选用。",
 		Scope:       mcp.ScopeDrama,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Retry Drama Node", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},

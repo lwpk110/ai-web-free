@@ -30,7 +30,7 @@ import {
   Video,
   Workflow,
 } from "lucide-react";
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DramaAssetSchema,
   DramaNodeStateSchema,
@@ -45,6 +45,7 @@ import {
   type CharacterNodeData,
   type ComposerNodeData,
   type DramaFlowNode,
+  type PropNodeData,
   type SceneNodeData,
   type ScriptNodeData,
   type ShotNodeData,
@@ -63,6 +64,7 @@ export type ProjectHubTab =
 
 interface DramaProjectHubViewProps {
   projectId: string;
+  initialShotId?: string;
   projects: DramaProjectRecord[];
   backendProject: DramaProjectSchema | null;
   nodes: DramaFlowNode[];
@@ -78,6 +80,7 @@ interface DramaProjectHubViewProps {
   ) => void;
   onPersistNow: () => Promise<void>;
   onRunBreakdown: () => Promise<void>;
+  onContinue: () => void;
   onRetryNode: (nodeKey: string) => Promise<void>;
   onToggleLock: (nodeKey: string, locked: boolean) => Promise<void>;
   onSelectAssetVersion: (nodeKey: string, assetId: string) => Promise<void>;
@@ -159,19 +162,20 @@ function findMatchingAssets(
   kind: "image" | "audio" | "video",
   idHint: string,
   currentAssetId?: string,
-  textHint?: string,
+  candidateIds?: string[],
 ): DramaAssetSchema[] {
   if (!assetsMap) return [];
-  const allOfKind = Object.values(assetsMap).filter((a) => a.kind === kind && a.url);
+  const allOfKind = Object.values(assetsMap).filter((a) => a.kind === kind && a.url &&
+    (!a.shot_node_key || candidateIds?.includes(a.id) || a.id === currentAssetId));
   const direct = allOfKind.filter(
     (a) =>
       a.id === currentAssetId ||
+      candidateIds?.includes(a.id) ||
       a.url.includes(`_${idHint}_`) ||
       a.url.includes(`/${idHint}_`) ||
-      a.url.includes(`_${idHint}.`) ||
-      (textHint && a.prompt && a.prompt.trim() === textHint.trim()),
+      a.url.includes(`_${idHint}.`),
   );
-  const list = direct.length > 0 ? direct : allOfKind;
+  const list = direct.length > 0 || candidateIds ? direct : allOfKind;
   return list.sort((a, b) => {
     if (a.id === currentAssetId) return -1;
     if (b.id === currentAssetId) return 1;
@@ -220,10 +224,13 @@ const AssetHistoryPanel: React.FC<{
   kind: "image" | "audio" | "video";
   currentAssetId?: string;
   candidates: DramaAssetSchema[];
+  disabled?: boolean;
+  initiallyOpen?: boolean;
   onSelect: (nodeKey: string, assetId: string) => Promise<void>;
-}> = ({ nodeKey, kind, currentAssetId, candidates, onSelect }) => {
-  const [open, setOpen] = useState(false);
+}> = ({ nodeKey, kind, currentAssetId, candidates, disabled, initiallyOpen, onSelect }) => {
+  const [open, setOpen] = useState(Boolean(initiallyOpen));
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
   if (candidates.length === 0) return null;
 
   return (
@@ -239,6 +246,7 @@ const AssetHistoryPanel: React.FC<{
       </button>
       {open && (
         <div className="mt-2 space-y-1.5 max-h-56 overflow-y-auto pr-1">
+          {error && <div role="alert" className="text-xs text-rose-500">{error}</div>}
           {candidates.map((asset) => {
             const isCurrent = asset.id === currentAssetId;
             return (
@@ -280,10 +288,13 @@ const AssetHistoryPanel: React.FC<{
                 ) : (
                   <button
                     type="button"
-                    disabled={switchingId === asset.id}
+                    disabled={disabled || switchingId !== null}
                     onClick={() => {
+                      setError(undefined);
                       setSwitchingId(asset.id);
-                      void onSelect(nodeKey, asset.id).finally(() => setSwitchingId(null));
+                      void onSelect(nodeKey, asset.id)
+                        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setSwitchingId(null));
                     }}
                     className="shrink-0 rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-300 disabled:opacity-50"
                   >
@@ -301,6 +312,7 @@ const AssetHistoryPanel: React.FC<{
 
 export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
   projectId,
+  initialShotId,
   projects,
   backendProject,
   nodes,
@@ -313,6 +325,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
   onUpdateNodeData,
   onPersistNow,
   onRunBreakdown,
+  onContinue,
   onRetryNode,
   onToggleLock,
   onSelectAssetVersion,
@@ -322,7 +335,8 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
   onOpenPlayer,
   onExportZip,
 }) => {
-  const [activeTab, setActiveTab] = useState<ProjectHubTab>("overview");
+  const [activeTab, setActiveTab] = useState<ProjectHubTab>(initialShotId ? "shots" : "overview");
+  const [targetId, setTargetId] = useState<string>();
   const [deleteStorageFiles, setDeleteStorageFiles] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [pruneReport, setPruneReport] = useState<{
@@ -360,6 +374,15 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
   const backendNodes = backendProject?.nodes || {};
   const assetsMap = backendProject?.assets || {};
 
+  useEffect(() => {
+    const mediaTab = activeTab === "shots" || activeTab === "tts" || activeTab === "videos";
+    const id = targetId || (mediaTab && initialShotId
+      ? shotNodes.find((node) => node.data.shotId === initialShotId)?.id : undefined);
+    if (id) document.getElementById(`project-${activeTab}-${id}`)?.scrollIntoView({ block: "start" });
+  }, [activeTab, initialShotId, shotNodes, targetId]);
+
+  const propNodes = nodes.filter((n) => n.type === "prop") as Array<DramaFlowNode & { data: PropNodeData }>;
+
   const stageSummary = useMemo(() => {
     const nonNarratorChars = charNodes.filter((c) => c.data.role !== "旁白");
     const portraitsReady = nonNarratorChars.filter((c) => Boolean(c.data.portraitUrl)).length;
@@ -374,10 +397,12 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
     const activeIds = new Set<string>();
     backendProject?.characters.forEach((c) => c.portrait && activeIds.add(c.portrait));
     backendProject?.scenes.forEach((s) => s.anchor && activeIds.add(s.anchor));
+    backendProject?.props?.forEach((p) => p.anchor && activeIds.add(p.anchor));
     backendProject?.shots.forEach((sh) => {
       if (sh.keyframe) activeIds.add(sh.keyframe);
       if (sh.audio) activeIds.add(sh.audio);
       if (sh.video) activeIds.add(sh.video);
+      for (const id of [...(sh.candidate_keyframes || []), ...(sh.candidate_audio || []), ...(sh.candidate_videos || [])]) activeIds.add(id);
     });
     Object.values(backendNodes).forEach((st) => {
       if (st?.output && (st.status === "ready" || st.status === "degraded")) activeIds.add(st.output);
@@ -402,6 +427,31 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
       timelineReady: (backendProject?.timeline?.tracks?.length || 0) > 0,
     };
   }, [assetsMap, backendNodes, backendProject, charNodes, sceneNodes, shotNodes]);
+
+  const stages: Array<{ label: string; tab: ProjectHubTab | "props"; ids: string[] }> = [
+    { label: "分镜", tab: "script", ids: shotNodes.length ? [] : ["script-main"] },
+    { label: "角色立绘", tab: "characters", ids: charNodes.filter(({ data }) => !data.portraitUrl && !data.silentOnly &&
+      !["旁白", "narrator"].includes(data.role.trim().toLowerCase()) && !data.name.includes("旁白")).map(({ id }) => id) },
+    { label: "场景锚点", tab: "scenes", ids: sceneNodes.filter(({ data }) => !data.imageUrl).map(({ id }) => id) },
+    { label: "道具锚点", tab: "props", ids: propNodes.filter(({ data }) => !data.imageUrl).map(({ id }) => id) },
+    { label: "分镜首帧", tab: "shots", ids: shotNodes.filter(({ data }) => !getActiveShotBranch(data).imageUrl).map(({ id }) => id) },
+    { label: "配音", tab: "tts", ids: shotNodes.filter(({ data }) => !getActiveShotBranch(data).audioUrl &&
+      (data.audioRoute || backendProject?.script.audio_route_default) !== "same_pass" &&
+      (data.dialogue.trim() || data.sceneAction.trim())).map(({ id }) => id) },
+    { label: "视频片段", tab: "videos", ids: shotNodes.filter(({ data }) => !getActiveShotBranch(data).videoUrl).map(({ id }) => id) },
+    { label: "时间线", tab: "timeline", ids: shotNodes.length && !stageSummary.timelineReady ? ["timeline"] : [] },
+  ];
+  const missing = stages.filter(({ ids }) => ids.length);
+
+  const next = missing[0];
+  const showMissing = (item: typeof missing[number]) => {
+    if (item.tab === "props") {
+      onFocusNodeInCanvas(item.ids[0]);
+    } else {
+      setTargetId(item.ids[0]);
+      setActiveTab(item.tab);
+    }
+  };
 
   const handlePrune = async () => {
     setPruning(true);
@@ -457,7 +507,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => { setTargetId(undefined); setActiveTab(tab.id); }}
                 className={`w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition ${
                   active
                     ? "bg-indigo-600/12 font-semibold text-indigo-600 dark:text-indigo-300 border border-indigo-500/30"
@@ -543,6 +593,31 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
               </div>
             </div>
 
+            <section aria-label="下一步" className="space-y-3 rounded-2xl border border-indigo-500/30 bg-[var(--bg-surface)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold">下一步 · {next ? `补全${next.label}` : "检查工程产物"}</h3>
+                  <p className="mt-1 text-xs text-[var(--text-muted)]">
+                    {shotNodes.length ? `已拆解 ${shotNodes.length} 镜。` : "请先拆解剧本。"}
+                  </p>
+                </div>
+                {shotNodes.length > 0 && (
+                  <button type="button" disabled={isRunning} onClick={onContinue}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50">
+                    <Play className="h-3.5 w-3.5" /> 继续制作
+                  </button>
+                )}
+              </div>
+              {missing.length > 0 && <div className="flex flex-wrap gap-2">
+                {missing.map((item) => (
+                  <button key={item.tab} type="button" onClick={() => showMissing(item)}
+                    className="rounded-lg border border-[var(--border-default)] px-2.5 py-1.5 text-xs hover:border-indigo-500/50">
+                    {item.label}缺 {item.ids.length} 项 →
+                  </button>
+                ))}
+              </div>}
+            </section>
+
             {/* 6 维健康度卡片 */}
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
               {[
@@ -578,7 +653,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                     <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">
                       {stageSummary.unusedAssets}
                     </span>{" "}
-                    份为未被当前生效槽位引用的历史版本。
+                    份暂无素材引用。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -713,7 +788,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  AI 自动拆解剧本
+                  {shotNodes.length ? "重新拆解剧本" : "AI 自动拆解剧本"}
                 </button>
                 <button
                   type="button"
@@ -867,7 +942,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                 const currentAssetId = charObj?.portrait || st?.output;
                 const candidates = findMatchingAssets(assetsMap, "image", d.charId, currentAssetId);
                 return (
-                  <div key={node.id} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
+                  <div key={node.id} id={`project-characters-${node.id}`} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
                     <div className="flex gap-3">
                       <div className="h-32 w-24 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] flex items-center justify-center">
                         {d.portraitUrl ? (
@@ -987,7 +1062,7 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                 const currentAssetId = scObj?.anchor || st?.output;
                 const candidates = findMatchingAssets(assetsMap, "image", d.sceneId, currentAssetId);
                 return (
-                  <div key={node.id} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
+                  <div key={node.id} id={`project-scenes-${node.id}`} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
                     <div className="flex gap-3">
                       <div className="h-32 w-24 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] flex items-center justify-center">
                         {d.imageUrl ? (
@@ -1073,10 +1148,10 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                 const st = backendNodes[nodeKey];
                 const shObj = backendProject?.shots.find((s) => s.id === d.shotId);
                 const currentAssetId = shObj?.keyframe || st?.output;
-                const candidates = findMatchingAssets(assetsMap, "image", d.shotId, currentAssetId);
+                const candidates = findMatchingAssets(assetsMap, "image", d.shotId, currentAssetId, shObj?.candidate_keyframes || []);
 
                 return (
-                  <div key={node.id} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
+                  <div key={node.id} id={`project-shots-${node.id}`} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
                     <div className="flex flex-col gap-4 md:flex-row">
                       <div className="h-44 w-28 shrink-0 overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--bg-canvas)] flex items-center justify-center">
                         {br.imageUrl ? (
@@ -1140,11 +1215,11 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={isRunning}
+                            disabled={isRunning || st?.locked}
                             onClick={() => void onRetryNode(nodeKey)}
                             className="inline-flex items-center gap-1 rounded-lg bg-amber-600/15 px-2.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-600/25 dark:text-amber-300 disabled:opacity-40"
                           >
-                            <RefreshCw className="h-3 w-3" /> 重绘首帧
+                            <RefreshCw className="h-3 w-3" /> {br.imageUrl ? "生成候选" : "生成首帧"}
                           </button>
                           <button
                             type="button"
@@ -1171,6 +1246,8 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                       kind="image"
                       currentAssetId={currentAssetId}
                       candidates={candidates}
+                      disabled={isRunning || st?.locked}
+                      initiallyOpen={initialShotId === d.shotId}
                       onSelect={onSelectAssetVersion}
                     />
                   </div>
@@ -1192,11 +1269,11 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                 const shObj = backendProject?.shots.find((s) => s.id === d.shotId);
                 const speaker = charNodes.find((c) => c.data.charId === d.speakerId)?.data;
                 const currentAssetId = shObj?.audio || st?.output;
-                const candidates = findMatchingAssets(assetsMap, "audio", d.shotId, currentAssetId, d.dialogue);
+                const candidates = findMatchingAssets(assetsMap, "audio", d.shotId, currentAssetId, shObj?.candidate_audio || []);
                 const dur = d.actualAudioDuration || d.estimatedDuration || 4;
 
                 return (
-                  <div key={node.id} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+                  <div key={node.id} id={`project-tts-${node.id}`} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs">
                         <span className="rounded-md bg-teal-500/15 px-2 py-0.5 font-semibold text-teal-600 dark:text-teal-300">
@@ -1227,11 +1304,11 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={isRunning}
+                          disabled={isRunning || st?.locked}
                           onClick={() => void onRetryNode(nodeKey)}
                           className="inline-flex items-center gap-1 rounded-lg bg-teal-600/15 px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-600/25 dark:text-teal-300 disabled:opacity-40"
                         >
-                          <RefreshCw className="h-3 w-3" /> 重新合成
+                          <RefreshCw className="h-3 w-3" /> {br.audioUrl ? "生成候选" : "生成配音"}
                         </button>
                         <button
                           type="button"
@@ -1266,6 +1343,8 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                       kind="audio"
                       currentAssetId={currentAssetId}
                       candidates={candidates}
+                      disabled={isRunning || st?.locked}
+                      initiallyOpen={initialShotId === d.shotId}
                       onSelect={onSelectAssetVersion}
                     />
                   </div>
@@ -1286,10 +1365,10 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                 const st = backendNodes[nodeKey];
                 const shObj = backendProject?.shots.find((s) => s.id === d.shotId);
                 const currentAssetId = shObj?.video || st?.output;
-                const candidates = findMatchingAssets(assetsMap, "video", d.shotId, currentAssetId);
+                const candidates = findMatchingAssets(assetsMap, "video", d.shotId, currentAssetId, shObj?.candidate_videos || []);
 
                 return (
-                  <div key={node.id} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
+                  <div key={node.id} id={`project-videos-${node.id}`} className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs">
                         <span className="rounded-md bg-violet-500/15 px-2 py-0.5 font-semibold text-violet-600 dark:text-violet-300">
@@ -1327,11 +1406,11 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={isRunning}
+                        disabled={isRunning || st?.locked}
                         onClick={() => void onRetryNode(nodeKey)}
                         className="inline-flex items-center gap-1 rounded-lg bg-violet-600/15 px-2.5 py-1 text-[11px] font-medium text-violet-600 hover:bg-violet-600/25 dark:text-violet-300 disabled:opacity-40"
                       >
-                        <RefreshCw className="h-3 w-3" /> 重新生成视频
+                        <RefreshCw className="h-3 w-3" /> {br.videoUrl ? "生成候选" : "生成视频"}
                       </button>
                       <button
                         type="button"
@@ -1365,6 +1444,8 @@ export const DramaProjectHubView: React.FC<DramaProjectHubViewProps> = ({
                       kind="video"
                       currentAssetId={currentAssetId}
                       candidates={candidates}
+                      disabled={isRunning || st?.locked}
+                      initiallyOpen={initialShotId === d.shotId}
                       onSelect={onSelectAssetVersion}
                     />
                   </div>

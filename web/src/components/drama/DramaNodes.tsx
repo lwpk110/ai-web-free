@@ -33,6 +33,7 @@ import {
 
 export interface DramaNodeActionCallbacks {
   isPipelineRunning?: boolean;
+  hasShots?: boolean;
   onRunBreakdown: () => void;
   onRunPipeline: () => void;
   onGenerateCharacter: (nodeId: string) => void;
@@ -41,7 +42,7 @@ export interface DramaNodeActionCallbacks {
   onGenerateShotAudio: (nodeId: string) => void;
   onGenerateShotKeyframe: (nodeId: string) => void;
   onGenerateShotVideo: (nodeId: string) => void;
-  onAddShotBranch: (nodeId: string) => void;
+  onOpenShotAssets: (shotId: string) => void;
   onSwitchShotBranch: (nodeId: string, versionId: string) => void;
   onTranscribeAudio: (nodeId: string) => void;
   onOpenPlayer: () => void;
@@ -173,7 +174,7 @@ export const ScriptCanvasNode: React.FC<NodeProps> = ({ data, selected }) => {
           className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-1.5 text-[11px] font-medium hover:bg-[var(--bg-surface-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Sparkles className="h-3 w-3 text-indigo-500" />
-          AI 拆解分镜
+          {actions.hasShots ? "重新拆解" : "AI 拆解分镜"}
         </button>
         <button
           type="button"
@@ -192,7 +193,7 @@ export const ScriptCanvasNode: React.FC<NodeProps> = ({ data, selected }) => {
           ) : (
             <>
               <Play className="h-3 w-3" />
-              一键成片
+              {actions.hasShots ? "继续制作" : "一键成片"}
             </>
           )}
         </button>
@@ -390,7 +391,7 @@ export const ShotCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
 
       {/* A/B 多版本平行分支标签 */}
       <div className="nodrag mt-2 flex items-center gap-1 overflow-x-auto pb-0.5">
-        {d.versions.map((ver) => (
+        {d.versions.length > 1 && d.versions.map((ver) => (
           <button
             key={ver.id}
             type="button"
@@ -410,14 +411,14 @@ export const ShotCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
         ))}
         <button
           type="button"
-          title="分叉生成对比版本"
+          title="查看和切换分镜素材版本"
           onClick={(e) => {
             e.stopPropagation();
-            actions.onAddShotBranch(id);
+            actions.onOpenShotAssets(d.shotId);
           }}
           className="rounded border border-dashed border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
         >
-          + 分支
+          素材版本
         </button>
       </div>
 
@@ -465,11 +466,11 @@ export const ShotCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
             e.stopPropagation();
             actions.onGenerateShotAudio(id);
           }}
-          disabled={active.audioStatus === "running"}
+          disabled={actions.isPipelineRunning || active.audioLocked || active.audioStatus === "running"}
           className="inline-flex items-center justify-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] py-1 text-[10px] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
         >
           <Mic className="h-3 w-3 text-emerald-500" />
-          配音
+          {active.audioUrl ? "配音候选" : "配音"}
         </button>
         <button
           type="button"
@@ -477,11 +478,11 @@ export const ShotCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
             e.stopPropagation();
             actions.onGenerateShotKeyframe(id);
           }}
-          disabled={active.keyframeStatus === "running"}
+          disabled={actions.isPipelineRunning || active.keyframeLocked || active.keyframeStatus === "running"}
           className="inline-flex items-center justify-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] py-1 text-[10px] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
         >
           <ImageIcon className="h-3 w-3 text-indigo-500" />
-          首帧
+          {active.imageUrl ? "首帧候选" : "首帧"}
         </button>
         <button
           type="button"
@@ -489,11 +490,11 @@ export const ShotCanvasNode: React.FC<NodeProps> = ({ id, data, selected }) => {
             e.stopPropagation();
             actions.onGenerateShotVideo(id);
           }}
-          disabled={active.videoStatus === "running"}
+          disabled={actions.isPipelineRunning || active.videoStatus === "running"}
           className="inline-flex items-center justify-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] py-1 text-[10px] hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
         >
           <Video className="h-3 w-3 text-amber-500" />
-          出片
+          {active.videoUrl ? "视频候选" : "出片"}
         </button>
       </div>
     </BaseCard>

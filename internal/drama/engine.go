@@ -72,6 +72,13 @@ type RunOptions struct {
 	TTSConcurrency    int      `json:"tts_concurrency,omitempty"`
 	VideoConcurrency  int      `json:"video_concurrency,omitempty"`
 	MuseSessionPolicy string   `json:"muse_session_policy,omitempty"` // auto_isolated (default) | legacy_primary
+	retrySingleNode   bool
+}
+
+type shotCandidateContextKey struct{}
+
+func IsShotMediaCandidate(ctx context.Context) bool {
+	return ctx.Value(shotCandidateContextKey{}) == true
 }
 
 type museSessionPolicyCtxKey struct{}
@@ -129,15 +136,17 @@ type RunEvent struct {
 }
 
 type activeRunState struct {
-	runID     string
-	projectID string
-	startedAt time.Time
-	cancel    context.CancelFunc
-	subsMu    sync.RWMutex
-	subs      map[chan RunEvent]struct{}
-	logsMu    sync.Mutex
-	logs      []RunLogEntry
-	summary   RunSummary
+	runID           string
+	projectID       string
+	startedAt       time.Time
+	cancel          context.CancelFunc
+	subsMu          sync.RWMutex
+	subs            map[chan RunEvent]struct{}
+	logsMu          sync.Mutex
+	logs            []RunLogEntry
+	summary         RunSummary
+	candidateNode   string
+	candidateTaskID string
 }
 
 func (r *activeRunState) broadcast(ev RunEvent) {
@@ -282,15 +291,25 @@ func (e *Engine) saveProjectLocked(rec *db.DramaProjectRecord, proj *DramaProjec
 	return e.db.Save(rec).Error
 }
 
-// SaveProjectState 供外部（如 PATCH / PUT）在持锁下更新工程。
-func (e *Engine) SaveProjectState(projectID string, proj *DramaProject, layout *LayoutData) error {
+// LockProject serializes an external full-project save with engine writes.
+func (e *Engine) LockProject(projectID string) func() {
 	lk := e.getProjectLock(projectID)
 	lk.Lock()
-	defer lk.Unlock()
+	return lk.Unlock
+}
+
+var ErrRevisionConflict = errors.New("drama project revision conflict")
+
+// SaveProjectState saves a change derived from the given revision.
+func (e *Engine) SaveProjectState(projectID string, expectedRevision int64, proj *DramaProject, layout *LayoutData) error {
+	defer e.LockProject(projectID)()
 
 	var rec db.DramaProjectRecord
 	if err := e.db.First(&rec, "id = ?", projectID).Error; err != nil {
 		return err
+	}
+	if rec.Revision != expectedRevision {
+		return ErrRevisionConflict
 	}
 	return e.saveProjectLocked(&rec, proj, layout)
 }
@@ -333,6 +352,10 @@ func (e *Engine) GetActiveRunID(projectID string) string {
 }
 
 // StartRun 启动后台 DAG 执行；同一工程已有活跃 Run 时幂等返回已有记录。
+func (e *Engine) RetryNode(ctx context.Context, projectID, key string) (*db.DramaRunRecord, bool, error) {
+	return e.StartRun(ctx, projectID, RunOptions{Targets: []string{key}, Force: []string{key}, retrySingleNode: true})
+}
+
 func (e *Engine) StartRun(ctx context.Context, projectID string, opts RunOptions) (*db.DramaRunRecord, bool, error) {
 	if e.db == nil {
 		return nil, false, errors.New("database not initialized")
@@ -349,21 +372,37 @@ func (e *Engine) StartRun(ctx context.Context, projectID string, opts RunOptions
 	}
 
 	// 验证工程存在
-	if _, _, _, err := e.LoadOrMigrateProject(projectID); err != nil {
+	proj, _, _, err := e.LoadOrMigrateProject(projectID)
+	if err != nil {
 		e.mu.Unlock()
 		return nil, false, err
+	}
+	var candidateNode string
+	if opts.retrySingleNode {
+		key := opts.Targets[0]
+		_, active, _, _ := proj.ShotMediaSlot(key)
+		if active != nil {
+			if st := proj.Nodes[key]; st != nil && st.Locked {
+				e.mu.Unlock()
+				return nil, false, fmt.Errorf("shot media node %s is locked", key)
+			}
+			if shotMediaAssetID(proj, key, *active) != "" {
+				candidateNode = key
+			}
+		}
 	}
 
 	runID := "run_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	targetsB, _ := json.Marshal(opts.Targets)
 	forceB, _ := json.Marshal(opts.Force)
 	rec := db.DramaRunRecord{
-		ID:          runID,
-		ProjectID:   projectID,
-		Status:      "running",
-		TargetsJSON: string(targetsB),
-		ForceJSON:   string(forceB),
-		Until:       opts.Until,
+		ID:            runID,
+		ProjectID:     projectID,
+		Status:        "running",
+		TargetsJSON:   string(targetsB),
+		ForceJSON:     string(forceB),
+		CandidateNode: candidateNode,
+		Until:         opts.Until,
 	}
 	if err := e.db.Create(&rec).Error; err != nil {
 		e.mu.Unlock()
@@ -375,11 +414,12 @@ func (e *Engine) StartRun(ctx context.Context, projectID string, opts RunOptions
 		runCtx = WithMuseSessionPolicy(runCtx, policy)
 	}
 	state := &activeRunState{
-		runID:     runID,
-		projectID: projectID,
-		startedAt: time.Now(),
-		cancel:    cancel,
-		subs:      make(map[chan RunEvent]struct{}),
+		runID:         runID,
+		projectID:     projectID,
+		startedAt:     time.Now(),
+		cancel:        cancel,
+		subs:          make(map[chan RunEvent]struct{}),
+		candidateNode: candidateNode,
 	}
 	e.activeRuns[projectID] = state
 	e.runByID[runID] = state
@@ -479,7 +519,7 @@ func (e *Engine) ResumeInterruptedRuns(ctx context.Context) {
 		lk := e.getProjectLock(r.ProjectID)
 		lk.Lock()
 		proj, layout, rec, err := e.LoadOrMigrateProject(r.ProjectID)
-		if err == nil {
+		if err == nil && r.CandidateNode == "" {
 			changed := false
 			for _, st := range proj.Nodes {
 				if st != nil && st.Status == StatusRunning {
@@ -502,15 +542,17 @@ func (e *Engine) ResumeInterruptedRuns(ctx context.Context) {
 		e.mu.Lock()
 		if _, exists := e.activeRuns[r.ProjectID]; !exists {
 			runCtx, cancel := context.WithCancel(context.Background())
-	if policy := strings.TrimSpace(opts.MuseSessionPolicy); policy != "" {
-		runCtx = WithMuseSessionPolicy(runCtx, policy)
-	}
+			if policy := strings.TrimSpace(opts.MuseSessionPolicy); policy != "" {
+				runCtx = WithMuseSessionPolicy(runCtx, policy)
+			}
 			state := &activeRunState{
-				runID:     r.ID,
-				projectID: r.ProjectID,
-				startedAt: r.CreatedAt,
-				cancel:    cancel,
-				subs:      make(map[chan RunEvent]struct{}),
+				runID:           r.ID,
+				projectID:       r.ProjectID,
+				startedAt:       r.CreatedAt,
+				cancel:          cancel,
+				subs:            make(map[chan RunEvent]struct{}),
+				candidateNode:   r.CandidateNode,
+				candidateTaskID: r.CandidateTaskID,
 			}
 			if strings.TrimSpace(r.LogsJSON) != "" {
 				_ = json.Unmarshal([]byte(r.LogsJSON), &state.logs)
@@ -684,6 +726,10 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 		delete(e.runByID, state.runID)
 		e.mu.Unlock()
 	}()
+	if state.candidateNode != "" {
+		e.executeShotCandidateRun(ctx, state)
+		return
+	}
 
 	lk := e.getProjectLock(state.projectID)
 	lk.Lock()
@@ -1010,15 +1056,26 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	}
 }
 
-func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeKey string, isForced bool) {
+func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeKey string, isForced bool) error {
 	nodeStart := time.Now()
+	isCandidate := state.candidateNode == nodeKey
 	lk := e.getProjectLock(state.projectID)
 	lk.Lock()
 	projSnap, _, _, err := e.LoadOrMigrateProject(state.projectID)
 	lk.Unlock()
 	if err != nil {
-		e.commitNodeFailure(state, nodeKey, 1, err.Error())
-		return
+		if !isCandidate {
+			e.commitNodeFailure(state, nodeKey, 1, err.Error())
+		}
+		return err
+	}
+	if isCandidate {
+		if _, exists := projSnap.Assets[shotCandidateAssetID(state.runID, 0)]; exists {
+			return nil
+		}
+		if st := projSnap.Nodes[nodeKey]; st != nil && st.Locked {
+			return fmt.Errorf("分镜素材已锁定")
+		}
 	}
 	execHash := ComputeNodeInputHash(projSnap, nodeKey)
 
@@ -1229,6 +1286,20 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 				lastErr = nil
 				break
 			}
+			if isCandidate {
+				taskID := state.candidateTaskID
+				var taskErr error
+				asset, modelUsed, degraded, statusNote, lastErr = ve.GenerateOrPollVideo(ctx, projSnap, *sh, taskID, func(tid string) {
+					if tid != "" {
+						state.candidateTaskID = tid
+						taskErr = e.db.Model(&db.DramaRunRecord{}).Where("id = ?", state.runID).Update("candidate_task_id", tid).Error
+					}
+				})
+				if lastErr == nil {
+					lastErr = taskErr
+				}
+				break
+			}
 			existingTaskID := ""
 			if !isForced {
 				if prevSt := projSnap.Nodes[nodeKey]; prevSt != nil && prevSt.Status == StatusRunning && prevSt.InputHash == execHash {
@@ -1299,15 +1370,32 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 	}
 
 	if lastErr != nil {
-		e.commitNodeFailure(state, nodeKey, attempts, lastErr.Error())
-		return
+		if !isCandidate {
+			e.commitNodeFailure(state, nodeKey, attempts, lastErr.Error())
+		}
+		return lastErr
 	}
 
 	lk.Lock()
 	defer lk.Unlock()
 	latestProj, layout, rec, loadErr := e.LoadOrMigrateProject(state.projectID)
 	if loadErr != nil {
-		return
+		return loadErr
+	}
+	if isCandidate {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if asset.URL == "" {
+			return fmt.Errorf("未生成候选素材：%s", statusNote)
+		}
+		if asset.Model == "" {
+			asset.Model = modelUsed
+		}
+		if err := saveShotCandidates(latestProj, state, asset, extraAssets, durSec); err != nil {
+			return err
+		}
+		return e.saveProjectLocked(rec, latestProj, layout)
 	}
 	latestHash := ComputeNodeInputHash(latestProj, nodeKey)
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -1320,6 +1408,10 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 		}
 		if asset.CreatedAt == "" {
 			asset.CreatedAt = now
+		}
+		if durSec > 0 {
+			asset.AudioDurationSec = &durSec
+			asset.ShotDurationSec = &durSec
 		}
 		latestProj.Assets[asset.ID] = asset
 		outputID = asset.ID
@@ -1469,6 +1561,7 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 			e.appendRunLog(state, "success", nodeKey, fmt.Sprintf("完成 %s（耗时 %.1fs）", nodeKey, durSecNode))
 		}
 	}
+	return nil
 }
 
 func (e *Engine) commitNodeFailure(state *activeRunState, nodeKey string, attempts int, errMsg string) {

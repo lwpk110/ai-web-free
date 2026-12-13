@@ -19,6 +19,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
       - name: Resolve version from tag
         id: version
         shell: bash

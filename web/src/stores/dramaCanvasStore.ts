@@ -208,7 +208,6 @@ export interface DramaCanvasState {
   updateScriptNode: (patch: Partial<ScriptNodeData>) => void;
   updateNodeData: <T extends Record<string, unknown>>(nodeId: string, updater: Partial<T> | ((prev: T) => T)) => void;
   updateShotBranch: (shotNodeId: string, versionId: string, patch: Partial<ShotVersionBranch>) => void;
-  addShotVersionBranch: (shotNodeId: string, label?: string) => string;
   switchShotVersionBranch: (shotNodeId: string, versionId: string) => void;
 
   addNode: (kind: DramaNodeType, initial?: Partial<Record<string, unknown>>) => string;
@@ -216,7 +215,7 @@ export interface DramaCanvasState {
   duplicateShotNode: (shotNodeId: string) => string | null;
   moveShotOrder: (shotNodeId: string, direction: "up" | "down") => void;
   importCrossStudioAsset: (payload: DramaCanvasImportPayload) => Promise<void>;
-  persistNow: () => Promise<void>;
+  persistNow: (requireServer?: boolean) => Promise<void>;
   runBackendPipeline: (opts?: { targets?: string[]; force?: string[]; until?: string }) => Promise<void>;
   connectRunSSE: (projectId: string, runId: string, until?: string | null) => void;
   toggleNodeLock: (nodeKey: string, locked: boolean) => Promise<void>;
@@ -236,6 +235,9 @@ export interface DramaCanvasState {
 }
 
 export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
+  let pendingSave: Promise<void> | null = null;
+  let projectLoad = 0;
+
   const schedulePersist = () => {
     const state = get();
     // 初始化恢复期间禁止用模块初始模板覆盖云端/IndexedDB 里的真实工程。
@@ -302,9 +304,14 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
     lastSavedAt: null,
     initialized: false,
 
-    async persistNow() {
+    async persistNow(requireServer = false) {
+      while (pendingSave) await pendingSave.catch(() => {});
       const state = get();
       if (state.hydrating) return;
+      if (syncTimer !== null) {
+        window.clearTimeout(syncTimer);
+        syncTimer = null;
+      }
       const cleanNodes = state.nodes.map(sanitizeNodeForStorage);
       const scriptNode = cleanNodes.find((n) => n.type === "script") as
         | (DramaFlowNode & { data: ScriptNodeData })
@@ -312,54 +319,69 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
       const shotCount = cleanNodes.filter((n) => n.type === "shot").length;
       const nowIso = new Date().toISOString();
 
-      await idbPutProject({
-        id: state.projectId,
-        title: scriptNode?.data.title || "未命名短剧工程",
-        updatedAt: nowIso,
-        nodes: cleanNodes,
-        edges: state.edges,
-        checkpointAfterCast: state.checkpointAfterCast,
-        checkpointAfterKeyframes: state.checkpointAfterKeyframes,
-      });
-
-      set({ isSaving: true });
-      try {
-        const schemaProject = flowGraphToSchemaProject(state.projectId, cleanNodes, state.backendProject);
-        const layout = flowGraphToLayout(cleanNodes, {
+      pendingSave = (async () => {
+        await idbPutProject({
+          id: state.projectId,
+          title: scriptNode?.data.title || "未命名短剧工程",
+          updatedAt: nowIso,
+          nodes: cleanNodes,
+          edges: state.edges,
           checkpointAfterCast: state.checkpointAfterCast,
           checkpointAfterKeyframes: state.checkpointAfterKeyframes,
         });
-        const saved = await saveDramaProject({
-          id: state.projectId,
-          title: scriptNode?.data.title || "未命名短剧工程",
-          genre: scriptNode?.data.genre || "",
-          aspect_ratio: scriptNode?.data.aspectRatio || "9:16",
-          style_preset: scriptNode?.data.stylePreset || "",
-          routing_policy: (scriptNode?.data.routingPolicy || "free_first") as DramaRoutingPolicy,
-          outline: scriptNode?.data.outline || "",
-          project: schemaProject,
-          layout,
-          graph_json: JSON.stringify({
-            nodes: cleanNodes,
-            edges: state.edges,
+
+        set({ isSaving: true });
+        try {
+          const schemaProject = flowGraphToSchemaProject(state.projectId, cleanNodes, state.backendProject);
+          const layout = flowGraphToLayout(cleanNodes, {
             checkpointAfterCast: state.checkpointAfterCast,
             checkpointAfterKeyframes: state.checkpointAfterKeyframes,
-          }),
-          status: state.pipelineState,
-          shot_count: shotCount,
-        });
-        set({ lastSavedAt: saved.updated_at || nowIso, syncStatus: "synced" });
-        void get().refreshProjectsList();
-      } catch {
-        // 离线或后端不可用时 IndexedDB 已完整保存
-        set({ syncStatus: "local" });
+          });
+          const saved = await saveDramaProject({
+            id: state.projectId,
+            title: scriptNode?.data.title || "未命名短剧工程",
+            genre: scriptNode?.data.genre || "",
+            aspect_ratio: scriptNode?.data.aspectRatio || "9:16",
+            style_preset: scriptNode?.data.stylePreset || "",
+            routing_policy: (scriptNode?.data.routingPolicy || "free_first") as DramaRoutingPolicy,
+            outline: scriptNode?.data.outline || "",
+            project: schemaProject,
+            layout,
+            graph_json: JSON.stringify({
+              nodes: cleanNodes,
+              edges: state.edges,
+              checkpointAfterCast: state.checkpointAfterCast,
+              checkpointAfterKeyframes: state.checkpointAfterKeyframes,
+            }),
+            status: state.pipelineState,
+            shot_count: shotCount,
+          }, state.backendProject?.revision);
+          if (get().projectId === state.projectId) {
+            set({
+              backendProject: { ...schemaProject, revision: saved.revision ?? schemaProject.revision },
+              lastSavedAt: saved.updated_at || nowIso,
+              syncStatus: "synced",
+            });
+          }
+          void get().refreshProjectsList();
+        } catch (err) {
+          // 离线或后端不可用时 IndexedDB 已完整保存
+          set({ syncStatus: "local" });
+          if (requireServer) throw err;
+        } finally {
+          set({ isSaving: false });
+        }
+      })();
+      try {
+        await pendingSave;
       } finally {
-        set({ isSaving: false });
+        pendingSave = null;
       }
     },
 
     syncFromBackendProject(proj: DramaProjectSchema) {
       const state = get();
+      if (proj.id !== state.projectId || proj.revision < (state.backendProject?.revision || 0)) return;
       const derived = applyBackendProjectToFlow(proj, state.nodes);
       set({
         backendProject: proj,
@@ -478,6 +500,7 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
 
       activeUnsubSSE = subscribeDramaRunEvents(projectId, runId, {
         onEvent: (ev) => {
+          if (get().projectId !== projectId || get().activeRunId !== runId) return;
           if (ev.type === "run.log" && ev.log) {
             const incoming = ev.log;
             set((prev) => {
@@ -576,11 +599,12 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           : "正在保存工程并提交后台 DAG 并发流水线...",
         logPanelOpen: true,
       });
+      const pid = get().projectId;
       try {
-        await get().persistNow();
-        const pid = get().projectId;
+        if (syncTimer !== null || pendingSave || get().syncStatus !== "synced") await get().persistNow(true);
+        if (get().projectId !== pid) return;
         const res = await startDramaRun(pid, opts);
-        get().connectRunSSE(pid, res.run.id, res.run.until || untilVal);
+        if (get().projectId === pid) get().connectRunSSE(pid, res.run.id, res.run.until || untilVal);
       } catch (err) {
         set({
           activeRunUntil: null,
@@ -605,11 +629,12 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         return;
       }
       set({ pipelineState: "running", pipelineStageText: `正在重跑节点 ${nodeKey}...`, logPanelOpen: true });
+      const pid = get().projectId;
       try {
-        await get().persistNow();
-        const pid = get().projectId;
+        if (syncTimer !== null || pendingSave || get().syncStatus !== "synced") await get().persistNow(true);
+        if (get().projectId !== pid) return;
         const res = await retryDramaNode(pid, nodeKey);
-        get().connectRunSSE(pid, res.run.id);
+        if (get().projectId === pid) get().connectRunSSE(pid, res.run.id, null);
       } catch (err) {
         set({
           pipelineState: "error",
@@ -621,6 +646,8 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
 
     async selectAssetVersion(nodeKey: string, assetId: string) {
       const pid = get().projectId;
+      if (syncTimer !== null || pendingSave) await get().persistNow(true);
+      if (get().projectId !== pid) return;
       const res = await selectDramaProjectAsset(pid, nodeKey, assetId);
       if (res.project) {
         get().syncFromBackendProject(res.project);
@@ -885,9 +912,12 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
     },
 
     async loadProject(id: string) {
+      const request = ++projectLoad;
+      if (syncTimer !== null) await get().persistNow();
       const localRec = await idbGetProject(id);
       try {
         const serverRec = await fetchDramaProject(id);
+        if (request !== projectLoad) return;
         if (serverRec?.project) {
           const derived = applyBackendProjectToFlow(serverRec.project, [], serverRec.layout);
           const lr = serverRec.latest_run;
@@ -904,6 +934,9 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
                     : "idle";
           set({
             projectId: id,
+            activeRunId: serverRec.active_run_id || null,
+            lastSavedAt: serverRec.updated_at || null,
+            syncStatus: "synced",
             backendProject: serverRec.project,
             nodes: derived.nodes,
             edges: derived.edges,
@@ -940,6 +973,10 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           if (Array.isArray(parsed.nodes)) {
             set({
               projectId: id,
+              backendProject: null,
+              activeRunId: null,
+              lastSavedAt: serverRec.updated_at || null,
+              syncStatus: "synced",
               nodes: parsed.nodes,
               edges: Array.isArray(parsed.edges) ? parsed.edges : [],
               checkpointAfterCast: Boolean(parsed.checkpointAfterCast),
@@ -960,9 +997,13 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         /* try local */
       }
 
-      if (localRec) {
+      if (localRec && request === projectLoad) {
         set({
           projectId: id,
+          backendProject: null,
+          activeRunId: null,
+          lastSavedAt: localRec.updatedAt,
+          syncStatus: "local",
           nodes: localRec.nodes,
           edges: localRec.edges,
           checkpointAfterCast: localRec.checkpointAfterCast,
@@ -971,21 +1012,30 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           pipelineState: "idle",
           pipelineStageText: "",
         });
+        window.localStorage.setItem(ACTIVE_PROJECT_KEY, id);
       }
     },
 
     async createNewProject(presetKey = "都市逆袭") {
+      ++projectLoad;
+      if (syncTimer !== null) await get().persistNow();
       const preset = DRAMA_PRESETS[presetKey] || DRAMA_PRESETS.都市逆袭;
       const newId = `drama_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const g = buildDramaGraphFromTemplate(preset, { projectId: newId });
       set({
         projectId: newId,
+        backendProject: null,
+        activeRunId: null,
+        activeRunUntil: null,
+        syncStatus: "unknown",
+        viewMode: "canvas",
         nodes: g.nodes,
         edges: g.edges,
         selectedNodeId: "script-main",
         pipelineState: "idle",
         pipelineStageText: "",
       });
+      window.localStorage.setItem(ACTIVE_PROJECT_KEY, newId);
       await get().persistNow();
     },
 
@@ -1021,7 +1071,7 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
 
     onNodesChange: (changes) => {
       set((s) => ({ nodes: applyNodeChanges<DramaFlowNode>(changes, s.nodes) }));
-      const meaningful = changes.some((c) => c.type !== "select");
+      const meaningful = changes.some((c) => c.type !== "select" && c.type !== "dimensions");
       if (meaningful) schedulePersist();
     },
     onEdgesChange: (changes) => {
@@ -1079,32 +1129,6 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
         }),
       }));
       schedulePersist();
-    },
-
-    addShotVersionBranch: (shotNodeId, label) => {
-      const verId = `ver-${Date.now().toString(36).slice(-4)}`;
-      set((s) => ({
-        nodes: s.nodes.map((node) => {
-          if (node.id !== shotNodeId || node.type !== "shot") return node;
-          const active = getActiveShotBranch(node.data);
-          const nextIdx = node.data.versions.length + 1;
-          const branch: ShotVersionBranch = {
-            ...createShotVersionBranch(verId, label || `分支 ${String.fromCharCode(64 + nextIdx)}`),
-            audioUrl: active.audioUrl,
-            audioStatus: active.audioStatus,
-          };
-          return {
-            ...node,
-            data: {
-              ...node.data,
-              activeVersionId: verId,
-              versions: [...node.data.versions, branch],
-            },
-          };
-        }),
-      }));
-      schedulePersist();
-      return verId;
     },
 
     switchShotVersionBranch: (shotNodeId, versionId) => {

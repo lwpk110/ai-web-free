@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -395,9 +396,11 @@ func collectActiveDramaAssetIDs(proj *drama.DramaProject) map[string]bool {
 				active[ref] = true
 			}
 		}
-		for _, cand := range sh.CandidateKeyframes {
-			if cand != "" {
-				active[cand] = true
+		for _, group := range [][]string{sh.CandidateKeyframes, sh.CandidateAudio, sh.CandidateVideos} {
+			for _, cand := range group {
+				if cand != "" {
+					active[cand] = true
+				}
 			}
 		}
 		if sh.Audio != "" {
@@ -609,8 +612,15 @@ func (h *DramaHandler) SaveProject(c *gin.Context) {
 	var schemaVer int = drama.CurrentSchemaVersion
 	var revision int64 = 1
 
+	if h.engine != nil {
+		defer h.engine.LockProject(req.ID)()
+	}
 	var existing db.DramaProjectRecord
 	err := h.db.First(&existing, "id = ?", req.ID).Error
+	if match := c.GetHeader("If-Match"); match != "" && strconv.FormatInt(existing.Revision, 10) != strings.Trim(match, `"`) {
+		c.JSON(http.StatusConflict, gin.H{"error": "revision conflict", "current_revision": existing.Revision})
+		return
+	}
 
 	if req.Project != nil {
 		req.Project.ID = req.ID
@@ -969,7 +979,11 @@ func (h *DramaHandler) PatchProject(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.engine.SaveProjectState(id, updated, layout); err != nil {
+	if err := h.engine.SaveProjectState(id, proj.Revision, updated, layout); err != nil {
+		if errors.Is(err, drama.ErrRevisionConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1368,10 +1382,7 @@ func (h *DramaHandler) RetryNode(c *gin.Context) {
 	}
 	id := strings.TrimSpace(c.Param("id"))
 	nodeKey := strings.TrimSpace(c.Param("nodeKey"))
-	runRec, alreadyRunning, err := h.engine.StartRun(c.Request.Context(), id, drama.RunOptions{
-		Targets: []string{nodeKey},
-		Force:   []string{nodeKey},
-	})
+	runRec, alreadyRunning, err := h.RetryNodeInternal(c.Request.Context(), id, nodeKey)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -1420,7 +1431,7 @@ func (h *DramaHandler) loadProjectAndLayout(id string) (*drama.DramaProject, *dr
 
 func (h *DramaHandler) saveProjectAndLayout(id string, proj *drama.DramaProject, layout *drama.LayoutData, rec *db.DramaProjectRecord) error {
 	if h.engine != nil {
-		return h.engine.SaveProjectState(id, proj, layout)
+		return h.engine.SaveProjectState(id, rec.Revision, proj, layout)
 	}
 	if h.db == nil || rec == nil || proj == nil {
 		return errors.New("database not initialized")
@@ -1562,7 +1573,11 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 	if !exists || strings.TrimSpace(asset.URL) == "" {
 		return nil, nil, fmt.Errorf("asset not found in project")
 	}
+	if asset.ShotNodeKey != "" && asset.ShotNodeKey != nodeKey {
+		return nil, nil, fmt.Errorf("unsupported asset for node_key %q", nodeKey)
+	}
 
+	shot, active, candidates, kind := proj.ShotMediaSlot(nodeKey)
 	bound := false
 	switch {
 	case strings.HasPrefix(nodeKey, "image.portrait:"):
@@ -1604,33 +1619,21 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 				break
 			}
 		}
-	case strings.HasPrefix(nodeKey, "image.keyframe:"):
-		shid := strings.TrimPrefix(nodeKey, "image.keyframe:")
-		for i := range proj.Shots {
-			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Keyframe = assetID
-				bound = true
-				break
+	case shot != nil:
+		if asset.Kind != kind {
+			return nil, nil, fmt.Errorf("unsupported asset kind for node_key %q", nodeKey)
+		}
+		if slices.Contains(*candidates, assetID) {
+			if st := proj.Nodes[nodeKey]; st != nil && st.Locked && st.Output != assetID {
+				return nil, nil, fmt.Errorf("node %q is locked", nodeKey)
 			}
 		}
-	case strings.HasPrefix(nodeKey, "tts.line:"):
-		shid := strings.TrimPrefix(nodeKey, "tts.line:")
-		for i := range proj.Shots {
-			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Audio = assetID
-				bound = true
-				break
-			}
+		*active = assetID
+		if kind == "audio" && asset.AudioDurationSec != nil && asset.ShotDurationSec != nil {
+			shot.ActualAudioDuration = *asset.AudioDurationSec
+			shot.DurationSec = *asset.ShotDurationSec
 		}
-	case strings.HasPrefix(nodeKey, "video.clip:"):
-		shid := strings.TrimPrefix(nodeKey, "video.clip:")
-		for i := range proj.Shots {
-			if proj.Shots[i].ID == shid {
-				proj.Shots[i].Video = assetID
-				bound = true
-				break
-			}
-		}
+		bound = true
 	default:
 		return nil, nil, fmt.Errorf("unsupported node_key for asset selection: %s", nodeKey)
 	}
@@ -1653,6 +1656,9 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 	if asset.Model != "" {
 		st.ModelUsed = asset.Model
 	}
+	if kind == "video" {
+		st.TaskID = asset.TaskID
+	}
 	st.InputHash = drama.ComputeNodeInputHash(proj, nodeKey)
 	st.UpdatedAt = now
 
@@ -1666,6 +1672,14 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 
 	if err := h.saveProjectAndLayout(id, proj, layout, rec); err != nil {
 		return nil, nil, err
+	}
+	if kind == "video" && asset.TaskID != "" && slices.Contains(*candidates, assetID) && h.db != nil && h.registry != nil {
+		var task db.VideoTaskRecord
+		if err := h.db.WithContext(ctx).First(&task, "task_id = ? AND project_id = ? AND shot_id = ?", asset.TaskID, id, shot.ID).Error; err == nil &&
+			task.Status == "SUCCEEDED" && task.Provider == "meta_muse" && task.MuseSessionRole != "legacy" &&
+			(task.MuseBindingID != "" || task.MuseWorkspaceDir != "") {
+			confirmDramaShotToMuseWorkspace(ctx, h.registry, proj, *shot, videoTaskFromRecord(task))
+		}
 	}
 	refreshDramaProjectMuseManifest(ctx, h.registry, proj)
 	return proj, layout, nil
@@ -1702,6 +1716,7 @@ func (h *DramaHandler) BindConfirmedVideoToShotInternal(
 		Prompt:    prompt,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	proj.Revision++
 	if err := h.saveProjectAndLayout(pid, proj, layout, rec); err != nil {
 		return nil, err
 	}
@@ -1726,6 +1741,10 @@ func (h *DramaHandler) SelectProjectAsset(c *gin.Context) {
 	}
 	proj, layout, err := h.SelectProjectAssetInternal(c.Request.Context(), id, req.NodeKey, req.AssetID, req.GalleryWorkID, req.VaultAssetID, req.Lock)
 	if err != nil {
+		if errors.Is(err, drama.ErrRevisionConflict) || strings.HasSuffix(err.Error(), "is locked") {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "drama project not found"})
 			return
@@ -2180,10 +2199,7 @@ func (h *DramaHandler) RetryNodeInternal(ctx context.Context, projectID, nodeKey
 	if pid == "" || nk == "" {
 		return nil, false, fmt.Errorf("project_id and node_key are required")
 	}
-	return h.engine.StartRun(ctx, pid, drama.RunOptions{
-		Targets: []string{nk},
-		Force:   []string{nk},
-	})
+	return h.engine.RetryNode(ctx, pid, nk)
 }
 
 // CreateDramaProjectInput 描述一次性导入完整剧集或创建短剧工程草稿的结构化参数。

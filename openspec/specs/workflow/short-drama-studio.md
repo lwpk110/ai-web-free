@@ -227,7 +227,7 @@
 在 Phase 3 原型基础上，系统将 `#/drama` 升级为**双模式协同、全平台能力打通的无限画布短剧创作平台**：
 
 ### 8.1 核心设计决策
-1. **双模式协同**：默认以基于 `@xyflow/react`（React Flow v12）的无限画布为主工作台，同时保留一键切换至「五步流水线 / 分镜列表」精简视图，两者共享同一工程与持久化数据。
+1. **工程总览与画布**：已有分集默认进入工程总览，查看下一步及缺项并跳转至对应工作区。`#/drama?project=<id>&view=project` 直达总览，`#/drama?project=<id>` 和 `#/drama?project=<id>&view=canvas` 直达无限画布。新建模板仍从画布开始，画布、五步分镜表和工程总览共享持久化数据。
 2. **可切换断点的全自动 DAG 流水线**：
    - 支持从一句话梗概「一键生成连贯剧情短片」，自动依次编排「AI 编剧拆解 → 角色定妆与音色绑定 → 场景锚点 → 运镜润色 → 多参考图首帧生成 → 真实 TTS 配音与物理时长测量 → I2V 图生视频 / MuseTalk 对口型 → 时间轴装配」。
    - 支持开关「断点检查点模式」（在角色定妆或分镜首帧完成时自动暂停等待创作者微调，确认后续跑下游），任意单节点支持局部重生成与 A/B 多版本平行分支对比。
@@ -296,6 +296,7 @@
    - `ExportJianyingDraftDir` 与 `POST /admin/api/v1/drama/projects/:id/export-jianying` 在后端输出完整 `draft_content.json`、`draft_meta_info.json` 与 `subtitles.srt` 目录结构。
 3. **短剧产物流向统一可见层**：
    - `drama_executor.go` 生成的角色定妆、场景锚点、道具锚点、分镜首帧自动写入 `gallery_works`（附带 `project:`/`series:`/`ep:`/`model:` 标签），且角色/场景/道具锚点自动建档或更新至 Asset Vault v2 并回写 `vault_asset_id`。
-   - 前端 `#/drama?project=<id>` 支持通过直达链接自动打开指定短剧画布并展示 `PropCanvasNode`。
+   - 工程总览可定位缺失的道具锚点至画布的 `PropCanvasNode`。已有分镜时，继续制作直接运行产物 DAG。独立的重新拆解入口提示可能替换角色、场景和分镜，确认后提交拆解任务。
 4. **全链路统一 MCP 工具（`internal/handler/mcp_extended_tools.go`）**：
    - 默认入口收敛为 `?scope=all&mode=full`；新增并注册 `drama_create_project`、`drama_validate_project`、`drama_select_asset`、`drama_retry_node`、`drama_export_jianying`，升级 `drama_lock_node` 支持 `locked: true|false`；彻底替代外部脚本调用。
+   - 单镜首帧、配音及视频沿用 `drama_retry_node` 与 HTTP 单节点重试接口。首次生成绑定生效素材。已有产物时仅执行目标节点，产物登记至 `assets`，候选引用分别保存在 `candidate_keyframes`、`candidate_audio`、`candidate_videos`。重做过程中继续使用原有节点及下游产物，失败时保留工程状态。通过 `drama_select_asset` 或工程素材面板选用候选，先前的生效版本可再次选回。

@@ -178,18 +178,44 @@ type ShotSpec struct {
 	ReferenceAssetIDs    []string `json:"reference_asset_ids,omitempty"`
 	CandidateKeyframes   []string `json:"candidate_keyframes,omitempty"`
 	Audio                string   `json:"audio,omitempty"` // asset_id
+	CandidateAudio       []string `json:"candidate_audio,omitempty"`
 	Video                string   `json:"video,omitempty"` // asset_id
+	CandidateVideos      []string `json:"candidate_videos,omitempty"`
+}
+
+// ShotMediaSlot returns the active reference and candidate history for a shot output node.
+func (p *DramaProject) ShotMediaSlot(nodeKey string) (shot *ShotSpec, active *string, candidates *[]string, kind string) {
+	prefix, id, ok := strings.Cut(nodeKey, ":")
+	if !ok || (prefix != "image.keyframe" && prefix != "tts.line" && prefix != "video.clip") {
+		return nil, nil, nil, ""
+	}
+	shot = findShot(p, id)
+	if shot == nil {
+		return nil, nil, nil, ""
+	}
+	switch prefix {
+	case "image.keyframe":
+		return shot, &shot.Keyframe, &shot.CandidateKeyframes, "image"
+	case "tts.line":
+		return shot, &shot.Audio, &shot.CandidateAudio, "audio"
+	default:
+		return shot, &shot.Video, &shot.CandidateVideos, "video"
+	}
 }
 
 type AssetSpec struct {
-	ID           string `json:"id"`
-	Kind         string `json:"kind"` // image | audio | video
-	URL          string `json:"url"`
-	SHA256       string `json:"sha256,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Prompt       string `json:"prompt,omitempty"`
-	VaultAssetID string `json:"vault_asset_id,omitempty"`
-	CreatedAt    string `json:"created_at,omitempty"`
+	ID               string   `json:"id"`
+	Kind             string   `json:"kind"` // image | audio | video
+	URL              string   `json:"url"`
+	SHA256           string   `json:"sha256,omitempty"`
+	Model            string   `json:"model,omitempty"`
+	Prompt           string   `json:"prompt,omitempty"`
+	VaultAssetID     string   `json:"vault_asset_id,omitempty"`
+	CreatedAt        string   `json:"created_at,omitempty"`
+	ShotNodeKey      string   `json:"shot_node_key,omitempty"`
+	TaskID           string   `json:"task_id,omitempty"`
+	AudioDurationSec *float64 `json:"audio_duration_sec,omitempty"`
+	ShotDurationSec  *float64 `json:"shot_duration_sec,omitempty"`
 }
 
 type NodeState struct {

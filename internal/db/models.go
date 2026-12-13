@@ -370,18 +370,20 @@ type DramaProjectRecord struct {
 
 // DramaRunRecord 短剧后台 DAG 执行 Run 记录
 type DramaRunRecord struct {
-	ID          string     `gorm:"primaryKey;size:64" json:"id"`
-	ProjectID   string     `gorm:"size:64;index" json:"project_id"`
-	Status      string     `gorm:"size:32;index" json:"status"` // running, completed, partial, failed, cancelled
-	TargetsJSON string     `gorm:"type:text" json:"targets_json,omitempty"`
-	ForceJSON   string     `gorm:"type:text" json:"force_json,omitempty"`
-	Until       string     `gorm:"size:64" json:"until,omitempty"`
-	SummaryJSON string     `gorm:"type:text" json:"summary_json,omitempty"`
-	LogsJSON    string     `gorm:"type:text" json:"logs_json,omitempty"`
-	Error       string     `gorm:"type:text" json:"error,omitempty"`
-	CreatedAt   time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt   time.Time  `gorm:"index" json:"updated_at"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	ID              string     `gorm:"primaryKey;size:64" json:"id"`
+	ProjectID       string     `gorm:"size:64;index" json:"project_id"`
+	Status          string     `gorm:"size:32;index" json:"status"` // running, completed, partial, failed, cancelled
+	TargetsJSON     string     `gorm:"type:text" json:"targets_json,omitempty"`
+	ForceJSON       string     `gorm:"type:text" json:"force_json,omitempty"`
+	CandidateNode   string     `json:"candidate_node,omitempty"`
+	CandidateTaskID string     `json:"-"`
+	Until           string     `gorm:"size:64" json:"until,omitempty"`
+	SummaryJSON     string     `gorm:"type:text" json:"summary_json,omitempty"`
+	LogsJSON        string     `gorm:"type:text" json:"logs_json,omitempty"`
+	Error           string     `gorm:"type:text" json:"error,omitempty"`
+	CreatedAt       time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt       time.Time  `gorm:"index" json:"updated_at"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 }
 
 // FreebieDeal 羊毛与免费额度资讯持久化模型
