@@ -84,6 +84,7 @@ import { dispatchDramaCanvas } from "../lib/dramaCanvasBridge";
 import { toThumbImageUrl } from "../lib/mediaUrl";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+import { VideoModelSelect } from "../components/studio/VideoModelSelect";
 import { MuseChatModal } from "../components/MuseChatModal";
 import {
   formatMuseSessionRoleLabel,
@@ -2342,31 +2343,7 @@ export function VideoStudio(): React.JSX.Element {
             <label htmlFor="video-studio-model" className="text-xs font-medium z-text-sec">
               视频模型
             </label>
-            <select
-              id="video-studio-model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className="w-full text-xs rounded-xl p-input px-2.5 py-2 z-text"
-            >
-              <optgroup label="智谱 / 硅基流动 CogVideoX (官方SLA · 免费额度)">
-                <option value="THUDM/CogVideoX-5b">THUDM/CogVideoX-5b (50亿参数 · 商业级文生视频)</option>
-                <option value="THUDM/CogVideoX-2b">THUDM/CogVideoX-2b (轻量极速版 · 5秒快速成片)</option>
-              </optgroup>
-              <optgroup label="Meta AI Muse (原生音视频协同 · 逆向号池)">
-                <option value="muse-video">Meta AI Muse (音画一体 · 自带环境音与配乐)</option>
-                <option value="muse-talk">Meta MuseTalk (角色数字人对白 · 精确口型驱动)</option>
-              </optgroup>
-              <optgroup label="字节即梦 AI (Seedance · 电影级)">
-                <option value="jimeng-video-2.0">字节即梦 2.0 (每日积分 · 复杂运动运镜)</option>
-              </optgroup>
-              <optgroup label="Google Gemini / Flow (Veo 2 / Veo 3)">
-                <option value="veo-3">Google Veo 3 (Flow / Gemini Pro 旗舰视频)</option>
-                <option value="veo-3-fast">Google Veo 3 Fast (极速出片)</option>
-                <option value="veo-2">Google Veo 2 (物理一致性稳定版)</option>
-                <option value="veo-3-flow">Google Flow Veo 3 (Labs 专属)</option>
-                <option value="veo-2-flow">Google Flow Veo 2 (Labs 专属)</option>
-              </optgroup>
-            </select>
+            <VideoModelSelect id="video-studio-model" value={model} onValueChange={setModel} />
             {currentModelMeta?.description && (
               <p className="text-[11px] z-text-muted leading-snug">
                 {currentModelMeta.description}

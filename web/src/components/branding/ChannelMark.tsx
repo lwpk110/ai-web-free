@@ -31,7 +31,7 @@ const marks = new Map<string, Mark>([
 
 const fallback: Mark = { Icon: Layers, color: slate };
 
-export function PoolChannelMark({ channel }: { channel: string }) {
+export function ChannelMark({ channel }: { channel: string }) {
   const mark = marks.get(channel) ?? fallback;
   const size = "size-3.5";
 

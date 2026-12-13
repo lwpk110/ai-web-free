@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import type { ProviderSummary } from "../../api/client";
-import { PoolChannelMark } from "./PoolChannelMark";
+import { ChannelMark } from "../branding/ChannelMark";
 import {
   aggregatePoolHealth,
   CHANNEL_GROUPS,
@@ -58,7 +58,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                 : "z-border z-surface z-text-sec z-ghost-btn"
             }`}
           >
-            <PoolChannelMark channel="all" />
+            <ChannelMark channel="all" />
             <span>全池总览</span>
             <span className="font-mono-num text-[11px] opacity-85">
               {agg.activeAccounts}/{agg.totalAccounts}
@@ -82,7 +82,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                       : "z-border z-surface z-text-sec z-ghost-btn"
                   }`}
                 >
-                  <PoolChannelMark channel={p.descriptor.id} />
+                  <ChannelMark channel={p.descriptor.id} />
                   <span>{cfg.shortName}</span>
                   <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted">
                     {formatCount(p)}
@@ -112,7 +112,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
           }`}
         >
           <span className="flex items-center gap-2 min-w-0">
-            <PoolChannelMark channel="all" />
+            <ChannelMark channel="all" />
             <span className="truncate">全池总览</span>
           </span>
           <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted shrink-0">
@@ -141,7 +141,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0">
-                    <PoolChannelMark channel={p.descriptor.id} />
+                    <ChannelMark channel={p.descriptor.id} />
                     <span className="truncate">{getChannelDisplayName(p)}</span>
                   </span>
                   <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted shrink-0">
