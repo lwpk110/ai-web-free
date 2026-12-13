@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -295,6 +296,65 @@ test("converged PoolAccountTable, PoolSignupModal, and BulkProxyModal render wit
     assert.doesNotMatch(hiddenQuotaHtml, />修改代理</);
     assert.doesNotMatch(hiddenQuotaHtml, />批量测活</);
     assert.doesNotMatch(hiddenQuotaHtml, />删除</);
+
+    // 方案 A 深色高对比浮岛关键样式特征、视觉层级、Esc 键帽与底部避让留白
+    assert.match(hiddenQuotaHtml, /pb-20/);
+    assert.match(hiddenQuotaHtml, /pool-bulk-dock-enter/);
+    assert.match(hiddenQuotaHtml, /bg-zinc-900\/95/);
+    assert.match(hiddenQuotaHtml, /dark:bg-zinc-800\/95/);
+    assert.match(hiddenQuotaHtml, /backdrop-blur-md/);
+    assert.match(hiddenQuotaHtml, /border-white\/15/);
+    assert.match(hiddenQuotaHtml, /dark:border-white\/20/);
+    assert.match(hiddenQuotaHtml, /shadow-2xl/);
+    assert.match(hiddenQuotaHtml, /bg-emerald-500 text-emerald-950/);
+    assert.match(hiddenQuotaHtml, /ring-emerald-500\/25/);
+    assert.match(hiddenQuotaHtml, /border-r border-white\/15/);
+    assert.match(
+      hiddenQuotaHtml,
+      /bg-white text-zinc-950 hover:bg-zinc-200 font-semibold border border-white[^>]*>[\s\S]*?>测活</
+    );
+    assert.match(
+      hiddenQuotaHtml,
+      /bg-white\/10 text-zinc-100 border border-white\/15 hover:bg-white\/20[^>]*>[\s\S]*?>重登</
+    );
+    assert.match(
+      hiddenQuotaHtml,
+      /bg-white\/10 text-zinc-100 border border-white\/15 hover:bg-white\/20[^>]*>[\s\S]*?>改代理</
+    );
+    assert.match(
+      hiddenQuotaHtml,
+      /aria-label="更多批量操作"[^>]*class="[^"]*bg-white\/10 text-zinc-100 border border-white\/15 hover:bg-white\/20/
+    );
+    assert.match(hiddenQuotaHtml, /<kbd[^>]*bg-white\/10[^>]*>Esc<\/kbd>/);
+
+    // 含排队账号时，「取消排队」复用深色浮岛次级按钮样式
+    const queuedBulkHtml = renderToStaticMarkup(
+      createElement(PoolAccountTable, {
+        ...baseTableProps,
+        selectedQueuedCount: 2,
+      })
+    );
+    assert.match(
+      queuedBulkHtml,
+      /bg-white\/10 text-zinc-100 border border-white\/15 hover:bg-white\/20[^>]*><span>取消排队 \(2\)<\/span>/
+    );
+
+    // 未选中任何账号时隐藏浮岛且不附加底部避让留白
+    const unselectedHtml = renderToStaticMarkup(
+      createElement(PoolAccountTable, {
+        ...baseTableProps,
+        selectedAccountIds: new Set(),
+        allVisibleSelected: false,
+      })
+    );
+    assert.doesNotMatch(unselectedHtml, /aria-label="批量操作栏"/);
+    assert.doesNotMatch(unselectedHtml, /pb-20/);
+
+    // 校验浮岛入场动效定义（约 150ms 上浮淡入）
+    const stylesCss = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+    assert.match(stylesCss, /@keyframes pool-bulk-dock-in/);
+    assert.match(stylesCss, /translateY\(8px\)/);
+    assert.match(stylesCss, /\.pool-bulk-dock-enter[\s\S]*150ms/);
 
     // 当开启按需生图额度展示时，行内生图胶囊正常渲染
     const shownQuotaHtml = renderToStaticMarkup(

@@ -1401,6 +1401,7 @@ export const ActionMenu: React.FC<{
   triggerIcon?: React.ReactNode;
   showChevron?: boolean;
   triggerClassName?: string;
+  triggerOpenClassName?: string;
   triggerTitle?: string;
   triggerBadge?: React.ReactNode;
   ariaLabel?: string;
@@ -1409,6 +1410,7 @@ export const ActionMenu: React.FC<{
   preferredPlacement?: "bottom" | "top";
   align?: "left" | "right";
   menuMinWidthClass?: string;
+  menuTone?: "default" | "dark";
   onOpenChange?: (open: boolean) => void;
 }> = ({
   sections,
@@ -1416,6 +1418,7 @@ export const ActionMenu: React.FC<{
   triggerIcon,
   showChevron = false,
   triggerClassName,
+  triggerOpenClassName,
   triggerTitle,
   triggerBadge,
   ariaLabel = "更多操作",
@@ -1424,6 +1427,7 @@ export const ActionMenu: React.FC<{
   preferredPlacement = "bottom",
   align = "right",
   menuMinWidthClass = "min-w-[176px]",
+  menuTone = "default",
   onOpenChange,
 }) => {
   const [open, setOpenState] = useState(false);
@@ -1533,8 +1537,10 @@ export const ActionMenu: React.FC<{
 
   if (visibleSections.length === 0) return null;
 
+  const isDarkMenu = menuTone === "dark";
+
   const resolvedTriggerClass = triggerClassName
-    ? `${triggerClassName} disabled:opacity-50`
+    ? `${triggerClassName}${open && triggerOpenClassName ? ` ${triggerOpenClassName}` : ""} disabled:opacity-50`
     : `inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md z-text-sec hover:z-text hover:bg-zinc-500/10 cursor-pointer disabled:opacity-50 transition-colors ${
         open ? "bg-zinc-500/10 z-text" : ""
       }`;
@@ -1577,16 +1583,27 @@ export const ActionMenu: React.FC<{
             ref={menuRef}
             role="menu"
             style={{ top: `${coords.top}px`, left: `${coords.left}px` }}
-            className={`fixed z-50 ${menuMinWidthClass} py-1.5 rounded-xl p-surface z-text shadow-xl text-xs select-none`}
+            className={`fixed z-50 ${menuMinWidthClass} py-1.5 rounded-xl text-xs select-none ${
+              isDarkMenu
+                ? "bg-zinc-900/95 dark:bg-zinc-800/95 text-zinc-100 backdrop-blur-md border border-white/15 dark:border-white/20 shadow-2xl shadow-black/40"
+                : "p-surface z-text shadow-xl"
+            }`}
           >
             {visibleSections.map((section, sectionIdx) => (
               <React.Fragment key={section.key}>
                 {sectionIdx > 0 && (
-                  <div className="my-1 border-t z-border" role="separator" />
+                  <div
+                    className={`my-1 border-t ${isDarkMenu ? "border-white/15" : "z-border"}`}
+                    role="separator"
+                  />
                 )}
                 <div className="px-1">
                   {section.title && (
-                    <div className="px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold tracking-wide z-text-muted">
+                    <div
+                      className={`px-2.5 pt-1 pb-0.5 text-[10.5px] font-semibold tracking-wide ${
+                        isDarkMenu ? "text-zinc-400" : "z-text-muted"
+                      }`}
+                    >
                       {section.title}
                     </div>
                   )}
@@ -1606,14 +1623,20 @@ export const ActionMenu: React.FC<{
                           item.onClick();
                         }}
                         className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                          item.danger
-                            ? "hover:bg-rose-500/10"
-                            : item.active
-                              ? "bg-zinc-500/12 z-text font-medium"
-                              : "z-text-sec hover:bg-zinc-500/10 hover:z-text"
+                          isDarkMenu
+                            ? item.danger
+                              ? "text-rose-400 hover:bg-rose-500/15 hover:text-rose-300"
+                              : item.active
+                                ? "bg-white/15 text-white font-medium"
+                                : "text-zinc-200 hover:bg-white/12 hover:text-white"
+                            : item.danger
+                              ? "hover:bg-rose-500/10"
+                              : item.active
+                                ? "bg-zinc-500/12 z-text font-medium"
+                                : "z-text-sec hover:bg-zinc-500/10 hover:z-text"
                         }`}
                         style={
-                          item.danger
+                          !isDarkMenu && item.danger
                             ? { color: "var(--pill-danger-text)" }
                             : undefined
                         }
@@ -1627,8 +1650,12 @@ export const ActionMenu: React.FC<{
                                 aria-hidden="true"
                                 className={`w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center ${
                                   item.checked
-                                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                    : "z-border"
+                                    ? isDarkMenu
+                                      ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-300"
+                                      : "border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                    : isDarkMenu
+                                      ? "border-white/25"
+                                      : "z-border"
                                 }`}
                               >
                                 {item.checked && <Check size={10} strokeWidth={3} />}
@@ -1642,7 +1669,13 @@ export const ActionMenu: React.FC<{
                           <span className="truncate">{item.label}</span>
                         </span>
                         {item.badge !== undefined && (
-                          <span className="font-mono-num text-[10.5px] px-1.5 py-0.25 rounded-md z-muted z-text-muted shrink-0">
+                          <span
+                            className={`font-mono-num text-[10.5px] px-1.5 py-0.25 rounded-md shrink-0 ${
+                              isDarkMenu
+                                ? "bg-white/10 text-zinc-300"
+                                : "z-muted z-text-muted"
+                            }`}
+                          >
                             {item.badge}
                           </span>
                         )}
