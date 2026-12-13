@@ -58,7 +58,7 @@ type MihomoLauncher struct {
 	configUsable       func(string) bool
 	processExists      func(ctx context.Context, runtimeDir, configPath string) (bool, error)
 	controllerPortBusy func(ctx context.Context, apiURL string) bool
-	startProcess       func(string, string, string) (<-chan error, error)
+	startProcess       func(exe, dir, config, extCtl string) (<-chan error, error)
 	controllerReady    func(context.Context, string, string) bool
 }
 
@@ -67,7 +67,7 @@ func NewMihomoLauncher() *MihomoLauncher {
 		supported:          func() bool { return runtime.GOOS == "windows" },
 		discover:           discoverMihomoCandidates,
 		validateExe:        ValidateMihomoExecutablePath,
-		configUsable:       func(path string) bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() },
+		configUsable:       isUsableLocalMihomoConfigPath,
 		processExists:      localMihomoProcessExists,
 		controllerPortBusy: controllerPortListening,
 		startProcess:       startMihomoProcess,
@@ -149,10 +149,16 @@ func (l *MihomoLauncher) status(ctx context.Context, apiURL, configPath string, 
 		return st
 	}
 	select {
-	case <-l.childExit:
+	case exitErr := <-l.childExit:
 		l.childExit = nil
 		if !l.pendingUntil.IsZero() {
-			l.lastState, l.lastMessage = MihomoLaunchFailed, "Mihomo 进程在控制器就绪前退出，请检查配置或日志"
+			msg := "Mihomo 进程在控制器就绪前退出，请检查配置或日志"
+			if exitErr != nil {
+				if detail := strings.TrimSpace(exitErr.Error()); detail != "" {
+					msg = fmt.Sprintf("Mihomo 进程在控制器就绪前退出：%s", detail)
+				}
+			}
+			l.lastState, l.lastMessage = MihomoLaunchFailed, msg
 			l.pendingUntil = time.Time{}
 		}
 	default:
@@ -211,7 +217,7 @@ func (l *MihomoLauncher) status(ctx context.Context, apiURL, configPath string, 
 	if selectionReason != "" {
 		st.State = MihomoLaunchNotFound
 	} else if configPath == "" || !l.configUsable(configPath) {
-		st.Message = "Mihomo 配置文件不存在，请先生成配置"
+		st.Message = "Mihomo 配置文件尚未生成，请先在下方同步订阅生成配置"
 	} else {
 		st.CanStart = true
 	}
@@ -255,7 +261,8 @@ func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath, 
 			return st
 		}
 	}
-	child, err := l.startProcess(st.Executable, st.WorkingDir, configPath)
+	extCtl, _ := controllerHostPort(apiURL)
+	child, err := l.startProcess(st.Executable, st.WorkingDir, configPath, extCtl)
 	if err != nil {
 		st.State, st.CanStart, st.Message = MihomoLaunchFailed, false, fmt.Sprintf("启动 Mihomo 失败: %v", err)
 		return st

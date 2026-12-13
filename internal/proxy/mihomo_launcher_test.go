@@ -23,7 +23,7 @@ func testLauncher(process *bool, starts *atomic.Int32, gate chan struct{}) *Miho
 	l.processExists = func(context.Context, string, string) (bool, error) { return *process, nil }
 	l.controllerPortBusy = func(context.Context, string) bool { return false }
 	l.controllerReady = func(context.Context, string, string) bool { return false }
-	l.startProcess = func(_, _, _ string) (<-chan error, error) {
+	l.startProcess = func(_, _, _, _ string) (<-chan error, error) {
 		starts.Add(1)
 		if gate != nil {
 			<-gate
@@ -42,9 +42,9 @@ func TestMihomoLauncherDeduplicatesConcurrentStartAndBlocksLiveUnresponsiveProce
 	entered := make(chan struct{})
 	finished := make(chan struct{})
 	spawn := l.startProcess
-	l.startProcess = func(exe, dir, cfg string) (<-chan error, error) {
+	l.startProcess = func(exe, dir, cfg, extCtl string) (<-chan error, error) {
 		close(entered)
-		return spawn(exe, dir, cfg)
+		return spawn(exe, dir, cfg, extCtl)
 	}
 	controllerURL := "http://127.0.0.1:9090"
 	const config = "trusted-config"
@@ -75,7 +75,7 @@ func TestMihomoLauncherDeduplicatesConcurrentStartAndBlocksLiveUnresponsiveProce
 		t.Fatalf("unexpected repeated launch: %+v starts=%d", got, starts.Load())
 	}
 	process = false
-	l.startProcess = func(_, _, _ string) (<-chan error, error) { starts.Add(1); return nil, nil }
+	l.startProcess = func(_, _, _, _ string) (<-chan error, error) { starts.Add(1); return nil, nil }
 	if got := l.Start(context.Background(), controllerURL, "", config, "first"); got.State != MihomoLaunchStarting || starts.Load() != 2 {
 		t.Fatalf("retry after confirmed exit failed: %+v starts=%d", got, starts.Load())
 	}
@@ -252,13 +252,13 @@ func TestMihomoSelectPathPersistsAndAllowsLaunchWithoutDiscoveredCandidates(t *t
 	configFile := filepath.Join(base, "data", "mihomo.yaml")
 
 	var starts atomic.Int32
-	var startedExe, startedDir, startedCfg string
+	var startedExe, startedDir, startedCfg, startedCtl string
 	running := false
 	l := testLauncher(&running, &starts, nil).WithSelectionFile(selectionFile).WithRuntimeDir(runtimeDir)
 	l.discover = func() []MihomoCandidate { return nil }
-	l.startProcess = func(exe, dir, cfg string) (<-chan error, error) {
+	l.startProcess = func(exe, dir, cfg, extCtl string) (<-chan error, error) {
 		starts.Add(1)
-		startedExe, startedDir, startedCfg = exe, dir, cfg
+		startedExe, startedDir, startedCfg, startedCtl = exe, dir, cfg, extCtl
 		return nil, nil
 	}
 
@@ -302,8 +302,8 @@ func TestMihomoSelectPathPersistsAndAllowsLaunchWithoutDiscoveredCandidates(t *t
 	if started.State != MihomoLaunchStarting || starts.Load() != 1 {
 		t.Fatalf("Start failed: %+v starts=%d", started, starts.Load())
 	}
-	if startedExe != customExe || startedDir != runtimeDir || startedCfg != configFile {
-		t.Fatalf("unexpected launch args: exe=%q dir=%q cfg=%q", startedExe, startedDir, startedCfg)
+	if startedExe != customExe || startedDir != runtimeDir || startedCfg != configFile || startedCtl != "127.0.0.1:9" {
+		t.Fatalf("unexpected launch args: exe=%q dir=%q cfg=%q ctl=%q", startedExe, startedDir, startedCfg, startedCtl)
 	}
 
 	// If custom binary disappears from disk, launcher must NOT auto-fallback to discovered candidate.
@@ -413,16 +413,16 @@ func TestMihomoStartRevalidatesAndReportsEarlyExit(t *testing.T) {
 	}
 	l.discover = discover
 	exit := make(chan error, 1)
-	l.startProcess = func(_, _, _ string) (<-chan error, error) { return exit, nil }
+	l.startProcess = func(_, _, _, _ string) (<-chan error, error) { return exit, nil }
 	if st := l.Start(ctx, controller, "", "config", "first"); st.State != MihomoLaunchStarting || st.CanSelect {
 		t.Fatalf("expected pending startup: %+v", st)
 	}
 	if err := l.Select(ctx, controller, "", "config", "first"); err == nil {
 		t.Fatal("startup allowed selection")
 	}
-	exit <- errors.New("early exit")
-	if st := l.Status(ctx, controller, "", "config"); st.State != MihomoLaunchFailed || !st.CanStart {
-		t.Fatalf("expected explicit exit and safe retry: %+v", st)
+	exit <- errors.New("early exit: port 9090 in use")
+	if st := l.Status(ctx, controller, "", "config"); st.State != MihomoLaunchFailed || !st.CanStart || !strings.Contains(st.Message, "port 9090 in use") {
+		t.Fatalf("expected explicit exit detail and safe retry: %+v", st)
 	}
 }
 
@@ -458,5 +458,18 @@ func TestMihomoLauncherMissingDeploymentIsDisabled(t *testing.T) {
 	}
 	if st.CanStart {
 		t.Fatalf("missing deployment/config unexpectedly startable: %+v", st)
+	}
+}
+
+func TestWindowsRejectsPOSIXDriveRelativeConfigPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only POSIX path guard test")
+	}
+	if isUsableLocalMihomoConfigPath("/etc/mihomo/config.yaml") {
+		t.Fatal("Windows must not treat drive-relative POSIX path /etc/mihomo/config.yaml as a usable local config")
+	}
+	st := CheckMihomoStatus(context.Background(), "http://127.0.0.1:9", "", "/etc/mihomo/config.yaml", nil)
+	if st.ConfigExists {
+		t.Fatalf("CheckMihomoStatus on Windows must not report POSIX /etc/mihomo/config.yaml as ready: %+v", st)
 	}
 }

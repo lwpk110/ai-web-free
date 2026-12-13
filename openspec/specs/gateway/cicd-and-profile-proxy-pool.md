@@ -346,8 +346,9 @@ listeners:
 Mihomo 状态检测、程序位置指定、部署选择与一键启动与其他 `/admin/api/v1/*` 接口保持一致的管理端鉴权策略：服务端配置了 `ADMIN_TOKEN` 时由统一中间件校验令牌，未配置 `ADMIN_TOKEN` 时免登可用（不再额外要求强制配置 `ADMIN_TOKEN`）。
 
 - 仅 Windows 且 `MIHOMO_API_URL` 为回环地址支持启动和切换；后台按本实例独立运行目录（`<DataRoot>/data/mihomo-runtime`）、受管子进程及控制器回环端口状态判定运行态（不以全局进程名误判桌面 Clash Verge 命名管道模式 `verge-mihomo.exe`），运行中、启动中、控制器端口被占用或无法确认停止时拒绝切换。此功能不停止、替换或重启正在运行的 Mihomo，也不干扰桌面 Clash Verge。
-- 候选来自受信任的 Clash Verge 安装目录、`MIHOMO_TRUSTED_EXECUTABLES` 环境变量，或代理中心手动指定并持久化的本机绝对路径。后端严格校验绝对路径、非 UNC、无符号链接、常规文件且文件名在白名单内（`mihomo.exe` / `verge-mihomo.exe` / `verge-mihomo-alpha.exe`）；`-d` 固定使用本实例独立运行目录，`-f` 固定使用 `MIHOMO_CONFIG_PATH`，不接受任意程序或参数。
+- Windows 默认 `MIHOMO_CONFIG_PATH` 为 `data/mihomo.yaml`（自动锚定至 `<DataRoot>\data\mihomo.yaml`），并拒绝/回退无盘符的 POSIX 路径（如跨环境同步来的 `/etc/mihomo/config.yaml`），避免隐式读写当前盘符根目录（如 `D:\etc\mihomo\config.yaml`）并误报「配置文件已就绪」；Windows 下生成多端口配置时省略默认 `mixed-port: 7890`，避免与桌面 Clash Verge 发生端口冲突。
+- 候选来自受信任的 Clash Verge 安装目录、`MIHOMO_TRUSTED_EXECUTABLES` 环境变量，或代理中心手动指定并持久化的本机绝对路径。后端严格校验绝对路径、非 UNC、无符号链接、常规文件且文件名在白名单内（`mihomo.exe` / `verge-mihomo.exe` / `verge-mihomo-alpha.exe`）；`-d` 固定使用本实例独立运行目录，`-f` 固定使用解析后的 `MIHOMO_CONFIG_PATH`，`-ext-ctl` 固定派生自后端已校验的回环 `MIHOMO_API_URL`（启动日志落盘 `<runtimeDir>/mihomo-launch.log` 用于提前退出诊断），不接受任意程序或参数。
 - `GET /admin/api/v1/proxies/mihomo/status` 返回候选 ID、完整显示路径、已持久化自定义路径、选择和启动限制。`PUT .../mihomo/selection` 接受 `{"id":"候选 ID"}` 或 `{"path":"本机可执行文件绝对路径"}`（二者选一，拒绝未知字段），`POST .../mihomo/start` 仍仅接受 `{"id":"候选 ID"}`，随 `/admin/api/v1/*` 统一走 `AdminAuthorization` 中间件（配置 `ADMIN_TOKEN` 时鉴权，未配置时放行）。ID 与当前选择不符或候选启动前失效则拒绝执行。
 - 选择与自定义路径保存在实例数据根的 `data/mihomo-selection`，不按代理 Profile 变化，也不跨机器同步。仅一个候选且未保存过选择时默认选中，首次启动时写入；已保存候选消失时不会自动回退。
-- 启动响应仅表示已接受或已就绪。管理台继续检测控制器，保留按钮旁禁用原因、启动进度与结果反馈，显示状态错误、进程提前退出或等待超时；控制器可达才显示就绪。
+- 启动响应仅表示已接受或已就绪。管理台支持单独「保存路径」或在输入新路径后直接「保存并一键启动」（先 `PUT /selection` 校验落盘再 `POST /start`），继续检测控制器，保留清晰的禁用原因、启动进度与结果反馈，显示状态错误、进程提前退出详情或等待超时；控制器可达才显示运行中。
 

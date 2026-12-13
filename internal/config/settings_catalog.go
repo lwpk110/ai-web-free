@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,11 +229,11 @@ func Catalog() []SettingSpec {
 		{
 			Key:                "MIHOMO_CONFIG_PATH",
 			Label:              "Mihomo 配置文件输出路径",
-			Description:        "VPS 上默认 /etc/mihomo/config.yaml；Windows 本地调试可按 home Profile 覆盖为 data/mihomo_test.yaml。",
+			Description:        "Linux/VPS 默认 /etc/mihomo/config.yaml；Windows 默认 data/mihomo.yaml（自动锚定至数据根目录）。",
 			GroupTitle:         "Mihomo 内核联动",
 			Category:           "proxy",
 			Type:               "string",
-			DefaultValue:       "/etc/mihomo/config.yaml",
+			DefaultValue:       DefaultMihomoConfigPath(),
 			ProfileOverridable: true,
 		},
 		{
@@ -970,8 +971,12 @@ func ApplyEffectiveMap(cfg *Config, effective map[string]string) {
 		case "CLASH_PRIORITY_REGIONS":
 			cfg.ClashPriorityRegions = strings.TrimSpace(val)
 		case "MIHOMO_CONFIG_PATH":
-			if strings.TrimSpace(val) != "" {
-				cfg.MihomoConfigPath = strings.TrimSpace(val)
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				if cfg.DataRoot != "" && !strings.HasPrefix(trimmed, "/") && !filepath.IsAbs(trimmed) {
+					cfg.MihomoConfigPath = RuntimePaths{DataRoot: cfg.DataRoot}.ResolvePath(trimmed)
+				} else {
+					cfg.MihomoConfigPath = trimmed
+				}
 			}
 		case "MIHOMO_API_URL":
 			cfg.MihomoAPIURL = strings.TrimSpace(val)

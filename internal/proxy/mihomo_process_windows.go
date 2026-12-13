@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func startMihomoProcess(exe, dir, config string) (<-chan error, error) {
+func startMihomoProcess(exe, dir, config, extCtl string) (<-chan error, error) {
 	absConfig := config
 	if abs, err := filepath.Abs(config); err == nil {
 		absConfig = abs
@@ -29,15 +29,68 @@ func startMihomoProcess(exe, dir, config string) (<-chan error, error) {
 			return nil, err
 		}
 	}
-	cmd := exec.Command(exe, "-d", absDir, "-f", absConfig)
+	args := []string{"-d", absDir, "-f", absConfig}
+	if trimmedCtl := strings.TrimSpace(extCtl); trimmedCtl != "" {
+		args = append(args, "-ext-ctl", trimmedCtl)
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Dir = absDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+
+	var logPath string
+	var logFile *os.File
+	if absDir != "" {
+		logPath = filepath.Join(absDir, "mihomo-launch.log")
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600); err == nil {
+			logFile = f
+			cmd.Stdout = f
+			cmd.Stderr = f
+		}
+	}
+
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return nil, err
 	}
+	if logFile != nil {
+		_ = logFile.Close()
+	}
 	exit := make(chan error, 1)
-	go func() { exit <- cmd.Wait() }()
+	go func() {
+		waitErr := cmd.Wait()
+		if waitErr != nil && logPath != "" {
+			if detail := readMihomoLaunchErrorDetail(logPath); detail != "" {
+				exit <- errors.New(detail)
+				return
+			}
+		}
+		exit <- waitErr
+	}()
 	return exit, nil
+}
+
+func readMihomoLaunchErrorDetail(logPath string) string {
+	data, err := os.ReadFile(logPath)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	if len(data) > 4096 {
+		data = data[len(data)-4096:]
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if len(line) > 240 {
+			line = line[:240] + "..."
+		}
+		return line
+	}
+	return ""
 }
 
 const windowsMihomoProcessQueryScript = `$ErrorActionPreference = 'Stop'
