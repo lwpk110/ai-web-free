@@ -4,6 +4,7 @@ import {
   Check,
   ExternalLink,
   Globe,
+  Loader2,
   RotateCcw,
   Search,
   Sparkles,
@@ -12,15 +13,41 @@ import {
 import { resetSingleProxyNode, type ProxyNodeStatus } from "../../api/client";
 import {
   dispatchProxyUpdated,
-  extractProxyHostPort,
   extractProxyPort,
   getEffectiveNodeRegion,
   getLatencyColorClass,
-  getProxyDisplayName,
+  getProxyNodeAuxiliaryInfo,
   getProxySourceLabel,
   getRegionInfo,
+  type ProxyVisualState,
 } from "../../lib/proxyDisplay";
 import { formatRemainingCountdown } from "../ui";
+
+const PICKER_STATE_STYLE: Record<
+  ProxyVisualState,
+  { dot: string; textClass: string }
+> = {
+  healthy: {
+    dot: "status-dot-green",
+    textClass: "text-emerald-600 dark:text-emerald-400",
+  },
+  unchecked: {
+    dot: "status-dot-muted",
+    textClass: "z-text-muted",
+  },
+  failed: {
+    dot: "status-dot-red",
+    textClass: "text-rose-600 dark:text-rose-400",
+  },
+  cooling: {
+    dot: "status-dot-amber",
+    textClass: "text-amber-600 dark:text-amber-400",
+  },
+  disabled: {
+    dot: "status-dot-muted",
+    textClass: "z-text-muted",
+  },
+};
 
 export interface ProxyNodePickerProps {
   nodes: ProxyNodeStatus[];
@@ -28,8 +55,13 @@ export interface ProxyNodePickerProps {
   onChange: (proxyUrl: string) => void;
   disabled?: boolean;
   nowMs?: number;
+  activeProfile?: string;
   multiportEnabled?: boolean;
   multiportNodeCount?: number;
+  multiportSourceProfile?: string;
+  otherProfileMultiportCount?: number;
+  enablingMultiport?: boolean;
+  onEnableMultiport?: () => void | Promise<void>;
   singleNodeProtected?: boolean;
   compact?: boolean;
   onAfterReset?: () => void | Promise<void>;
@@ -43,8 +75,13 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
   onChange,
   disabled = false,
   nowMs = Date.now(),
+  activeProfile = "",
   multiportEnabled = false,
   multiportNodeCount = 0,
+  multiportSourceProfile = "",
+  otherProfileMultiportCount = 0,
+  enablingMultiport = false,
+  onEnableMultiport,
   singleNodeProtected = false,
   compact = false,
   onAfterReset,
@@ -66,15 +103,18 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
   const regionPills = useMemo(() => {
     const counts = new Map<string, number>();
     let manualCount = 0;
+    let clashCount = 0;
     for (const n of eligibleNodes) {
-      if (n.source !== "clash_sub") manualCount++;
+      if (n.source === "clash_sub") clashCount++;
+      else manualCount++;
       const r = getEffectiveNodeRegion(n) || "OTHER";
       counts.set(r, (counts.get(r) || 0) + 1);
     }
     const items: Array<{ key: string; label: string; count: number }> = [
       { key: "ALL", label: "全部", count: eligibleNodes.length },
     ];
-    if (manualCount > 0 && eligibleNodes.some((n) => n.source === "clash_sub")) {
+    if (clashCount > 0 && manualCount > 0) {
+      items.push({ key: "MIHOMO", label: "Mihomo 多端", count: clashCount });
       items.push({ key: "MANUAL", label: "手动", count: manualCount });
     }
     const sortedRegions = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
@@ -92,7 +132,9 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = eligibleNodes.filter((n) => {
-      if (regionFilter === "MANUAL") {
+      if (regionFilter === "MIHOMO") {
+        if (n.source !== "clash_sub") return false;
+      } else if (regionFilter === "MANUAL") {
         if (n.source === "clash_sub") return false;
       } else if (regionFilter !== "ALL") {
         const r = getEffectiveNodeRegion(n) || "OTHER";
@@ -269,12 +311,17 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
           const isCooling = node.status === "cooling";
           const canSelect = !isCooling || singleNodeProtected;
           const regionInfo = getRegionInfo(getEffectiveNodeRegion(node));
-          const displayName = getProxyDisplayName(node);
-          const port = extractProxyPort(node);
-          const hostPort = extractProxyHostPort(node.url);
+          const aux = getProxyNodeAuxiliaryInfo(node);
+          const stateStyle = PICKER_STATE_STYLE[aux.visualState];
           const coolStr = isCooling
             ? formatRemainingCountdown(node.cooldown_until, nowMs)
             : "";
+          const showSourceProfileTag = Boolean(
+            aux.isMultiport &&
+              node.profile &&
+              activeProfile &&
+              node.profile !== activeProfile
+          );
 
           return (
             <div
@@ -291,42 +338,50 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
               } ${selected ? "bg-primary/10" : ""}`}
             >
               <div className="min-w-0 flex-1 space-y-0.5">
+                {/* 主展示行：以节点名称为主（例如「美国1」） */}
                 <div className="flex items-center gap-1.5 min-w-0">
+                  <span className={`${stateStyle.dot} shrink-0`} />
                   <span
-                    className={
-                      isCooling ? "status-dot-amber shrink-0" : "status-dot-green shrink-0"
-                    }
-                  />
+                    className="font-semibold text-[12.5px] z-text truncate"
+                    title={aux.primaryName}
+                  >
+                    {aux.primaryName}
+                  </span>
                   {regionInfo && (
-                    <span className="px-1.5 py-0.25 rounded border z-pill-info font-mono-num text-[10.5px] shrink-0">
+                    <span className="px-1.5 py-0.25 rounded border z-pill-info font-mono-num text-[10px] shrink-0">
                       {regionInfo.flag} {regionInfo.code}
                     </span>
                   )}
                   <span
-                    className="font-medium z-text truncate"
-                    title={displayName}
+                    className={`px-1.5 py-0.25 rounded border text-[10px] shrink-0 ${
+                      aux.isMultiport
+                        ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                        : "z-border z-text-muted"
+                    }`}
                   >
-                    {displayName}
-                  </span>
-                  <span className="px-1.5 py-0.25 rounded border z-border text-[10px] z-text-muted shrink-0">
                     {getProxySourceLabel(node.source)}
                   </span>
+                  {showSourceProfileTag && (
+                    <span className="px-1.5 py-0.25 rounded border z-border text-[10px] font-mono-num z-text-muted shrink-0">
+                      {node.profile}
+                    </span>
+                  )}
                 </div>
 
+                {/* 辅助信息行：状态、端口/地址、延迟与已绑账号数 */}
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-mono-num z-text-muted pl-3">
-                  <span>{port > 0 && node.source === "clash_sub" ? `端口 :${port}` : hostPort}</span>
-                  {node.latency_ms > 0 && (
+                  <span className={stateStyle.textClass}>
+                    {aux.stateLabel}
+                    {isCooling && coolStr ? ` ${coolStr}` : ""}
+                    {isCooling && singleNodeProtected ? " (单节点保护可用)" : ""}
+                  </span>
+                  <span>{aux.addressSummary}</span>
+                  {aux.visualState === "healthy" && node.latency_ms > 0 && (
                     <span className={getLatencyColorClass(node.latency_ms)}>
                       {node.latency_ms}ms
                     </span>
                   )}
                   <span>已绑 {node.bound_accounts} 号</span>
-                  {isCooling && (
-                    <span className="text-amber-600 dark:text-amber-400">
-                      熔断{coolStr ? ` ${coolStr}` : ""}
-                      {singleNodeProtected ? " (单节点保护可用)" : ""}
-                    </span>
-                  )}
                 </div>
               </div>
 
@@ -357,26 +412,65 @@ export const ProxyNodePicker: React.FC<ProxyNodePickerProps> = ({
         })}
       </div>
 
-      {/* 多端代理未启用时的清晰引导 */}
+      {/* 多端代理未启用 / 跨 Profile 脱节时的一键纳入引导 */}
       {!multiportEnabled && (
-        <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 px-2.5 py-2 flex items-center justify-between gap-2 text-[11px]">
-          <div className="flex items-center gap-1.5 z-text-sec min-w-0">
+        <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1.5 z-text-sec min-w-0 flex-1">
             <Sparkles size={12} className="text-sky-500 shrink-0" />
-            <span className="truncate">
-              {multiportNodeCount > 0
-                ? `多端代理当前未启用（库内已有 ${multiportNodeCount} 个多端口节点），开启后可按地区选择独立端口`
-                : "如需按美国/日本/新加坡等地区分配独立多端口，可前往代理中心启用多端代理"}
+            <span className="leading-snug">
+              {otherProfileMultiportCount > 0
+                ? `当前运行环境 [${activeProfile || "home"}] 未启用多端代理，检测到 [${multiportSourceProfile || "vps"}] 已有 ${otherProfileMultiportCount} 个 Mihomo 多端节点`
+                : multiportNodeCount > 0
+                  ? `多端代理当前未启用（库内已有 ${multiportNodeCount} 个 Mihomo 多端节点），开启后即可直接选择或随机分配`
+                  : "如需按美国/日本/新加坡等地区分配独立多端口，可前往代理中心同步并启用 Mihomo 多端代理"}
             </span>
           </div>
-          <a
-            href="#/network"
-            className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium shrink-0 hover:underline"
-          >
-            <span>代理中心</span>
-            <ExternalLink size={10} />
-          </a>
+          <div className="flex items-center gap-2 shrink-0">
+            {onEnableMultiport && (multiportNodeCount > 0 || otherProfileMultiportCount > 0) && (
+              <button
+                type="button"
+                disabled={disabled || enablingMultiport}
+                onClick={() => void onEnableMultiport()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn text-[11px] font-medium cursor-pointer disabled:opacity-50"
+              >
+                {enablingMultiport && <Loader2 size={10} className="animate-spin" />}
+                <span>
+                  {enablingMultiport
+                    ? "纳入中..."
+                    : `一键纳入多端节点 (${otherProfileMultiportCount || multiportNodeCount})`}
+                </span>
+              </button>
+            )}
+            <a
+              href="#/network"
+              className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium shrink-0 hover:underline"
+            >
+              <span>代理中心</span>
+              <ExternalLink size={10} />
+            </a>
+          </div>
         </div>
       )}
+
+      {/* 已启用多端代理但当前未检测到任何 Mihomo 节点时的提示 */}
+      {multiportEnabled &&
+        !eligibleNodes.some((n) => n.source === "clash_sub") && (
+          <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 px-2.5 py-2 flex items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5 z-text-sec min-w-0">
+              <Sparkles size={12} className="text-sky-500 shrink-0" />
+              <span className="truncate">
+                当前运行环境 [{activeProfile || "home"}] 已开启多端代理，但尚无已同步的 Mihomo 多端节点
+              </span>
+            </div>
+            <a
+              href="#/network"
+              className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium shrink-0 hover:underline"
+            >
+              <span>前往同步</span>
+              <ExternalLink size={10} />
+            </a>
+          </div>
+        )}
 
       {/* 所有节点均熔断且非单节点保护时的提示 */}
       {!isEmptyPool &&

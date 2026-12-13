@@ -539,3 +539,260 @@ func TestMultiportToggleAndDistributeByRegion(t *testing.T) {
 		t.Fatalf("expected DB to retain all 4 nodes (1 manual + 3 clash_sub), got %d", len(allInDB))
 	}
 }
+
+func TestActiveProfileBridgesOtherProfileMihomoNodesWhenMultiportEnabled(t *testing.T) {
+	router, acctPool, proxyPool, _, _, _, _, _ := setupProxyTestEnv(t)
+	database := db.GetDB()
+
+	// home 有 1 个手动节点（健康），Mihomo 多端节点被同步到了 vps（复现 Windows home 与 vps 脱节场景）
+	_, err := db.CreateProxyNode(database, db.ProxyNodeRecord{
+		Profile:  "home",
+		URL:      "http://127.0.0.1:10809",
+		NodeName: "本地手动",
+		Region:   "FI",
+		Source:   "manual",
+	})
+	if err != nil {
+		t.Fatalf("create home manual node: %v", err)
+	}
+	if err := db.ReplaceClashProxiesByProfile(database, "vps", []db.ProxyNodeRecord{
+		{Profile: "vps", URL: "http://127.0.0.1:20001", NodeName: "美国1", Region: "US", Source: "clash_sub", Port: 20001},
+		{Profile: "vps", URL: "http://127.0.0.1:20002", NodeName: "美国2", Region: "US", Source: "clash_sub", Port: 20002},
+		{Profile: "vps", URL: "http://127.0.0.1:20003", NodeName: "日本1", Region: "JP", Source: "clash_sub", Port: 20003},
+	}); err != nil {
+		t.Fatalf("seed vps clash_sub nodes: %v", err)
+	}
+	proxyPool.Replace([]string{"http://127.0.0.1:10809"})
+	proxyPool.ReportSuccess("http://127.0.0.1:10809", 120)
+
+	type extendedProxiesResp struct {
+		ActiveProfile              string             `json:"active_profile"`
+		MultiportEnabled           bool               `json:"multiport_enabled"`
+		MultiportNodeCount         int                `json:"multiport_node_count"`
+		MultiportSourceProfile     string             `json:"multiport_source_profile"`
+		OtherProfileMultiportCount int                `json:"other_profile_multiport_count"`
+		Nodes                      []proxy.NodeStatus `json:"nodes"`
+	}
+
+	// 1. home 未开启多端代理时：列表保持仅含手动节点，同时告知前端 vps 有 3 个可一键纳入的 Mihomo 节点
+	wBefore := performJSONRequest(t, router, http.MethodGet, "/admin/api/v1/proxies?include_all=true", nil)
+	if wBefore.Code != http.StatusOK {
+		t.Fatalf("GET proxies before toggle: %d %s", wBefore.Code, wBefore.Body.String())
+	}
+	var beforeResp extendedProxiesResp
+	if err := json.Unmarshal(wBefore.Body.Bytes(), &beforeResp); err != nil {
+		t.Fatalf("unmarshal beforeResp: %v", err)
+	}
+	if beforeResp.MultiportEnabled || len(beforeResp.Nodes) != 1 || beforeResp.MultiportSourceProfile != "vps" || beforeResp.OtherProfileMultiportCount != 3 {
+		t.Fatalf("unexpected beforeResp: %+v", beforeResp)
+	}
+
+	// 2. 在 home 一键开启多端代理：自动纳入 vps 里的 3 个 Mihomo 节点，且可直接在号池绑定
+	wOn := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/multiport/toggle", map[string]interface{}{
+		"profile": "home",
+		"enabled": true,
+	})
+	if wOn.Code != http.StatusOK {
+		t.Fatalf("enable multiport on home failed: %d %s", wOn.Code, wOn.Body.String())
+	}
+	wAfter := performJSONRequest(t, router, http.MethodGet, "/admin/api/v1/proxies?include_all=true", nil)
+	if wAfter.Code != http.StatusOK {
+		t.Fatalf("GET proxies after toggle: %d %s", wAfter.Code, wAfter.Body.String())
+	}
+	var afterResp extendedProxiesResp
+	if err := json.Unmarshal(wAfter.Body.Bytes(), &afterResp); err != nil {
+		t.Fatalf("unmarshal afterResp: %v", err)
+	}
+	if !afterResp.MultiportEnabled || len(afterResp.Nodes) != 4 || afterResp.MultiportNodeCount != 3 || afterResp.MultiportSourceProfile != "vps" {
+		t.Fatalf("expected 4 nodes (1 manual + 3 bridged Mihomo nodes), got %+v", afterResp)
+	}
+	us1 := findNode(t, afterResp.Nodes, "http://127.0.0.1:20001")
+	if us1.NodeName != "美国1" || us1.Source != "clash_sub" || !us1.InRuntimePool {
+		t.Fatalf("expected bridged Mihomo node 美国1 in runtime pool, got %+v", us1)
+	}
+
+	// 3. 绑定账号到纳入的 Mihomo 节点「美国1」应成功
+	wBind := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/bulk-proxy", map[string]interface{}{
+		"account_ids": []string{"cg-1"},
+		"mode":        "fixed",
+		"proxy_url":   "http://127.0.0.1:20001",
+	})
+	if wBind.Code != http.StatusOK {
+		t.Fatalf("bind to bridged Mihomo node failed: %d %s", wBind.Code, wBind.Body.String())
+	}
+	if acct := acctPool.GetByID("cg-1"); acct == nil || acct.Proxy != "http://127.0.0.1:20001" {
+		t.Fatalf("expected cg-1 bound to 20001, got %+v", acct)
+	}
+
+	// 4. 关闭 home 多端代理：绑定到跨 Profile 纳入节点的账号应被平滑迁移回手动节点
+	wOff := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/multiport/toggle", map[string]interface{}{
+		"profile":          "home",
+		"enabled":          false,
+		"migrate_strategy": "fallback_manual",
+	})
+	if wOff.Code != http.StatusOK {
+		t.Fatalf("disable multiport on home failed: %d %s", wOff.Code, wOff.Body.String())
+	}
+	if acct := acctPool.GetByID("cg-1"); acct == nil || acct.Proxy != "http://127.0.0.1:10809" {
+		t.Fatalf("expected cg-1 migrated back to manual 10809, got %+v", acct)
+	}
+}
+
+func TestBulkProxyRandomMultiportAssignmentAndDispersion(t *testing.T) {
+	router, acctPool, _, _, _, _, _, _ := setupProxyTestEnv(t)
+	database := db.GetDB()
+
+	// 增加第 3 个账号以测试 3 账号分散到 3 个 Mihomo 节点零碰撞
+	a3 := accounts.CreateAccount("tok-3", accounts.TypeFree, accounts.DefaultProfiles)
+	a3.ID = "cg-3"
+	a3.Email = "cg3@example.com"
+	a3.Status = accounts.StatusActive
+	acctPool.AddAccount(a3)
+	_ = accounts.SaveAccountToDB(database, a3)
+
+	_, _ = db.CreateProxyNode(database, db.ProxyNodeRecord{
+		Profile:  "home",
+		URL:      "http://127.0.0.1:10809",
+		NodeName: "手动节点",
+		Region:   "FI",
+		Source:   "manual",
+	})
+	_ = db.ReplaceClashProxiesByProfile(database, "home", []db.ProxyNodeRecord{
+		{Profile: "home", URL: "http://127.0.0.1:20001", NodeName: "美国1", Region: "US", Source: "clash_sub", Port: 20001},
+		{Profile: "home", URL: "http://127.0.0.1:20002", NodeName: "美国2", Region: "US", Source: "clash_sub", Port: 20002},
+		{Profile: "home", URL: "http://127.0.0.1:20003", NodeName: "日本1", Region: "JP", Source: "clash_sub", Port: 20003},
+	})
+
+	// 1. 多端未启用时调用 random_multiport 应返回 409
+	wNoMP := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/bulk-proxy", map[string]interface{}{
+		"account_ids": []string{"cg-1", "cg-2", "cg-3"},
+		"mode":        "random_multiport",
+	})
+	if wNoMP.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when multiport disabled, got %d %s", wNoMP.Code, wNoMP.Body.String())
+	}
+
+	// 2. 开启多端后执行 random_multiport：3 个账号应全部分散到 3 个不同 Mihomo 节点（不落到手动节点）
+	wOn := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/multiport/toggle", map[string]interface{}{
+		"profile": "home",
+		"enabled": true,
+	})
+	if wOn.Code != http.StatusOK {
+		t.Fatalf("enable multiport failed: %d %s", wOn.Code, wOn.Body.String())
+	}
+
+	wRand := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/bulk-proxy", map[string]interface{}{
+		"account_ids": []string{"cg-1", "cg-2", "cg-3"},
+		"mode":        "random_multiport",
+	})
+	if wRand.Code != http.StatusOK {
+		t.Fatalf("random_multiport failed: %d %s", wRand.Code, wRand.Body.String())
+	}
+	var randResp struct {
+		Mode   string `json:"mode"`
+		Result struct {
+			Total             int `json:"total"`
+			Updated           int `json:"updated"`
+			UniqueProxiesUsed int `json:"unique_proxies_used"`
+			Results           []struct {
+				ID       string `json:"id"`
+				ProxyURL string `json:"proxy_url"`
+				NodeName string `json:"node_name"`
+				OK       bool   `json:"ok"`
+			} `json:"results"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(wRand.Body.Bytes(), &randResp); err != nil {
+		t.Fatalf("unmarshal randResp: %v", err)
+	}
+	if randResp.Mode != "random_multiport" || randResp.Result.Updated != 3 || randResp.Result.UniqueProxiesUsed != 3 {
+		t.Fatalf("expected 3 accounts dispersed across 3 distinct Mihomo nodes, got %+v", randResp)
+	}
+	allowedAll := map[string]bool{
+		"http://127.0.0.1:20001": true,
+		"http://127.0.0.1:20002": true,
+		"http://127.0.0.1:20003": true,
+	}
+	seenAssigned := make(map[string]bool)
+	for _, r := range randResp.Result.Results {
+		if !allowedAll[r.ProxyURL] || r.NodeName == "" {
+			t.Fatalf("expected only clash_sub node with NodeName, got %+v", r)
+		}
+		seenAssigned[r.ProxyURL] = true
+	}
+	if len(seenAssigned) != 3 {
+		t.Fatalf("expected zero collisions across 3 Mihomo nodes, got %v", seenAssigned)
+	}
+
+	// 3. 限定地区 US 时，仅随机分配到美国1 / 美国2，不分配日本1或手动节点
+	wRandUS := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/providers/chatgpt/accounts/bulk-proxy", map[string]interface{}{
+		"account_ids": []string{"cg-1", "cg-2", "cg-3"},
+		"mode":        "random_multiport",
+		"regions":     []string{"US"},
+	})
+	if wRandUS.Code != http.StatusOK {
+		t.Fatalf("random_multiport US failed: %d %s", wRandUS.Code, wRandUS.Body.String())
+	}
+	for _, id := range []string{"cg-1", "cg-2", "cg-3"} {
+		acct := acctPool.GetByID(id)
+		if acct == nil || (acct.Proxy != "http://127.0.0.1:20001" && acct.Proxy != "http://127.0.0.1:20002") {
+			t.Fatalf("expected US-only Mihomo node for %s, got %+v", id, acct)
+		}
+	}
+}
+
+func TestScopedProbeMihomoNodesOnly(t *testing.T) {
+	router, _, _, _, _, _, _, _ := setupProxyTestEnv(t)
+	database := db.GetDB()
+
+	closedManual := reserveClosedLoopbackPort(t)
+	closedClash1 := reserveClosedLoopbackPort(t)
+	closedClash2 := reserveClosedLoopbackPort(t)
+
+	manualRec, err := db.CreateProxyNode(database, db.ProxyNodeRecord{
+		Profile:  "vps",
+		URL:      fmt.Sprintf("http://127.0.0.1:%d", closedManual),
+		NodeName: "手动节点",
+		Region:   "SG",
+		Source:   "manual",
+	})
+	if err != nil {
+		t.Fatalf("create vps manual node: %v", err)
+	}
+	if err := db.ReplaceClashProxiesByProfile(database, "vps", []db.ProxyNodeRecord{
+		{Profile: "vps", URL: fmt.Sprintf("http://127.0.0.1:%d", closedClash1), NodeName: "美国1", Region: "US", Source: "clash_sub", Port: closedClash1},
+		{Profile: "vps", URL: fmt.Sprintf("http://127.0.0.1:%d", closedClash2), NodeName: "日本1", Region: "JP", Source: "clash_sub", Port: closedClash2},
+	}); err != nil {
+		t.Fatalf("seed vps clash nodes: %v", err)
+	}
+
+	wProbe := performJSONRequest(t, router, http.MethodPost, "/admin/api/v1/proxies/probe", map[string]interface{}{
+		"profile": "vps",
+		"source":  "clash_sub",
+	})
+	if wProbe.Code != http.StatusOK {
+		t.Fatalf("scoped probe failed: %d %s", wProbe.Code, wProbe.Body.String())
+	}
+	var probeResp struct {
+		Profile string             `json:"profile"`
+		Source  string             `json:"source"`
+		Probed  int                `json:"probed"`
+		Nodes   []proxy.NodeStatus `json:"nodes"`
+	}
+	if err := json.Unmarshal(wProbe.Body.Bytes(), &probeResp); err != nil {
+		t.Fatalf("unmarshal scoped probe resp: %v", err)
+	}
+	if probeResp.Profile != "vps" || probeResp.Source != "clash_sub" || probeResp.Probed != 2 || len(probeResp.Nodes) != 2 {
+		t.Fatalf("expected exactly 2 clash_sub nodes probed in vps, got %+v", probeResp)
+	}
+	for _, n := range probeResp.Nodes {
+		if n.Source != "clash_sub" || n.Health != proxy.HealthFailed {
+			t.Fatalf("expected probed clash_sub node to record failed health on closed port, got %+v", n)
+		}
+	}
+	// 手动节点未被测活，应保持 unchecked
+	manualAfter, err := db.GetProxyNodeByID(database, manualRec.ID)
+	if err != nil || manualAfter.HasBeenProbed() {
+		t.Fatalf("expected untouched manual node to remain unprobed, got %+v (err=%v)", manualAfter, err)
+	}
+}

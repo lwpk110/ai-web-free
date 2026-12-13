@@ -231,13 +231,13 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
     const proxyBadge = (
       <span
         className={`inline-flex items-center gap-1 truncate max-w-[140px] ${
-          pDisp.isInactiveOrRemoved || pDisp.isCooling
+          pDisp.isInactiveOrRemoved || pDisp.isCooling || pDisp.isProbeFailed
             ? "text-amber-700 dark:text-amber-300 font-medium"
             : "z-text-muted"
         }`}
         title={pDisp.fullTitle}
       >
-        {(pDisp.isInactiveOrRemoved || pDisp.isCooling) && (
+        {(pDisp.isInactiveOrRemoved || pDisp.isCooling || pDisp.isProbeFailed) && (
           <AlertTriangle size={10} className="shrink-0" />
         )}
         <span className="truncate">{proxyShort}</span>

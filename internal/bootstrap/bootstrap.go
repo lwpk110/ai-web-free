@@ -599,14 +599,20 @@ func Init() (*App, error) {
 					if nextRecords, err := db.LoadProxyRecordsByProfile(database, curProf); err == nil {
 						nextProxies := make([]string, 0, len(nextRecords))
 						nextMetas := make(map[string]proxy.NodeMeta, len(nextRecords))
+						seenNext := make(map[string]bool, len(nextRecords))
+						hasOwnClash := false
 						for _, r := range nextRecords {
-							if r.Source == "clash_sub" && !mpEnabled {
-								continue
+							if r.Source == "clash_sub" {
+								hasOwnClash = true
+								if !mpEnabled {
+									continue
+								}
 							}
 							u := strings.TrimSpace(r.URL)
-							if u == "" {
+							if u == "" || seenNext[u] {
 								continue
 							}
+							seenNext[u] = true
 							en := r.IsEnabled()
 							nextProxies = append(nextProxies, u)
 							nextMetas[u] = proxy.NodeMeta{
@@ -621,6 +627,35 @@ func Init() (*App, error) {
 								Enabled:        &en,
 								ExitIP:         r.ExitIP,
 								DetectedRegion: r.DetectedRegion,
+							}
+						}
+						if mpEnabled && !hasOwnClash {
+							if fallbackClash, srcProf := handler.LoadEffectiveMultiportClashRecords(database, &cfg, curProf); len(fallbackClash) > 0 && srcProf != curProf {
+								for _, r := range fallbackClash {
+									if !r.IsEnabled() {
+										continue
+									}
+									u := strings.TrimSpace(r.URL)
+									if u == "" || seenNext[u] {
+										continue
+									}
+									seenNext[u] = true
+									en := r.IsEnabled()
+									nextProxies = append(nextProxies, u)
+									nextMetas[u] = proxy.NodeMeta{
+										ID:             r.ID,
+										Profile:        r.Profile,
+										NodeName:       r.NodeName,
+										Region:         r.Region,
+										Source:         r.Source,
+										Port:           r.Port,
+										Protocol:       r.Protocol,
+										Remark:         r.Remark,
+										Enabled:        &en,
+										ExitIP:         r.ExitIP,
+										DetectedRegion: r.DetectedRegion,
+									}
+								}
 							}
 						}
 						proxyPool.Replace(nextProxies)
@@ -1041,9 +1076,13 @@ func loadProxyListForProfileWithPolicy(database *gorm.DB, profile string, multip
 	// 1. 优先从数据库读取当前 Profile 的全部已启用代理节点（受多端代理开关控制）
 	var dbTotalCount int
 	if database != nil {
+		hasOwnClash := false
 		if allRecs, err := db.LoadAllProxyRecordsByProfile(database, normProfile); err == nil {
 			dbTotalCount = len(allRecs)
 			for _, r := range allRecs {
+				if r.Source == "clash_sub" {
+					hasOwnClash = true
+				}
 				if !r.IsEnabled() {
 					continue
 				}
@@ -1064,6 +1103,29 @@ func loadProxyListForProfileWithPolicy(database *gorm.DB, profile string, multip
 					ExitIP:         r.ExitIP,
 					DetectedRegion: r.DetectedRegion,
 				}, false)
+			}
+		}
+		if multiportEnabled && !hasOwnClash {
+			if fallbackClash, srcProf := handler.LoadEffectiveMultiportClashRecords(database, nil, normProfile); len(fallbackClash) > 0 && srcProf != normProfile {
+				for _, r := range fallbackClash {
+					if !r.IsEnabled() {
+						continue
+					}
+					en := true
+					addProxy(r.URL, proxy.NodeMeta{
+						ID:             r.ID,
+						Profile:        r.Profile,
+						NodeName:       r.NodeName,
+						Region:         r.Region,
+						Source:         r.Source,
+						Port:           r.Port,
+						Protocol:       r.Protocol,
+						Remark:         r.Remark,
+						Enabled:        &en,
+						ExitIP:         r.ExitIP,
+						DetectedRegion: r.DetectedRegion,
+					}, false)
+				}
 			}
 		}
 	}

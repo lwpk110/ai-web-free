@@ -1,8 +1,11 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Check,
+  Dices,
+  ExternalLink,
   Globe,
+  Layers,
   Loader2,
   Pause,
   Pencil,
@@ -10,6 +13,7 @@ import {
   ShieldAlert,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -20,7 +24,13 @@ import type {
   ProxyNodeStatus,
 } from "../../api/client";
 import { ProxyNodePicker } from "../proxy/ProxyNodePicker";
-import { getEffectiveNodeRegion, getRegionInfo } from "../../lib/proxyDisplay";
+import {
+  getEffectiveNodeRegion,
+  getProxyDisplayName,
+  getRegionInfo,
+} from "../../lib/proxyDisplay";
+
+export type BulkProxyAssignMode = "fixed" | "random_multiport" | "distribute";
 
 export interface BulkEditModalProps {
   open: boolean;
@@ -28,8 +38,13 @@ export interface BulkEditModalProps {
   selectedCount: number;
   supportsProxyBinding?: boolean;
   proxyNodes: ProxyNodeStatus[];
+  activeProfile?: string;
   multiportEnabled?: boolean;
   multiportNodeCount?: number;
+  multiportSourceProfile?: string;
+  otherProfileMultiportCount?: number;
+  enablingMultiport?: boolean;
+  initialProxyMode?: BulkProxyAssignMode;
   singleNodeProtected?: boolean;
   nowMs?: number;
   bulkProxyUrl: string;
@@ -39,7 +54,11 @@ export interface BulkEditModalProps {
   onChangeTab: (tab: "state" | "proxy" | "danger") => void;
   onChangeProxyUrl: (url: string) => void;
   onBulkAction: (action: AccountActionType) => void;
-  onBulkProxyUpdate: (options?: { mode?: "fixed" | "distribute"; regions?: string[] }) => void;
+  onBulkProxyUpdate: (options?: {
+    mode?: BulkProxyAssignMode;
+    regions?: string[];
+  }) => void;
+  onEnableMultiport?: () => Promise<void>;
   onRefreshProxies?: () => Promise<void>;
   onOpenBulkDelete: () => void;
   onClose: () => void;
@@ -51,8 +70,13 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   selectedCount,
   supportsProxyBinding = true,
   proxyNodes,
+  activeProfile = "home",
   multiportEnabled = false,
   multiportNodeCount = 0,
+  multiportSourceProfile = "",
+  otherProfileMultiportCount = 0,
+  enablingMultiport = false,
+  initialProxyMode = "fixed",
   singleNodeProtected = false,
   nowMs = Date.now(),
   bulkProxyUrl,
@@ -63,12 +87,20 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
   onChangeProxyUrl,
   onBulkAction,
   onBulkProxyUpdate,
+  onEnableMultiport,
   onRefreshProxies,
   onOpenBulkDelete,
   onClose,
 }) => {
-  const [assignMode, setAssignMode] = useState<"fixed" | "distribute">("fixed");
+  const [assignMode, setAssignMode] = useState<BulkProxyAssignMode>(initialProxyMode);
   const [selectedRegions, setSelectedRegions] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (open) {
+      setAssignMode(initialProxyMode);
+      setSelectedRegions([]);
+    }
+  }, [open, initialProxyMode]);
 
   const usableNodes = useMemo(() => {
     return proxyNodes.filter((n) => {
@@ -78,9 +110,15 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
     });
   }, [proxyNodes, multiportEnabled, singleNodeProtected]);
 
+  const usableMultiportNodes = useMemo(() => {
+    return usableNodes.filter((n) => n.source === "clash_sub");
+  }, [usableNodes]);
+
+  const modePoolNodes = assignMode === "random_multiport" ? usableMultiportNodes : usableNodes;
+
   const availableRegionGroups = useMemo(() => {
     const map = new Map<string, number>();
-    for (const n of usableNodes) {
+    for (const n of modePoolNodes) {
       const code = getEffectiveNodeRegion(n) || "OTHER";
       map.set(code, (map.get(code) || 0) + 1);
     }
@@ -91,18 +129,26 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
         info: getRegionInfo(code),
       }))
       .sort((a, b) => b.count - a.count);
-  }, [usableNodes]);
+  }, [modePoolNodes]);
 
-  const distributeCandidateCount = useMemo(() => {
-    if (selectedRegions.length === 0) return usableNodes.length;
+  const filteredModeCandidates = useMemo(() => {
+    if (selectedRegions.length === 0) return modePoolNodes;
     const set = new Set(selectedRegions);
-    return usableNodes.filter((n) => set.has(getEffectiveNodeRegion(n) || "OTHER")).length;
-  }, [usableNodes, selectedRegions]);
+    return modePoolNodes.filter((n) => set.has(getEffectiveNodeRegion(n) || "OTHER"));
+  }, [modePoolNodes, selectedRegions]);
+
+  const distributeCandidateCount = filteredModeCandidates.length;
+  const pendingMultiportCount = otherProfileMultiportCount || multiportNodeCount;
 
   const toggleRegion = (code: string) => {
     setSelectedRegions((prev) =>
       prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
     );
+  };
+
+  const handleChangeAssignMode = (nextMode: BulkProxyAssignMode) => {
+    setAssignMode(nextMode);
+    setSelectedRegions([]);
   };
 
   if (!open) return null;
@@ -114,7 +160,7 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
       onClick={() => !busy && onClose()}
     >
       <div
-        className="p-surface z-text rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4 text-xs"
+        className="p-surface z-text rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4 text-xs"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between pb-3 border-b z-border">
@@ -229,12 +275,76 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
 
         {tab === "proxy" && supportsProxyBinding && (
           <div className="space-y-3 py-1">
-            {/* 模式切换：指定节点 vs 按地区自动均分 */}
-            <div className="grid grid-cols-2 gap-2">
+            {/* 当前激活 Profile 与 Mihomo 多端节点连通状态条 */}
+            <div className="rounded-xl border z-border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ background: "var(--bg-input)" }}>
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="inline-flex items-center gap-1 font-medium z-text">
+                  <Layers size={12} className="z-text-muted shrink-0" />
+                  <span>当前激活 Profile：</span>
+                  <code className="px-1.5 py-0.25 rounded border z-pill-success font-mono-num">
+                    {activeProfile}
+                  </code>
+                </span>
+                <span className="z-text-muted">·</span>
+                <span className="z-text-sec">
+                  {usableMultiportNodes.length > 0 ? (
+                    <>
+                      Mihomo 多端可用{" "}
+                      <strong className="font-mono-num z-text">{usableMultiportNodes.length}</strong>{" "}
+                      节点
+                      {multiportSourceProfile && multiportSourceProfile !== activeProfile
+                        ? `（已从 ${multiportSourceProfile} 纳入）`
+                        : ""}
+                    </>
+                  ) : !multiportEnabled && pendingMultiportCount > 0 ? (
+                    <>
+                      检测到{" "}
+                      {multiportSourceProfile && multiportSourceProfile !== activeProfile
+                        ? `[${multiportSourceProfile}] `
+                        : ""}
+                      已有 <strong className="font-mono-num z-text">{pendingMultiportCount}</strong>{" "}
+                      个 Mihomo 节点（未纳入当前环境）
+                    </>
+                  ) : (
+                    "暂无已同步的 Mihomo 多端节点"
+                  )}
+                </span>
+              </div>
+              {!multiportEnabled && pendingMultiportCount > 0 && onEnableMultiport ? (
+                <button
+                  type="button"
+                  disabled={busy || enablingMultiport}
+                  onClick={() => void onEnableMultiport()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn text-[11px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {enablingMultiport ? (
+                    <Loader2 size={11} className="animate-spin" />
+                  ) : (
+                    <Sparkles size={11} />
+                  )}
+                  <span>
+                    {enablingMultiport
+                      ? "纳入中..."
+                      : `一键纳入 Mihomo 节点 (${pendingMultiportCount})`}
+                  </span>
+                </button>
+              ) : (
+                <a
+                  href="#/network"
+                  className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 font-medium hover:underline shrink-0"
+                >
+                  <span>管理代理中心</span>
+                  <ExternalLink size={10} />
+                </a>
+              )}
+            </div>
+
+            {/* 策略切换：指定同一节点 / 随机分配多端代理 IP / 按地区自动均分 */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setAssignMode("fixed")}
+                onClick={() => handleChangeAssignMode("fixed")}
                 className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                   assignMode === "fixed"
                     ? "border-primary bg-primary/8"
@@ -251,8 +361,26 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
               </button>
               <button
                 type="button"
+                disabled={busy}
+                onClick={() => handleChangeAssignMode("random_multiport")}
+                className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                  assignMode === "random_multiport"
+                    ? "border-primary bg-primary/8"
+                    : "z-border z-surface hover:z-text"
+                }`}
+              >
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Dices size={13} />
+                  <span>随机分配多端代理 IP</span>
+                </div>
+                <div className="text-[11px] z-text-muted mt-0.5">
+                  从 Mihomo 多端节点中随机分散绑定（{usableMultiportNodes.length} 个可用）
+                </div>
+              </button>
+              <button
+                type="button"
                 disabled={busy || usableNodes.length === 0}
-                onClick={() => setAssignMode("distribute")}
+                onClick={() => handleChangeAssignMode("distribute")}
                 className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-50 ${
                   assignMode === "distribute"
                     ? "border-primary bg-primary/8"
@@ -264,7 +392,7 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
                   <span>按地区自动均分</span>
                 </div>
                 <div className="text-[11px] z-text-muted mt-0.5">
-                  最少绑定优先分散到不同端口，最大化防风控
+                  最少绑定优先分散到全部可用端口，最大化防风控
                 </div>
               </button>
             </div>
@@ -280,14 +408,118 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
                   onChange={onChangeProxyUrl}
                   disabled={busy}
                   nowMs={nowMs}
+                  activeProfile={activeProfile}
                   multiportEnabled={multiportEnabled}
                   multiportNodeCount={multiportNodeCount}
+                  multiportSourceProfile={multiportSourceProfile}
+                  otherProfileMultiportCount={otherProfileMultiportCount}
+                  enablingMultiport={enablingMultiport}
+                  onEnableMultiport={onEnableMultiport}
                   singleNodeProtected={singleNodeProtected}
                   onAfterReset={onRefreshProxies}
                 />
                 <p className="z-text-muted text-[11px]">
                   新代理将立即应用到所选 {selectedCount} 个账号并重建底层客户端。
                 </p>
+              </div>
+            ) : assignMode === "random_multiport" ? (
+              <div className="space-y-2.5 rounded-xl border z-border p-3">
+                {usableMultiportNodes.length === 0 ? (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2.5 space-y-2 text-[11px] text-amber-800 dark:text-amber-300">
+                    <div>
+                      {!multiportEnabled && pendingMultiportCount > 0
+                        ? `当前运行环境 [${activeProfile}] 尚未开启多端代理，库内${
+                            multiportSourceProfile && multiportSourceProfile !== activeProfile
+                              ? ` [${multiportSourceProfile}] `
+                              : ""
+                          }已有 ${pendingMultiportCount} 个 Mihomo 多端节点可直接纳入。`
+                        : `当前运行环境 [${activeProfile}] 暂无可用的 Mihomo 多端代理节点，请先前往代理中心同步机场订阅并启动 Mihomo。`}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!multiportEnabled && pendingMultiportCount > 0 && onEnableMultiport && (
+                        <button
+                          type="button"
+                          disabled={busy || enablingMultiport}
+                          onClick={() => void onEnableMultiport()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {enablingMultiport && <Loader2 size={11} className="animate-spin" />}
+                          <span>一键纳入 Mihomo 多端节点 ({pendingMultiportCount})</span>
+                        </button>
+                      )}
+                      <a
+                        href="#/network"
+                        className="inline-flex items-center gap-1 underline font-medium"
+                      >
+                        <span>前往代理中心配置</span>
+                        <ExternalLink size={10} />
+                      </a>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium z-text-sec">
+                        限定随机分配地区（不选则从全部 {usableMultiportNodes.length} 个 Mihomo 多端节点中随机分散）
+                      </span>
+                      {selectedRegions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedRegions([])}
+                          className="text-[11px] text-primary hover:underline cursor-pointer"
+                        >
+                          清空地区限制
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {availableRegionGroups.map((g) => {
+                        const checked = selectedRegions.includes(g.code);
+                        return (
+                          <button
+                            key={g.code}
+                            type="button"
+                            onClick={() => toggleRegion(g.code)}
+                            className={`px-2.5 py-1 rounded-lg border text-xs transition-colors cursor-pointer ${
+                              checked
+                                ? "z-primary-btn border-transparent font-medium"
+                                : "z-border z-surface z-text-sec hover:z-text"
+                            }`}
+                          >
+                            {g.info ? `${g.info.flag} ${g.info.name} (${g.code})` : g.code}{" "}
+                            <span className="font-mono-num opacity-80">· {g.count} 节点</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="rounded-lg bg-sky-500/8 border border-sky-500/25 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300 space-y-1">
+                      {distributeCandidateCount > 0 ? (
+                        <>
+                          <div>
+                            将把所选 <strong>{selectedCount}</strong> 个账号随机洗牌分散绑定至{" "}
+                            <strong>{distributeCandidateCount}</strong> 个 Mihomo 多端代理节点
+                            {selectedCount <= distributeCandidateCount
+                              ? "（账号数不超过节点数，每个账号分配独立出口 IP）"
+                              : `（平均每节点约 ${Math.ceil(selectedCount / distributeCandidateCount)} 个账号）`}
+                            。
+                          </div>
+                          <div className="z-text-muted truncate">
+                            候选节点预览：
+                            {filteredModeCandidates
+                              .slice(0, 6)
+                              .map((n) => getProxyDisplayName(n))
+                              .join("、")}
+                            {filteredModeCandidates.length > 6
+                              ? ` 等 ${filteredModeCandidates.length} 个`
+                              : ""}
+                          </div>
+                        </>
+                      ) : (
+                        <span>所选地区下暂无可用 Mihomo 多端节点，请调整地区选择。</span>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-2.5 rounded-xl border z-border p-3">
@@ -352,18 +584,20 @@ export const BulkEditModal: React.FC<BulkEditModalProps> = ({
                 }
                 onClick={() =>
                   onBulkProxyUpdate(
-                    assignMode === "distribute"
-                      ? { mode: "distribute", regions: selectedRegions }
-                      : { mode: "fixed" }
+                    assignMode === "fixed"
+                      ? { mode: "fixed" }
+                      : { mode: assignMode, regions: selectedRegions }
                   )
                 }
                 className="px-4 py-1.5 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
               >
                 {updatingProxy
                   ? "正在更新代理..."
-                  : assignMode === "distribute"
-                    ? `按地区均分到 ${selectedCount} 个账号`
-                    : "应用代理到所选账号"}
+                  : assignMode === "random_multiport"
+                    ? `随机分配多端 IP 到 ${selectedCount} 个账号`
+                    : assignMode === "distribute"
+                      ? `按地区均分到 ${selectedCount} 个账号`
+                      : "应用代理到所选账号"}
               </button>
             </div>
           </div>

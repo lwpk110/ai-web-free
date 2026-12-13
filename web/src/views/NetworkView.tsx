@@ -87,16 +87,15 @@ import {
 } from "../lib/proxyDisplay";
 
 type ProxyCenterTab = "nodes" | "multiport" | "policy";
-/** 节点筛选：healthy / unchecked / failed / cooling 为互斥的视觉状态口径，manual / clash_sub 为来源口径。 */
+/** 节点状态筛选（5 态互斥）；来源筛选独立组合，便于单独筛选手动节点或 Mihomo 同步节点并一键测活。 */
 type NodeFilterKind =
   | "all"
   | "healthy"
   | "unchecked"
   | "failed"
   | "cooling"
-  | "disabled"
-  | "manual"
-  | "clash_sub";
+  | "disabled";
+type NodeSourceFilterKind = "all" | "manual" | "clash_sub";
 
 const PROXY_STATE_BADGE_CLASS: Record<ProxyVisualState, { cls: string; dot: string }> = {
   healthy: { cls: "z-pill-success", dot: "status-dot-green" },
@@ -168,6 +167,8 @@ export const NetworkView: React.FC<{
   const [viewProfile, setViewProfile] = useState<string>("home");
   const [multiportEnabled, setMultiportEnabled] = useState<boolean>(false);
   const [multiportNodeCount, setMultiportNodeCount] = useState<number>(0);
+  const [multiportSourceProfile, setMultiportSourceProfile] = useState<string>("");
+  const [otherProfileMultiportCount, setOtherProfileMultiportCount] = useState<number>(0);
   const [singleNodeProtected, setSingleNodeProtected] = useState<boolean>(false);
   const [breakerPolicy, setBreakerPolicy] = useState<ProxyBreakerPolicy>({
     fail_threshold: 3,
@@ -187,6 +188,8 @@ export const NetworkView: React.FC<{
   const [nodes, setNodes] = useState<ProxyNodeStatus[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [probing, setProbing] = useState<boolean>(false);
+  const [probingMihomoNodes, setProbingMihomoNodes] = useState<boolean>(false);
+  const [enablingActiveMultiport, setEnablingActiveMultiport] = useState<boolean>(false);
   const [resettingAll, setResettingAll] = useState<boolean>(false);
   const [switchingProfile, setSwitchingProfile] = useState<boolean>(false);
   const [notice, setNotice] = useState<{
@@ -196,10 +199,12 @@ export const NetworkView: React.FC<{
 
   // Node list filters & per-row states
   const [nodeFilter, setNodeFilter] = useState<NodeFilterKind>("all");
+  const [sourceFilter, setSourceFilter] = useState<NodeSourceFilterKind>("all");
   const [regionFilter, setRegionFilter] = useState<string>("ALL");
   const [nodeSearch, setNodeSearch] = useState<string>("");
   const [probingNodeKey, setProbingNodeKey] = useState<string | null>(null);
   const [resettingNodeKey, setResettingNodeKey] = useState<string | null>(null);
+  const clashTargetUserSelectedRef = useRef<boolean>(false);
 
   // Create Profile inline panel
   const [showCreateProfile, setShowCreateProfile] = useState<boolean>(false);
@@ -321,6 +326,8 @@ export const NetworkView: React.FC<{
       setViewProfile(vProf);
       setMultiportEnabled(Boolean(res.multiport_enabled));
       setMultiportNodeCount(res.multiport_node_count ?? 0);
+      setMultiportSourceProfile(res.multiport_source_profile || "");
+      setOtherProfileMultiportCount(res.other_profile_multiport_count ?? 0);
       setSingleNodeProtected(Boolean(res.single_node_protected));
 
       if (res.breaker_policy) {
@@ -341,7 +348,12 @@ export const NetworkView: React.FC<{
       }
       if (res.clash_config) {
         setClashConfig(res.clash_config);
-        setClashTargetProfile(res.clash_config.target_profile || vProf || "vps");
+        // 仅在用户尚未手动切换查看/目标 Profile 时初始化同步目标，避免切换 Profile 后被强制覆盖回 vps
+        if (!clashTargetUserSelectedRef.current) {
+          setClashTargetProfile(
+            targetViewProfile || res.clash_config.target_profile || vProf || actProf
+          );
+        }
         setClashListenHost(res.clash_config.listen_host || "127.0.0.1");
         setClashStartPort(res.clash_config.start_port || 20001);
         setClashMaxPorts(res.clash_config.max_ports || 40);
@@ -613,7 +625,83 @@ export const NetworkView: React.FC<{
     }
   };
 
+  const handleProbeFilteredMihomo = async () => {
+    const targetNodes =
+      sourceFilter === "clash_sub"
+        ? filteredNodes.filter((n) => n.source === "clash_sub" && n.enabled !== false)
+        : clashNodesInView.filter((n) => n.enabled !== false);
+    if (targetNodes.length === 0) {
+      setNotice({
+        type: "info",
+        text: `当前 Profile [${viewProfile}] 下没有可测活的 Mihomo 多端节点`,
+      });
+      return;
+    }
+    setProbingMihomoNodes(true);
+    setNotice(null);
+    try {
+      const hasNarrowFilter =
+        sourceFilter === "clash_sub" &&
+        (nodeFilter !== "all" || regionFilter !== "ALL" || Boolean(nodeSearch.trim()));
+      const res = await probeProxies({
+        profile: viewProfile,
+        source: "clash_sub",
+        ...(hasNarrowFilter
+          ? { nodeIds: targetNodes.map((n) => n.id || n.url) }
+          : {}),
+      });
+      const healthyCount = getSummaryHealthy(res.summary);
+      const unhealthyParts = [
+        res.summary.failed ? `测活异常 ${res.summary.failed}` : "",
+        res.summary.cooling ? `熔断冷却 ${res.summary.cooling}` : "",
+        res.summary.unchecked ? `未检测 ${res.summary.unchecked}` : "",
+      ].filter(Boolean);
+      setNotice({
+        type: res.summary.cooling > 0 || (res.summary.failed ?? 0) > 0 ? "info" : "success",
+        text: `Mihomo 多端节点测活完成：在线可用 ${healthyCount}/${res.probed ?? res.summary.total} 个${
+          unhealthyParts.length > 0 ? `（${unhealthyParts.join(" · ")}）` : ""
+        }`,
+      });
+      await loadProxies(viewProfile);
+      dispatchProxyUpdated();
+    } catch (err: any) {
+      setNotice({
+        type: "error",
+        text: `Mihomo 节点测活失败: ${err?.message || "未知错误"}`,
+      });
+    } finally {
+      setProbingMihomoNodes(false);
+      reconcileMihomoAfterAction();
+    }
+  };
+
+  const handleIncludeMihomoInActiveProfile = async () => {
+    setEnablingActiveMultiport(true);
+    setNotice(null);
+    try {
+      const res = await toggleMultiportProxies({
+        profile: activeProfile,
+        enabled: true,
+        migrate_strategy: "fallback_manual",
+      });
+      setNotice({
+        type: "success",
+        text: `已将 Mihomo 多端节点纳入当前激活 Profile [${res.profile}]，号池「出口代理绑定」弹窗现在可直接选择与随机分配`,
+      });
+      await loadProxies(viewProfile);
+      dispatchProxyUpdated();
+    } catch (err: any) {
+      setNotice({
+        type: "error",
+        text: `纳入当前运行环境失败: ${err?.message || "未知错误"}`,
+      });
+    } finally {
+      setEnablingActiveMultiport(false);
+    }
+  };
+
   const handleSelectViewProfile = async (prof: string) => {
+    clashTargetUserSelectedRef.current = true;
     setViewProfile(prof);
     setClashTargetProfile(prof);
     setRegionFilter("ALL");
@@ -1075,6 +1163,8 @@ export const NetworkView: React.FC<{
   const filteredNodes = useMemo(() => {
     const q = nodeSearch.trim().toLowerCase();
     return nodes.filter((n) => {
+      if (sourceFilter === "manual" && n.source === "clash_sub") return false;
+      if (sourceFilter === "clash_sub" && n.source !== "clash_sub") return false;
       switch (nodeFilter) {
         case "healthy":
         case "unchecked":
@@ -1084,12 +1174,6 @@ export const NetworkView: React.FC<{
           break;
         case "disabled":
           if (getProxyVisualState(n) !== "disabled") return false;
-          break;
-        case "manual":
-          if (n.source === "clash_sub") return false;
-          break;
-        case "clash_sub":
-          if (n.source !== "clash_sub") return false;
           break;
         default:
           break;
@@ -1115,7 +1199,15 @@ export const NetworkView: React.FC<{
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [nodes, nodeFilter, regionFilter, nodeSearch]);
+  }, [nodes, sourceFilter, nodeFilter, regionFilter, nodeSearch]);
+
+  const filteredMihomoCount = useMemo(
+    () =>
+      (sourceFilter === "clash_sub" ? filteredNodes : clashNodesInView).filter(
+        (n) => n.enabled !== false
+      ).length,
+    [sourceFilter, filteredNodes, clashNodesInView]
+  );
 
   const totalBoundAcrossNodes = useMemo(
     () => nodes.reduce((sum, n) => sum + (n.bound_accounts || 0), 0),
@@ -1392,34 +1484,116 @@ export const NetworkView: React.FC<{
       {/* ─── TAB 1: 代理节点池 ──────────────────────────────────── */}
       {activeTab === "nodes" && (
         <div className="space-y-3 text-xs">
-          {/* 过滤与搜索栏 */}
+          {/* 当前运行 Profile 与 Mihomo 多端节点脱节提示/一键打通 */}
+          {viewProfile !== activeProfile && clashNodesInView.length > 0 && (
+            <div className="rounded-xl border border-sky-500/30 bg-sky-500/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-sky-800 dark:text-sky-200">
+              <div className="min-w-0 flex-1 leading-relaxed">
+                当前主运行环境为 <code className="font-mono-num font-semibold">[{activeProfile}]</code>，而这{" "}
+                <strong>{clashNodesInView.length}</strong> 个 Mihomo 多端节点位于{" "}
+                <code className="font-mono-num font-semibold">[{viewProfile}]</code>。
+                若希望在号池「出口代理绑定」中直接看到并随机分配它们，可一键纳入当前环境或切换主运行环境。
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={enablingActiveMultiport}
+                  onClick={() => void handleIncludeMihomoInActiveProfile()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {enablingActiveMultiport ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  <span>纳入 [{activeProfile}] 可用绑定列表</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingProfile}
+                  onClick={() => void handleActivateProfile(viewProfile)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 font-medium cursor-pointer hover:bg-sky-500/20 disabled:opacity-50"
+                >
+                  <Server size={11} />
+                  <span>切换 [{viewProfile}] 为主环境</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {viewProfile === activeProfile &&
+            !multiportEnabled &&
+            otherProfileMultiportCount > 0 && (
+              <div className="rounded-xl border border-sky-500/30 bg-sky-500/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-sky-800 dark:text-sky-200">
+                <span>
+                  当前运行环境 <code className="font-mono-num font-semibold">[{activeProfile}]</code> 尚未启用多端代理，检测到{" "}
+                  <code className="font-mono-num font-semibold">[{multiportSourceProfile || "vps"}]</code> 已有{" "}
+                  <strong>{otherProfileMultiportCount}</strong> 个已生成的 Mihomo 多端节点。
+                </span>
+                <button
+                  type="button"
+                  disabled={enablingActiveMultiport}
+                  onClick={() => void handleIncludeMihomoInActiveProfile()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {enablingActiveMultiport ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  <span>一键纳入 Mihomo 多端节点 ({otherProfileMultiportCount})</span>
+                </button>
+              </div>
+            )}
+
+          {/* 来源快速筛选 + 一键测活 Mihomo 节点 */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
+              <span className="z-text-muted text-[11px] mr-0.5">来源：</span>
               {(
                 [
-                  { k: "all", label: `全部 (${nodes.length})` },
-                  { k: "healthy", label: `在线可用 (${stateCounts.healthy})` },
-                  { k: "unchecked", label: `未检测 (${stateCounts.unchecked})` },
-                  { k: "failed", label: `测活异常 (${stateCounts.failed})` },
-                  { k: "cooling", label: `熔断中 (${stateCounts.cooling})` },
-                  { k: "disabled", label: `已停用 (${stateCounts.disabled})` },
-                  { k: "manual", label: `手动 (${nodes.filter((n) => n.source !== "clash_sub").length})` },
-                  { k: "clash_sub", label: `多端 (${nodes.filter((n) => n.source === "clash_sub").length})` },
+                  { k: "all", label: `全部来源 (${nodes.length})` },
+                  {
+                    k: "manual",
+                    label: `手动节点 (${nodes.filter((n) => n.source !== "clash_sub").length})`,
+                  },
+                  {
+                    k: "clash_sub",
+                    label: `Mihomo 同步 (${clashNodesInView.length})`,
+                  },
                 ] as const
               ).map((pill) => (
                 <button
                   key={pill.k}
                   type="button"
-                  onClick={() => setNodeFilter(pill.k)}
+                  onClick={() => setSourceFilter(pill.k)}
                   className={`px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
-                    nodeFilter === pill.k
-                      ? "p-chip-active font-medium"
+                    sourceFilter === pill.k
+                      ? "z-primary-btn border-transparent font-medium"
                       : "z-border z-surface z-text-sec z-ghost-btn"
                   }`}
                 >
                   {pill.label}
                 </button>
               ))}
+              {clashNodesInView.length > 0 && (
+                <button
+                  type="button"
+                  disabled={probingMihomoNodes || filteredMihomoCount === 0}
+                  onClick={() => void handleProbeFilteredMihomo()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 font-medium cursor-pointer disabled:opacity-50"
+                  title="仅对当前筛选范围内的 Mihomo 多端节点并发测活并回写健康态"
+                >
+                  <Activity
+                    size={12}
+                    className={probingMihomoNodes ? "animate-spin" : ""}
+                  />
+                  <span>
+                    {probingMihomoNodes
+                      ? "测活 Mihomo 中..."
+                      : `一键测活 Mihomo 节点 (${filteredMihomoCount})`}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1455,6 +1629,34 @@ export const NetworkView: React.FC<{
                 <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
               </button>
             </div>
+          </div>
+
+          {/* 状态筛选栏 */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="z-text-muted text-[11px] mr-0.5">状态：</span>
+            {(
+              [
+                { k: "all", label: `全部状态 (${nodes.length})` },
+                { k: "healthy", label: `在线可用 (${stateCounts.healthy})` },
+                { k: "unchecked", label: `未检测 (${stateCounts.unchecked})` },
+                { k: "failed", label: `测活异常 (${stateCounts.failed})` },
+                { k: "cooling", label: `熔断中 (${stateCounts.cooling})` },
+                { k: "disabled", label: `已停用 (${stateCounts.disabled})` },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.k}
+                type="button"
+                onClick={() => setNodeFilter(pill.k)}
+                className={`px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                  nodeFilter === pill.k
+                    ? "p-chip-active font-medium"
+                    : "z-border z-surface z-text-sec z-ghost-btn"
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
           </div>
 
           {/* 地区快速筛选 Pill */}
@@ -1606,7 +1808,7 @@ export const NetworkView: React.FC<{
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b z-border z-text-muted" style={{ background: "var(--bg-input)" }}>
-                    <th className="py-2.5 px-3.5 font-medium">地区 / 节点名称</th>
+                    <th className="py-2.5 px-3.5 font-medium">节点名称 / 地区</th>
                     <th className="py-2.5 px-3 font-medium">代理入口与协议</th>
                     <th className="py-2.5 px-3 font-medium">出口 IP / 识别地区</th>
                     <th className="py-2.5 px-3 font-medium">健康状态与延迟</th>
@@ -1663,20 +1865,33 @@ export const NetworkView: React.FC<{
                           key={key}
                           className={`z-row-hover transition-colors ${isDisabledNode ? "opacity-65" : ""}`}
                         >
-                          {/* 1. 地区 / 节点名 / 备注 */}
-                          <td className="py-2.5 px-3.5 max-w-[260px]">
+                          {/* 1. 节点名（主） / 地区 / 来源 */}
+                          <td className="py-2.5 px-3.5 max-w-[280px]">
                             <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-semibold text-[12.5px] z-text truncate" title={displayName}>
+                                {displayName}
+                              </span>
                               {regionInfo && (
-                                <span className="px-1.5 py-0.25 rounded border z-pill-info font-mono-num text-[10.5px] shrink-0">
+                                <span className="px-1.5 py-0.25 rounded border z-pill-info font-mono-num text-[10px] shrink-0">
                                   {regionInfo.flag} {regionInfo.code}
                                 </span>
                               )}
-                              <span className="font-semibold truncate" title={displayName}>
-                                {displayName}
-                              </span>
-                              <span className="px-1.5 py-0.25 rounded border z-border text-[10px] z-text-muted shrink-0">
+                              <span
+                                className={`px-1.5 py-0.25 rounded border text-[10px] shrink-0 ${
+                                  node.source === "clash_sub"
+                                    ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                    : "z-border z-text-muted"
+                                }`}
+                              >
                                 {getProxySourceLabel(node.source)}
                               </span>
+                              {node.source === "clash_sub" &&
+                                node.profile &&
+                                node.profile !== viewProfile && (
+                                  <span className="px-1.5 py-0.25 rounded border z-border text-[10px] font-mono-num z-text-muted shrink-0">
+                                    {node.profile}
+                                  </span>
+                                )}
                             </div>
                             {node.remark && (
                               <div className="text-[11px] z-text-muted truncate mt-0.5" title={node.remark}>
@@ -2222,7 +2437,10 @@ export const NetworkView: React.FC<{
                 <label className="font-medium z-text-sec block">写入目标 Profile</label>
                 <select
                   value={clashTargetProfile}
-                  onChange={(e) => setClashTargetProfile(e.target.value)}
+                  onChange={(e) => {
+                    clashTargetUserSelectedRef.current = true;
+                    setClashTargetProfile(e.target.value);
+                  }}
                   className="w-full px-3 py-1.5 rounded-xl p-input font-mono-num"
                 >
                   {profiles.map((p) => (

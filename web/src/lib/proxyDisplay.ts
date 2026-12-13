@@ -83,7 +83,7 @@ export function extractProxyPort(node: ProxyNodeStatus): number {
 export function getProxySourceLabel(source?: string): string {
   switch (source) {
     case "clash_sub":
-      return "多端";
+      return "Mihomo 多端";
     case "env_seed":
       return "全局";
     default:
@@ -100,6 +100,43 @@ export function getProxyDisplayName(node: ProxyNodeStatus): string {
   }
   const hostPort = extractProxyHostPort(node.url);
   return hostPort || node.url;
+}
+
+export interface ProxyNodeAuxiliaryInfo {
+  primaryName: string;
+  hostPort: string;
+  portLabel: string;
+  addressSummary: string;
+  visualState: ProxyVisualState;
+  stateLabel: string;
+  isMultiport: boolean;
+}
+
+/**
+ * 统一构造节点「名称为主、端口/地址与状态为辅」的展示信息，供号池绑定选择器与代理中心复用。
+ */
+export function getProxyNodeAuxiliaryInfo(node: ProxyNodeStatus): ProxyNodeAuxiliaryInfo {
+  const primaryName = getProxyDisplayName(node);
+  const hostPort = extractProxyHostPort(node.url);
+  const port = extractProxyPort(node);
+  const portLabel = port > 0 ? `:${port}` : hostPort;
+  const isMultiport = node.source === "clash_sub";
+  const addressSummary =
+    isMultiport && port > 0
+      ? hostPort && hostPort !== `:${port}`
+        ? `端口 :${port} · ${hostPort}`
+        : `端口 :${port}`
+      : hostPort || node.url;
+  const visualState = getProxyVisualState(node);
+  return {
+    primaryName,
+    hostPort,
+    portLabel,
+    addressSummary,
+    visualState,
+    stateLabel: PROXY_STATE_LABEL[visualState],
+    isMultiport,
+  };
 }
 
 export function getLatencyColorClass(latencyMs?: number): string {
@@ -229,10 +266,26 @@ export interface AccountProxyDisplayInfo {
   nodeName: string;
   portLabel: string;
   isCooling: boolean;
+  isProbeFailed: boolean;
   isInactiveOrRemoved: boolean;
+  hasProxyIssue: boolean;
+  issueReason: "" | "unbound" | "inactive" | "cooling" | "failed";
   warningText?: string;
   latencyMs: number;
   searchHaystack: string;
+}
+
+export function hasAccountProxyIssue(
+  proxyUrl: string | undefined,
+  activeNodeMap: Map<string, ProxyNodeStatus>,
+  allNodeMap?: Map<string, ProxyNodeStatus>,
+  multiportEnabled?: boolean
+): { hasIssue: boolean; reason: "" | "unbound" | "inactive" | "cooling" | "failed" } {
+  const info = formatAccountProxyDisplay(proxyUrl, activeNodeMap, allNodeMap, multiportEnabled);
+  return {
+    hasIssue: info.hasProxyIssue,
+    reason: info.issueReason,
+  };
 }
 
 export function formatAccountProxyDisplay(
@@ -252,9 +305,12 @@ export function formatAccountProxyDisplay(
       nodeName: "",
       portLabel: "",
       isCooling: false,
+      isProbeFailed: false,
       isInactiveOrRemoved: false,
+      hasProxyIssue: true,
+      issueReason: "unbound",
       latencyMs: 0,
-      searchHaystack: "直连 direct",
+      searchHaystack: "直连 direct 未绑定",
     };
   }
 
@@ -280,21 +336,36 @@ export function formatAccountProxyDisplay(
       warningText = "节点不在当前运行池";
     }
   }
+  const visualState = activeNode ? getProxyVisualState(activeNode) : undefined;
   const isCooling = activeNode?.status === "cooling";
+  const isProbeFailed = visualState === "failed";
   if (isCooling && !warningText) {
     warningText = "代理熔断冷却中";
+  } else if (isProbeFailed && !warningText) {
+    warningText = "代理测活异常";
   }
 
+  const issueReason: "" | "unbound" | "inactive" | "cooling" | "failed" = isInactiveOrRemoved
+    ? "inactive"
+    : isCooling
+      ? "cooling"
+      : isProbeFailed
+        ? "failed"
+        : "";
+  const hasProxyIssue = issueReason !== "";
+
+  // 优先展示节点名称（如「美国1」），其次展示地区+端口，最后回退到 host:port
   let shortLabel = hostPort;
-  if (regionInfo) {
+  if (nodeName) {
+    const needsFlag = Boolean(regionInfo?.flag && !nodeName.includes(regionInfo.flag));
+    shortLabel = needsFlag && regionInfo ? `${regionInfo.flag} ${nodeName}` : nodeName;
+  } else if (regionInfo) {
     shortLabel = port > 0 ? `${regionInfo.flag} ${regionInfo.code} :${port}` : `${regionInfo.flag} ${regionInfo.code}`;
-  } else if (nodeName) {
-    shortLabel = nodeName.slice(0, 14);
   }
 
   const fullParts = [
-    regionInfo ? `${regionInfo.flag} ${regionInfo.name} (${regionInfo.code})` : "",
     nodeName,
+    regionInfo ? `${regionInfo.flag} ${regionInfo.name} (${regionInfo.code})` : "",
     maskProxyURL(clean),
     activeNode?.latency_ms ? `${activeNode.latency_ms}ms` : "",
     warningText || "",
@@ -308,6 +379,7 @@ export function formatAccountProxyDisplay(
     regionCode,
     regionInfo?.name || "",
     dbNode?.remark || "",
+    warningText || "",
   ]
     .join(" ")
     .toLowerCase();
@@ -321,7 +393,10 @@ export function formatAccountProxyDisplay(
     nodeName,
     portLabel,
     isCooling,
+    isProbeFailed,
     isInactiveOrRemoved,
+    hasProxyIssue,
+    issueReason,
     warningText,
     latencyMs: activeNode?.latency_ms || dbNode?.latency_ms || 0,
     searchHaystack,
