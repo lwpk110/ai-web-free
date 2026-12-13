@@ -1,0 +1,38 @@
+name: PR 59 Windows Mihomo Acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    types: [synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-mihomo:
+    if: github.event.pull_request.number == 59 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'lwpk110/mihomo-local-launch'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Rebuild embedded frontend
+        working-directory: web
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+      - name: Build and exercise the Windows binary
+        env:
+          CGO_ENABLED: '0'
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node .github/scripts/pr59-windows-mihomo.mjs
