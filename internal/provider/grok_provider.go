@@ -64,8 +64,10 @@ type grokAccount struct {
 	ImageQuotaAvailable     *bool                  `json:"image_quota_available,omitempty"`
 	ImageQuotaRemaining     *int64                 `json:"image_quota_remaining,omitempty"`
 	ImageQuotaResetAt       time.Time              `json:"image_quota_reset_at,omitempty"`
+	ImageQuotaResetEstimate bool                   `json:"image_quota_reset_estimated,omitempty"`
 	ImageQuotaCheckedAt     time.Time              `json:"image_quota_checked_at,omitempty"`
 	ImageQuotaReason        string                 `json:"image_quota_reason,omitempty"`
+	imageQuotaProbeError    string
 	ImageQuotaCooldownUntil time.Time
 	imageQuotaLastAttempt   time.Time
 	Remark                  string `json:"remark,omitempty"`
@@ -1278,6 +1280,10 @@ func isGrokProxyTransportError(err error) bool {
 
 // doRequestWithProxyFallback 优先使用账号粘性代理发起请求；若代理本身不可达，上报代理池熔断并依次尝试健康备选代理与直连兜底。
 func (p *GrokProvider) doRequestWithProxyFallback(ctx context.Context, primaryProxy string, buildReq func() (*http.Request, error)) (*http.Response, string, error) {
+	return p.doRequestReportingProxyErrors(ctx, primaryProxy, buildReq, error.Error)
+}
+
+func (p *GrokProvider) doRequestReportingProxyErrors(ctx context.Context, primaryProxy string, buildReq func() (*http.Request, error), reportError func(error) string) (*http.Response, string, error) {
 	candidates := []string{primaryProxy}
 	if primaryProxy == "" {
 		req, err := buildReq()
@@ -1307,7 +1313,7 @@ func (p *GrokProvider) doRequestWithProxyFallback(ctx context.Context, primaryPr
 		lastErr = err
 		if proxyURL != "" && isGrokProxyTransportError(err) {
 			if p.proxyPool != nil {
-				p.proxyPool.ReportFailure(proxyURL, err.Error())
+				p.proxyPool.ReportFailure(proxyURL, reportError(err))
 				altProxy := p.proxyPool.AllocateHealthy(seen)
 				if altProxy != "" && !seen[altProxy] && p.proxyPool.IsHealthy(altProxy) {
 					seen[altProxy] = true
@@ -1483,7 +1489,9 @@ func (p *GrokProvider) ListAccounts(typeFilter, statusFilter, search string) []a
 			ImageQuotaRemaining: a.ImageQuotaRemaining,
 			ImageQuotaResetAt:   quotaReset,
 			ImageQuotaCheckedAt: quotaChecked,
-			ImageQuotaReason:    a.ImageQuotaReason,
+			ImageQuotaReason:    a.imageQuotaDisplayReason(),
+			QuotaProbeFailed:    a.imageQuotaProbeError != "",
+			QuotaResetEstimated: a.ImageQuotaResetEstimate,
 			CreatedAt:           a.CreatedAt.Format(time.RFC3339),
 			Capabilities:        []string{"chat", "image_generation"},
 		})
@@ -1765,69 +1773,6 @@ func (p *GrokProvider) executeGrokProbe(id string) (map[string]interface{}, erro
 	}, nil
 }
 
-// ParseGrokImageQuota accepts the quota_info response used by Grok Web. The
-// response has changed shape over time, so the parser intentionally searches
-// the imagePro object and its common aliases.
-func ParseGrokImageQuota(data []byte) (available bool, remaining *int64, reset time.Time, reason string, err error) {
-	var root map[string]interface{}
-	if err = json.Unmarshal(data, &root); err != nil {
-		return false, nil, time.Time{}, "", err
-	}
-	var find func(map[string]interface{}) map[string]interface{}
-	find = func(m map[string]interface{}) map[string]interface{} {
-		for k, v := range m {
-			if strings.EqualFold(k, "imagePro") || strings.EqualFold(k, "image_pro") || strings.EqualFold(k, "image") {
-				if x, ok := v.(map[string]interface{}); ok {
-					return x
-				}
-			}
-		}
-		return m
-	}
-	m := find(root)
-	if v, ok := m["available"].(bool); ok {
-		available = v
-	} else if v, ok := m["isAvailable"].(bool); ok {
-		available = v
-	}
-	if v, ok := m["remaining"].(float64); ok {
-		n := int64(v)
-		remaining = &n
-	}
-	if remaining == nil {
-		if v, ok := m["remainingCount"].(float64); ok {
-			n := int64(v)
-			remaining = &n
-		}
-	}
-	_, hasAvailable := m["available"].(bool)
-	_, hasAlias := m["isAvailable"].(bool)
-	if !hasAvailable && !hasAlias {
-		if remaining == nil {
-			return false, nil, time.Time{}, "", errors.New("missing Grok image quota availability")
-		}
-		available = *remaining > 0
-	}
-	if remaining != nil && *remaining <= 0 {
-		available = false
-	}
-	for _, key := range []string{"reason", "message", "status"} {
-		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
-			reason = v
-			break
-		}
-	}
-	for _, key := range []string{"resetAt", "reset_at", "nextResetAt"} {
-		if v, ok := m[key].(string); ok {
-			reset, _ = time.Parse(time.RFC3339, v)
-			if !reset.IsZero() {
-				break
-			}
-		}
-	}
-	return available, remaining, reset, reason, nil
-}
-
 // RefreshImageQuota probes one account and records the result for scheduling
 // and the admin pool view. It never falls back to another image provider.
 func (p *GrokProvider) RefreshImageQuota(ctx context.Context, id string) (map[string]interface{}, error) {
@@ -1841,60 +1786,62 @@ func (p *GrokProvider) RefreshImageQuota(ctx context.Context, id string) (map[st
 	started := time.Now()
 	a.imageQuotaLastAttempt = started
 	p.mu.Unlock()
-	if cookie == "" {
-		return nil, errors.New("账号尚未配置 Grok Cookie")
+	current := func(a *grokAccount) bool {
+		return a != nil && a.Cookie == cookie && a.imageQuotaLastAttempt == started && !a.ImageQuotaCheckedAt.After(started)
 	}
-	resp, _, err := p.doRequestWithProxyFallback(ctx, proxyURL, func() (*http.Request, error) {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/rest/media/imagine/quota_info", nil)
-		if e == nil {
-			req.Header.Set("User-Agent", grokBrowserUserAgent)
-			req.Header.Set("Cookie", cookie)
-			req.Header.Set("Referer", p.baseURL+"/")
-		}
-		return req, e
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	fail := func(reason string) (map[string]interface{}, error) {
 		p.mu.Lock()
-		if a = p.findGrokAccountLocked(id); a != nil && a.Cookie == cookie && a.imageQuotaLastAttempt == started && !a.ImageQuotaCheckedAt.After(started) {
-			available := false
-			a.ImageQuotaAvailable = &available
-			a.ImageQuotaRemaining = nil
-			a.ImageQuotaResetAt = time.Time{}
-			a.ImageQuotaReason = fmt.Sprintf("凭据失效 HTTP %d", resp.StatusCode)
-			a.ImageQuotaCheckedAt = time.Now()
+		if a := p.findGrokAccountLocked(id); current(a) {
+			a.imageQuotaProbeError = reason
 			p.notifyImageQuotaLocked()
 		}
 		p.mu.Unlock()
-		return nil, fmt.Errorf("grok quota HTTP %d", resp.StatusCode)
+		return nil, errors.New(reason)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("grok quota HTTP %d", resp.StatusCode)
+	if cookie == "" {
+		return fail("账号尚未配置 Grok Cookie")
 	}
-	available, remaining, reset, reason, err := ParseGrokImageQuota(body)
-	if err != nil {
-		return nil, err
-	}
-	checked := time.Now()
-	p.mu.Lock()
-	if a = p.findGrokAccountLocked(id); a != nil && a.Cookie == cookie && a.imageQuotaLastAttempt == started && !a.ImageQuotaCheckedAt.After(started) {
-		a.ImageQuotaAvailable = &available
-		a.ImageQuotaRemaining = remaining
-		a.ImageQuotaResetAt = reset
-		a.ImageQuotaCheckedAt = checked
-		a.ImageQuotaReason = reason
-		a.ImageQuotaCooldownUntil = time.Time{}
-		if !available && reason == "" {
-			a.ImageQuotaReason = "上游报告生图额度不可用"
+	resp, effectiveProxy, err := p.doRequestReportingProxyErrors(ctx, proxyURL, func() (*http.Request, error) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/rest/media/imagine/quota_info", strings.NewReader("{}"))
+		if e == nil {
+			req.Header.Set("User-Agent", grokBrowserUserAgent)
+			req.Header.Set("Cookie", cookie)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", req.URL.Scheme+"://"+req.URL.Host)
+			req.Header.Set("Referer", p.baseURL+"/imagine")
 		}
+		return req, e
+	}, func(err error) string { return grokQuotaNetworkReason(true, err) })
+	if err != nil {
+		return fail(grokQuotaNetworkReason(effectiveProxy != "", err))
+	}
+	defer resp.Body.Close()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if reason := grokQuotaHTTPReason(resp, body); reason != "" {
+		return fail(reason)
+	}
+	if readErr != nil {
+		return fail(fmt.Sprintf("HTTP %d：读取额度响应失败（%s）", resp.StatusCode, grokQuotaNetworkReason(effectiveProxy != "", readErr)))
+	}
+	checked := time.Now().UTC()
+	quota, err := parseGrokImageQuota(body, checked)
+	if err != nil {
+		return fail(fmt.Sprintf("HTTP %d：响应缺少有效的生图额度数据（%s）", resp.StatusCode, grokQuotaBodyKind(resp, body)))
+	}
+	p.mu.Lock()
+	if a := p.findGrokAccountLocked(id); current(a) {
+		a.ImageQuotaAvailable = &quota.available
+		a.ImageQuotaRemaining = quota.remaining
+		a.ImageQuotaResetAt = quota.reset
+		a.ImageQuotaResetEstimate = quota.resetEstimated
+		a.ImageQuotaCheckedAt = checked
+		a.ImageQuotaReason = quota.reason
+		a.imageQuotaProbeError = ""
+		a.ImageQuotaCooldownUntil = time.Time{}
 		p.notifyImageQuotaLocked()
 	}
 	p.mu.Unlock()
-	return map[string]interface{}{"id": id, "available": available, "remaining": remaining, "reset_at": reset, "checked_at": checked, "reason": reason}, nil
+	return map[string]interface{}{"id": id, "available": quota.available, "remaining": quota.remaining, "reset_at": quotaTime(quota.reset), "reset_estimated": quota.resetEstimated, "checked_at": checked, "reason": quota.reason}, nil
 }
 
 // GetLoginHelper 返回指定 Grok 卡密账号的一次性手动登录辅助信息（邮箱、密码与实时 6 位 TOTP），

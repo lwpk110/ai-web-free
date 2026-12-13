@@ -12,7 +12,10 @@
 
 ### Grok 生图额度推送
 
+- 额度探测使用 `POST /rest/media/imagine/quota_info` 和 JSON `{}`。读取首个非 null 生图产品，优先级 `imagePro` → `image_pro` → `image`。`nextAvailableAt` 优先；仅有 `windowSizeSeconds` 时，用观察时间估算重置并在账号快照、SSE 和界面标为估算。可用且没有计数时，剩余次数为未知，不标为耗尽。
+
 - 管理端通过 GET /admin/api/v1/providers/grok/pool/image-quota/events 接收 SSE。首次连接和断线重连都会收到全量额度快照，额度变更时由服务端发送更新。
+- 探测失败不代表无额度，不覆盖上次确认的额度或冷却。账号快照与 SSE 使用 `image_quota_probe_failed` 和 `image_quota_reason` 标记失败；管理台同时汇总刷新失败原因。诊断只发布固定分类及 HTTP 状态，不透传上游正文、凭据或代理地址；没有明确凭据错误的 HTTP 401/403 不判定为凭据失效。
 - 服务端启动后探测额度，每分钟检查到期账号，常规探测间隔为 30 分钟。手动探测和生图请求识别到的额度限制也触发推送。额度冷却与已有账号状态共同参与 Grok 生图调度。
 
 ### 2.1 分级冷却与全链路 Failover 状态机

@@ -621,8 +621,10 @@ export interface GrokImageQuota {
   image_quota_available?: boolean;
   image_quota_remaining?: number;
   image_quota_reset_at?: string;
+  image_quota_reset_estimated?: boolean;
   image_quota_checked_at?: string;
   image_quota_reason?: string;
+  image_quota_probe_failed?: boolean;
   image_quota_cooldown_until?: string;
 }
 
@@ -1002,6 +1004,7 @@ export async function executeAccountAction(
     id?: string;
     target_id?: string;
     ok?: boolean;
+    available?: boolean;
     status?: string;
     tier?: string;
     flow_access?: boolean;
