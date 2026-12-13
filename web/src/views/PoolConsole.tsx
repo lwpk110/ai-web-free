@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
+  Dices,
   Download,
   KeyRound,
   Loader2,
@@ -27,6 +29,7 @@ import {
   loginKamiAccounts,
   probeAllAccounts,
   subscribeGrokImageQuota,
+  toggleMultiportProxies,
   updateAccountRemark,
   type AccountActionType,
   type AccountLoginHelperResponse,
@@ -47,6 +50,7 @@ import { seedModelsCatalogFromSlugs } from "../lib/models";
 import {
   dispatchProxyUpdated,
   formatAccountProxyDisplay,
+  hasAccountProxyIssue,
 } from "../lib/proxyDisplay";
 import {
   buildPoolsHash,
@@ -70,6 +74,7 @@ import {
   CleanBannedModal,
   DeleteAccountModal,
   EditCookieModal,
+  type BulkProxyAssignMode,
 } from "../components/pool/PoolModals";
 
 function resolveInitialProvider(): string {
@@ -134,10 +139,16 @@ export const PoolConsole: React.FC<{
     null
   );
   const [allProxyNodes, setAllProxyNodes] = useState<ProxyNodeStatus[]>([]);
+  const [activeProxyProfile, setActiveProxyProfile] = useState<string>("home");
   const [multiportEnabled, setMultiportEnabled] = useState<boolean>(false);
   const [multiportNodeCount, setMultiportNodeCount] = useState<number>(0);
+  const [multiportSourceProfile, setMultiportSourceProfile] = useState<string>("");
+  const [otherProfileMultiportCount, setOtherProfileMultiportCount] = useState<number>(0);
+  const [enablingMultiport, setEnablingMultiport] = useState<boolean>(false);
   const [singleNodeProtected, setSingleNodeProtected] = useState<boolean>(false);
   const [bulkProxyUrl, setBulkProxyUrl] = useState("");
+  const [bulkInitialProxyMode, setBulkInitialProxyMode] =
+    useState<BulkProxyAssignMode>("fixed");
   const [updatingProxy, setUpdatingProxy] = useState(false);
 
   const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(
@@ -395,7 +406,9 @@ export const PoolConsole: React.FC<{
 
         if (targetSummary?.descriptor.status === "enabled") {
           const backendStatus =
-            statusFilter === "image_limited" || statusFilter === "renewing"
+            statusFilter === "image_limited" ||
+            statusFilter === "renewing" ||
+            statusFilter === "proxy_issue"
               ? ""
               : statusFilter;
           const accRes = await fetchAccounts(
@@ -468,8 +481,11 @@ export const PoolConsole: React.FC<{
       const mpOn = Boolean(res.multiport_enabled);
       const list = res.nodes || [];
       setAllProxyNodes(list);
+      setActiveProxyProfile(res.active_profile || "home");
       setMultiportEnabled(mpOn);
       setMultiportNodeCount(res.multiport_node_count ?? 0);
+      setMultiportSourceProfile(res.multiport_source_profile || "");
+      setOtherProfileMultiportCount(res.other_profile_multiport_count ?? 0);
       setSingleNodeProtected(Boolean(res.single_node_protected));
       const eligible = list.filter(
         (n) =>
@@ -487,6 +503,34 @@ export const PoolConsole: React.FC<{
       // ignore
     }
   }, []);
+
+  const handleEnableMultiportInActiveProfile = useCallback(async () => {
+    setEnablingMultiport(true);
+    try {
+      const res = await toggleMultiportProxies({
+        profile: activeProxyProfile || "home",
+        enabled: true,
+        migrate_strategy: "fallback_manual",
+      });
+      await refreshProxies();
+      dispatchProxyUpdated();
+      const mihomoWarn =
+        res.mihomo_status && !res.mihomo_status.reachable
+          ? "（提示：本机 Mihomo Controller 暂不可达，请确认 Mihomo 已启动）"
+          : "";
+      setNotice({
+        type: mihomoWarn ? "info" : "success",
+        text: `已将 Mihomo 多端代理纳入当前运行环境 [${res.profile}]${mihomoWarn}`,
+      });
+    } catch (e: any) {
+      setNotice({
+        type: "error",
+        text: `纳入 Mihomo 多端节点失败: ${e?.message || "未知错误"}`,
+      });
+    } finally {
+      setEnablingMultiport(false);
+    }
+  }, [activeProxyProfile, refreshProxies]);
 
   useEffect(() => {
     void refreshProxies();
@@ -599,6 +643,31 @@ export const PoolConsole: React.FC<{
     return () => window.clearInterval(timer);
   }, [totpInfo !== null, activeProvider]);
 
+  const proxyIssueAccounts = useMemo(() => {
+    if (!activeChannelCfg.supportsProxyBinding) return [];
+    return accounts.filter((a) =>
+      hasAccountProxyIssue(a.proxy, activeProxyMap, allProxyMap, multiportEnabled).hasIssue
+    );
+  }, [
+    accounts,
+    activeChannelCfg.supportsProxyBinding,
+    activeProxyMap,
+    allProxyMap,
+    multiportEnabled,
+  ]);
+
+  const usableMultiportCount = useMemo(
+    () =>
+      proxyNodes.filter(
+        (n) =>
+          n.source === "clash_sub" &&
+          n.enabled !== false &&
+          n.status !== "disabled" &&
+          (n.status === "active" || singleNodeProtected)
+      ).length,
+    [proxyNodes, singleNodeProtected]
+  );
+
   const filteredAccounts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return accounts.filter((a) => {
@@ -608,6 +677,12 @@ export const PoolConsole: React.FC<{
         !a.active_action &&
         a.renew_state !== "queued" &&
         a.renew_state !== "running"
+      ) {
+        return false;
+      }
+      if (
+        statusFilter === "proxy_issue" &&
+        !hasAccountProxyIssue(a.proxy, activeProxyMap, allProxyMap, multiportEnabled).hasIssue
       ) {
         return false;
       }
@@ -1162,7 +1237,7 @@ export const PoolConsole: React.FC<{
   };
 
   const handleBulkProxyUpdate = async (options?: {
-    mode?: "fixed" | "distribute";
+    mode?: BulkProxyAssignMode;
     regions?: string[];
   }) => {
     const ids = [...selectedAccountIds];
@@ -1175,12 +1250,17 @@ export const PoolConsole: React.FC<{
         bulkProxyUrl,
         options
       );
+      const uniqueUsed = res.result.unique_proxies_used;
       setNotice({
         type: res.result.failed > 0 ? "info" : "success",
         text:
-          options?.mode === "distribute"
-            ? `按地区自动均分代理完成：${res.result.updated}/${res.result.total} 个账号已分配并重建客户端`
-            : `代理更新完成：${res.result.updated}/${res.result.total} 个账号已重建客户端`,
+          options?.mode === "random_multiport"
+            ? `随机分配多端代理 IP 完成：${res.result.updated}/${res.result.total} 个账号已随机分散绑定${
+                uniqueUsed ? `至 ${uniqueUsed} 个 Mihomo 节点` : ""
+              }并重建客户端`
+            : options?.mode === "distribute"
+              ? `按地区自动均分代理完成：${res.result.updated}/${res.result.total} 个账号已分配并重建客户端`
+              : `代理更新完成：${res.result.updated}/${res.result.total} 个账号已重建客户端`,
       });
       setShowBulkEdit(false);
       setSelectedAccountIds(new Set());
@@ -1195,6 +1275,15 @@ export const PoolConsole: React.FC<{
     } finally {
       setUpdatingProxy(false);
     }
+  };
+
+  const handleQuickRebindProxyIssues = () => {
+    if (proxyIssueAccounts.length === 0) return;
+    setSelectedAccountIds(new Set(proxyIssueAccounts.map((acc) => acc.id)));
+    setBulkInitialProxyMode(usableMultiportCount > 0 ? "random_multiport" : "distribute");
+    setBulkEditTab("proxy");
+    setShowBulkEdit(true);
+    void refreshProxies();
   };
 
   const handleOpenCleanBannedModal = async () => {
@@ -1702,6 +1791,17 @@ export const PoolConsole: React.FC<{
                               : "封禁",
                         },
                         { k: "disabled", label: "停用" },
+                        ...(activeChannelCfg.supportsProxyBinding
+                          ? [
+                              {
+                                k: "proxy_issue",
+                                label:
+                                  proxyIssueAccounts.length > 0
+                                    ? `代理失效/未绑定 (${proxyIssueAccounts.length})`
+                                    : "代理失效/未绑定",
+                              },
+                            ]
+                          : []),
                       ].map((opt) => (
                         <button
                           key={opt.k}
@@ -1710,12 +1810,33 @@ export const PoolConsole: React.FC<{
                           className={`px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
                             statusFilter === opt.k
                               ? "p-chip-active font-medium"
-                              : "z-border z-surface z-text-sec z-ghost-btn"
+                              : opt.k === "proxy_issue" && proxyIssueAccounts.length > 0
+                                ? "border-amber-500/35 bg-amber-500/8 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15"
+                                : "z-border z-surface z-text-sec z-ghost-btn"
                           }`}
                         >
                           {opt.label}
                         </button>
                       ))}
+                      {activeChannelCfg.supportsProxyBinding &&
+                        proxyIssueAccounts.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleQuickRebindProxyIssues}
+                            disabled={updatingProxy}
+                            title="一键全选代理失效或未绑定账号，并直接进入随机/均分重绑"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 font-medium cursor-pointer disabled:opacity-50"
+                          >
+                            {usableMultiportCount > 0 ? (
+                              <Dices size={11} />
+                            ) : (
+                              <AlertTriangle size={11} />
+                            )}
+                            <span>
+                              快捷重绑 ({proxyIssueAccounts.length})
+                            </span>
+                          </button>
+                        )}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -1851,12 +1972,16 @@ export const PoolConsole: React.FC<{
                       void handleCancelSelectedQueued()
                     }
                     onOpenBulkProxy={() => {
+                      setBulkInitialProxyMode("fixed");
                       setBulkEditTab("proxy");
                       setShowBulkEdit(true);
+                      void refreshProxies();
                     }}
                     onOpenBulkEdit={() => {
+                      setBulkInitialProxyMode("fixed");
                       setBulkEditTab("state");
                       setShowBulkEdit(true);
+                      void refreshProxies();
                     }}
                     onOpenBulkDelete={() => setShowBulkDeleteConfirm(true)}
                   />
@@ -1874,8 +1999,13 @@ export const PoolConsole: React.FC<{
         providerName={activeProviderDisplayName}
         proxyNodes={proxyNodes}
         allProxyNodes={allProxyNodes}
+        activeProfile={activeProxyProfile}
         multiportEnabled={multiportEnabled}
         multiportNodeCount={multiportNodeCount}
+        multiportSourceProfile={multiportSourceProfile}
+        otherProfileMultiportCount={otherProfileMultiportCount}
+        enablingMultiport={enablingMultiport}
+        onEnableMultiport={handleEnableMultiportInActiveProfile}
         singleNodeProtected={singleNodeProtected}
         nowMs={nowMs}
         actionLoadingKey={actionLoadingKey}
@@ -1939,8 +2069,13 @@ export const PoolConsole: React.FC<{
         selectedCount={selectedAccountIds.size}
         supportsProxyBinding={Boolean(activeChannelCfg.supportsProxyBinding)}
         proxyNodes={proxyNodes}
+        activeProfile={activeProxyProfile}
         multiportEnabled={multiportEnabled}
         multiportNodeCount={multiportNodeCount}
+        multiportSourceProfile={multiportSourceProfile}
+        otherProfileMultiportCount={otherProfileMultiportCount}
+        enablingMultiport={enablingMultiport}
+        initialProxyMode={bulkInitialProxyMode}
         singleNodeProtected={singleNodeProtected}
         nowMs={nowMs}
         bulkProxyUrl={bulkProxyUrl}
@@ -1951,6 +2086,7 @@ export const PoolConsole: React.FC<{
         onChangeProxyUrl={setBulkProxyUrl}
         onBulkAction={(act) => void handleBulkAction(act)}
         onBulkProxyUpdate={(opts) => void handleBulkProxyUpdate(opts)}
+        onEnableMultiport={handleEnableMultiportInActiveProfile}
         onRefreshProxies={refreshProxies}
         onOpenBulkDelete={() => setShowBulkDeleteConfirm(true)}
         onClose={() => setShowBulkEdit(false)}

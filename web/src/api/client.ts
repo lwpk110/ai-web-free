@@ -774,7 +774,7 @@ export async function bulkUpdateAccountProxy(
   accountIds: string[],
   proxyUrl: string,
   options?: {
-    mode?: "fixed" | "distribute";
+    mode?: "fixed" | "distribute" | "random_multiport";
     regions?: string[];
     proxyUrls?: string[];
   }
@@ -785,6 +785,7 @@ export async function bulkUpdateAccountProxy(
     total: number;
     updated: number;
     failed: number;
+    unique_proxies_used?: number;
     results: {
       id: string;
       email: string;
@@ -1600,6 +1601,8 @@ export interface ProxiesResponse {
   view_profile?: string;
   multiport_enabled?: boolean;
   multiport_node_count?: number;
+  multiport_source_profile?: string;
+  other_profile_multiport_count?: number;
   single_node_protected?: boolean;
   breaker_policy?: ProxyBreakerPolicy;
   global_fallback_proxy?: string;
@@ -1622,14 +1625,36 @@ export async function fetchProxies(
   return res.json();
 }
 
-export async function probeProxies(): Promise<{
+export async function probeProxies(options?: {
+  profile?: string;
+  source?: "all" | "manual" | "clash_sub";
+  nodeIds?: string[];
+}): Promise<{
+  profile?: string;
+  source?: string;
+  probed?: number;
   migrated?: number;
+  migration_skipped?: number;
+  migration_skipped_reason?: string;
   summary: ProxySummary;
   nodes: ProxyNodeStatus[];
 }> {
-  const res = await adminFetch("/admin/api/v1/proxies/probe", {
-    method: "POST",
-  });
+  const hasOptions = Boolean(
+    options &&
+      (options.profile ||
+        (options.source && options.source !== "all") ||
+        (options.nodeIds && options.nodeIds.length > 0))
+  );
+  const init: RequestInit = { method: "POST" };
+  if (hasOptions && options) {
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify({
+      ...(options.profile ? { profile: options.profile } : {}),
+      ...(options.source && options.source !== "all" ? { source: options.source } : {}),
+      ...(options.nodeIds && options.nodeIds.length > 0 ? { node_ids: options.nodeIds } : {}),
+    });
+  }
+  const res = await adminFetch("/admin/api/v1/proxies/probe", init);
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Probe proxies failed: HTTP ${res.status}`);

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"sort"
 	"strings"
@@ -57,6 +58,61 @@ func ResolveMultiportEnabled(database *gorm.DB, cfg *config.Config, profile stri
 		}
 	}
 	return false
+}
+
+// LoadEffectiveMultiportClashRecords 查找指定 Profile 应使用的 Mihomo 多端代理节点（source='clash_sub'）。
+// 若目标 Profile 自身已有 clash_sub 记录，则仅返回其自身记录；
+// 若目标 Profile 无 clash_sub 记录，则按 CLASH_SUB_PROFILE -> vps -> 其余含多端节点的 Profile 顺序回退，
+// 解决本地运行 Profile（如 home）与订阅同步目标 Profile（默认 vps）脱节导致绑定弹窗看不到 Mihomo 列表的问题。
+func LoadEffectiveMultiportClashRecords(database *gorm.DB, cfg *config.Config, targetProf string) ([]db.ProxyNodeRecord, string) {
+	if database == nil {
+		return nil, ""
+	}
+	normTarget := db.NormalizeProfileName(targetProf)
+	filterClash := func(recs []db.ProxyNodeRecord) []db.ProxyNodeRecord {
+		var out []db.ProxyNodeRecord
+		for _, r := range recs {
+			if r.Source == "clash_sub" && strings.TrimSpace(r.URL) != "" {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	if ownRecs, err := db.LoadAllProxyRecordsByProfile(database, normTarget); err == nil {
+		if ownClash := filterClash(ownRecs); len(ownClash) > 0 {
+			return ownClash, normTarget
+		}
+	}
+
+	candidates := make([]string, 0, 4)
+	seenProf := map[string]bool{normTarget: true}
+	addCand := func(p string) {
+		norm := db.NormalizeProfileName(p)
+		if strings.TrimSpace(p) == "" || seenProf[norm] {
+			return
+		}
+		seenProf[norm] = true
+		candidates = append(candidates, norm)
+	}
+	if cfg != nil && strings.TrimSpace(cfg.ClashSubProfile) != "" {
+		addCand(cfg.ClashSubProfile)
+	}
+	addCand("vps")
+	for _, prof := range db.ListProxyProfiles(database) {
+		if prof.ClashCount > 0 {
+			addCand(prof.Profile)
+		}
+	}
+
+	for _, prof := range candidates {
+		if recs, err := db.LoadAllProxyRecordsByProfile(database, prof); err == nil {
+			if clashRecs := filterClash(recs); len(clashRecs) > 0 {
+				return clashRecs, prof
+			}
+		}
+	}
+	return nil, ""
 }
 
 // boundProxyCountsAcrossProviders 跨全部实现 ProxyAwareProvider 的供应商聚合各代理 URL 绑定账号数与分渠道明细。
@@ -316,9 +372,13 @@ func (h *AdminHandler) syncActivePoolFromDB(profile string) {
 	urls := make([]string, 0, len(records)+1)
 	seen := make(map[string]bool, len(records)+1)
 	metas := make(map[string]proxy.NodeMeta, len(records)+1)
+	hasOwnClash := false
 	for _, r := range records {
-		if r.Source == "clash_sub" && !mpEnabled {
-			continue
+		if r.Source == "clash_sub" {
+			hasOwnClash = true
+			if !mpEnabled {
+				continue
+			}
 		}
 		u := strings.TrimSpace(r.URL)
 		if u == "" || seen[u] {
@@ -330,6 +390,23 @@ func (h *AdminHandler) syncActivePoolFromDB(profile string) {
 		seen[u] = true
 		urls = append(urls, u)
 		metas[u] = recordToNodeMeta(r)
+	}
+	// 当多端代理已启用且当前 Profile 自身尚未写入 clash_sub 节点时，自动纳入已生成的 Mihomo 多端节点（例如默认同步到 vps 的节点）。
+	if mpEnabled && !hasOwnClash {
+		if fallbackClash, srcProf := LoadEffectiveMultiportClashRecords(database, h.cfg, normProfile); len(fallbackClash) > 0 && srcProf != normProfile {
+			for _, r := range fallbackClash {
+				if !r.IsEnabled() {
+					continue
+				}
+				u := strings.TrimSpace(r.URL)
+				if u == "" || seen[u] {
+					continue
+				}
+				seen[u] = true
+				urls = append(urls, u)
+				metas[u] = recordToNodeMeta(r)
+			}
+		}
 	}
 	if nextGlobalProxy != "" && !seen[nextGlobalProxy] {
 		en := true
@@ -347,11 +424,13 @@ func (h *AdminHandler) syncActivePoolFromDB(profile string) {
 	h.proxyPool.SetNodeMetas(metas)
 }
 
-// buildAllProfileNodesView 合并数据库全量节点（含停用节点与未启用的多端节点）及内存池实时状态，供代理中心表格使用。
-func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpEnabled bool) ([]proxy.NodeStatus, int) {
+// buildAllProfileNodesView 合并数据库全量节点（含停用节点与未启用的多端节点）及内存池实时状态，供代理中心与号池选择器使用。
+func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpEnabled bool) ([]proxy.NodeStatus, int, string, int) {
 	database := db.GetDB()
 	boundTotals, boundByProv := h.boundProxyCountsAcrossProviders()
 	multiportCount := 0
+	multiportSourceProfile := ""
+	otherProfileMultiportCount := 0
 
 	if database == nil {
 		if h.proxyPool != nil && viewProf == activeProf {
@@ -361,12 +440,49 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 					multiportCount++
 				}
 			}
-			return snaps, multiportCount
+			if multiportCount > 0 {
+				multiportSourceProfile = viewProf
+			}
+			return snaps, multiportCount, multiportSourceProfile, 0
 		}
-		return []proxy.NodeStatus{}, 0
+		return []proxy.NodeStatus{}, 0, "", 0
 	}
 
 	records, _ := db.LoadAllProxyRecordsByProfile(database, viewProf)
+	hasOwnClash := false
+	for _, r := range records {
+		if r.Source == "clash_sub" && strings.TrimSpace(r.URL) != "" {
+			hasOwnClash = true
+			break
+		}
+	}
+
+	var fallbackClash []db.ProxyNodeRecord
+	if !hasOwnClash {
+		var srcProf string
+		fallbackClash, srcProf = LoadEffectiveMultiportClashRecords(database, h.cfg, viewProf)
+		if len(fallbackClash) > 0 && srcProf != "" && srcProf != viewProf {
+			multiportSourceProfile = srcProf
+			otherProfileMultiportCount = len(fallbackClash)
+			if viewProf == activeProf && mpEnabled && h.proxyPool != nil {
+				needsSync := false
+				for _, r := range fallbackClash {
+					if r.IsEnabled() && !h.proxyPool.Contains(strings.TrimSpace(r.URL)) {
+						needsSync = true
+						break
+					}
+				}
+				if needsSync {
+					h.syncActivePoolFromDB(activeProf)
+				}
+			}
+		} else {
+			fallbackClash = nil
+		}
+	} else {
+		multiportSourceProfile = viewProf
+	}
+
 	var savedBindings map[string]string
 	nonActiveBound := make(map[string]int)
 	if viewProf != activeProf {
@@ -376,12 +492,10 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 		}
 	}
 
-	nodes := make([]proxy.NodeStatus, 0, len(records))
-	seenURLs := make(map[string]bool, len(records))
-	for _, r := range records {
+	appendRecord := func(nodes []proxy.NodeStatus, seenURLs map[string]bool, r db.ProxyNodeRecord) []proxy.NodeStatus {
 		u := strings.TrimSpace(r.URL)
-		if u == "" {
-			continue
+		if u == "" || seenURLs[u] {
+			return nodes
 		}
 		seenURLs[u] = true
 		if r.Source == "clash_sub" {
@@ -395,6 +509,9 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 				snap.ID = r.ID
 				snap.Remark = r.Remark
 				snap.Enabled = enabled
+				if snap.Profile == "" {
+					snap.Profile = r.Profile
+				}
 				if snap.NodeName == "" {
 					snap.NodeName = r.NodeName
 				}
@@ -410,8 +527,16 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 				if snap.Region == "" && snap.DetectedRegion != "" {
 					snap.Region = snap.DetectedRegion
 				}
-				nodes = append(nodes, snap)
-				continue
+				// 内存池尚未测活过但数据库已有最近一次测活结果时，回填持久化测活快照以保持前后端状态一致
+				if snap.Health == proxy.HealthUnchecked && r.HasBeenProbed() {
+					snap.Health = proxy.DeriveHealth(true, r.LastError)
+					snap.LastChecked = r.LastChecked.UTC().Format(time.RFC3339)
+					snap.LastError = r.LastError
+					if snap.Health == proxy.HealthHealthy && snap.LatencyMs == 0 {
+						snap.LatencyMs = r.LatencyMs
+					}
+				}
+				return append(nodes, snap)
 			}
 		}
 
@@ -429,7 +554,19 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 			bc = boundTotals[u]
 			bProv = boundByProv[u]
 		}
-		nodes = append(nodes, nodeStatusFromRecord(r, st, bc, bProv))
+		return append(nodes, nodeStatusFromRecord(r, st, bc, bProv))
+	}
+
+	nodes := make([]proxy.NodeStatus, 0, len(records)+len(fallbackClash))
+	seenURLs := make(map[string]bool, len(records)+len(fallbackClash))
+	for _, r := range records {
+		nodes = appendRecord(nodes, seenURLs, r)
+	}
+	// 当查看当前激活 Profile 且已启用多端代理时，纳入跨 Profile 的已生成 Mihomo 多端节点
+	if viewProf == activeProf && mpEnabled && len(fallbackClash) > 0 {
+		for _, r := range fallbackClash {
+			nodes = appendRecord(nodes, seenURLs, r)
+		}
 	}
 
 	// 兼容纯内存模式（或测试中直接构造 NewPool 未写库）
@@ -443,7 +580,7 @@ func (h *AdminHandler) buildAllProfileNodesView(viewProf, activeProf string, mpE
 			}
 		}
 	}
-	return nodes, multiportCount
+	return nodes, multiportCount, multiportSourceProfile, otherProfileMultiportCount
 }
 
 // CreateProxyNode 新增单条结构化代理节点（校验 URL、自动推导地区、可选立即测活并热加载进运行池）。
@@ -742,8 +879,7 @@ func (h *AdminHandler) ProbeSingleProxyNode(c *gin.Context) {
 
 	var detail proxy.ProbeDetail
 	var probeErr error
-	activeProf := h.activeProfileName()
-	if targetProfile == activeProf && h.proxyPool != nil && h.proxyPool.Contains(targetURL) {
+	if h.proxyPool != nil && h.proxyPool.Contains(targetURL) {
 		detail, probeErr = h.proxyPool.ProbeOne(c.Request.Context(), targetURL, body.TripOnFailure, policy.ProbeURL, policy.ProbeTimeout)
 	} else {
 		detail, probeErr = proxy.ProbeURLWithDetail(c.Request.Context(), targetURL, policy.ProbeURL, policy.ProbeTimeout)
@@ -1022,12 +1158,19 @@ func (h *AdminHandler) ToggleMultiportProxies(c *gin.Context) {
 		mihomoStatus = &st
 	}
 
-	// 收集当前绑定到该 Profile 下 clash_sub 节点的跨渠道受影响账号
+	// 收集当前绑定到该 Profile（及回退多端来源 Profile）下 clash_sub 节点的跨渠道受影响账号
 	allRecs, _ := db.LoadAllProxyRecordsByProfile(database, targetProf)
 	clashURLs := make(map[string]bool)
 	for _, r := range allRecs {
 		if r.Source == "clash_sub" {
 			clashURLs[strings.TrimSpace(r.URL)] = true
+		}
+	}
+	if len(clashURLs) == 0 && targetProf == activeProf {
+		if fallbackClash, _ := LoadEffectiveMultiportClashRecords(database, h.cfg, targetProf); len(fallbackClash) > 0 {
+			for _, r := range fallbackClash {
+				clashURLs[strings.TrimSpace(r.URL)] = true
+			}
 		}
 	}
 	var affected []provider.BoundAccountBrief
@@ -1227,4 +1370,81 @@ func (h *AdminHandler) pickDistributedProxyCandidates(regions []string, explicit
 		return candidates[i].URL < candidates[j].URL
 	})
 	return candidates
+}
+
+// pickRandomMultiportCandidates 从当前运行池筛选可用的 Mihomo 多端代理节点（source='clash_sub'），
+// 支持按地区或指定 URL 子集过滤；若同时存在未失败节点与测活失败节点，则优先避开测活失败节点。
+func (h *AdminHandler) pickRandomMultiportCandidates(regions []string, explicitURLs []string) []proxy.NodeStatus {
+	if h.proxyPool == nil {
+		return nil
+	}
+	totals, byProv := h.boundProxyCountsAcrossProviders()
+	snaps := h.proxyPool.SnapshotsWithProviderCounts(totals, byProv)
+
+	regionSet := make(map[string]bool, len(regions))
+	for _, r := range regions {
+		if clean := strings.ToUpper(strings.TrimSpace(r)); clean != "" {
+			regionSet[clean] = true
+		}
+	}
+	urlSet := make(map[string]bool, len(explicitURLs))
+	for _, u := range explicitURLs {
+		if clean := strings.TrimSpace(u); clean != "" {
+			urlSet[clean] = true
+		}
+	}
+
+	allUsable := make([]proxy.NodeStatus, 0, len(snaps))
+	nonFailed := make([]proxy.NodeStatus, 0, len(snaps))
+	for _, n := range snaps {
+		if n.Source != "clash_sub" {
+			continue
+		}
+		if !h.proxyPool.IsUsableForAdmin(n.URL) {
+			continue
+		}
+		if len(urlSet) > 0 && !urlSet[n.URL] {
+			continue
+		}
+		if len(regionSet) > 0 {
+			r := strings.ToUpper(strings.TrimSpace(n.Region))
+			if r == "" {
+				r = "OTHER"
+			}
+			if !regionSet[r] {
+				continue
+			}
+		}
+		allUsable = append(allUsable, n)
+		if n.HealthState() != proxy.HealthFailed {
+			nonFailed = append(nonFailed, n)
+		}
+	}
+	if len(nonFailed) > 0 {
+		return nonFailed
+	}
+	return allUsable
+}
+
+// assignRandomMultiportNodes 将选中账号随机且均匀地分散绑定到多端代理候选集合：
+// 每轮随机打乱候选列表，账号数不超过节点数时保证零碰撞，超过时每轮洗牌分散绑定。
+func assignRandomMultiportNodes(ids []string, candidates []proxy.NodeStatus) map[string]proxy.NodeStatus {
+	out := make(map[string]proxy.NodeStatus, len(ids))
+	if len(ids) == 0 || len(candidates) == 0 {
+		return out
+	}
+	pool := make([]proxy.NodeStatus, len(candidates))
+	copy(pool, candidates)
+
+	idx := 0
+	for _, id := range ids {
+		if idx%len(pool) == 0 {
+			rand.Shuffle(len(pool), func(i, j int) {
+				pool[i], pool[j] = pool[j], pool[i]
+			})
+		}
+		out[id] = pool[idx%len(pool)]
+		idx++
+	}
+	return out
 }
