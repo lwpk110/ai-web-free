@@ -138,6 +138,7 @@ export const PoolConsole: React.FC<{
     () => new Set()
   );
   const [actionLoadingKey, setActionLoadingKey] = useState<string | null>(null);
+  const [refreshingAllGrokQuotas, setRefreshingAllGrokQuotas] = useState(false);
   const [openMenuAccountId, setOpenMenuAccountId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -724,6 +725,23 @@ export const PoolConsole: React.FC<{
     filteredAccounts.length > 0 &&
     filteredAccounts.every((acc) => selectedAccountIds.has(acc.id));
 
+  const grokQuotaSummary = useMemo(() => {
+    if (activeProvider !== "grok") return null;
+    const cooling = (account: AccountView) =>
+      Date.parse(account.image_quota_cooldown_until ?? "") > nowMs;
+    const usable = accounts.filter(
+      (account) => account.image_quota_available === true && !cooling(account)
+    ).length;
+    const noQuota = accounts.filter(
+      (account) => account.image_quota_available === false && !cooling(account)
+    ).length;
+    const coolingCount = accounts.filter(cooling).length;
+    const unprobed = accounts.filter(
+      (account) => account.image_quota_available === undefined && !account.image_quota_checked_at && !cooling(account)
+    ).length;
+    return { usable, total: accounts.length, noQuota, cooling: coolingCount, unprobed };
+  }, [activeProvider, accounts, nowMs]);
+
   const isPlannedProvider =
     Boolean(activeProviderSummary) &&
     activeProviderSummary?.descriptor.status !== "enabled";
@@ -808,6 +826,27 @@ export const PoolConsole: React.FC<{
     } finally {
       setActionLoadingKey(null);
     }
+  };
+
+  const handleRefreshAllGrokQuotas = async () => {
+    const grokAccounts = accounts.filter((account) => account.status !== "disabled");
+    setRefreshingAllGrokQuotas(true);
+    let failed = 0;
+    for (const account of grokAccounts) {
+      setActionLoadingKey(`${account.id}:refresh_quota`);
+      try {
+        await executeAccountAction("grok", account.id, "refresh_quota");
+      } catch {
+        failed += 1;
+      }
+    }
+    setActionLoadingKey(null);
+    setRefreshingAllGrokQuotas(false);
+    setNotice({
+      type: failed ? "info" : "success",
+      text: `额度刷新已触发 ${grokAccounts.length - failed}/${grokAccounts.length} 个账号${failed ? `，${failed} 个失败` : ""}`,
+    });
+    await loadData(true);
   };
 
   const handleProbeAll = async () => {
@@ -1319,6 +1358,25 @@ export const PoolConsole: React.FC<{
             />
           ) : (
             <>
+              {grokQuotaSummary && (
+                <div className="p-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="font-semibold">Grok 可生图账号 {grokQuotaSummary.usable} / {grokQuotaSummary.total}</span>
+                    <span className="z-text-sec">无额度 {grokQuotaSummary.noQuota}</span>
+                    <span className="z-text-sec">冷却中 {grokQuotaSummary.cooling}</span>
+                    <span className="z-text-sec">未探测 {grokQuotaSummary.unprobed}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshAllGrokQuotas()}
+                    disabled={refreshingAllGrokQuotas || grokQuotaSummary.total === 0}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border z-border z-surface z-ghost-btn cursor-pointer disabled:opacity-55"
+                  >
+                    <RefreshCw size={12} className={refreshingAllGrokQuotas ? "animate-spin" : ""} />
+                    {refreshingAllGrokQuotas ? "刷新中" : "刷新全部额度"}
+                  </button>
+                </div>
+              )}
               {/* Channel Workspace Header */}
               <div className="p-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">

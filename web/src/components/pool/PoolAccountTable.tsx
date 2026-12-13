@@ -990,17 +990,18 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
 
                       {/* Col 3: Status & Cooldowns */}
                       <td className="py-2.5 px-3">
-                        <StatusBadge
-                          status={acc.status}
-                          imageLimited={acc.image_limited}
-                          renewState={acc.renew_state}
-                          activeAction={acc.active_action}
-                          actionPhase={acc.action_phase}
-                          actionPhaseLabel={acc.action_phase_label}
-                          actionQueuePos={acc.action_queue_pos}
-                          actionStartedAt={acc.action_started_at}
-                          nowMs={nowMs}
-                        />
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <StatusBadge
+                            status={acc.status}
+                            imageLimited={acc.image_limited}
+                            renewState={acc.renew_state}
+                            activeAction={acc.active_action}
+                            actionPhase={acc.action_phase}
+                            actionPhaseLabel={acc.action_phase_label}
+                            actionQueuePos={acc.action_queue_pos}
+                            actionStartedAt={acc.action_started_at}
+                            nowMs={nowMs}
+                          />
                         {(fullCool || imgCool || renewCool) && (
                           <div className="font-mono-num text-[11px] z-text-muted mt-1">
                             {fullCool ? `全局 ${fullCool} ` : ""}
@@ -1008,16 +1009,34 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                             {renewCool ? `退避 ${renewCool}` : ""}
                           </div>
                         )}
-                        {activeProvider === "grok" && (
-                          <div className="mt-1 text-[10.5px] z-text-muted">
-                            生图额度 {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? "冷却中" : acc.image_quota_available === undefined ? acc.image_quota_checked_at ? "待复查" : "未探测" : acc.image_quota_available ? "可用" : "无额度"}
-                            {typeof acc.image_quota_remaining === "number" ? ` · 剩余 ${acc.image_quota_remaining}` : ""}
-                            {acc.image_quota_reset_at ? ` · 重置 ${new Date(acc.image_quota_reset_at).toLocaleString()}` : ""}
-                            {acc.image_quota_reason ? ` · ${acc.image_quota_reason}` : ""}
-                            {acc.image_quota_checked_at ? ` · 探测 ${new Date(acc.image_quota_checked_at).toLocaleString()}` : ""}
-                            {Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs ? ` · 冷却至 ${new Date(acc.image_quota_cooldown_until!).toLocaleString()}` : ""}
-                          </div>
-                        )}
+                        {activeProvider === "grok" && (() => {
+                          const cooling = Date.parse(acc.image_quota_cooldown_until ?? "") > nowMs;
+                          const status = cooling
+                            ? "冷却中"
+                            : acc.image_quota_available === undefined
+                              ? acc.image_quota_checked_at ? "待复查" : "未探测"
+                              : acc.image_quota_available ? "可用" : "无额度";
+                          const tone = status === "可用" ? "success" : status === "无额度" ? "danger" : status === "冷却中" ? "warn" : "muted";
+                          const details = [
+                            typeof acc.image_quota_remaining === "number" ? `剩余次数：${acc.image_quota_remaining}` : "剩余次数：未知",
+                            acc.image_quota_reset_at ? `重置时间：${new Date(acc.image_quota_reset_at).toLocaleString()}` : "重置时间：未知",
+                            `原因：${acc.image_quota_reason || "无"}`,
+                            acc.image_quota_checked_at ? `探测时间：${new Date(acc.image_quota_checked_at).toLocaleString()}` : "探测时间：未探测",
+                            acc.image_quota_cooldown_until ? `冷却截止：${new Date(acc.image_quota_cooldown_until).toLocaleString()}` : "冷却截止：无",
+                          ].join("\n");
+                          return (
+                            <div>
+                              <span title={details} className="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium cursor-help" style={{
+                                color: tone === "success" ? "var(--pill-success-text)" : tone === "danger" ? "var(--pill-danger-text)" : tone === "warn" ? "var(--pill-warn-text)" : "var(--text-muted)",
+                                borderColor: tone === "success" ? "var(--pill-success-border, var(--border))" : tone === "danger" ? "var(--pill-danger-border, var(--border))" : tone === "warn" ? "var(--pill-warn-border, var(--border))" : "var(--border)",
+                                background: tone === "success" ? "var(--pill-success-bg, transparent)" : tone === "danger" ? "var(--pill-danger-bg, transparent)" : tone === "warn" ? "var(--pill-warn-bg, transparent)" : "transparent",
+                              }}>
+                                生图 {status}{typeof acc.image_quota_remaining === "number" ? ` · ${acc.image_quota_remaining}` : ""}
+                              </span>
+                            </div>
+                          );
+                        })()}
+                        </div>
                         {lastSummary && (
                           <div
                             className="mt-0.5 text-[11px] max-w-[210px] truncate"
