@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
-import { Layers } from "lucide-react";
 import type { ProviderSummary } from "../../api/client";
+import { PoolChannelMark } from "./PoolChannelMark";
 import {
   aggregatePoolHealth,
   CHANNEL_GROUPS,
@@ -50,6 +50,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
         <div className="flex items-center gap-1.5 min-w-max">
           <button
             type="button"
+            aria-pressed={activeProvider === "all"}
             onClick={() => onSelectProvider("all")}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs whitespace-nowrap transition-colors cursor-pointer ${
               activeProvider === "all"
@@ -57,7 +58,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                 : "z-border z-surface z-text-sec z-ghost-btn"
             }`}
           >
-            <Layers size={12} />
+            <PoolChannelMark channel="all" />
             <span>全池总览</span>
             <span className="font-mono-num text-[11px] opacity-85">
               {agg.activeAccounts}/{agg.totalAccounts}
@@ -73,6 +74,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                 <button
                   key={p.descriptor.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onSelectProvider(p.descriptor.id)}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs whitespace-nowrap transition-colors cursor-pointer ${
                     active
@@ -80,10 +82,13 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                       : "z-border z-surface z-text-sec z-ghost-btn"
                   }`}
                 >
-                  <span className={getProviderHealthDotClass(p)} />
+                  <PoolChannelMark channel={p.descriptor.id} />
                   <span>{cfg.shortName}</span>
-                  <span className="font-mono-num text-[11px] z-text-muted">
+                  <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted">
                     {formatCount(p)}
+                    {p.descriptor.status === "enabled" && (
+                      <span aria-hidden="true" className={getProviderHealthDotClass(p)} />
+                    )}
                   </span>
                 </button>
               );
@@ -98,6 +103,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
       >
         <button
           type="button"
+          aria-pressed={activeProvider === "all"}
           onClick={() => onSelectProvider("all")}
           className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
             activeProvider === "all"
@@ -106,11 +112,12 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
           }`}
         >
           <span className="flex items-center gap-2 min-w-0">
-            <span className={agg.overallDotClass} />
+            <PoolChannelMark channel="all" />
             <span className="truncate">全池总览</span>
           </span>
-          <span className="font-mono-num text-[11px] z-text-muted shrink-0">
+          <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted shrink-0">
             {agg.activeAccounts}/{agg.totalAccounts}
+            <span aria-hidden="true" className={agg.overallDotClass} />
           </span>
         </button>
 
@@ -125,6 +132,7 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                 <button
                   key={p.descriptor.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => onSelectProvider(p.descriptor.id)}
                   className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-xs transition-colors cursor-pointer ${
                     active
@@ -133,11 +141,14 @@ export const PoolChannelNav: React.FC<PoolChannelNavProps> = ({
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0">
-                    <span className={getProviderHealthDotClass(p)} />
+                    <PoolChannelMark channel={p.descriptor.id} />
                     <span className="truncate">{getChannelDisplayName(p)}</span>
                   </span>
-                  <span className="font-mono-num text-[11px] z-text-muted shrink-0">
+                  <span className="inline-flex items-center gap-1 font-mono-num text-[11px] z-text-muted shrink-0">
                     {formatCount(p)}
+                    {p.descriptor.status === "enabled" && (
+                      <span aria-hidden="true" className={getProviderHealthDotClass(p)} />
+                    )}
                   </span>
                 </button>
               );
