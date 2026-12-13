@@ -936,6 +936,7 @@ export type AccountActionType =
   | "get_cookie"
   | "get_auth_info"
   | "update_cookie"
+  | "update_password"
   | "update_remark"
   | "sync_profile"
   | "open_web"
@@ -999,6 +1000,7 @@ export async function executeAccountAction(
     skipProxy?: boolean;
     userDataDir?: string;
     cookie?: string;
+    password?: string;
     remark?: string;
   }
 ): Promise<{
@@ -1008,6 +1010,7 @@ export async function executeAccountAction(
     id?: string;
     target_id?: string;
     ok?: boolean;
+    updated?: boolean;
     available?: boolean;
     status?: string;
     tier?: string;
@@ -1062,6 +1065,9 @@ export async function executeAccountAction(
   }
   if (typeof options?.cookie === "string") {
     payload.cookie = options.cookie;
+  }
+  if (typeof options?.password === "string") {
+    payload.password = options.password;
   }
   if (typeof options?.remark === "string") {
     payload.remark = options.remark;
@@ -1455,6 +1461,125 @@ export async function extractFromChromeCDP(
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Chrome CDP extract failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+// ---- 人工在环引导式注册（Grok 有头注册 demo）----
+
+export interface GuidedSignupPhaseEvent {
+  phase: string;
+  label: string;
+  at: string;
+}
+
+export interface GuidedSignupProbe {
+  ok: boolean;
+  status: string;
+  http_status?: number;
+  latency_ms: number;
+  message: string;
+}
+
+export type GuidedSignupStatus =
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | string;
+
+/** 引导式注册任务的脱敏快照：不含密码与 Cookie。 */
+export interface GuidedSignupTask {
+  id: string;
+  provider: string;
+  email: string;
+  status: GuidedSignupStatus;
+  phase: string;
+  phase_label: string;
+  email_prefilled: boolean;
+  browser_closed: boolean;
+  profile_dir?: string;
+  proxy_mode: string;
+  error?: string;
+  account_id?: string;
+  account_status?: string;
+  probe?: GuidedSignupProbe;
+  phases: GuidedSignupPhaseEvent[];
+  timeout_seconds: number;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string;
+  finished_at?: string;
+}
+
+/** 同一渠道已有注册任务在进行：携带该任务，界面可直接接续进度。 */
+export class GuidedSignupBusyError extends Error {
+  readonly task: GuidedSignupTask | null;
+
+  constructor(message: string, task: GuidedSignupTask | null = null) {
+    super(message);
+    this.name = "GuidedSignupBusyError";
+    this.task = task;
+  }
+}
+
+export async function startGuidedSignup(
+  provider = "grok",
+  payload: { email: string; password: string; useProxy?: boolean }
+): Promise<{ provider: string; task: GuidedSignupTask }> {
+  const body: Record<string, unknown> = { email: payload.email, password: payload.password };
+  if (typeof payload.useProxy === "boolean") {
+    body.use_proxy = payload.useProxy;
+  }
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/signup`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    const message = data?.error?.message || `Start signup failed: HTTP ${res.status}`;
+    if (res.status === 409) {
+      throw new GuidedSignupBusyError(message, data?.task ?? null);
+    }
+    throw new Error(message);
+  }
+  return data;
+}
+
+export async function fetchGuidedSignupTask(
+  provider = "grok",
+  taskId: string
+): Promise<{ provider: string; task: GuidedSignupTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/signup/tasks/${encodeURIComponent(taskId)}`
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Fetch signup task failed: HTTP ${res.status}`);
+  }
+  return data;
+}
+
+export async function cancelGuidedSignup(
+  provider = "grok",
+  taskId: string
+): Promise<{ provider: string; task: GuidedSignupTask }> {
+  const res = await adminFetch(
+    `/admin/api/v1/providers/${encodeURIComponent(provider)}/signup/cancel`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_id: taskId }),
+    }
+  );
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Cancel signup failed: HTTP ${res.status}`);
   }
   return data;
 }

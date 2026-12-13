@@ -137,6 +137,12 @@ type GrokProvider struct {
 	grokLoginFn        func(context.Context, GrokCardAccount, GrokLoginOptions) (string, error)
 	grokLoginCooldown  time.Duration
 
+	grokSignupMu     sync.Mutex
+	grokSignupTasks  map[string]*grokSignupState
+	grokSignupOrder  []string
+	grokSignupActive string
+	grokSignupHooks  GrokSignupHooks
+
 	extractCDPFn         func(ctx context.Context, debugURL string) (string, error)
 	extractProfileCDPFn  func(ctx context.Context, browser, userDataDir, profileDir string) (string, error)
 	listChromeProfilesFn func() []LocalChromeProfile
@@ -2231,6 +2237,30 @@ func (p *GrokProvider) UpdateAccountCookie(id, cookie string) (map[string]interf
 		}
 	}
 	return nil, errors.New("账号不存在")
+}
+
+// UpdateAccountPassword 更新单个卡密账号的登录密码，不改动 Cookie 与账号状态。
+func (p *GrokProvider) UpdateAccountPassword(id, password string) (map[string]interface{}, error) {
+	// 密码会与邮箱、Cookie 拼成卡密行，因此沿用同一套格式校验。
+	if _, err := validateSignupPassword(password); err != nil {
+		return nil, err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	target := p.findGrokAccountLocked(id)
+	if target == nil {
+		return nil, errors.New("账号不存在")
+	}
+	target.Password = password
+	target.LastAction = "update_password"
+	target.LastActionOK = true
+	target.LastActionSummary = "已更新登录密码"
+	target.LastActionAt = time.Now()
+	go p.persistToDisk()
+	go p.persistToDB()
+	return map[string]interface{}{"id": id, "updated": true, "message": "登录密码已更新"}, nil
 }
 
 // UpdateAccountRemark 更新 Grok 账号备注并同步写入数据库。

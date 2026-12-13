@@ -195,6 +195,23 @@ func KamiPhaseLabel(phase string) string {
 		return "正在测活"
 	case "refreshing":
 		return "正在刷新 Token"
+	// 人工在环引导式注册（prefill_email 是里程碑事件，记录后当前阶段仍是「等待本人完成注册」）
+	case "open_signup":
+		return "打开官方注册页"
+	case "prefill_email":
+		return "已预填邮箱"
+	case "wait_human":
+		return "等待本人完成注册"
+	case "extract_credentials":
+		return "提取登录凭据"
+	case "verify_pool":
+		return "校验并入池"
+	case "signup_completed":
+		return "注册完成"
+	case "signup_failed":
+		return "注册失败"
+	case "signup_cancelled":
+		return "已取消注册"
 	default:
 		return phase
 	}

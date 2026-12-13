@@ -512,6 +512,26 @@ func (p *GrokProvider) grokLoginCooldownDuration() time.Duration {
 	return cooldown
 }
 
+// resolveGrokLoginProxyForTask 是 Grok 有头浏览器流程共用的代理选择：关闭代理时直连；
+// 否则依次取账号绑定代理、号池健康节点、任意节点，最后回退本机自动探测。全程只用一个代理，不做轮换。
+func (p *GrokProvider) resolveGrokLoginProxyForTask(useProxy bool, boundProxy string) string {
+	if !useProxy {
+		return ""
+	}
+	if boundProxy != "" {
+		return boundProxy
+	}
+	if p.proxyPool != nil {
+		if proxyURL := p.proxyPool.AllocateHealthy(nil); proxyURL != "" {
+			return proxyURL
+		}
+		if proxyURL := p.proxyPool.Allocate(); proxyURL != "" {
+			return proxyURL
+		}
+	}
+	return AutoDetectProxy()
+}
+
 func (p *GrokProvider) runGrokLoginTask(taskID string) {
 	p.updateGrokLoginTask(taskID, func(task *KamiLoginTask) {
 		task.Status = "running"
@@ -566,19 +586,9 @@ func (p *GrokProvider) runGrokLoginTask(taskID string) {
 			continue
 		}
 		skipProxy := !item.useProxy
+		proxyURL = p.resolveGrokLoginProxyForTask(item.useProxy, proxyURL)
 		if skipProxy {
-			proxyURL = ""
 			card.Proxy = ""
-		} else {
-			if proxyURL == "" && p.proxyPool != nil {
-				proxyURL = p.proxyPool.AllocateHealthy(nil)
-				if proxyURL == "" {
-					proxyURL = p.proxyPool.Allocate()
-				}
-			}
-			if proxyURL == "" {
-				proxyURL = AutoDetectProxy()
-			}
 		}
 		task.CurrentEmail = card.Email
 		p.updateGrokLoginTask(taskID, func(current *KamiLoginTask) {

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -915,6 +916,7 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 		SkipProxy   bool   `json:"skip_proxy"`
 		UserDataDir string `json:"user_data_dir"`
 		Cookie      string `json:"cookie"`
+		Password    string `json:"password"`
 		Remark      string `json:"remark"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Action == "" {
@@ -941,6 +943,9 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 	type cookieUpdater interface {
 		UpdateAccountCookie(id, cookie string) (map[string]interface{}, error)
 	}
+	type passwordUpdater interface {
+		UpdateAccountPassword(id, password string) (map[string]interface{}, error)
+	}
 	var result map[string]interface{}
 	var err error
 	if body.Action == "update_cookie" {
@@ -948,6 +953,12 @@ func (h *AdminHandler) AccountAction(c *gin.Context) {
 			result, err = updater.UpdateAccountCookie(accountID, body.Cookie)
 		} else {
 			err = fmt.Errorf("供应商 %s 不支持在线编辑 Cookie", providerID)
+		}
+	} else if body.Action == "update_password" {
+		if updater, ok := p.(passwordUpdater); ok {
+			result, err = updater.UpdateAccountPassword(accountID, body.Password)
+		} else {
+			err = fmt.Errorf("供应商 %s 不支持在线修改登录密码", providerID)
 		}
 	} else if body.Action == "update_remark" {
 		if updater, ok := p.(provider.RemarkUpdater); ok {
@@ -1296,6 +1307,155 @@ func (h *AdminHandler) CancelKamiLogin(c *gin.Context) {
 		"task":      task,
 		"stats":     p.Stats(),
 	})
+}
+
+const signupAdminPath = "/signup"
+
+// signupProvider 解析渠道插件并按可选接口断言「人工在环引导式注册」能力。
+func (h *AdminHandler) signupProvider(c *gin.Context) (string, provider.SignupProvider, bool) {
+	providerID := strings.ToLower(strings.TrimSpace(c.Param("provider")))
+	p, ok := h.registry.Get(providerID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "未找到供应商插件: " + providerID}})
+		return "", nil, false
+	}
+	runner, ok := p.(provider.SignupProvider)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": provider.ErrSignupNotSupported.Error()}})
+		return "", nil, false
+	}
+	return providerID, runner, true
+}
+
+// signupSettleAuditor 在注册任务进入终态后写一条审计事件（异步收尾发生在供应商协程里）。
+// 审计只记录邮箱与结果，不出现密码或 Cookie。
+func (h *AdminHandler) signupSettleAuditor(providerID string) func(provider.SignupTask) {
+	return func(task provider.SignupTask) {
+		al := h.auditLog()
+		if al == nil {
+			return
+		}
+		note := "signup_failed"
+		switch task.Status {
+		case provider.SignupStatusCompleted:
+			note = "signup_completed"
+		case provider.SignupStatusCancelled:
+			note = "signup_cancelled"
+		}
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+signupAdminPath, task.Email, "", note, task.Error)
+	}
+}
+
+// StartSignup 发起一次人工在环的引导式注册：程序打开官方注册页并预填邮箱，
+// 人机验证与邮箱验证由操作者本人在可见浏览器中完成；同一渠道一次只允许一个会话，仅限有头模式。
+func (h *AdminHandler) StartSignup(c *gin.Context) {
+	providerID, runner, ok := h.signupProvider(c)
+	if !ok {
+		return
+	}
+	var body struct {
+		Email     string `json:"email"`
+		Password  string `json:"password"`
+		Headless  *bool  `json:"headless"`
+		UseProxy  *bool  `json:"use_proxy"`
+		SkipProxy bool   `json:"skip_proxy"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+		return
+	}
+	if body.Headless != nil && *body.Headless {
+		// 只允许有头模式：显式拒绝任何 headless 参数，而不是悄悄忽略。
+		if al := h.auditLog(); al != nil {
+			al.RecordEvent("/admin/api/v1/providers/"+providerID+signupAdminPath, strings.TrimSpace(body.Email), "", "signup_start_rejected", provider.ErrSignupHeadless.Error())
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": provider.ErrSignupHeadless.Error()}})
+		return
+	}
+	var useProxy *bool
+	if body.UseProxy != nil {
+		useProxy = body.UseProxy
+	} else if body.SkipProxy {
+		direct := false
+		useProxy = &direct
+	}
+
+	auditPath := "/admin/api/v1/providers/" + providerID + signupAdminPath
+	task, err := runner.StartSignup(provider.SignupOptions{
+		Email:     body.Email,
+		Password:  body.Password,
+		UseProxy:  useProxy,
+		OnSettled: h.signupSettleAuditor(providerID),
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		response := gin.H{"error": gin.H{"message": err.Error()}}
+		var busy *provider.SignupBusyError
+		if errors.As(err, &busy) {
+			// 已有会话在进行：返回该任务，便于界面直接接续进度。
+			status = http.StatusConflict
+			response["task"] = busy.Task
+		}
+		if al := h.auditLog(); al != nil {
+			al.RecordEvent(auditPath, strings.TrimSpace(body.Email), "", "signup_start_failed", err.Error())
+		}
+		c.JSON(status, response)
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		al.RecordEvent(auditPath, task.Email, "", "signup_started", "")
+	}
+	c.JSON(http.StatusAccepted, gin.H{"provider": providerID, "task": task})
+}
+
+// SignupTask 返回一个引导式注册任务的脱敏状态快照（不含密码与 Cookie）。
+func (h *AdminHandler) SignupTask(c *gin.Context) {
+	providerID, runner, ok := h.signupProvider(c)
+	if !ok {
+		return
+	}
+	task, found := runner.SignupTaskSnapshot(strings.TrimSpace(c.Param("taskID")))
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": provider.ErrSignupTaskNotFound.Error()}})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"provider": providerID, "task": task})
+}
+
+// CancelSignup 中止进行中的引导式注册：浏览器会话收到取消后关闭浏览器，且不写入任何账号。
+func (h *AdminHandler) CancelSignup(c *gin.Context) {
+	providerID, runner, ok := h.signupProvider(c)
+	if !ok {
+		return
+	}
+	var body struct {
+		TaskID string `json:"task_id"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+	task, err := runner.CancelSignup(body.TaskID)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, provider.ErrSignupTaskNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, provider.ErrSignupAlreadySettled) {
+			status = http.StatusConflict
+		}
+		if al := h.auditLog(); al != nil {
+			al.RecordEvent("/admin/api/v1/providers/"+providerID+signupAdminPath+"/cancel", strings.TrimSpace(body.TaskID), "", "signup_cancel_failed", err.Error())
+		}
+		c.JSON(status, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if al := h.auditLog(); al != nil {
+		al.RecordEvent("/admin/api/v1/providers/"+providerID+signupAdminPath+"/cancel", task.Email, "", "signup_cancel_requested", "")
+	}
+	c.JSON(http.StatusOK, gin.H{"provider": providerID, "task": task})
 }
 
 // DismissTask 标记已完成的可观察战报（重登或全池测活）为已关闭。
