@@ -275,10 +275,11 @@ export interface MihomoLaunchStatus {
   state: string;
   supported: boolean;
   executable?: string;
+  custom_path?: string;
   config_path?: string;
   working_dir?: string;
   can_start: boolean;
-  candidates?: { id: string; path: string }[];
+  candidates?: { id: string; path: string; source?: string }[];
   selected_id?: string;
   can_select: boolean;
   select_reason?: string;
@@ -1787,6 +1788,12 @@ export function startMihomo(id: string, signal?: AbortSignal): Promise<{ launch:
 export function selectMihomoDeployment(id: string): Promise<{ ok: boolean }> {
   return mihomoRequest("selection", "保存 Mihomo 部署", {
     method: "PUT", signal: AbortSignal.timeout(8_000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }),
+  });
+}
+
+export function saveMihomoExecutablePath(path: string): Promise<{ ok: boolean; launch?: MihomoLaunchStatus }> {
+  return mihomoRequest("selection", "保存 Mihomo 可执行文件路径", {
+    method: "PUT", signal: AbortSignal.timeout(8_000), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }),
   });
 }
 

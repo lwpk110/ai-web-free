@@ -5,7 +5,7 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,8 +16,21 @@ import (
 )
 
 func startMihomoProcess(exe, dir, config string) (<-chan error, error) {
-	cmd := exec.Command(exe, "-d", dir, "-f", config)
-	cmd.Dir = dir
+	absConfig := config
+	if abs, err := filepath.Abs(config); err == nil {
+		absConfig = abs
+	}
+	absDir := dir
+	if absDir != "" {
+		if abs, err := filepath.Abs(absDir); err == nil {
+			absDir = abs
+		}
+		if err := os.MkdirAll(absDir, 0700); err != nil {
+			return nil, err
+		}
+	}
+	cmd := exec.Command(exe, "-d", absDir, "-f", absConfig)
+	cmd.Dir = absDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return nil, err
@@ -27,27 +40,52 @@ func startMihomoProcess(exe, dir, config string) (<-chan error, error) {
 	return exit, nil
 }
 
-func localMihomoProcessExists() (bool, error) {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		return false, syscall.EINVAL
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, filepath.Join(root, "System32", "tasklist.exe"), "/FO", "CSV", "/NH")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	output, err := cmd.Output()
+const windowsMihomoProcessQueryScript = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$items = @(Get-CimInstance Win32_Process -Filter "Name='mihomo.exe' OR Name='verge-mihomo.exe' OR Name='verge-mihomo-alpha.exe'" | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; name = [string]$_.Name; command_line = [string]$_.CommandLine } })
+if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $items -Compress }
+`
+
+func localMihomoProcessExists(ctx context.Context, runtimeDir, configPath string) (bool, error) {
+	procs, err := listLocalMihomoProcesses(ctx)
 	if err != nil {
 		return false, err
 	}
-	rows, err := csv.NewReader(bytes.NewReader(output)).ReadAll()
-	if err != nil || len(rows) == 0 || len(rows[0]) < 5 {
-		return false, errors.New("could not verify Windows process list")
+	return matchesInstanceMihomoProcess(procs, runtimeDir, configPath), nil
+}
+
+func listLocalMihomoProcesses(ctx context.Context) ([]mihomoProcessInfo, error) {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		return nil, syscall.EINVAL
 	}
-	for _, row := range rows {
-		if name := strings.ToLower(row[0]); name == "mihomo.exe" || name == "verge-mihomo.exe" {
-			return true, nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	psExe := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	cmd := exec.CommandContext(queryCtx, psExe, "-NoProfile", "-NonInteractive", "-Command", "-")
+	cmd.Stdin = strings.NewReader(windowsMihomoProcessQueryScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	raw := bytes.TrimSpace(output)
+	if len(raw) == 0 {
+		return nil, errors.New("could not verify Windows process list")
+	}
+	if raw[0] == '{' {
+		var single mihomoProcessInfo
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil, err
 		}
+		return []mihomoProcessInfo{single}, nil
 	}
-	return false, nil
+	var procs []mihomoProcessInfo
+	if err := json.Unmarshal(raw, &procs); err != nil {
+		return nil, err
+	}
+	return procs, nil
 }

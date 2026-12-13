@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -944,16 +945,51 @@ func (h *AdminHandler) SelectMihomoDeployment(c *gin.Context) {
 	if !h.requireMihomoAdmin(c) {
 		return
 	}
-	id, ok := readMihomoCandidateID(c)
+	input, ok := readMihomoSelectionInput(c)
 	if !ok {
 		return
 	}
 	apiURL, secret, cfgPath := h.mihomoSettings()
-	if err := h.mihomoLauncher.Select(c.Request.Context(), apiURL, secret, cfgPath, id); err != nil {
+	if input.Path != "" {
+		launch, err := h.mihomoLauncher.SelectPath(c.Request.Context(), apiURL, secret, cfgPath, input.Path)
+		if err != nil {
+			code := http.StatusConflict
+			if errors.Is(err, proxy.ErrInvalidMihomoPath) {
+				code = http.StatusBadRequest
+			}
+			c.JSON(code, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "launch": launch})
+		return
+	}
+	if err := h.mihomoLauncher.Select(c.Request.Context(), apiURL, secret, cfgPath, input.ID); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type mihomoSelectionInput struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+}
+
+func readMihomoSelectionInput(c *gin.Context) (mihomoSelectionInput, bool) {
+	var input mihomoSelectionInput
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "仅接受 Mihomo 部署候选 ID 或本机可执行文件路径"}})
+		return mihomoSelectionInput{}, false
+	}
+	input.ID = strings.TrimSpace(input.ID)
+	input.Path = strings.TrimSpace(input.Path)
+	if (input.ID == "") == (input.Path == "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请提供候选 ID 或本机可执行文件路径（二者选一）"}})
+		return mihomoSelectionInput{}, false
+	}
+	return input, true
 }
 
 func readMihomoCandidateID(c *gin.Context) (string, bool) {
