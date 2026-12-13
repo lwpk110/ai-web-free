@@ -334,7 +334,10 @@ type ProviderDescriptor struct {
 ### 8.2 模型调用权限管理
 
 - **权限维度**：百炼模型调用权限按**业务空间**授予，API Key 继承其所属业务空间的权限，不存在「单个 API Key 单独开通模型」的设置。默认业务空间可调用部署范围内全部模型且不可设置限制；子业务空间需由超级管理员为具体模型开通「模型调用」。
-- **上游接口**（官方文档「查询模型权限」/「更新模型权限」，API Key Bearer 鉴权）：`GET /api/v1/models/permissions`（`authorization_scope=AUTHORIZED|AUTHORIZABLE`、`action=INFERENCE`、`page_size≤200`）与 `POST /api/v1/models/permissions`（`models[]` 1–20 项，`inference` 为 `true` 授权、`false` 取消）。Key 带 `#workspaceId` 且使用默认 Base URL 时请求 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/models/permissions`（`WorkspaceId` 仅允许 `[A-Za-z0-9-]`），否则请求 `<Base URL>/models/permissions`；同时携带 `X-DashScope-WorkSpace` 头。
+- **上游接口**（官方文档「查询模型权限」/「更新模型权限」，API Key Bearer 鉴权，已用真实子业务空间 Key 实测验证）：统一请求 `<Base URL>/models/permissions`（默认 `https://dashscope.aliyuncs.com/api/v1/models/permissions`），配置了 `#workspaceId` 时附带 `X-DashScope-WorkSpace` 请求头（不硬编码单地域 `{WorkspaceId}.cn-beijing.maas.aliyuncs.com` 子域名）。
+  - `GET /api/v1/models/permissions`：`authorization_scope=AUTHORIZED|AUTHORIZABLE`、`action=INFERENCE`、`page_size≤200`；`AUTHORIZABLE` 同时包含已授权与未授权模型，响应中微调权限字段为 `fine_tune`（与 `deploy` 均可能为 `null`）。
+  - `POST /api/v1/models/permissions`：`models[]` 1–20 项，`inference` 为 `true` 授权、`false` 取消；具备管理权限的业务空间 Key 可直接读写。
+  - **错误处理**：上游业务/参数错误常返回 **HTTP 200 且 `success: false`**（如 `10110400` 参数错误、`10110438` 模型不可授权）；无效 Key 返回 HTTP 401 `InvalidApiKey`。后端校验 `2xx && success == true`，其余统一返回 `502` 并透传上游 `code`/`message`，按错误类型区分提示无效 Key 或超级管理员控制台操作。
 - **管理端接口**（均受 `ADMIN_TOKEN` 保护，仅实现了该能力的供应商可用，其他供应商返回 `400`）：
 
   | 方法与路径 | 说明 |
@@ -342,5 +345,4 @@ type ProviderDescriptor struct {
   | `GET /admin/api/v1/providers/:provider/accounts/:id/model-permissions` | 查询参数 `scope`（`AUTHORIZED` 默认 / `AUTHORIZABLE`）、`name`、`page_no`、`page_size`；返回 `result.{workspace_id, scope, total, page_no, page_size, permissions[]}`，`permissions[]` 含 `model`、`name`、`inference`、`fine_tune`、`deploy` |
   | `POST /admin/api/v1/providers/:provider/accounts/:id/model-permissions` | 请求体 `models: [{model, inference}]`（去重后 1–20 项），仅变更模型调用权限；成功记录审计事件 `model_permissions_updated` |
 
-  上游失败统一返回 `502` 并透传上游 `code`/`message`；`401/403` 附带「请由超级管理员在控制台操作」提示。
-- **前端**：`web/src/components/pool/DashscopeModelPermissionsPanel.tsx` 在 dashscope 账号详情抽屉中展示「已启用 / 全部可授权」模型，勾选后批量保存；接口不可用时显示错误与控制台手动开通指引。
+- **前端**：`web/src/components/pool/DashscopeModelPermissionsPanel.tsx` 在 dashscope 账号详情抽屉中展示「已启用 / 全部可授权」模型，勾选后批量保存；未显式指定 `#workspaceId` 时标注「当前 Key 所属业务空间」（避免将子业务空间 Key 误标为默认业务空间），接口不可用时显示错误与控制台手动开通指引。

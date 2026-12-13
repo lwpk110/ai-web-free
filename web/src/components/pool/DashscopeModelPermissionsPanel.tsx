@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import {
   fetchAccountModelPermissions,
@@ -17,6 +17,7 @@ interface Props {
 export const DashscopeModelPermissionsPanel: React.FC<Props> = ({ accountId, onNotice }) => {
   const [scope, setScope] = useState<"AUTHORIZED" | "AUTHORIZABLE">("AUTHORIZED");
   const [search, setSearch] = useState("");
+  const [appliedSearch, setAppliedSearch] = useState("");
   const [items, setItems] = useState<ModelPermission[]>([]);
   const [total, setTotal] = useState(0);
   const [workspaceId, setWorkspaceId] = useState("");
@@ -25,25 +26,39 @@ export const DashscopeModelPermissionsPanel: React.FC<Props> = ({ accountId, onN
   const [error, setError] = useState("");
   const [draft, setDraft] = useState<Record<string, boolean>>({});
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const page = await fetchAccountModelPermissions("dashscope", accountId, scope, search);
-      setItems(page.permissions || []);
-      setTotal(page.total || 0);
-      setWorkspaceId(page.workspace_id || "");
-      setDraft({});
-    } catch (e) {
-      setItems([]);
-      setTotal(0);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [accountId, scope, search]);
+  const load = useCallback(
+    async (queryOverride?: string) => {
+      const q = (queryOverride !== undefined ? queryOverride : search).trim();
+      setLoading(true);
+      setError("");
+      try {
+        const page = await fetchAccountModelPermissions("dashscope", accountId, scope, q);
+        setItems(page.permissions || []);
+        setTotal(page.total || 0);
+        setWorkspaceId(page.workspace_id || "");
+        setAppliedSearch(q);
+        setDraft({});
+      } catch (e) {
+        setItems([]);
+        setTotal(0);
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [accountId, scope, search]
+  );
+
+  const prevAccountIdRef = useRef(accountId);
 
   useEffect(() => {
+    if (prevAccountIdRef.current !== accountId) {
+      prevAccountIdRef.current = accountId;
+      setSearch("");
+      setAppliedSearch("");
+      void load("");
+      return;
+    }
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, scope]);
@@ -82,7 +97,7 @@ export const DashscopeModelPermissionsPanel: React.FC<Props> = ({ accountId, onN
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-[11px] font-medium z-text-muted flex items-center gap-1.5">
           <ShieldCheck size={12} />
-          <span>模型调用权限{workspaceId ? `（业务空间 ${workspaceId}）` : "（默认业务空间）"}</span>
+          <span>模型调用权限{workspaceId ? `（业务空间 ${workspaceId}）` : "（当前 Key 所属业务空间）"}</span>
         </div>
         <a
           href={DASHSCOPE_WORKSPACE_MODELS_URL}
@@ -140,7 +155,7 @@ export const DashscopeModelPermissionsPanel: React.FC<Props> = ({ accountId, onN
             {error}
           </div>
           <div className="z-text-muted">
-            默认业务空间无需授权即可调用全部模型；子业务空间需由超级管理员开通。可前往控制台「业务空间管理 → 模型列表」用「模型调用」开关手动开通。
+            若当前 Key 无权修改，或对应默认业务空间（默认空间可直接调用全部模型），可前往百炼控制台「业务空间管理 → 模型列表」由超级管理员通过「模型调用」开关管理。
           </div>
         </div>
       ) : loading && items.length === 0 ? (
@@ -151,7 +166,9 @@ export const DashscopeModelPermissionsPanel: React.FC<Props> = ({ accountId, onN
       ) : items.length === 0 ? (
         <div className="text-[11px] z-text-muted leading-relaxed">
           {scope === "AUTHORIZED"
-            ? "当前业务空间没有单独授权的模型。默认业务空间可直接调用全部模型；子业务空间请切换到「全部可授权」勾选开通。"
+            ? appliedSearch
+              ? "没有匹配的已启用模型，可清空搜索词或切换到「全部可授权」查看。"
+              : "当前业务空间暂无单独授权记录。若为默认业务空间，可直接调用全部模型；若为子业务空间，请切换到「全部可授权」勾选开通。"
             : "没有匹配的可授权模型。"}
         </div>
       ) : (

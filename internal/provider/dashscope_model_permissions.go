@@ -8,17 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 )
 
 const (
-	dashScopeDefaultBaseURL          = "https://dashscope.aliyuncs.com/api/v1"
 	dashScopeModelPermissionMaxBatch = 20
 )
-
-var dashScopeWorkspaceIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,63}$`)
 
 // DashScopeModelPermission 单个模型在 API Key 所属业务空间内的授权状态。
 type DashScopeModelPermission struct {
@@ -68,12 +64,36 @@ func (p *DashScopeProvider) lookupKey(id string) (dashScopeKey, bool) {
 	return dashScopeKey{}, false
 }
 
-// modelPermissionsURL 官方文档中子业务空间走 {WorkspaceId}.cn-beijing.maas 域名；未带 workspaceId 或自定义 Base URL 时沿用 Base URL。
-func (p *DashScopeProvider) modelPermissionsURL(workspaceID string) string {
-	if dashScopeWorkspaceIDPattern.MatchString(workspaceID) && p.baseURL == dashScopeDefaultBaseURL {
-		return "https://" + workspaceID + ".cn-beijing.maas.aliyuncs.com/api/v1/models/permissions"
-	}
+// modelPermissionsURL 统一复用 DashScope Base URL（实测基础域名 + X-DashScope-WorkSpace 头可直接查询/更新所属业务空间模型权限，避免硬编码单地域子域名）。
+func (p *DashScopeProvider) modelPermissionsURL() string {
 	return p.baseURL + "/models/permissions"
+}
+
+func isDashScopePermissionDenied(code, msg string) bool {
+	c := strings.ToLower(strings.TrimSpace(code))
+	m := strings.ToLower(strings.TrimSpace(msg))
+	if strings.Contains(c, "accessdenied") ||
+		strings.Contains(c, "forbidden") ||
+		strings.Contains(c, "unauthorized") ||
+		strings.Contains(c, "nopermission") ||
+		c == "10110403" {
+		return true
+	}
+	return strings.Contains(m, "access denied") ||
+		strings.Contains(m, "no permission") ||
+		strings.Contains(m, "permission denied") ||
+		strings.Contains(m, "forbidden") ||
+		strings.Contains(m, "无权限")
+}
+
+func dashScopePermissionErrorHint(statusCode int, code, msg string) string {
+	if strings.EqualFold(strings.TrimSpace(code), "InvalidApiKey") {
+		return "（API Key 无效或已失效，请检查凭据是否正确）"
+	}
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || isDashScopePermissionDenied(code, msg) {
+		return "（该 Key 无权管理所属业务空间的模型权限，请由超级管理员在百炼控制台「业务空间管理 → 模型列表」中操作）"
+	}
+	return ""
 }
 
 func (p *DashScopeProvider) doModelPermissionRequest(ctx context.Context, k dashScopeKey, method, target string, body []byte) (json.RawMessage, error) {
@@ -101,17 +121,17 @@ func (p *DashScopeProvider) doModelPermissionRequest(ctx context.Context, k dash
 	}
 
 	var env dashScopePermissionEnvelope
-	_ = json.Unmarshal(data, &env)
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && env.Success {
+	unmarshalErr := json.Unmarshal(data, &env)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && unmarshalErr == nil && env.Success {
 		return env.Output, nil
 	}
 
 	code, msg := "", ""
 	if env.Code != nil {
-		code = *env.Code
+		code = strings.TrimSpace(*env.Code)
 	}
 	if env.Message != nil {
-		msg = *env.Message
+		msg = strings.TrimSpace(*env.Message)
 	}
 	if msg == "" {
 		msg = strings.TrimSpace(string(data))
@@ -119,11 +139,11 @@ func (p *DashScopeProvider) doModelPermissionRequest(ctx context.Context, k dash
 			msg = msg[:300]
 		}
 	}
-	hint := ""
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		hint = "（该 Key 无权管理所属业务空间的模型权限，请由超级管理员在百炼控制台「业务空间管理 → 模型列表」中操作）"
+	hint := dashScopePermissionErrorHint(resp.StatusCode, code, msg)
+	if code != "" {
+		return nil, fmt.Errorf("百炼模型权限接口返回错误 (status %d, code=%s): %s%s", resp.StatusCode, code, msg, hint)
 	}
-	return nil, fmt.Errorf("百炼模型权限接口返回错误 (status %d, code=%s): %s%s", resp.StatusCode, code, msg, hint)
+	return nil, fmt.Errorf("百炼模型权限接口返回错误 (status %d): %s%s", resp.StatusCode, msg, hint)
 }
 
 // ListModelPermissions 查询 API Key 所属业务空间的模型授权（scope: AUTHORIZED 已授权 / AUTHORIZABLE 可授权）。
@@ -152,7 +172,7 @@ func (p *DashScopeProvider) ListModelPermissions(ctx context.Context, id, scope,
 		q.Set("name", n)
 	}
 
-	raw, err := p.doModelPermissionRequest(ctx, k, http.MethodGet, p.modelPermissionsURL(k.WorkspaceID)+"?"+q.Encode(), nil)
+	raw, err := p.doModelPermissionRequest(ctx, k, http.MethodGet, p.modelPermissionsURL()+"?"+q.Encode(), nil)
 	if err != nil {
 		return DashScopeModelPermissionPage{}, err
 	}
@@ -217,7 +237,7 @@ func (p *DashScopeProvider) UpdateModelInferencePermissions(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.doModelPermissionRequest(ctx, k, http.MethodPost, p.modelPermissionsURL(k.WorkspaceID), body); err != nil {
+	if _, err := p.doModelPermissionRequest(ctx, k, http.MethodPost, p.modelPermissionsURL(), body); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{
