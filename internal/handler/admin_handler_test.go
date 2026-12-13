@@ -134,6 +134,17 @@ func TestAdminAuthStatusAndOverviewProtection(t *testing.T) {
 	}
 }
 
+func TestMihomoStartRequiresAdminAuthorization(t *testing.T) {
+	router, _, _, _ := setupTestAdminRouter(t, "mihomo-admin-token", nil)
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/proxies/mihomo/start", strings.NewReader(`{"executable":"C:\\evil.exe"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized launch status = %d, want 401, body=%s", w.Code, w.Body.String())
+	}
+}
+
 func TestBulkUpdateAccountProxyRebindsSelectedAccounts(t *testing.T) {
 	router, pool, _, auditLog := setupTestAdminRouter(t, "", []string{
 		"http://127.0.0.1:8888",

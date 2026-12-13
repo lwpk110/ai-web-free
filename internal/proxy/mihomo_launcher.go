@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -35,20 +38,41 @@ type MihomoLaunchStatus struct {
 }
 
 type MihomoLauncher struct {
-	mu       sync.Mutex
-	proc     *launchProcess
-	starting bool
+	mu              sync.Mutex
+	starting        bool
+	supported       func() bool
+	discover        func(string) (string, string)
+	configUsable    func(string) bool
+	processExists   func() (bool, error)
+	startProcess    func(string, string, string) error
+	controllerReady func(context.Context, string, string) bool
 }
 
-func NewMihomoLauncher() *MihomoLauncher { return &MihomoLauncher{} }
+func NewMihomoLauncher() *MihomoLauncher {
+	return &MihomoLauncher{
+		supported:     func() bool { return runtime.GOOS == "windows" },
+		discover:      discoverMihomoExecutable,
+		configUsable:  func(path string) bool { fi, err := os.Stat(path); return err == nil && !fi.IsDir() },
+		processExists: localMihomoProcessExists,
+		startProcess:  func(exe, dir, config string) error { _, err := startMihomoProcess(exe, dir, config); return err },
+		controllerReady: func(ctx context.Context, apiURL, secret string) bool {
+			return CheckMihomoStatus(ctx, apiURL, secret, "", nil).Reachable
+		},
+	}
+}
 
 func (l *MihomoLauncher) Status(ctx context.Context, apiURL, secret, configPath string) MihomoLaunchStatus {
-	st := MihomoLaunchStatus{Supported: runtime.GOOS == "windows", CheckedAt: time.Now().UTC().Format(time.RFC3339), ConfigPath: configPath}
+	st := MihomoLaunchStatus{Supported: l.supported(), CheckedAt: time.Now().UTC().Format(time.RFC3339), ConfigPath: configPath}
 	if !st.Supported {
 		st.State, st.Message = MihomoLaunchUnsupported, "仅支持在 Windows 本机启动 Mihomo"
 		return st
 	}
-	exe, dir := discoverMihomoExecutable(configPath)
+	if !isLoopbackController(apiURL) {
+		st.Supported, st.State, st.Message = false, MihomoLaunchUnsupported, "当前配置为远程 Mihomo Controller，仅显示连接状态，不支持本机启动"
+		st.ConfigPath = ""
+		return st
+	}
+	exe, dir := l.discover(configPath)
 	st.Executable, st.WorkingDir = exe, dir
 	if exe == "" {
 		st.State, st.Message = MihomoLaunchNotFound, "未找到可信部署目录中的 mihomo.exe"
@@ -58,25 +82,44 @@ func (l *MihomoLauncher) Status(ctx context.Context, apiURL, secret, configPath 
 		st.State, st.Message = MihomoLaunchNotRunning, "Mihomo 配置文件路径未配置"
 		return st
 	}
-	if fi, err := os.Stat(configPath); err != nil || fi.IsDir() {
+	if !l.configUsable(configPath) {
 		st.State, st.Message = MihomoLaunchNotRunning, "Mihomo 配置文件不存在，请先生成配置"
 		return st
 	}
 	l.mu.Lock()
 	starting := l.starting
-	p := l.proc
 	l.mu.Unlock()
 	if starting {
 		st.State, st.Message = MihomoLaunchStarting, "Mihomo 正在启动，请稍候"
 		return st
 	}
-	if p != nil && p.alive() {
-		st.State, st.Message, st.CanStart = MihomoLaunchUnresponsive, "Mihomo 进程存在但控制器无法连接", false
+	if l.controllerReady(ctx, apiURL, secret) {
+		st.State, st.Message = MihomoLaunchReady, "Mihomo Controller 已就绪"
+		return st
 	}
-	if p == nil || !p.alive() {
-		st.State, st.CanStart = MihomoLaunchNotRunning, true
+	processRunning, err := l.processExists()
+	if err != nil {
+		st.State, st.Message = MihomoLaunchUnresponsive, "无法确认 Mihomo 进程状态，已禁用启动"
+		return st
 	}
+	if processRunning {
+		st.State, st.Message = MihomoLaunchUnresponsive, "Mihomo 进程存在但控制器无法连接"
+		return st
+	}
+	st.State, st.CanStart = MihomoLaunchNotRunning, true
 	return st
+}
+
+func isLoopbackController(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		return true
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
 }
 
 func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath string) MihomoLaunchStatus {
@@ -93,30 +136,42 @@ func (l *MihomoLauncher) Start(ctx context.Context, apiURL, secret, configPath s
 	l.starting = true
 	l.mu.Unlock()
 	defer func() { l.mu.Lock(); l.starting = false; l.mu.Unlock() }()
-	// Re-check immediately before spawning to deduplicate concurrent clicks.
-	if again := l.Status(ctx, apiURL, secret, configPath); !again.CanStart {
-		return again
+	// Re-check environmental state while holding the start reservation.
+	if !l.configUsable(configPath) {
+		st.State, st.CanStart, st.Message = MihomoLaunchNotRunning, false, "Mihomo 配置文件不存在，请先生成配置"
+		return st
 	}
-	p, err := startMihomoProcess(st.Executable, st.WorkingDir, configPath)
-	if err != nil {
+	if l.controllerReady(ctx, apiURL, secret) {
+		st.State, st.CanStart, st.Message = MihomoLaunchReady, false, "Mihomo Controller 已就绪"
+		return st
+	}
+	processRunning, processErr := l.processExists()
+	if processErr != nil || processRunning {
+		st.State, st.CanStart = MihomoLaunchUnresponsive, false
+		st.Message = "无法确认 Mihomo 进程状态，已禁用启动"
+		if processErr == nil {
+			st.Message = "Mihomo 进程存在但控制器无法连接"
+		}
+		return st
+	}
+	if err := l.startProcess(st.Executable, st.WorkingDir, configPath); err != nil {
 		st.State, st.CanStart, st.Message = MihomoLaunchFailed, false, fmt.Sprintf("启动 Mihomo 失败: %v", err)
 		return st
 	}
-	l.mu.Lock()
-	l.proc = p
-	l.mu.Unlock()
 	st.State, st.CanStart, st.Message = MihomoLaunchStarting, false, "Mihomo 已启动，正在等待控制器就绪"
 	return st
 }
 
 func discoverMihomoExecutable(configPath string) (string, string) {
 	var candidates []string
-	if d := filepath.Dir(configPath); d != "." && d != "" {
-		candidates = append(candidates, filepath.Join(d, "mihomo.exe"), filepath.Join(d, "verge-mihomo.exe"))
-	}
 	for _, root := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("PROGRAMFILES"), os.Getenv("PROGRAMFILES(X86)")} {
 		if root != "" {
-			candidates = append(candidates, filepath.Join(root, "Clash Verge", "mihomo.exe"), filepath.Join(root, "Clash Verge", "verge-mihomo.exe"))
+			for _, bin := range []string{"mihomo.exe", "verge-mihomo.exe"} {
+				candidates = append(candidates,
+					filepath.Join(root, "Clash Verge", "resources", bin),
+					filepath.Join(root, "Clash Verge", bin),
+				)
+			}
 		}
 	}
 	for _, p := range candidates {
