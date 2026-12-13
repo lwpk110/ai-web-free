@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { KeyRound, Loader2, X } from "lucide-react";
 import { importAccounts } from "../api/client";
 import { ChannelMark } from "./branding/ChannelMark";
+import { DashscopeApiKeyGuide } from "./DashscopeApiKeyGuide";
 
 export type CloudKeyProviderId =
   | "siliconflow"
@@ -179,6 +180,8 @@ export function CloudKeyConfigModal({
         </div>
 
         <p className="text-xs z-text-muted leading-relaxed">{meta.desc}</p>
+
+        {provider === "dashscope" && <DashscopeApiKeyGuide />}
 
         <div className="space-y-1.5">
           <label className="text-xs font-medium z-text block">{meta.inputLabel}</label>
