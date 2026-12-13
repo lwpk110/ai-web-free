@@ -61,6 +61,7 @@ import {
 import { NoticeBanner } from "../components/ui";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+import { ChannelMark } from "../components/branding/ChannelMark";
 import {
   AssetVaultPickerModal,
   QuickSaveAssetButton,
@@ -2805,29 +2806,33 @@ export const ImageStudio: React.FC = () => {
 
           {/* Dynamic Image Channels and Models */}
           <div className="space-y-1.5">
-            <label className="font-medium z-text-sec block">生图渠道</label>
+            <div id="image-studio-channel-label" className="font-medium z-text-sec block">生图渠道</div>
             {imageChannels.length > 0 && (
-              <div className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
+              <div role="group" aria-labelledby="image-studio-channel-label" className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
                 {imageChannels.map((channel) => (
                   <button
                     key={channel.id}
                     type="button"
+                    aria-pressed={imageProviderId === channel.id}
                     onClick={() => {
                       setImageProviderId(channel.id);
                       setModel(channel.models[0]?.id || "");
                       if (!supportsImageReferenceEdits(channel.id)) setMode("generations");
                       setError(null);
                     }}
-                    className={`min-w-0 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors ${
+                    className={`flex min-w-0 items-center gap-1.5 px-2 py-1.5 rounded-lg text-left cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary ${
                       imageProviderId === channel.id
                         ? "p-seg-active font-semibold"
                         : "z-text-muted z-ghost-btn"
                     }`}
-                    title={channel.description}
+                    title={channel.description ? `${channel.name} (${channel.description})` : channel.name}
                   >
-                    <span className="block truncate">{channel.name}</span>
-                    <span className="block text-[10px] font-normal opacity-75">
-                      {channel.models.length} 个模型
+                    <ChannelMark channel={channel.id} />
+                    <span className="min-w-0">
+                      <span className="block wrap-anywhere">{channel.name}</span>
+                      <span className="block text-[10px] font-normal opacity-75">
+                        {channel.models.length} 个模型
+                      </span>
                     </span>
                   </button>
                 ))}

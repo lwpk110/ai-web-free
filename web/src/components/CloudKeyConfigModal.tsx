@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, Loader2, X } from "lucide-react";
 import { importAccounts } from "../api/client";
+import { ChannelMark } from "./branding/ChannelMark";
 
 export type CloudKeyProviderId =
   | "siliconflow"
@@ -158,18 +159,20 @@ export function CloudKeyConfigModal({
               <button
                 key={id}
                 type="button"
+                aria-pressed={provider === id}
                 onClick={() => {
                   setProvider(id);
                   setRawInput("");
                   setFeedback(null);
                 }}
-                className={`px-2.5 py-1.5 text-xs rounded-md font-medium border transition-colors ${
+                className={`inline-flex min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left text-xs rounded-md font-medium border transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary ${
                   provider === id
                     ? "bg-primary/10 text-primary border-primary/30"
                     : "z-border z-text-muted hover:z-text"
                 }`}
               >
-                {m.label}
+                <ChannelMark channel={id} />
+                <span>{m.label}</span>
               </button>
             );
           })}

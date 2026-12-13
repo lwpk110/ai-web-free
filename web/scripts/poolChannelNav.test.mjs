@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 test("both pool selectors retain channel order, counts and accessible selection", async () => {
-  const vite = await createServer({ server: { middlewareMode: true, ws: false } });
+  const vite = await createServer({ optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
   try {
     const { PoolChannelNav } = await vite.ssrLoadModule("/src/components/pool/PoolChannelNav.tsx");
     const provider = (id, name, status, active, total) => ({
@@ -39,6 +39,33 @@ test("both pool selectors retain channel order, counts and accessible selection"
       }
     }
     assert.match(selectors[1], /Web \/ Cookie 号池.*内置免费服务.*架构预留渠道/);
+  } finally {
+    await vite.close();
+  }
+});
+
+test("studio video trigger uses the same mark as the pool and falls back for an unlisted model", async () => {
+  const vite = await createServer({ optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
+  try {
+    const { ChannelMark } = await vite.ssrLoadModule("/src/components/branding/ChannelMark.tsx");
+    const { VideoModelSelect } = await vite.ssrLoadModule("/src/components/studio/VideoModelSelect.tsx");
+    const renderTrigger = (value) => renderToStaticMarkup(createElement(VideoModelSelect, {
+      id: "video-studio-model",
+      value,
+      onValueChange: () => assert.fail("rendering must not change the selected model"),
+    }));
+
+    const known = renderTrigger("veo-3-flow");
+    assert.match(known, /role="combobox"/);
+    assert.match(known, /Google Flow Veo 3/);
+    const mark = (channel) => renderToStaticMarkup(createElement(ChannelMark, { channel }))
+      .replace(/^<link[^>]*>/, ""); // React preloads the image outside the trigger.
+    assert.ok(known.includes(mark("gemini")));
+
+    const unknown = renderTrigger("fixture-video");
+    assert.match(unknown, /fixture-video/);
+    assert.ok(unknown.includes(mark("unregistered")));
+    assert.doesNotMatch(unknown, /CogVideoX/);
   } finally {
     await vite.close();
   }
