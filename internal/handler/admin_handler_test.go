@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1914,6 +1915,7 @@ func TestAdminMetaMuseOpenWebAction(t *testing.T) {
 
 type stubProbeAllPlugin struct {
 	snaps  []accounts.AccountSnapshot
+	mu     sync.Mutex
 	probed []string
 }
 
@@ -1945,7 +1947,9 @@ func (s *stubProbeAllPlugin) ImportCredentials(provider.ImportRequest) (provider
 
 func (s *stubProbeAllPlugin) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
 	if action == "probe" {
+		s.mu.Lock()
 		s.probed = append(s.probed, id)
+		s.mu.Unlock()
 		return map[string]interface{}{"id": id, "ok": true}, nil
 	}
 	return nil, nil

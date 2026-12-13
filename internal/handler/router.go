@@ -359,6 +359,8 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/providers/:provider/tasks/dismiss", adminHandler.DismissTask)
 		adminGroup.GET("/providers/:provider/accounts/:id/login-helper", adminHandler.AccountLoginHelper)
 		adminGroup.POST("/providers/:provider/accounts/:id/action", adminHandler.AccountAction)
+		adminGroup.GET("/providers/:provider/accounts/:id/model-permissions", adminHandler.ListAccountModelPermissions)
+		adminGroup.POST("/providers/:provider/accounts/:id/model-permissions", adminHandler.UpdateAccountModelPermissions)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/sessions", adminHandler.MuseChatListSessions)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/messages", adminHandler.MuseChatFetchMessages)
 		adminGroup.GET("/providers/:provider/accounts/:id/muse-chat/anchor-context", adminHandler.MuseChatAnchorContext)

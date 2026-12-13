@@ -26,6 +26,7 @@ import {
 } from "../../api/client";
 import { getChannelConfig } from "./poolChannelConfig";
 import { isPlaceholderWebEmail } from "./PoolAccountTable";
+import { DashscopeApiKeyGuide } from "../DashscopeApiKeyGuide";
 
 const IMPORT_PLACEHOLDERS: Record<string, string> = {
   cookie:
@@ -1032,6 +1033,8 @@ export const PoolImportModal: React.FC<PoolImportModalProps> = ({
         {/* MODE C: Standard Batch Import (ChatGPT / Grok / API Key / Jimeng / Gemini&Muse batch tab) */}
         {(!isGemini && !isMuse && !isGrok ? true : webMode === "batch") && (
           <div className="space-y-3">
+            {providerId === "dashscope" && <DashscopeApiKeyGuide />}
+
             {/* Format selector for ChatGPT / Grok */}
             {(providerId === "chatgpt" || isGrok) && (
               <div className="space-y-1.5">

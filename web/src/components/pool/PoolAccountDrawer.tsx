@@ -39,6 +39,7 @@ import {
 import { getAccountPrimaryIdentity, getAvatarInitial } from "./PoolAccountTable";
 import { getChannelConfig } from "./poolChannelConfig";
 import { ProxyNodePicker } from "../proxy/ProxyNodePicker";
+import { DashscopeModelPermissionsPanel } from "./DashscopeModelPermissionsPanel";
 import {
   dispatchProxyUpdated,
   formatAccountProxyDisplay,
@@ -732,6 +733,10 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {providerId === "dashscope" && (
+            <DashscopeModelPermissionsPanel accountId={account.id} onNotice={onNotice} />
           )}
 
           {/* Channel-Specific & Lifecycle Action Grid */}
