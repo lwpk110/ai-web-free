@@ -54,6 +54,8 @@ export interface ChannelConfig {
   supportsProxyBinding?: boolean;
   supportsKamiBatchLogin?: boolean;
   supportsOAuthWizard?: boolean;
+  /** 是否存在独立的生图冷却状态（如 ChatGPT / Gemini / 即梦） */
+  supportsImageCooldown?: boolean;
   /** 人工在环的引导式注册：程序只打开官方注册页并预填邮箱，验证由本人完成。 */
   supportsGuidedSignup?: boolean;
   isBuiltinService?: boolean;
@@ -78,6 +80,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     supportsImport: true,
     supportsProxyBinding: true,
     supportsKamiBatchLogin: true,
+    supportsImageCooldown: true,
     defaultCaps: ["chat", "image", "audio"],
   },
   grok: {
@@ -91,7 +94,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     supportsProxyBinding: true,
     supportsKamiBatchLogin: true,
     supportsGuidedSignup: true,
-    defaultCaps: ["chat", "image", "video"],
+    defaultCaps: ["chat", "image"],
   },
   gemini: {
     shortName: "Gemini",
@@ -103,6 +106,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     supportsImport: true,
     supportsProxyBinding: true,
     supportsOAuthWizard: true,
+    supportsImageCooldown: true,
     defaultCaps: ["chat", "image", "video"],
   },
   meta_muse: {
@@ -124,6 +128,7 @@ const KNOWN_CHANNELS: Record<string, Omit<ChannelConfig, "id" | "groupLabel">> =
     priority: 5,
     primaryActionLabel: "测活",
     supportsImport: true,
+    supportsImageCooldown: true,
     defaultCaps: ["image", "video"],
   },
   dashscope: {

@@ -44,6 +44,8 @@ export interface PoolSignupModalProps {
   providerName: string;
   /** 与渠道级「号池代理 / 本机直连」开关同源：注册页用哪个出口打开。 */
   useProxy: boolean;
+  /** 同步切换号池代理 / 本机直连（与渠道运维菜单同源）。 */
+  onChangeUseProxy?: (useProxy: boolean) => void;
   /** 代理池没有健康节点且当前选择使用代理时，不允许发起。 */
   proxyBlocked: boolean;
   existingAccounts?: AccountView[];
@@ -146,6 +148,7 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
   providerId,
   providerName,
   useProxy,
+  onChangeUseProxy,
   proxyBlocked,
   existingAccounts = [],
   task,
@@ -439,19 +442,52 @@ export const PoolSignupModal: React.FC<PoolSignupModalProps> = ({
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        <span className="z-text-sec">浏览器出口：</span>
-        <span className="px-2 py-0.5 rounded-lg border z-border font-medium">
-          {useProxy ? "号池代理" : "本机直连"}
-        </span>
-        <span className="z-text-muted">在号池页顶部的「号池代理 / 本机直连」开关里切换</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border z-border px-3 py-2 text-[11px]">
+        <div className="space-y-0.5">
+          <div className="font-medium z-text-sec">浏览器出口</div>
+          <div className="z-text-muted">与本渠道「运维 ▾」登录代理选项保持同步</div>
+        </div>
+        {onChangeUseProxy ? (
+          <div
+            role="group"
+            aria-label="浏览器出口切换"
+            className="inline-flex rounded-lg border z-border p-0.5 z-surface"
+          >
+            <button
+              type="button"
+              disabled={starting}
+              aria-pressed={!useProxy}
+              onClick={() => onChangeUseProxy(false)}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                !useProxy ? "p-chip-active" : "z-text-sec hover:z-text"
+              }`}
+            >
+              本机直连
+            </button>
+            <button
+              type="button"
+              disabled={starting}
+              aria-pressed={useProxy}
+              onClick={() => onChangeUseProxy(true)}
+              className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                useProxy ? "p-chip-active" : "z-text-sec hover:z-text"
+              }`}
+            >
+              号池代理
+            </button>
+          </div>
+        ) : (
+          <span className="px-2 py-0.5 rounded-lg border z-border font-medium">
+            {useProxy ? "号池代理" : "本机直连"}
+          </span>
+        )}
       </div>
       {proxyBlockedNow && (
         <div
           className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-amber-700 dark:text-amber-300"
           role="alert"
         >
-          代理池没有健康节点，无法通过号池代理打开注册页。请先取消勾选「号池代理」改用本机直连，或到代理页修复节点。
+          代理池没有健康节点，无法通过号池代理打开注册页。请直接切换为「本机直连」，或前往代理页修复节点。
         </div>
       )}
       {formError && (
