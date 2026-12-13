@@ -380,8 +380,9 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
 
   return (
     <div className="relative">
-      <div className="p-card rounded-2xl overflow-hidden">
-        <div className="overflow-x-auto">
+      <div className={selectedCount > 0 ? "pb-20" : undefined}>
+        <div className="p-card rounded-2xl overflow-hidden">
+          <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr
@@ -1121,10 +1122,13 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
           </table>
         </div>
       </div>
+      </div>
 
       {/* Floating Bulk Action Bar (visible when >= 1 row selected) */}
       {selectedCount > 0 && (() => {
         const bulkBusy = Boolean(bulkOperatingAction) || updatingProxy || loggingInKami;
+        const dockSecondaryBtnClass =
+          "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 text-zinc-100 border border-white/15 hover:bg-white/20 font-medium transition-colors cursor-pointer disabled:opacity-50";
         const bulkMoreSections: ActionMenuSection[] = [
           {
             key: "lifecycle",
@@ -1166,27 +1170,22 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
           <div
             role="region"
             aria-label="批量操作栏"
-            className="sticky bottom-3 z-30 mt-3 flex justify-center pointer-events-none"
+            className="sticky bottom-3 z-30 -mt-16 flex justify-center pointer-events-none"
           >
-            <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-2xl p-surface border border-indigo-500/45 shadow-2xl text-xs">
-              <span className="inline-flex items-center gap-1.5 font-semibold px-1">
-                <span className="status-dot-indigo" />
-                <span>
-                  已选 <span className="font-mono-num">{selectedCount}</span> 个
+            <div className="pool-bulk-dock-enter pointer-events-auto flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-zinc-900/95 dark:bg-zinc-800/95 text-zinc-100 backdrop-blur-md border border-white/15 dark:border-white/20 shadow-2xl shadow-black/30 dark:shadow-black/50 text-xs">
+              <span className="inline-flex items-center gap-1.5 pl-0.5 pr-2.5 border-r border-white/15 font-medium text-zinc-200 whitespace-nowrap">
+                <span>已选</span>
+                <span className="inline-flex items-center justify-center min-w-[1.5rem] bg-emerald-500 text-emerald-950 font-mono-num font-bold rounded-full px-2 py-0.5 leading-tight ring-2 ring-emerald-500/25">
+                  {selectedCount}
                 </span>
+                <span className="text-zinc-300">个</span>
               </span>
-
-              <span
-                aria-hidden="true"
-                className="h-4 w-px mx-0.5"
-                style={{ background: "var(--hairline-strong)" }}
-              />
 
               <button
                 type="button"
                 onClick={() => onBulkAction("probe")}
                 disabled={bulkBusy}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white text-zinc-950 hover:bg-zinc-200 font-semibold border border-white transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Activity
                   size={12}
@@ -1200,7 +1199,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                   type="button"
                   onClick={onLoginSelectedKami}
                   disabled={bulkBusy || proxyUnavailable}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg z-primary-btn font-medium cursor-pointer disabled:opacity-50"
+                  className={dockSecondaryBtnClass}
                 >
                   <LogIn size={12} />
                   <span>
@@ -1218,8 +1217,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                   type="button"
                   onClick={onCancelSelectedQueued}
                   disabled={cancellingSelected || loggingInKami || Boolean(bulkOperatingAction)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
-                  style={{ color: "var(--pill-warn-text)" }}
+                  className={dockSecondaryBtnClass}
                 >
                   <span>
                     {cancellingSelected
@@ -1234,7 +1232,7 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                   type="button"
                   onClick={onOpenBulkProxy}
                   disabled={bulkBusy}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer disabled:opacity-50"
+                  className={dockSecondaryBtnClass}
                 >
                   <Globe size={12} />
                   <span>改代理</span>
@@ -1247,19 +1245,20 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                 triggerIcon={null}
                 showChevron
                 preferredPlacement="top"
+                menuTone="dark"
                 ariaLabel="更多批量操作"
                 busy={
                   bulkOperatingAction === "enable" ||
                   bulkOperatingAction === "disable"
                 }
                 disabled={bulkBusy}
-                triggerClassName="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-surface z-ghost-btn font-medium cursor-pointer"
+                triggerClassName="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 text-zinc-100 border border-white/15 hover:bg-white/20 font-medium transition-colors cursor-pointer"
+                triggerOpenClassName="bg-white/20 border-white/25 text-white"
               />
 
               <span
                 aria-hidden="true"
-                className="h-4 w-px mx-0.5"
-                style={{ background: "var(--hairline-strong)" }}
+                className="h-4 w-px mx-0.5 bg-white/15"
               />
 
               <button
@@ -1268,9 +1267,12 @@ export const PoolAccountTable: React.FC<PoolAccountTableProps> = ({
                 disabled={bulkBusy}
                 aria-label="取消选择"
                 title="取消选择 (Esc)"
-                className="p-1.5 rounded-lg z-text-muted z-ghost-btn cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-1.5 py-1 rounded-lg text-zinc-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-50"
               >
                 <X size={13} />
+                <kbd className="bg-white/10 text-zinc-300 border border-white/15 font-mono-num text-[10px] leading-none px-1 py-0.5 rounded">
+                  Esc
+                </kbd>
               </button>
             </div>
           </div>
