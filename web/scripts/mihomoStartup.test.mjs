@@ -95,3 +95,77 @@ test("selectMihomoDeployment sends candidate id to selection endpoint", async (t
   const res = await selectMihomoDeployment("cand-1");
   assert.equal(res.ok, true);
 });
+
+test("mihomo status, custom path, selection, and start work without ADMIN_TOKEN header", async (t) => {
+  const customPath = "D:\\programs\\clash verge\\verge-mihomo.exe";
+  const seenHeaders = [];
+  let statusCalls = 0;
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const headers = new Headers(init?.headers);
+    seenHeaders.push(headers.get("X-Admin-Token"));
+    if (url.endsWith("/proxies/mihomo/status")) {
+      statusCalls += 1;
+      return Response.json({
+        mihomo: {
+          reachable: statusCalls >= 2,
+          api_url: "http://127.0.0.1:9090",
+          config_exists: true,
+          config_path: "D:\\ai-web-free\\data\\mihomo.yaml",
+          checked_at: "2026-12-13T12:00:00Z",
+        },
+        launch: {
+          state: statusCalls >= 2 ? "controller_ready" : "not_running",
+          supported: true,
+          executable: customPath,
+          custom_path: customPath,
+          candidates: [{ id: "cand-custom", path: customPath, source: "custom" }],
+          selected_id: "cand-custom",
+          can_select: statusCalls < 2,
+          can_start: statusCalls < 2,
+          checked_at: "2026-12-13T12:00:00Z",
+        },
+      });
+    }
+    if (url.endsWith("/proxies/mihomo/selection")) {
+      const parsed = JSON.parse(init.body);
+      if (parsed.path) {
+        return Response.json({
+          ok: true,
+          launch: {
+            state: "not_running",
+            supported: true,
+            executable: parsed.path,
+            custom_path: parsed.path,
+            candidates: [{ id: "cand-custom", path: parsed.path, source: "custom" }],
+            selected_id: "cand-custom",
+            can_select: true,
+            can_start: true,
+            checked_at: "2026-12-13T12:00:00Z",
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    }
+    if (url.endsWith("/proxies/mihomo/start")) {
+      return Response.json({ launch: { state: "starting", supported: true } });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  });
+
+  const st = await fetchMihomoStatus();
+  assert.equal(st.launch?.supported, true);
+  assert.equal(st.launch?.can_select, true);
+  assert.equal(st.launch?.can_start, true);
+
+  const saved = await saveMihomoExecutablePath(customPath);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.launch?.custom_path, customPath);
+
+  const selected = await selectMihomoDeployment("cand-custom");
+  assert.equal(selected.ok, true);
+
+  await waitForMihomo("cand-custom", AbortSignal.timeout(3_000), () => {});
+  assert.ok(seenHeaders.length >= 4);
+  assert.ok(seenHeaders.every((h) => h === null), `expected no X-Admin-Token header, got ${JSON.stringify(seenHeaders)}`);
+});
