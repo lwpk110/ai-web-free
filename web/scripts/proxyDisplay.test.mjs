@@ -3,8 +3,13 @@ import test from "node:test";
 import {
   describeMultiportRange,
   explainProxyError,
+  formatAccountProxyDisplay,
+  getProxyDisplayName,
+  getProxyNodeAuxiliaryInfo,
+  getProxySourceLabel,
   getProxyVisualState,
   getSummaryHealthy,
+  hasAccountProxyIssue,
   isMihomoUnreachable,
   PROXY_STATE_LABEL,
 } from "../src/lib/proxyDisplay.ts";
@@ -126,4 +131,104 @@ test("multiport listen range summarises the clash node ports", () => {
   assert.equal(describeMultiportRange([clash[1]]), "127.0.0.1:20001");
   assert.equal(describeMultiportRange([{ ...baseNode, url: "http://proxy.example" }]), "");
   assert.equal(describeMultiportRange([]), "");
+});
+
+test("proxy node display prioritises node name with port/address and state as auxiliary info", () => {
+  const mihomoNode = {
+    ...baseNode,
+    url: "http://127.0.0.1:20001",
+    port: 20001,
+    node_name: "美国1",
+    region: "US",
+    source: "clash_sub",
+    health: "healthy",
+    latency_ms: 95,
+  };
+  assert.equal(getProxyDisplayName(mihomoNode), "美国1");
+  assert.equal(getProxySourceLabel(mihomoNode.source), "Mihomo 多端");
+
+  const aux = getProxyNodeAuxiliaryInfo(mihomoNode);
+  assert.equal(aux.primaryName, "美国1");
+  assert.match(aux.addressSummary, /:20001/);
+  assert.match(aux.addressSummary, /127\.0\.0\.1:20001/);
+  assert.equal(aux.visualState, "healthy");
+  assert.equal(aux.stateLabel, "在线可用");
+  assert.equal(aux.isMultiport, true);
+
+  const manualFallback = getProxyNodeAuxiliaryInfo({
+    ...baseNode,
+    url: "http://127.0.0.1:10809",
+    source: "manual",
+  });
+  assert.equal(manualFallback.primaryName, "127.0.0.1:10809");
+  assert.equal(manualFallback.visualState, "unchecked");
+  assert.equal(manualFallback.stateLabel, "未检测");
+});
+
+test("account proxy display prefers node name and detects unbound/inactive/cooling/failed issues", () => {
+  const healthyNode = {
+    ...baseNode,
+    url: "http://127.0.0.1:20001",
+    port: 20001,
+    node_name: "美国1",
+    region: "US",
+    source: "clash_sub",
+    health: "healthy",
+    latency_ms: 80,
+  };
+  const failedNode = {
+    ...baseNode,
+    url: "http://127.0.0.1:20002",
+    port: 20002,
+    node_name: "🇯🇵 日本1",
+    region: "JP",
+    source: "clash_sub",
+    health: "failed",
+    last_error: REFUSED_WINDOWS,
+  };
+  const coolingNode = {
+    ...baseNode,
+    url: "http://127.0.0.1:20003",
+    port: 20003,
+    node_name: "新加坡1",
+    region: "SG",
+    source: "clash_sub",
+    status: "cooling",
+  };
+  const activeMap = new Map([
+    [healthyNode.url, healthyNode],
+    [failedNode.url, failedNode],
+    [coolingNode.url, coolingNode],
+  ]);
+
+  const healthyDisp = formatAccountProxyDisplay(healthyNode.url, activeMap, activeMap, true);
+  assert.equal(healthyDisp.shortLabel, "🇺🇸 美国1");
+  assert.equal(healthyDisp.hasProxyIssue, false);
+
+  const jpDisp = formatAccountProxyDisplay(failedNode.url, activeMap, activeMap, true);
+  assert.equal(jpDisp.shortLabel, "🇯🇵 日本1"); // 不重复拼接国旗
+  assert.equal(jpDisp.isProbeFailed, true);
+  assert.equal(jpDisp.hasProxyIssue, true);
+  assert.equal(jpDisp.issueReason, "failed");
+
+  assert.deepEqual(hasAccountProxyIssue("", activeMap, activeMap, true), {
+    hasIssue: true,
+    reason: "unbound",
+  });
+  assert.deepEqual(hasAccountProxyIssue("http://127.0.0.1:29999", activeMap, activeMap, true), {
+    hasIssue: true,
+    reason: "inactive",
+  });
+  assert.deepEqual(hasAccountProxyIssue(coolingNode.url, activeMap, activeMap, true), {
+    hasIssue: true,
+    reason: "cooling",
+  });
+  assert.deepEqual(hasAccountProxyIssue(failedNode.url, activeMap, activeMap, true), {
+    hasIssue: true,
+    reason: "failed",
+  });
+  assert.deepEqual(hasAccountProxyIssue(healthyNode.url, activeMap, activeMap, true), {
+    hasIssue: false,
+    reason: "",
+  });
 });

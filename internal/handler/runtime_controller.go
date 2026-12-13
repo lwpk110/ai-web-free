@@ -776,10 +776,14 @@ func ApplyNonSchedulerRuntimeSettings(deps RuntimeApplyDeps) {
 
 		if deps.DB != nil {
 			mpEnabled := ResolveMultiportEnabled(deps.DB, cfg, activeProf)
+			hasOwnClash := false
 			if records, err := db.LoadProxyRecordsByProfile(deps.DB, activeProf); err == nil {
 				for _, r := range records {
-					if r.Source == "clash_sub" && !mpEnabled {
-						continue
+					if r.Source == "clash_sub" {
+						hasOwnClash = true
+						if !mpEnabled {
+							continue
+						}
 					}
 					u := strings.TrimSpace(r.URL)
 					if u == "" || seen[u] {
@@ -804,6 +808,35 @@ func ApplyNonSchedulerRuntimeSettings(deps RuntimeApplyDeps) {
 						Enabled:        &en,
 						ExitIP:         r.ExitIP,
 						DetectedRegion: r.DetectedRegion,
+					}
+				}
+			}
+			if mpEnabled && !hasOwnClash {
+				if fallbackClash, srcProf := LoadEffectiveMultiportClashRecords(deps.DB, cfg, activeProf); len(fallbackClash) > 0 && srcProf != activeProf {
+					for _, r := range fallbackClash {
+						if !r.IsEnabled() {
+							continue
+						}
+						u := strings.TrimSpace(r.URL)
+						if u == "" || seen[u] {
+							continue
+						}
+						en := r.IsEnabled()
+						seen[u] = true
+						urls = append(urls, u)
+						metas[u] = proxy.NodeMeta{
+							ID:             r.ID,
+							Profile:        r.Profile,
+							NodeName:       r.NodeName,
+							Region:         r.Region,
+							Source:         r.Source,
+							Port:           r.Port,
+							Protocol:       r.Protocol,
+							Remark:         r.Remark,
+							Enabled:        &en,
+							ExitIP:         r.ExitIP,
+							DetectedRegion: r.DetectedRegion,
+						}
 					}
 				}
 			}

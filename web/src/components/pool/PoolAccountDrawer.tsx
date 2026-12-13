@@ -50,8 +50,13 @@ export interface PoolAccountDrawerProps {
   providerName: string;
   proxyNodes: ProxyNodeStatus[];
   allProxyNodes?: ProxyNodeStatus[];
+  activeProfile?: string;
   multiportEnabled?: boolean;
   multiportNodeCount?: number;
+  multiportSourceProfile?: string;
+  otherProfileMultiportCount?: number;
+  enablingMultiport?: boolean;
+  onEnableMultiport?: () => Promise<void>;
   singleNodeProtected?: boolean;
   nowMs: number;
   actionLoadingKey: string | null;
@@ -73,8 +78,13 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
   providerName,
   proxyNodes,
   allProxyNodes,
+  activeProfile = "home",
   multiportEnabled = false,
   multiportNodeCount = 0,
+  multiportSourceProfile = "",
+  otherProfileMultiportCount = 0,
+  enablingMultiport = false,
+  onEnableMultiport,
   singleNodeProtected = false,
   nowMs,
   actionLoadingKey,
@@ -580,8 +590,13 @@ export const PoolAccountDrawer: React.FC<PoolAccountDrawerProps> = ({
                 onChange={setProxyDraft}
                 disabled={savingProxy}
                 nowMs={nowMs}
+                activeProfile={activeProfile}
                 multiportEnabled={multiportEnabled}
                 multiportNodeCount={multiportNodeCount}
+                multiportSourceProfile={multiportSourceProfile}
+                otherProfileMultiportCount={otherProfileMultiportCount}
+                enablingMultiport={enablingMultiport}
+                onEnableMultiport={onEnableMultiport}
                 singleNodeProtected={singleNodeProtected}
                 compact
                 onAfterReset={async () => {

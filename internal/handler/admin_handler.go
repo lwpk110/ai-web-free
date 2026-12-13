@@ -360,9 +360,9 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 	var body struct {
 		AccountIDs []string `json:"account_ids"`
 		ProxyURL   string   `json:"proxy_url"`
-		Mode       string   `json:"mode"`       // "fixed" (default) | "distribute"
-		Regions    []string `json:"regions"`    // distribute 模式按地区过滤
-		ProxyURLs  []string `json:"proxy_urls"` // distribute 模式按指定候选列表过滤
+		Mode       string   `json:"mode"`       // "fixed" (default) | "distribute" | "random_multiport"
+		Regions    []string `json:"regions"`    // distribute / random_multiport 模式按地区过滤
+		ProxyURLs  []string `json:"proxy_urls"` // distribute / random_multiport 模式按指定候选列表过滤
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
@@ -387,8 +387,11 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(body.Mode))
-	if mode == "" {
+	switch mode {
+	case "":
 		mode = "fixed"
+	case "random":
+		mode = "random_multiport"
 	}
 
 	// 构造每个账号的目标代理映射
@@ -413,6 +416,25 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 				Region:   cand.Region,
 			}
 		}
+	} else if mode == "random_multiport" {
+		candidates := h.pickRandomMultiportCandidates(body.Regions, body.ProxyURLs)
+		if len(candidates) == 0 && ResolveMultiportEnabled(db.GetDB(), h.cfg, h.activeProfileName()) {
+			h.syncActivePoolFromDB(h.activeProfileName())
+			candidates = h.pickRandomMultiportCandidates(body.Regions, body.ProxyURLs)
+		}
+		if len(candidates) == 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "当前没有可用的 Mihomo 多端代理节点，请先启用多端代理、同步节点或调整地区筛选"}})
+			return
+		}
+		assigned := assignRandomMultiportNodes(ids, candidates)
+		for _, id := range ids {
+			cand := assigned[id]
+			targetByAccount[id] = assignedTarget{
+				URL:      cand.URL,
+				NodeName: cand.NodeName,
+				Region:   cand.Region,
+			}
+		}
 	} else {
 		proxyURL := strings.TrimSpace(body.ProxyURL)
 		if proxyURL == "" && h.proxyPool != nil && len(h.proxyPool.List()) > 0 {
@@ -422,6 +444,11 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 		var chosenMeta assignedTarget
 		chosenMeta.URL = proxyURL
 		if proxyURL != "" {
+			if h.proxyPool == nil || !h.proxyPool.Contains(proxyURL) {
+				if ResolveMultiportEnabled(db.GetDB(), h.cfg, h.activeProfileName()) {
+					h.syncActivePoolFromDB(h.activeProfileName())
+				}
+			}
 			if h.proxyPool == nil || !h.proxyPool.Contains(proxyURL) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "所选代理不在当前代理池中，请刷新代理列表"}})
 				return
@@ -492,14 +519,21 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 				})
 			}
 		}
+		usedProxies := make(map[string]struct{})
+		for _, r := range results {
+			if r.OK && r.ProxyURL != "" {
+				usedProxies[r.ProxyURL] = struct{}{}
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"provider": providerID,
 			"mode":     mode,
 			"result": gin.H{
-				"total":   len(ids),
-				"updated": updated,
-				"failed":  len(ids) - updated,
-				"results": results,
+				"total":               len(ids),
+				"updated":             updated,
+				"failed":              len(ids) - updated,
+				"unique_proxies_used": len(usedProxies),
+				"results":             results,
 			},
 			"stats": providerPlugin.Stats(),
 		})
@@ -557,14 +591,21 @@ func (h *AdminHandler) BulkUpdateAccountProxy(c *gin.Context) {
 		}
 		results = append(results, result)
 	}
+	usedProxies := make(map[string]struct{})
+	for _, r := range results {
+		if r.OK && r.ProxyURL != "" {
+			usedProxies[r.ProxyURL] = struct{}{}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"provider": providerID,
 		"mode":     mode,
 		"result": gin.H{
-			"total":   len(ids),
-			"updated": updated,
-			"failed":  len(ids) - updated,
-			"results": results,
+			"total":               len(ids),
+			"updated":             updated,
+			"failed":              len(ids) - updated,
+			"unique_proxies_used": len(usedProxies),
+			"results":             results,
 		},
 		"stats": providerPlugin.Stats(),
 	})
@@ -2082,6 +2123,19 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 			if len(toSave) > 0 {
 				_ = db.UpsertSystemSettings(database, opts.TargetProfile, toSave, h.settingsSecret(), "clash_sync")
 			}
+		} else if body.EnableMultiport != nil || (body.ActivateProfile != nil && *body.ActivateProfile) {
+			enVal := true
+			if body.EnableMultiport != nil {
+				enVal = *body.EnableMultiport
+			}
+			_ = db.UpsertSystemSettings(database, opts.TargetProfile, []db.SystemSettingUpsertItem{
+				{
+					Key:      "CLASH_MULTIPORT_ENABLED",
+					Category: "proxy",
+					Value:    strconv.FormatBool(enVal),
+					IsSecret: false,
+				},
+			}, h.settingsSecret(), "clash_sync")
 		}
 	}
 
@@ -2101,6 +2155,9 @@ func (h *AdminHandler) SyncClashProxies(c *gin.Context) {
 		activeProf = opts.TargetProfile
 	} else {
 		h.ReloadSystemSettings()
+		if ResolveMultiportEnabled(database, h.cfg, activeProf) {
+			h.syncActivePoolFromDB(activeProf)
+		}
 	}
 
 	if logBuf := h.auditLog(); logBuf != nil {
@@ -2183,26 +2240,30 @@ func (h *AdminHandler) ListProxies(c *gin.Context) {
 
 	if h.proxyPool == nil && !includeAll {
 		c.JSON(http.StatusOK, gin.H{
-			"active_profile":        activeProf,
-			"env_profile":           h.envProfileName(),
-			"view_profile":          viewProf,
-			"multiport_enabled":     mpEnabled,
-			"multiport_node_count":  0,
-			"single_node_protected": false,
-			"breaker_policy":        policyResp,
-			"global_fallback_proxy": globalFallback,
-			"profiles":              profiles,
-			"clash_config":          clashCfg,
-			"summary":               buildProxySummary(nil),
-			"nodes":                 []proxy.NodeStatus{},
+			"active_profile":                activeProf,
+			"env_profile":                   h.envProfileName(),
+			"view_profile":                  viewProf,
+			"multiport_enabled":             mpEnabled,
+			"multiport_node_count":          0,
+			"multiport_source_profile":      "",
+			"other_profile_multiport_count": 0,
+			"single_node_protected":         false,
+			"breaker_policy":                policyResp,
+			"global_fallback_proxy":         globalFallback,
+			"profiles":                      profiles,
+			"clash_config":                  clashCfg,
+			"summary":                       buildProxySummary(nil),
+			"nodes":                         []proxy.NodeStatus{},
 		})
 		return
 	}
 
 	var nodes []proxy.NodeStatus
 	multiportCount := 0
+	multiportSourceProfile := ""
+	otherProfileMultiportCount := 0
 	if includeAll {
-		nodes, multiportCount = h.buildAllProfileNodesView(viewProf, activeProf, mpEnabled)
+		nodes, multiportCount, multiportSourceProfile, otherProfileMultiportCount = h.buildAllProfileNodesView(viewProf, activeProf, mpEnabled)
 	} else {
 		// 默认视图仅返回运行时可用池节点（供号池代理选择器与旧接口兼容）
 		if database != nil {
@@ -2210,6 +2271,27 @@ func (h *AdminHandler) ListProxies(c *gin.Context) {
 				for _, r := range allRecs {
 					if r.Source == "clash_sub" {
 						multiportCount++
+					}
+				}
+			}
+			if multiportCount > 0 {
+				multiportSourceProfile = viewProf
+			} else if fallbackClash, srcProf := LoadEffectiveMultiportClashRecords(database, h.cfg, viewProf); len(fallbackClash) > 0 && srcProf != "" && srcProf != viewProf {
+				multiportSourceProfile = srcProf
+				otherProfileMultiportCount = len(fallbackClash)
+				if viewProf == activeProf && mpEnabled {
+					multiportCount = len(fallbackClash)
+					if h.proxyPool != nil {
+						needsSync := false
+						for _, r := range fallbackClash {
+							if r.IsEnabled() && !h.proxyPool.Contains(strings.TrimSpace(r.URL)) {
+								needsSync = true
+								break
+							}
+						}
+						if needsSync {
+							h.syncActivePoolFromDB(activeProf)
+						}
 					}
 				}
 			}
@@ -2239,23 +2321,203 @@ func (h *AdminHandler) ListProxies(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"active_profile":        activeProf,
-		"env_profile":           h.envProfileName(),
-		"view_profile":          viewProf,
-		"multiport_enabled":     mpEnabled,
-		"multiport_node_count":  multiportCount,
-		"single_node_protected": singleProtected,
-		"breaker_policy":        policyResp,
-		"global_fallback_proxy": globalFallback,
-		"profiles":              profiles,
-		"clash_config":          clashCfg,
-		"summary":               buildProxySummary(nodes),
-		"nodes":                 nodes,
+		"active_profile":                activeProf,
+		"env_profile":                   h.envProfileName(),
+		"view_profile":                  viewProf,
+		"multiport_enabled":             mpEnabled,
+		"multiport_node_count":          multiportCount,
+		"multiport_source_profile":      multiportSourceProfile,
+		"other_profile_multiport_count": otherProfileMultiportCount,
+		"single_node_protected":         singleProtected,
+		"breaker_policy":                policyResp,
+		"global_fallback_proxy":         globalFallback,
+		"profiles":                      profiles,
+		"clash_config":                  clashCfg,
+		"summary":                       buildProxySummary(nodes),
+		"nodes":                         nodes,
 	})
 }
 
-// ProbeProxies 并发探测当前激活代理池所有节点连通性、延迟与出口 IP/地区，并跨渠道校准失效绑定账号。
+// ProbeProxies 并发探测当前激活代理池（或指定 Profile / 来源 / 节点列表）的连通性、延迟与出口 IP/地区，并跨渠道校准失效绑定账号。
 func (h *AdminHandler) ProbeProxies(c *gin.Context) {
+	var body struct {
+		Profile string   `json:"profile"`
+		Source  string   `json:"source"` // "" | "all" | "manual" | "clash_sub"
+		NodeIDs []string `json:"node_ids"`
+	}
+	if c.Request.ContentLength > 0 {
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "请求 JSON 格式无效: " + err.Error()}})
+			return
+		}
+	}
+
+	activeProf := h.activeProfileName()
+	targetProf := activeProf
+	if strings.TrimSpace(body.Profile) != "" {
+		targetProf = db.NormalizeProfileName(body.Profile)
+	}
+	sourceFilter := strings.ToLower(strings.TrimSpace(body.Source))
+	nodeIDSet := make(map[string]bool, len(body.NodeIDs))
+	for _, id := range body.NodeIDs {
+		if clean := strings.TrimSpace(id); clean != "" {
+			nodeIDSet[clean] = true
+		}
+	}
+
+	isScoped := strings.TrimSpace(body.Profile) != "" ||
+		(sourceFilter != "" && sourceFilter != "all") ||
+		len(nodeIDSet) > 0
+
+	database := db.GetDB()
+	if isScoped {
+		policy := proxy.BreakerPolicy{ProbeURL: "https://chatgpt.com/cdn-cgi/trace", ProbeTimeout: 6 * time.Second}
+		if h.proxyPool != nil {
+			policy = h.proxyPool.BreakerPolicy()
+		}
+
+		type probeTarget struct {
+			id      string
+			profile string
+			url     string
+			source  string
+		}
+		targets := make([]probeTarget, 0)
+		seenURL := make(map[string]bool)
+
+		matchSource := func(src string) bool {
+			switch sourceFilter {
+			case "", "all":
+				return true
+			case "clash_sub":
+				return src == "clash_sub"
+			case "manual":
+				return src != "clash_sub"
+			default:
+				return src == sourceFilter
+			}
+		}
+
+		if database != nil {
+			mpEnabled := ResolveMultiportEnabled(database, h.cfg, targetProf)
+			recs, _ := db.LoadAllProxyRecordsByProfile(database, targetProf)
+			hasOwnClash := false
+			for _, r := range recs {
+				if r.Source == "clash_sub" {
+					hasOwnClash = true
+					break
+				}
+			}
+			if !hasOwnClash && targetProf == activeProf && mpEnabled {
+				if fallbackClash, _ := LoadEffectiveMultiportClashRecords(database, h.cfg, targetProf); len(fallbackClash) > 0 {
+					recs = append(recs, fallbackClash...)
+				}
+			}
+			for _, r := range recs {
+				if !r.IsEnabled() {
+					continue
+				}
+				u := strings.TrimSpace(r.URL)
+				if u == "" || seenURL[u] {
+					continue
+				}
+				if !matchSource(r.Source) {
+					continue
+				}
+				if len(nodeIDSet) > 0 && !nodeIDSet[r.ID] && !nodeIDSet[u] {
+					continue
+				}
+				seenURL[u] = true
+				targets = append(targets, probeTarget{
+					id:      r.ID,
+					profile: r.Profile,
+					url:     u,
+					source:  r.Source,
+				})
+			}
+		} else if h.proxyPool != nil && targetProf == activeProf {
+			for _, snap := range h.proxyPool.Snapshots(nil) {
+				if !snap.Enabled || seenURL[snap.URL] {
+					continue
+				}
+				if !matchSource(snap.Source) {
+					continue
+				}
+				if len(nodeIDSet) > 0 && !nodeIDSet[snap.ID] && !nodeIDSet[snap.URL] {
+					continue
+				}
+				seenURL[snap.URL] = true
+				targets = append(targets, probeTarget{
+					id:      snap.ID,
+					profile: snap.Profile,
+					url:     snap.URL,
+					source:  snap.Source,
+				})
+			}
+		}
+
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 5)
+		for _, tgt := range targets {
+			wg.Add(1)
+			go func(t probeTarget) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				var detail proxy.ProbeDetail
+				var probeErr error
+				if h.proxyPool != nil && h.proxyPool.Contains(t.url) {
+					detail, probeErr = h.proxyPool.ProbeOne(c.Request.Context(), t.url, true, policy.ProbeURL, policy.ProbeTimeout)
+				} else {
+					detail, probeErr = proxy.ProbeURLWithDetail(c.Request.Context(), t.url, policy.ProbeURL, policy.ProbeTimeout)
+				}
+				errText := ""
+				if probeErr != nil {
+					errText = probeErr.Error()
+				}
+				if database != nil {
+					db.UpdateProxyNodeProbeResult(database, t.profile, t.url, detail.LatencyMs, detail.ExitIP, detail.DetectedRegion, errText)
+				}
+			}(tgt)
+		}
+		wg.Wait()
+
+		migrated, skippedNoHealthy := 0, 0
+		if targetProf == activeProf && h.proxyPool != nil && len(targets) > 0 {
+			migrated, skippedNoHealthy = h.reconcileProxiesStrictlyHealthy(
+				func(u string) bool { return seenURL[u] && !h.proxyPool.IsHealthy(u) },
+				activeProf,
+			)
+		}
+
+		mpEnabled := ResolveMultiportEnabled(database, h.cfg, targetProf)
+		allNodes, _, _, _ := h.buildAllProfileNodesView(targetProf, activeProf, mpEnabled)
+		probedNodes := make([]proxy.NodeStatus, 0, len(targets))
+		for _, n := range allNodes {
+			if seenURL[n.URL] {
+				probedNodes = append(probedNodes, n)
+			}
+		}
+		if logBuf := h.auditLog(); logBuf != nil {
+			logBuf.RecordEvent("/admin/api/v1/proxies/probe", "", "", fmt.Sprintf("scoped_probe_%s_%s_%d", targetProf, sourceFilter, len(probedNodes)), "")
+		}
+		resp := gin.H{
+			"profile":           targetProf,
+			"source":            sourceFilter,
+			"probed":            len(probedNodes),
+			"migrated":          migrated,
+			"migration_skipped": skippedNoHealthy,
+			"summary":           buildProxySummary(probedNodes),
+			"nodes":             probedNodes,
+		}
+		if skippedNoHealthy > 0 {
+			resp["migration_skipped_reason"] = "无健康替代节点，已跳过迁移并保留原绑定"
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
 	if h.proxyPool == nil {
 		c.JSON(http.StatusOK, gin.H{
 			"summary": buildProxySummary(nil),
@@ -2266,11 +2528,13 @@ func (h *AdminHandler) ProbeProxies(c *gin.Context) {
 	totals, byProv := h.boundProxyCountsAcrossProviders()
 	nodes := h.proxyPool.ProbeAllDetailed(c.Request.Context(), totals, byProv)
 
-	activeProf := h.activeProfileName()
-	database := db.GetDB()
 	if database != nil {
 		for _, n := range nodes {
-			db.UpdateProxyNodeProbeResult(database, activeProf, n.URL, n.LatencyMs, n.ExitIP, n.DetectedRegion, n.LastError)
+			nodeProf := strings.TrimSpace(n.Profile)
+			if nodeProf == "" {
+				nodeProf = activeProf
+			}
+			db.UpdateProxyNodeProbeResult(database, nodeProf, n.URL, n.LatencyMs, n.ExitIP, n.DetectedRegion, n.LastError)
 		}
 	}
 
