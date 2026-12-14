@@ -67,7 +67,7 @@ export const OpenUITextPart = React.memo(function OpenUITextPart({
 
   if (!hasOpenUI) {
     return (
-      <div className="max-w-[78ch] leading-relaxed">
+      <div className="leading-relaxed">
         <MarkdownContent content={displayText} />
       </div>
     );
@@ -81,7 +81,7 @@ export const OpenUITextPart = React.memo(function OpenUITextPart({
             return (
               <div
                 key={`${branchState.messageId}-md-${idx}`}
-                className="max-w-[78ch] leading-relaxed"
+                className="leading-relaxed"
               >
                 <MarkdownContent content={seg.text} />
               </div>

@@ -1,3 +1,4 @@
+import { readOrganization, type Organization } from "./conversation.ts";
 import { chatModelReason, eligibleChatModels, resolveSelection, type ChatCatalogItem } from "./selection.ts";
 
 // 无渠道的 auto 表示系统路由。目录行始终绑定渠道，包括供应商自己的 auto。
@@ -5,6 +6,7 @@ export type ModelChoice = { id: string; provider?: string };
 export type Requirements = { images: boolean; tools: boolean };
 export type ModelRow = ChatCatalogItem & { ambiguous?: boolean; kind?: "custom" | "image" | "audio" | "legacy" };
 export type ModelPreferences = {
+  organization: Organization;
   favorites: string[];
   recent: string[];
   hidden: string[];
@@ -39,6 +41,7 @@ export function parsePreferences(raw: string | null): ModelPreferences {
   try { data = JSON.parse(raw || "{}") || {}; } catch { /* 损坏的偏好不影响输入和发送 */ }
   const choice = data.defaultChoice;
   return {
+    organization: readOrganization(data.organization),
     favorites: stringList(data.favorites), recent: stringList(data.recent).slice(0, 6),
     hidden: stringList(data.hidden), order: stringList(data.order), excluded: stringList(data.excluded),
     custom: stringList(data.custom),

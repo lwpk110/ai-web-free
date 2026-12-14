@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
-import { fetchChatCatalog, streamChatCompletion } from "../src/api/client.ts";
+import { fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity } from "../src/api/client.ts";
 import { resolveSemanticModelRoute } from "../src/lib/model-router.ts";
 
 import {
   automatic, automaticCandidates, buildRows, checkSelection, consumeChoice, effectiveChoice,
   loadPreferences, modelGroups, modelKey, parsePreferences, preferenceKey, withRecent,
 } from "../src/lib/chat/modelPreferences.ts";
+
+import {
+  commandAt, moveThread, readOrganization, reorderFolders, textReference, timeGroup,
+} from "../src/lib/chat/conversation.ts";
 
 test("本次覆盖、会话、预设和全局顺序明确，显式 auto 不被下层覆盖", () => {
   assert.deepEqual(resolveSelection("once", "session", "agent"), { model: "once", source: "override", autoSwitchModel: false });
@@ -210,4 +214,83 @@ test("历史记录采用响应回报的执行模型，缺省时由适配器使�
   ));
   await streamChatCompletion({ ...request, onModel: id => model = id });
   assert.equal(model, "reported");
+});
+
+test("旧偏好自动补齐个人会话组织，损坏条目不会导致会话重复或消失", () => {
+  const empty = { collapsed: false, recentAgents: [], folders: [], starred: [] };
+  assert.deepEqual(parsePreferences('{"favorites":["a"]}').organization, empty);
+  assert.deepEqual(readOrganization({ folders: false, collapsed: "yes" }), empty);
+  const prefs = readOrganization({
+    collapsed: true, recentAgents: ["a", 3, "a", "b", "c", "d", "e"], starred: ["id", "id"],
+    folders: [null, { id: "1", name: "  项目一 ", threads: ["t", "t"] },
+      { id: "2", name: "项目二", threads: ["t", "u"] }, { id: "1", name: "重复" }],
+  });
+  assert.deepEqual(prefs, { collapsed: true, recentAgents: ["a", "b", "c", "d"], starred: ["id"],
+    folders: [{ id: "1", name: "项目一", threads: ["t"] }, { id: "2", name: "项目二", threads: ["u"] }] });
+  assert.deepEqual(parsePreferences(JSON.stringify({ organization: prefs })).organization, prefs);
+});
+
+test("移动会话和调整项目顺序不改原数据，移出项目保留会话", () => {
+  const folders = [{ id: "1", name: "一", threads: ["t"] }, { id: "2", name: "二", threads: ["u"] }];
+  const moved = moveThread(folders, "t", "2");
+  assert.deepEqual(moved.map(f => f.threads), [[], ["t", "u"]]);
+  assert.deepEqual(folders[0].threads, ["t"]);
+  assert.deepEqual(moveThread(moved, "t", "").map(f => f.threads), [[], ["u"]]);
+  assert.equal(moveThread(folders, "t", "missing"), folders);
+  assert.deepEqual(reorderFolders(moved, "2", "1").map(f => f.id), ["2", "1"]);
+  assert.equal(reorderFolders(moved, "missing", "1"), moved);
+});
+
+test("按本地日期分组，跨月及缺失时间均有归属", () => {
+  const now = new Date(2026, 2, 1, 2);
+  const cases = [[0, "今天"], [1, "昨天"], [2, "过去 7 天"], [7, "过去 7 天"], [8, "更早"]];
+  for (const [age, label] of cases) assert.equal(timeGroup(new Date(2026, 2, 1 - age), now), label);
+  assert.equal(timeGroup(new Date(NaN), now), "更早");
+});
+
+test("命令仅匹配开头，引用支持中文及光标中段，保留邮件和一般文本", () => {
+  assert.deepEqual(commandAt("/op", 3), { token: "/op", start: 0, end: 3 });
+  assert.deepEqual(commandAt("检查@历史内容", 5), { token: "@历史", start: 2, end: 5 });
+  for (const text of ["test@example.org", "/fix ", "a /fix", "https://example.org", "没有命令", "x".repeat(50000)]) {
+    assert.equal(commandAt(text, text.length), undefined);
+  }
+  const ref = textReference("会话", "周报", "  本周摘要 ");
+  assert.equal(ref.contentType, "text/plain");
+  assert.deepEqual(ref.content, [{ type: "text", text: "【引用会话 · 周报】\n本周摘要" }]);
+  assert.equal(textReference("资产", "空", " "), undefined);
+});
+
+test("只采用服务实际报告的正整数输入量，包括 finish_reason 后的 usage 帧", async t => {
+  const values = [];
+  const send = () => streamChatCompletion({ ...request, onPromptTokens: tokens => values.push(tokens) });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(
+    frame + 'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"usage":{"prompt_tokens":320}}\n\ndata: [DONE]\n\n'
+  ));
+  await send();
+  for (const prompt_tokens of [0, null, "20", 2.5, 65]) {
+    fetch.mock.mockImplementation(async () => Response.json({
+      choices: [{ message: { content: "回答" } }], usage: { prompt_tokens },
+    }));
+    await send();
+  }
+  assert.deepEqual(values, [320, 65]);
+});
+
+test("同页面切换管理身份时通知 Chat，取消订阅后不再回调", t => {
+  const previous = globalThis.window;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const store = new Map();
+  globalThis.window = { sessionStorage: {
+    getItem: key => store.get(key), setItem: (key, value) => store.set(key, value), removeItem: key => store.delete(key),
+  } };
+  const seen = [];
+  const stop = subscribeAdminIdentity(() => seen.push(getStoredAdminToken()));
+  setStoredAdminToken("  test-space-A  ");
+  setStoredAdminToken("");
+  stop();
+  setStoredAdminToken("test-space-B");
+  assert.deepEqual(seen, ["test-space-A", ""]);
 });

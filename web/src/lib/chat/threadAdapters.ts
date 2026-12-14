@@ -111,6 +111,7 @@ function serializeHistoryItem(item: ExportedMessageRepositoryItem): ServerChatMe
     openuiMode: Boolean(customMeta.openuiMode),
     skill: customMeta.skill,
     latencyMs: customMeta.latencyMs,
+    tokensPrompt: customMeta.promptTokens,
     timestamp: message.createdAt ? message.createdAt.getTime() : Date.now(),
   };
 }
@@ -128,6 +129,7 @@ function deserializeServerMessage(rec: ServerChatMessage): ExportedMessageReposi
     ...parsedMeta,
     custom: {
       ...existingCustom,
+      ...(rec.tokens_prompt ? { promptTokens: rec.tokens_prompt } : {}),
       ...(rec.model ? { model: rec.model } : {}),
       ...(rec.openui_mode !== undefined ? { openuiMode: rec.openui_mode } : {}),
       ...(rec.skill ? { skill: rec.skill } : {}),
@@ -187,7 +189,8 @@ function deserializeServerMessage(rec: ServerChatMessage): ExportedMessageReposi
 }
 
 export function createBackendHistoryAdapter(
-  getAui: () => ReturnType<typeof useAui>
+  getAui: () => ReturnType<typeof useAui>,
+  onLoad?: BackendThreadListAdapterOptions["onHistoryLoad"]
 ): ThreadHistoryAdapter {
   const upsert = async (item: ExportedMessageRepositoryItem, moveHead: boolean) => {
     const aui = getAui();
@@ -207,6 +210,7 @@ export function createBackendHistoryAdapter(
       }
       try {
         const detail = await fetchServerConversationDetail(remoteId);
+        onLoad?.(remoteId, true);
         const items = (detail.messages || []).map(deserializeServerMessage);
         const headId =
           detail.conversation?.head_message_id ||
@@ -216,6 +220,7 @@ export function createBackendHistoryAdapter(
           messages: items,
         };
       } catch (err) {
+        onLoad?.(remoteId, false);
         console.warn("[ChatHistoryAdapter] Failed to load server conversation:", err);
         return { messages: [] };
       }
@@ -249,6 +254,7 @@ export function createBackendHistoryAdapter(
 export interface BackendThreadListAdapterOptions {
   getDefaultModel: () => string;
   onThreadsChanged?: () => void;
+  onHistoryLoad?: (remoteId: string, ok: boolean) => void;
 }
 
 export function createBackendThreadListAdapter(
@@ -263,20 +269,20 @@ export function createBackendThreadListAdapter(
       });
       return useMemo(
         () => ({
-          history: createBackendHistoryAdapter(() => auiRef.current),
+          history: createBackendHistoryAdapter(() => auiRef.current, options.onHistoryLoad),
         }),
         []
       );
     },
 
-    async list() {
-      const [regularRes, archivedRes] = await Promise.all([
-        fetchServerConversations(1, 100, "", false).catch(() => ({ conversations: [] })),
-        fetchServerConversations(1, 50, "", true).catch(() => ({ conversations: [] })),
-      ]);
-      const all = [...(regularRes.conversations || []), ...(archivedRes.conversations || [])];
+    async list({ after } = {}) {
+      const page = Number(after || 1);
+      const limit = 100;
+      const pages = await Promise.all([false, true].map(archived =>
+        fetchServerConversations(page, limit, "", archived)));
       return {
-        threads: all.map(toRemoteThreadMetadata),
+        threads: pages.flatMap(result => (result.conversations || []).map(toRemoteThreadMetadata)),
+        nextCursor: pages.some(result => result.total > page * limit) ? String(page + 1) : undefined,
       };
     },
 

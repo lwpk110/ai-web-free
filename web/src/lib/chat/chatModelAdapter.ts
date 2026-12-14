@@ -56,6 +56,7 @@ export interface ChatRuntimeConfig {
 }
 
 export interface ChatMessageCustomMeta {
+  promptTokens?: number;
   requestId?: string;
   retryChoice?: ModelChoice;
   onceToken?: string;
@@ -1147,10 +1148,12 @@ export function createChatModelAdapter(
       };
 
       let requestId: string | undefined;
+      let promptTokens: number | undefined;
       const runPromise = streamChatCompletion({
         source: customRun.overrideChoice ? "override" : cfg.source || "global",
         mode: automatic ? "auto" : "fixed",
         onModel: (id) => { reportedModel = id; },
+        onPromptTokens: (value) => { promptTokens = value; },
         onRequestId: (id) => { requestId = id; },
         messages: requestMessages,
         model: activeChatModel,
@@ -1257,7 +1260,7 @@ export function createChatModelAdapter(
         metadata: {
           custom: {
             ...retryMeta, model: reportedModel,
-            requestId,
+            requestId, promptTokens,
             openuiMode: detectedOpenUI,
             skill: effectiveSkill,
             latencyMs: elapsedMs,
