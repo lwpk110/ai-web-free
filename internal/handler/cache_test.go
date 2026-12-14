@@ -35,3 +35,14 @@ func TestCacheTrackerEmptyInputIsNoop(t *testing.T) {
 		t.Fatalf("expected zero cache for empty input, got cached=%d written=%d", cached, written)
 	}
 }
+
+func TestCacheTrackerSeparatesWorkspaces(t *testing.T) {
+	ct := &cacheTracker{seen: make(map[string]time.Time), ttl: time.Minute}
+	ct.record("a", "system", "private")
+	if written, cached := ct.record("b", "system", "private"); written == 0 || cached != 0 {
+		t.Fatal("跨工作空间命中")
+	}
+	if _, ok := ct.seen["input:private"]; ok {
+		t.Fatal("不应保存正文")
+	}
+}

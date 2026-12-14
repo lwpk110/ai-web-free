@@ -203,3 +203,30 @@ func assertCompletedChatStream(t *testing.T, output, wantText, wantReason string
 		t.Fatalf("text=%q terminals=%d DONE=%d; want %q, 1, 1", text.String(), terminals, done, wantText)
 	}
 }
+
+func TestChatStrictStreamTermination(t *testing.T) {
+	frame := `data: {"conversation_id":"test","message":{"id":"msg","author":{"role":"assistant"},"recipient":"all","content":{"content_type":"text","parts":["hello"]},"end_turn":false,"metadata":{"message_type":"next"}}}` + "\n\n"
+	for _, tc := range []struct {
+		name, body string
+		success    bool
+		count      int
+	}{
+		{"done", frame + "data: [DONE]", true, 1},
+		{"end_turn", strings.Replace(frame, "false", "true", 1), true, 1},
+		{"partial", frame, false, 1},
+		{"late_error", frame + "data: {\"error\":{\"message\":\"private\"}}\n\ndata: [DONE]\n", false, 1},
+		{"event_error", frame + "event: error\n\n", false, 1},
+		{"empty", "data: [DONE]\n", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))}
+			count := 0
+			got := HandlerDetailedWithOptions(c, resp, nil, nil, "request", chatGPTRequestForTest(), true, "auto", HandlerDetailedOptions{StrictStream: true, OnFirstToken: func() { count++ }})
+			if (got.Err == nil) != tc.success || count != tc.count || (tc.success && got.Text != "hello") || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("text=%q err=%v first=%d output=%s", got.Text, got.Err, count, w.Body.String())
+			}
+		})
+	}
+}

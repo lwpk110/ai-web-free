@@ -582,16 +582,24 @@ func (p *Pool) runHealthCheck(renew TokenRenewer) {
 // 命中已有临时账号:刷新 LastUsed;未命中:用 fingerprint 创建新的,绑代理、随机 UA、InitClient。
 // 池里池外都查(为了去重)。
 func (p *Pool) GetOrCreateTempAccount(token, userAgent string, proxyURL string) *Account {
+	return p.TempAccountInWorkspace(token, userAgent, proxyURL, "")
+}
+
+// TempAccountInWorkspace 避免并发请求在共享对象上改写其他工作空间的身份。
+func (p *Pool) TempAccountInWorkspace(token, userAgent, proxyURL, workspace string) *Account {
 	tokenHash := tokenHashOf(token)
+	if workspace != "" {
+		tokenHash += ":" + tokenHashOf(workspace)
+	}
 
 	// 1) 查已有 (命中的同时刷新 LastUsed)
-	p.tempMu.RLock()
+	p.tempMu.Lock()
 	if existing, ok := p.temporary[tokenHash]; ok {
-		p.tempMu.RUnlock()
 		existing.LastUsed = time.Now()
+		p.tempMu.Unlock()
 		return existing
 	}
-	p.tempMu.RUnlock()
+	p.tempMu.Unlock()
 
 	// 2) 没命中,创建一个
 	fp := BrowserFingerprint{
@@ -613,6 +621,7 @@ func (p *Pool) GetOrCreateTempAccount(token, userAgent string, proxyURL string) 
 
 	acct := NewAccount(uuid.NewString(), TypeFree, token)
 	acct.ChatGPTAccountID = chatGPTID
+	acct.TeamUserID = workspace
 	acct.Fingerprint = fp
 	acct.Proxy = proxyURL
 	acct.Status = StatusActive
@@ -624,8 +633,8 @@ func (p *Pool) GetOrCreateTempAccount(token, userAgent string, proxyURL string) 
 	// 3) 放入 map (可能有并发竞争,后写覆盖先写,反正同一个 token 效果一样)
 	p.tempMu.Lock()
 	if existing, ok := p.temporary[tokenHash]; ok {
-		p.tempMu.Unlock()
 		existing.LastUsed = time.Now()
+		p.tempMu.Unlock()
 		return existing
 	}
 	p.temporary[tokenHash] = acct

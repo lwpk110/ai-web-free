@@ -222,6 +222,10 @@ func (rt *GatewayRuntime) RunWithFailover(
 	attempts := 0
 
 	for i := 0; i < maxAttempts; i++ {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			lastErr = c.Request.Context().Err()
+			break
+		}
 		acct, acqStatus, acqErr := resolveAccountForCapability(c, pool, cfg, opts.NeedsPaid, opts.Capability, excluded)
 		if acqErr != nil || acct == nil {
 			if i == 0 {
@@ -239,6 +243,18 @@ func (rt *GatewayRuntime) RunWithFailover(
 
 		attemptStart := time.Now()
 		out := fn(acct, client)
+		if tr := chatTraceFor(c); tr != nil {
+			status := out.StatusCode
+			if out.Response != nil {
+				status = out.Response.StatusCode
+				out.StatusCode = status
+			}
+			tr.route.Attempts = append(tr.route.Attempts, status)
+			if c.Request.Context().Err() != nil {
+				lastOut, lastErr = out, c.Request.Context().Err()
+				break
+			}
+		}
 
 		httpOK := out.Response == nil || out.Response.StatusCode == http.StatusOK
 		if out.Err == nil && httpOK {
@@ -309,7 +325,7 @@ func (rt *GatewayRuntime) RunWithFailover(
 			lastErr = errors.New(errMsg)
 		}
 
-		if kind == failFatal || !canRetryPool || i+1 >= maxAttempts {
+		if kind == failFatal || !canRetryPool || i+1 >= maxAttempts || (c != nil && c.Writer != nil && c.Writer.Written()) {
 			break
 		}
 		if out.WSConn != nil {

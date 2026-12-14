@@ -10,6 +10,20 @@ import (
 	"time"
 )
 
+// ChatRoute 仅存枚举、时间、HTTP 状态和已知模型标识，禁止附加原始请求或上游错误。
+type ChatRoute struct {
+	Source       string         `json:"source"`
+	Mode         string         `json:"mode"`
+	Provider     string         `json:"provider,omitempty"`
+	Selected     string         `json:"selected_model,omitempty"`
+	Actual       string         `json:"actual_model,omitempty"`
+	Availability string         `json:"availability,omitempty"`
+	Excluded     map[string]int `json:"excluded,omitempty"`
+	Attempts     []int          `json:"attempts,omitempty"`
+	FirstTokenMs *int64         `json:"first_token_ms,omitempty"`
+	Result       string         `json:"result"`
+}
+
 // Entry 表示网关内记录的一条请求追踪或号池运维事件。
 type Entry struct {
 	ID            string `json:"id"`
@@ -27,6 +41,7 @@ type Entry struct {
 	AttemptCount  int    `json:"attempt_count,omitempty"`
 	Error         string `json:"error,omitempty"`
 	Note          string `json:"note,omitempty"`
+	Route         *ChatRoute `json:"route,omitempty"`
 }
 
 // Summary 汇总当前缓冲内的请求统计与自愈情况。

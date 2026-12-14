@@ -999,7 +999,7 @@ func (p *GrokProvider) leaseGrokAccount(excludedIDs map[string]bool, model strin
 			return false
 		}
 		// 若已有明确凭据失效错误记录且未更换新 Cookie，自动置为 expired 并跳过
-		if strings.Contains(a.LastError, "401") || strings.Contains(a.LastError, "失效") || strings.Contains(a.LastError, "Invalid credentials") {
+		if invalidGrokAccount(a) {
 			a.Status = accounts.StatusExpired
 			return false
 		}
@@ -2314,8 +2314,27 @@ func (p *GrokProvider) UpdateAccountRemark(id, remark string) (map[string]interf
 
 // ChatCompletion 对话实现（支持流式 SSE、完整文本与多账号容灾轮转）
 func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialtypes.APIRequest) (<-chan string, func(), error) {
+	result, err := p.chatCompletion(ctx, originalReq, false)
+	return result.TokenChan, result.Cancel, err
+}
+
+type GrokChatResult struct {
+	TokenChan  <-chan string
+	Done       <-chan error
+	Cancel     func()
+	Model      string
+	StatusCode int
+	Statuses   []int
+}
+
+func (p *GrokProvider) ChatCompletionDetailed(ctx context.Context, req officialtypes.APIRequest) (GrokChatResult, error) {
+	return p.chatCompletion(ctx, req, true)
+}
+
+func (p *GrokProvider) chatCompletion(ctx context.Context, originalReq officialtypes.APIRequest, strict bool) (GrokChatResult, error) {
 	upstreamModel, modelMode := p.resolveUpstreamModel(ctx, originalReq.Model, false)
 
+	result := GrokChatResult{Model: upstreamModel}
 	// 拼接提示词
 	var promptBuilder strings.Builder
 	for _, m := range originalReq.Messages {
@@ -2344,7 +2363,7 @@ func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialt
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, err
+		return result, err
 	}
 
 	excluded := make(map[string]bool)
@@ -2388,6 +2407,11 @@ func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialt
 			req.Header.Set("Accept", "text/event-stream")
 			return req, nil
 		})
+		result.StatusCode = 0
+		if resp != nil {
+			result.StatusCode = resp.StatusCode
+		}
+		result.Statuses = append(result.Statuses, result.StatusCode)
 		if reqErr != nil {
 			p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, 0, reqErr.Error())
 			lastErr = reqErr
@@ -2432,61 +2456,106 @@ func (p *GrokProvider) ChatCompletion(ctx context.Context, originalReq officialt
 		}
 
 		tokenChan := make(chan string, 100)
-		cancel := func() {
-			_ = resp.Body.Close()
-		}
-
-		go func(accountID, modelScope string, respBody io.ReadCloser) {
+		done := make(chan error, 1)
+		streamCtx, stop := context.WithCancel(ctx)
+		result.TokenChan, result.Done = tokenChan, done
+		result.Cancel = func() { stop(); _ = resp.Body.Close() }
+		go func() {
+			defer stop()
 			defer close(tokenChan)
-			defer respBody.Close()
-
-			scanner := bufio.NewScanner(respBody)
-			// Grok 可能输出很长的 JSON 行
-			buf := make([]byte, 64*1024)
-			scanner.Buffer(buf, 1024*1024)
-
-			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-				if line == "" {
-					continue
-				}
-				if strings.HasPrefix(line, "data: ") {
-					line = strings.TrimPrefix(line, "data: ")
-				}
-
-				// 解析 Grok 响应行
-				var parsed struct {
-					Token  string `json:"token"`
-					Result struct {
-						Response struct {
-							Token string `json:"token"`
-						} `json:"response"`
-					} `json:"result"`
-				}
-				if err := json.Unmarshal([]byte(line), &parsed); err == nil {
-					delta := parsed.Token
-					if delta == "" {
-						delta = parsed.Result.Response.Token
-					}
-					if delta != "" {
-						select {
-						case tokenChan <- delta:
-						case <-ctx.Done():
-							return
-						}
-					}
+			defer resp.Body.Close()
+			err := readGrokTokens(streamCtx, resp.Body, tokenChan, strict)
+			if streamCtx.Err() == nil {
+				if err == nil {
+					p.reportOutcomeForModelByID(lease.ID, upstreamModel, true, 200, "")
+				} else {
+					p.reportOutcomeForModelByID(lease.ID, upstreamModel, false, 502, "stream_error")
 				}
 			}
-			p.reportOutcomeForModelByID(accountID, modelScope, true, 200, "")
-		}(lease.ID, upstreamModel, resp.Body)
-
-		return tokenChan, cancel, nil
+			done <- err
+			close(done)
+		}()
+		return result, nil
 	}
-
 	if lastErr == nil {
 		lastErr = ErrNoGrokAccountAvailable
 	}
-	return nil, nil, lastErr
+	return result, lastErr
+}
+
+// SSE 需要终止信号。原生 NDJSON 没有 [DONE]，只能在完整 JSON 行之后接受正常 EOF。
+func readGrokTokens(ctx context.Context, body io.Reader, tokens chan<- string, strict bool) error {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var sse, received bool
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			if strings.TrimSpace(strings.TrimPrefix(line, "event:")) == "error" {
+				return errors.New("upstream stream error")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			sse = true
+			line = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		}
+		if line == "[DONE]" {
+			if !received {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		var parsed struct {
+			Token  string `json:"token"`
+			Error  any    `json:"error"`
+			Result struct {
+				Error    any `json:"error"`
+				Response struct {
+					Token         string          `json:"token"`
+					Error         any             `json:"error"`
+					ModelResponse json.RawMessage `json:"modelResponse"`
+				} `json:"response"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &parsed); err != nil {
+			if strict {
+				return io.ErrUnexpectedEOF
+			}
+			continue
+		}
+		if parsed.Error != nil || parsed.Result.Error != nil || parsed.Result.Response.Error != nil {
+			return errors.New("upstream stream error")
+		}
+		delta := parsed.Token
+		if delta == "" {
+			delta = parsed.Result.Response.Token
+		}
+		if delta != "" {
+			select {
+			case tokens <- delta:
+				received = true
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if received && len(parsed.Result.Response.ModelResponse) > 0 && string(parsed.Result.Response.ModelResponse) != "null" {
+			return nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !received || strict && sse {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 // GrokImageItem 单张生成的图像元数据。
