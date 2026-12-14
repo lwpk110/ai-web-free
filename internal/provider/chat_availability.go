@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,4 +60,39 @@ func (p *GrokProvider) ChatModelState(model string) (string, string) {
 
 func invalidGrokAccount(a *grokAccount) bool {
 	return strings.Contains(a.LastError, "401") || strings.Contains(a.LastError, "失效") || strings.Contains(a.LastError, "Invalid credentials")
+}
+
+type singleChatAttemptKey struct{}
+
+// 上层已分配预算时限制插件只尝试一次。由请求处理协程在读取响应头后同步记录退避，
+// 不向客户端转发供应商的原始响应头。
+type ChatAttempt struct {
+	RetryAfter   string
+	InvalidDelay bool
+}
+
+func WithSingleChatAttempt(ctx context.Context, attempt *ChatAttempt) context.Context {
+	return context.WithValue(ctx, singleChatAttemptKey{}, attempt)
+}
+
+func RecordChatRetryAfter(ctx context.Context, value string) {
+	attempt, _ := ctx.Value(singleChatAttemptKey{}).(*ChatAttempt)
+	if attempt == nil || value == "" {
+		return
+	}
+	if secs, err := strconv.ParseUint(value, 10, 32); err == nil {
+		attempt.RetryAfter = strconv.FormatUint(secs, 10)
+	} else if date, err := http.ParseTime(value); err == nil {
+		attempt.RetryAfter = date.UTC().Format(http.TimeFormat)
+	} else {
+		// 非法退避值应阻止本次自动恢复。
+		attempt.InvalidDelay = true
+	}
+}
+
+func chatAttemptLimit(ctx context.Context, fallback int) int {
+	if ctx.Value(singleChatAttemptKey{}) != nil {
+		return 1
+	}
+	return fallback
 }

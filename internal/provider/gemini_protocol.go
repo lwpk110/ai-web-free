@@ -90,6 +90,7 @@ func (p *GeminiProvider) fetchGeminiPageContext(ctx context.Context, acct *gemin
 	if err != nil {
 		return geminiPageContext{}, 0, err
 	}
+	RecordChatRetryAfter(ctx, resp.Header.Get("Retry-After"))
 	defer resp.Body.Close()
 
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -852,6 +853,7 @@ func (p *GeminiProvider) executeGeminiStreamGenerate(
 	if err != nil {
 		return parsedGeminiFrame{}, 0, err
 	}
+	RecordChatRetryAfter(ctx, resp.Header.Get("Retry-After"))
 	defer resp.Body.Close()
 
 	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -912,7 +914,8 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 	var statuses []int
 	attempts := 0
 
-	for attempt := 1; attempt <= 3; attempt++ {
+	limit := chatAttemptLimit(ctx, 3)
+	for attempt := 1; attempt <= limit; attempt++ {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
 			break

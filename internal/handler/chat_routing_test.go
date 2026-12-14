@@ -19,6 +19,7 @@ import (
 	"ai-web-free/internal/db"
 	"ai-web-free/internal/gatewaykeys"
 	"ai-web-free/internal/provider"
+	officialtypes "ai-web-free/typings/official"
 
 	"github.com/gin-gonic/gin"
 )
@@ -322,5 +323,80 @@ func TestChatUnknownNotAutomaticOrLogged(t *testing.T) {
 	entries, _ := log.Query("all", "", 2)
 	if w.Code != 400 || len(entries) != 2 || entries[0].Model != "[custom]" || entries[0].Error != "tools_unsupported" {
 		t.Fatal(entries, w.Body.String())
+	}
+}
+
+func TestChatRecoveryContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, flag, code string
+		status                 int
+		allow                  bool
+	}{
+		{"temporary", "auto", "single", "upstream_error", 503, true},
+		{"legacy", "auto", "", "upstream_error", 503, false},
+		{"fixed", "fixed", "single", "upstream_error", 503, false},
+		{"unauthorized", "auto", "single", "upstream_error", 401, false},
+		{"rate-limit", "auto", "single", "rate_limited", 429, false},
+		{"model-limit", "auto", "single", "model_cooldown", 429, true},
+		{"timeout", "auto", "single", "first_token_timeout", 504, true},
+		{"bad-context", "auto", "single", "context_exceeded", 400, false},
+		{"late", "auto", "single", "stream_error", 502, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			c.Request.Header.Set("X-Chat-Mode", tc.mode)
+			c.Request.Header.Set("X-Chat-Recovery", tc.flag)
+			tr := beginChat(c, nil)
+			defer tr.finish(c, nil)
+			tr.recovery = tr.singleAttempt
+			tr.route.Attempts = []int{tc.status}
+			failChat(c, tc.status, tc.code)
+			if strings.Contains(w.Body.String(), `"retryable":true`) != tc.allow {
+				t.Fatal(w.Body.String())
+			}
+			tr.firstToken()
+			if tr.canRecover(tc.status, tc.code) {
+				t.Fatal("已收到首字，不能再试")
+			}
+		})
+	}
+}
+
+func TestChatRecoveryOnlyForPlainText(t *testing.T) {
+	for _, body := range []string{
+		`{"messages":[{"role":"tool","content":"result"}]}`,
+		`{"messages":[{"role":"assistant","tool_calls":[{"id":"call"}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]}]}`,
+		`{"tools":[{"type":"function","function":{"name":"save"}}]}`,
+	} {
+		var req officialtypes.APIRequest
+		if err := json.Unmarshal([]byte(body), &req); err != nil || plainChatRequest(req) {
+			t.Fatalf("不可重放的请求 %s: %v", body, err)
+		}
+	}
+}
+
+func TestChatRecoveryNoNestedAttempts(t *testing.T) {
+	isolateChatProvider(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "9")
+		w.WriteHeader(503)
+	}))
+	defer server.Close()
+	reg := provider.NewRegistry()
+	g := provider.NewGrokProvider(nil, server.URL, "", accounts.PoolPolicy{})
+	g.AddAccounts([]string{"sso=synthetic-one", "sso=synthetic-two"}, false)
+	reg.Register(g)
+	r, log := chatTestRouter(accounts.NewPool(nil), &config.Config{StreamMode: true}, reg, nil)
+	w := chatRequest(r, `{"model":"grok","stream":true,"messages":[{"role":"user","content":"hello"}]}`,
+		"X-Chat-Mode", "auto", "X-Chat-Recovery", "single")
+	entries, _ := log.Query("all", "", 1)
+	if w.Code != 503 || w.Header().Get("Retry-After") != "9" || !strings.Contains(w.Body.String(), `"retryable":true`) ||
+		calls.Load() != 1 || len(entries) != 1 || entries[0].AttemptCount != 1 {
+		t.Fatalf("calls=%d, status=%d body=%s", calls.Load(), w.Code, w.Body.String())
 	}
 }

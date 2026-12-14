@@ -82,7 +82,7 @@ func (h *ChatHandler) runChatAttemptWithFailover(
 ) (FailoverResult, error) {
 	rt := h.ensureRuntime()
 	maxAttempts := 0
-	if chatTraceFor(c) != nil && (needsPaid || len(originalRequest.Tools) > 0) {
+	if tr := chatTraceFor(c); tr != nil && (tr.singleAttempt || needsPaid || len(originalRequest.Tools) > 0) {
 		// 附件上传和工具请求可能产生副作用，禁止在不确定的失败后重放。
 		maxAttempts = 1
 	}
@@ -176,6 +176,7 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		return
 	}
 
+	tr.recovery = tr.singleAttempt && plainChatRequest(original_request)
 	if original_request.ToolChoice.IsForcedNone() {
 		original_request.Tools = nil
 	}
@@ -245,6 +246,7 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 	res, err := h.runChatAttemptWithFailover(c, original_request, nil, original_request.Stream, needPaid, accounts.CapChat.Name, reqModel)
 	if err != nil {
 		if res.Outcome.Response != nil {
+			provider.RecordChatRetryAfter(c.Request.Context(), res.Outcome.Response.Header.Get("Retry-After"))
 			res.Outcome.Response.Body.Close()
 		}
 		if res.Outcome.WSConn != nil {
