@@ -56,6 +56,7 @@ import {
 import {
   deleteServerChatPreset,
   fetchServerChatPresets,
+  fetchChatCatalog,
   importServerConversations,
   saveServerChatPreset,
   searchServerChat,
@@ -77,6 +78,7 @@ import {
   consumePendingChatRemix,
   type PendingChatRemix,
 } from "../../lib/chatRemixBridge";
+import { chatModelLabel, resolveSelection } from "../../lib/chat/selection";
 import { createChatAttachmentAdapter } from "../../lib/chat/attachments";
 import {
   createChatModelAdapter,
@@ -87,14 +89,10 @@ import { createBackendThreadListAdapter } from "../../lib/chat/threadAdapters";
 import { dispatchDramaCanvas } from "../../lib/dramaCanvasBridge";
 import {
   getGlobalAudioModels,
-  getGlobalChatModels,
   getGlobalImageModels,
   useModelsCatalog,
 } from "../../lib/models";
-import {
-  DEFAULT_IMAGE_MODELS,
-  DEFAULT_TTS_MODELS,
-} from "../../lib/model-router";
+import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
 
@@ -102,9 +100,9 @@ const CHAT_MODEL_STORAGE_KEY = "ai_web_free_chat_model";
 
 function getStoredChatModel(): string {
   try {
-    return window.sessionStorage.getItem(CHAT_MODEL_STORAGE_KEY) || "gpt-5-6";
+    return window.sessionStorage.getItem(CHAT_MODEL_STORAGE_KEY) || "auto";
   } catch {
-    return "gpt-5-6";
+    return "auto";
   }
 }
 
@@ -743,7 +741,20 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [presets, setPresets] = useState<ServerChatPreset[]>([]);
-  const [activePresetId, setActivePresetId] = useState<string>("");
+  const threadId = useAuiState((s) => s.threadListItem.id);
+  const sessionModel = useAuiState((s) => s.threadListItem.custom?.model);
+  const presetId = useAuiState((s) => s.threadListItem.custom?.presetId);
+  const activePresetId = typeof presetId === "string" ? presetId : "";
+  const activePreset = presets.find((p) => p.id === activePresetId);
+  const selectModel = (model: string) => {
+    const item = aui.threadListItem();
+    item.updateCustom({ ...item.getState().custom, model });
+  };
+  useEffect(() => {
+    const selection = resolveSelection(undefined, typeof sessionModel === "string" ? sessionModel : undefined,
+      activePreset?.default_model, getStoredChatModel());
+    onUpdateConfig((prev) => ({ ...prev, ...selection, systemPrompt: activePreset?.system_prompt }));
+  }, [threadId, sessionModel, activePresetId, activePreset, onUpdateConfig]);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetPrompt, setNewPresetPrompt] = useState("");
@@ -876,16 +887,8 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   }, [searchQuery, showSearchModal]);
 
   const handleSelectPreset = (presetId: string) => {
-    setActivePresetId(presetId);
-    const found = presets.find((p) => p.id === presetId);
-    onUpdateConfig((prev) => ({
-      ...prev,
-      systemPrompt: found ? found.system_prompt : undefined,
-      model:
-        found?.default_model && found.default_model !== "auto"
-          ? found.default_model
-          : prev.model,
-    }));
+    const item = aui.threadListItem();
+    item.updateCustom({ ...item.getState().custom, presetId });
   };
 
   const handleSaveCustomPreset = async (e: React.FormEvent) => {
@@ -898,8 +901,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         default_model: config.model,
       });
       setPresets((prev) => [...prev, saved]);
-      setActivePresetId(saved.id);
-      onUpdateConfig((prev) => ({ ...prev, systemPrompt: saved.system_prompt }));
+      handleSelectPreset(saved.id);
       setNewPresetName("");
       setNewPresetPrompt("");
       setShowPresetModal(false);
@@ -961,17 +963,13 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     const trimmed = customModelInput.trim();
     if (!trimmed) return;
     onAddCustomModel(trimmed);
-    try {
-      window.sessionStorage.setItem(CHAT_MODEL_STORAGE_KEY, trimmed);
-    } catch {}
-    onUpdateConfig((prev) => ({ ...prev, model: trimmed }));
+    selectModel(trimmed);
     setCustomModelInput("");
     setShowCustomModelModal(false);
   };
 
-  const chatModelsList = useMemo(() => {
-    return config.availableChatModels.filter((m) => !customModels.includes(m));
-  }, [config.availableChatModels, customModels]);
+  const chatModelsList = config.availableChatModels;
+  const extraModels = customModels.filter((id) => !chatModelsList.includes(id));
 
   const isOrphanModel = useMemo(() => {
     const cur = config.model;
@@ -997,8 +995,11 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       ...config.availableImageModels,
       ...config.availableAudioModels,
     ]);
-    return Array.from(set);
+    return Array.from(set).filter((id) =>
+      !config.catalog?.some((m) => m.id === id && m.availability === "unavailable")
+    );
   }, [
+    config.catalog,
     config.availableChatModels,
     customModels,
     config.availableImageModels,
@@ -1044,10 +1045,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                     setShowCustomModelModal(true);
                     return;
                   }
-                  try {
-                    window.sessionStorage.setItem(CHAT_MODEL_STORAGE_KEY, next);
-                  } catch {}
-                  onUpdateConfig((prev) => ({ ...prev, model: next }));
+                  selectModel(next);
                 }}
                 className="h-7.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 text-xs font-medium z-text outline-none max-w-[175px] cursor-pointer"
                 title="选择主推理模型"
@@ -1058,15 +1056,16 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                   </optgroup>
                 )}
                 <optgroup label="💬 对话模型 (Chat)">
-                  {chatModelsList.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
+                  {chatModelsList.map((m) => {
+                    const item = config.catalog?.find((entry) => entry.id === m);
+                    return <option key={m} value={m} disabled={item?.availability === "unavailable"}>
+                      {item ? chatModelLabel(item) : m}
+                    </option>;
+                  })}
                 </optgroup>
-                {customModels.length > 0 && (
+                {extraModels.length > 0 && (
                   <optgroup label="✨ 自定义模型 (Custom)">
-                    {customModels.map((m) => (
+                    {extraModels.map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
@@ -1128,21 +1127,24 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() =>
-                onUpdateConfig((prev) => ({
-                  ...prev,
-                  autoSwitchModel: !prev.autoSwitchModel,
-                }))
-              }
+              onClick={() => {
+                if (!config.autoSwitchModel) selectModel("auto");
+                else {
+                  const fixed = config.availableChatModels.find((id) => id !== "auto" &&
+                    (!config.catalog || config.catalog.some((m) => m.id === id && m.availability === "available")));
+                  if (fixed) selectModel(fixed);
+                }
+              }}
+              aria-pressed={config.autoSwitchModel}
               className={`h-7.5 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition cursor-pointer ${
                 config.autoSwitchModel
                   ? "z-pill-info"
                   : "z-border z-surface z-text-muted hover:bg-[var(--bg-muted)]"
               }`}
-              title="自然语言自动识别生图/语音/对话意图并切换模型"
+              title={config.autoSwitchModel ? "自动识别意图，选择具体模型可固定" : "已固定模型，点击恢复自动路由"}
             >
               <Wand2 size={12} />
-              <span className="hidden sm:inline">智能路由</span>
+              <span className="hidden sm:inline">{config.autoSwitchModel ? "智能路由" : "已固定"}</span>
             </button>
 
             <button
@@ -1183,7 +1185,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               type="password"
               value={config.apiKey || ""}
               onChange={(e) =>
-                onUpdateConfig((prev) => ({ ...prev, apiKey: e.target.value }))
+                onUpdateConfig((prev) => ({ ...prev, apiKey: e.target.value, catalog: [], availableChatModels: [] }))
               }
               placeholder="若服务端配置了 AUTHORIZATION，可在此填入密钥"
               className="flex-1 rounded-md border z-border bg-[var(--bg-input)] px-2.5 py-1 text-xs z-text outline-none"
@@ -1585,10 +1587,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          try {
-                            window.sessionStorage.setItem(CHAT_MODEL_STORAGE_KEY, cm);
-                          } catch {}
-                          onUpdateConfig((prev) => ({ ...prev, model: cm }));
+                          selectModel(cm);
                           setShowCustomModelModal(false);
                         }}
                         className={`truncate font-mono text-left flex-1 cursor-pointer ${
@@ -1630,17 +1629,12 @@ export interface ChatWorkspaceProps {
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark" }) => {
   const {
-    chatModels,
     imageModels,
     audioModels,
     customModels,
     addCustomModel,
     removeCustomModel,
-  } = useModelsCatalog();
-
-  const availableChatModels = useMemo(() => {
-    return chatModels.map((m) => m.id);
-  }, [chatModels]);
+  } = useModelsCatalog({ autoLoad: false });
 
   const availableImageModels = useMemo(() => {
     return imageModels.map((m) => m.id);
@@ -1651,10 +1645,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
   }, [audioModels]);
 
   const [config, setConfig] = useState<ChatRuntimeConfig>(() => ({
-    model: getStoredChatModel(),
+    ...resolveSelection(undefined, undefined, undefined, getStoredChatModel()),
     openuiMode: true,
-    autoSwitchModel: true,
-    availableChatModels: getGlobalChatModels().map((m) => m.id),
+    catalog: [],
+    availableChatModels: [],
     availableImageModels: getGlobalImageModels().map((m) => m.id),
     availableAudioModels: getGlobalAudioModels().map((m) => m.id),
   }));
@@ -1662,15 +1656,39 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
   useEffect(() => {
     setConfig((prev) => ({
       ...prev,
-      availableChatModels,
       availableImageModels,
       availableAudioModels,
     }));
   }, [
-    availableChatModels.join(","),
     availableImageModels.join(","),
     availableAudioModels.join(","),
   ]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let generation = 0;
+    const refresh = async () => {
+      const current = ++generation;
+      try {
+        const catalog = await fetchChatCatalog(config.apiKey, controller.signal);
+        if (controller.signal.aborted || generation !== current) return;
+        setConfig((prev) => ({ ...prev, catalog, availableChatModels: catalog?.map((m) => m.id) ?? DEFAULT_CHAT_MODELS }));
+      } catch {
+        if (!controller.signal.aborted && generation === current) setConfig((prev) => ({ ...prev, catalog: [], availableChatModels: [] }));
+      }
+    };
+    const timer = window.setTimeout(refresh, config.apiKey ? 350 : 0);
+    window.addEventListener("focus", refresh);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 60_000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(interval);
+    };
+  }, [config.apiKey]);
 
   const configRef = useRef(config);
   configRef.current = config;

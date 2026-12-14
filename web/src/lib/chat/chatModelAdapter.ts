@@ -32,9 +32,12 @@ import {
   type SemanticRouteLLMResult,
 } from "../model-router";
 import { base64ToBlob, saveUnifiedImage, type CopilotSkill } from "../storage";
+import { eligibleChatModels, type ChatCatalogItem, type ChatSource } from "./selection";
 import { sanitizeMessagesForLLM } from "./sanitizer";
 
 export interface ChatRuntimeConfig {
+  source?: ChatSource;
+  catalog?: ChatCatalogItem[];
   model: string;
   openuiMode: boolean;
   autoSwitchModel: boolean;
@@ -46,6 +49,7 @@ export interface ChatRuntimeConfig {
 }
 
 export interface ChatMessageCustomMeta {
+  requestId?: string;
   model?: string;
   openuiMode?: boolean;
   skill?: CopilotSkill;
@@ -351,6 +355,8 @@ async function classifySemanticRouteWithLLM(params: {
         { role: "user", content: params.promptText },
       ],
       model: params.chatModel,
+      source: "classifier",
+      mode: "fixed",
       openuiMode: false,
       apiKey: params.apiKey,
       signal: routeAbort.signal,
@@ -518,8 +524,11 @@ export function createChatModelAdapter(
         cfg.availableImageModels.length > 0 ? cfg.availableImageModels : DEFAULT_IMAGE_MODELS;
       const availableAudioModels =
         cfg.availableAudioModels.length > 0 ? cfg.availableAudioModels : DEFAULT_TTS_MODELS;
-      const availableChatModels =
-        cfg.availableChatModels.length > 0 ? cfg.availableChatModels : ["gpt-5-6", "gpt-4o"];
+      const hasFiles = messages.some((m) => m.role === "user" &&
+        (m.attachments?.length || m.content.some((part) => part.type === "image" || part.type === "file")));
+      const availableChatModels = cfg.catalog
+        ? eligibleChatModels(cfg.catalog, hasFiles)
+        : cfg.availableChatModels;
 
       const startTime = Date.now();
 
@@ -823,9 +832,14 @@ export function createChatModelAdapter(
       }
 
       // 3. 语义多模态路由（图像生成 / 语音合成 / 对话）
-      const hasExplicitModelOverride = Boolean(customRun.overrideModel);
+      const automatic = targetModel === "auto" && (Boolean(customRun.overrideModel) || cfg.autoSwitchModel);
+      const hasExplicitModelOverride = !automatic;
+      // 只在发送前选一次候选，流开始后不做跨模型恢复。
+      const initialModel = automatic && cfg.catalog && !availableChatModels.includes(targetModel)
+        ? availableChatModels[0] || targetModel
+        : targetModel;
       const needsSemanticCheck =
-        cfg.autoSwitchModel &&
+        automatic && !hasFiles && availableChatModels.includes(initialModel) &&
         !rawUserText.trim().startsWith("/") &&
         !hasExplicitModelOverride &&
         userImageUrls.length === 0 &&
@@ -843,13 +857,13 @@ export function createChatModelAdapter(
         isImageModelId(targetModel, availableImageModels) ||
         isTtsModelId(targetModel, availableAudioModels)
           ? availableChatModels[0] || "gpt-5-6"
-          : targetModel;
+          : initialModel;
 
       const route = await resolveSemanticModelRoute({
         promptText: rawUserText,
-        selectedModel: targetModel,
+        selectedModel: initialModel,
         hasExplicitModelOverride,
-        autoSwitchEnabled: cfg.autoSwitchModel,
+        autoSwitchEnabled: automatic && !hasFiles,
         history: historyPlain,
         availableChatModels,
         availableImageModels,
@@ -869,6 +883,7 @@ export function createChatModelAdapter(
           : undefined,
       });
 
+      abortSignal.throwIfAborted();
       // 3a. 生图模态路由
       if (route.modality === "image") {
         const chosenImageModel = route.targetModel;
@@ -1099,7 +1114,11 @@ export function createChatModelAdapter(
         }
       };
 
+      let requestId: string | undefined;
       const runPromise = streamChatCompletion({
+        source: customRun.overrideModel ? "override" : cfg.source || "global",
+        mode: automatic ? "auto" : "fixed",
+        onRequestId: (id) => { requestId = id; },
         messages: requestMessages,
         model: activeChatModel,
         openuiMode: useHeaderFallback,
@@ -1131,6 +1150,7 @@ export function createChatModelAdapter(
             metadata: {
               custom: {
                 model: activeChatModel,
+                requestId,
                 openuiMode: sendOpenUIHeader || containsOpenUIDSL(latestText),
                 skill: effectiveSkill,
               },
@@ -1151,6 +1171,16 @@ export function createChatModelAdapter(
           yield {
             content: [{ type: "text", text: latestText || "" }],
             status: { type: "incomplete", reason: "cancelled" },
+            metadata: { custom: { model: activeChatModel, requestId } },
+          };
+          return;
+        }
+        if (latestText || !automatic || (effectiveSkill !== "diagnose" && effectiveSkill !== "fix")) {
+          const error = streamError instanceof Error ? streamError.message : "对话未完成";
+          yield {
+            content: [{ type: "text", text: [latestText, error].filter(Boolean).join("\n\n") }],
+            status: { type: "incomplete", reason: "error", error },
+            metadata: { custom: { model: activeChatModel, requestId } },
           };
           return;
         }
@@ -1163,9 +1193,10 @@ export function createChatModelAdapter(
             const elapsedMs = Date.now() - startTime;
             yield {
               content: [{ type: "text", text: offlineMarkdown }],
-              status: { type: "complete", reason: "stop" },
+              status: { type: "incomplete", reason: "error", error: errMsg },
               metadata: {
                 custom: {
+                  requestId,
                   model: "offline-diagnostics",
                   openuiMode: true,
                   skill: effectiveSkill,
@@ -1191,6 +1222,7 @@ export function createChatModelAdapter(
         metadata: {
           custom: {
             model: activeChatModel,
+            requestId,
             openuiMode: detectedOpenUI,
             skill: effectiveSkill,
             latencyMs: elapsedMs,
