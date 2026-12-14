@@ -136,7 +136,34 @@ func (p *JimengProvider) reportStatus(idx int, success bool, isCreditExhausted b
 	}
 }
 
+// ImageCapableCount 返回当前可用于生图的即梦活跃账号数。
+func (p *JimengProvider) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.Stats().Active
+}
+
 func (p *JimengProvider) Descriptor() ProviderDescriptor {
+	active := p.Stats().Active
+	var featured []string
+	var imageModels []string
+	if active > 0 {
+		featured = []string{
+			"jimeng-4.5",
+			"jimeng-3.0",
+			"jimeng-video-2.0",
+		}
+		imageModels = []string{
+			"jimeng-4.5",
+			"jimeng-3.0",
+		}
+	}
+	caps := []string{
+		"image_generation",
+		"image_edit",
+		"video_generation",
+	}
 	return ProviderDescriptor{
 		ID:                    "jimeng",
 		Name:                  "ByteDance Jimeng (即梦 AI)",
@@ -146,19 +173,13 @@ func (p *JimengProvider) Descriptor() ProviderDescriptor {
 		Description:           "字节跳动即梦 AI 号池插件（每日免费积分、文生图 2K/4K 超分、5s/10s 电影级文生视频与图生视频）",
 		SupportedAccountTypes: []string{"free_daily", "cookie"},
 		CredentialFormats:     []string{"cookie"},
-		Capabilities: []string{
-			"image_generation",
-			"image_edit",
-			"video_generation",
-		},
-		FeaturedModels: []string{
-			"jimeng-4.5",
-			"jimeng-3.0",
-			"jimeng-video-2.0",
-		},
-		Tags:     MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx", "video-gen"),
-		CostType: "daily_credits",
-		AuthType: "cookie",
+		Capabilities:          caps,
+		SupportedCapabilities: append([]string(nil), caps...),
+		FeaturedModels:        featured,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx", "video-gen"),
+		CostType:              "daily_credits",
+		AuthType:              "cookie",
 	}
 }
 

@@ -109,7 +109,9 @@ import {
 import {
   buildChatGPTImageModelCards,
   buildImageChannels,
+  buildUnavailableImageChannels,
   isChatGPTImageModelId,
+  providerSupportsImageGeneration,
 } from "../lib/imageChannelModels";
 import { toThumbImageUrl } from "../lib/mediaUrl";
 import { useModelsCatalog } from "../lib/models";
@@ -673,6 +675,7 @@ export const ImageStudio: React.FC = () => {
 
   const [imageProviders, setImageProviders] = useState<ProviderDescriptor[]>([]);
   const [providersLoading, setProvidersLoading] = useState(true);
+  const [showUnavailableChannels, setShowUnavailableChannels] = useState(false);
 
   const loadImageProviders = useCallback(async () => {
     setProvidersLoading(true);
@@ -682,7 +685,7 @@ export const ImageStudio: React.FC = () => {
         providers.filter(
           (provider) =>
             provider.status === "enabled" &&
-            provider.capabilities?.includes("image_generation")
+            providerSupportsImageGeneration(provider)
         )
       );
     } catch {
@@ -694,12 +697,12 @@ export const ImageStudio: React.FC = () => {
 
   useEffect(() => {
     void loadImageProviders();
+    const onPoolUpdated = () => {
+      void loadImageProviders();
+    };
+    window.addEventListener("pool-updated", onPoolUpdated);
+    return () => window.removeEventListener("pool-updated", onPoolUpdated);
   }, [loadImageProviders]);
-
-  const chatgptFallbackCards = useMemo(
-    () => MODEL_CARDS.filter((m) => isChatGPTImageModelId(m.id)),
-    []
-  );
 
   const chatgptCatalogModels = useMemo(
     () => getImageModels("chatgpt"),
@@ -710,10 +713,10 @@ export const ImageStudio: React.FC = () => {
     () =>
       buildChatGPTImageModelCards({
         catalogModels: chatgptCatalogModels,
-        fallbackCards: chatgptFallbackCards,
         knownCards: MODEL_CARDS,
+        allowFallback: false,
       }),
-    [chatgptCatalogModels, chatgptFallbackCards]
+    [chatgptCatalogModels]
   );
 
   const imageChannels = useMemo(
@@ -722,18 +725,24 @@ export const ImageStudio: React.FC = () => {
         providers: imageProviders,
         chatgptCatalogModels,
         allImageCatalogModels: imageModels,
-        fallbackChatGPTCards: chatgptFallbackCards,
         knownCards: MODEL_CARDS,
       }),
-    [imageProviders, chatgptCatalogModels, imageModels, chatgptFallbackCards]
+    [imageProviders, chatgptCatalogModels, imageModels]
+  );
+
+  const unavailableImageChannels = useMemo(
+    () =>
+      buildUnavailableImageChannels(
+        imageProviders,
+        new Set(imageChannels.map((channel) => channel.id))
+      ),
+    [imageProviders, imageChannels]
   );
 
   const [mode, setMode] = useState<"generations" | "edits">("generations");
-  const [imageProviderId, setImageProviderId] = useState("chatgpt");
+  const [imageProviderId, setImageProviderId] = useState("");
   const [prompt, setPrompt] = useState(FALLBACK_PRESETS[0].prompt);
-  const [model, setModel] = useState(
-    () => chatgptModelCards[0]?.id || "gpt-image-2.5-sunburst"
-  );
+  const [model, setModel] = useState(() => chatgptModelCards[0]?.id || "");
   const [size, setSize] = useState("1024x1024");
   const [quality, setQuality] = useState("hd");
   const [files, setFiles] = useState<File[]>([]);
@@ -747,7 +756,13 @@ export const ImageStudio: React.FC = () => {
   const [selectedShotIndex, setSelectedShotIndex] = useState<number>(0);
 
   useEffect(() => {
-    if (imageChannels.length === 0) return;
+    if (imageChannels.length === 0) {
+      if (!providersLoading) {
+        setImageProviderId("");
+        setModel("");
+      }
+      return;
+    }
     const activeChannel = imageChannels.find((channel) => channel.id === imageProviderId);
     const channel = activeChannel || imageChannels[0];
     if (channel.id !== imageProviderId) setImageProviderId(channel.id);
@@ -760,14 +775,27 @@ export const ImageStudio: React.FC = () => {
         : channel.models.find((item) => item.id === "gpt-image-2.5-sunburst")?.id ||
           channel.models[0].id
     );
-  }, [imageChannels, imageProviderId]);
+  }, [imageChannels, imageProviderId, providersLoading]);
 
   const activeImageChannel = imageChannels.find(
     (channel) => channel.id === imageProviderId
   );
-  const activeModelCards =
-    activeImageChannel?.models ||
-    (imageProviderId === "chatgpt" ? chatgptModelCards : []);
+  const activeModelCards = activeImageChannel?.models || [];
+  const activeChannelCapableCount = useMemo(() => {
+    if (activeImageChannel) {
+      if (typeof activeImageChannel.image_capable === "number") {
+        return activeImageChannel.image_capable;
+      }
+      if (activeImageChannel.stats && typeof activeImageChannel.stats.active === "number") {
+        return Math.max(
+          0,
+          activeImageChannel.stats.active - (activeImageChannel.stats.image_limited ?? 0)
+        );
+      }
+    }
+    if (providersLoading) return null;
+    return 0;
+  }, [activeImageChannel, providersLoading]);
 
   // Generation & elapsed timer state
   const [loading, setLoading] = useState(false);
@@ -1497,6 +1525,10 @@ export const ImageStudio: React.FC = () => {
     const targetMode = override?.mode ?? mode;
 
     if (!targetPrompt || loading) return;
+    if (!targetModel) {
+      setError("当前暂无可用生图渠道或模型，请先前往「号池控制台」导入具备生图额度的账号或配置 API Key。");
+      return;
+    }
     if (targetMode === "edits" && files.length === 0) {
       setError("请至少上传 1 张参考图像用于图生图编辑");
       return;
@@ -2807,7 +2839,7 @@ export const ImageStudio: React.FC = () => {
           {/* Dynamic Image Channels and Models */}
           <div className="space-y-1.5">
             <div id="image-studio-channel-label" className="font-medium z-text-sec block">生图渠道</div>
-            {imageChannels.length > 0 && (
+            {imageChannels.length > 0 ? (
               <div role="group" aria-labelledby="image-studio-channel-label" className="p-surface p-1 rounded-xl grid grid-cols-2 gap-1">
                 {imageChannels.map((channel) => (
                   <button
@@ -2832,12 +2864,32 @@ export const ImageStudio: React.FC = () => {
                       <span className="block wrap-anywhere">{channel.name}</span>
                       <span className="block text-[10px] font-normal opacity-75">
                         {channel.models.length} 个模型
+                        {typeof channel.image_capable === "number" ? ` · ${channel.image_capable} 可用` : ""}
                       </span>
                     </span>
                   </button>
                 ))}
               </div>
-            )}
+            ) : !providersLoading ? (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2.5 text-[11px] space-y-2">
+                <div className="font-medium text-amber-700 dark:text-amber-400">
+                  暂无具备生图额度的可用渠道
+                </div>
+                <div className="z-text-muted leading-relaxed">
+                  请先在号池控制台导入具备生图能力的账号（如 ChatGPT 登录账号、Gemini、Grok 付费账号）或配置云端 API Key。
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.hash = "#/pools";
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                >
+                  <KeyRound size={12} />
+                  <span>前往号池配置</span>
+                </button>
+              </div>
+            ) : null}
             <div className="flex items-center justify-between gap-2">
               <label className="font-medium z-text-sec block">
                 生图模型档位 ({activeModelCards.length})
@@ -2873,50 +2925,97 @@ export const ImageStudio: React.FC = () => {
                 <span>{modelsLoading || providersLoading ? "拉取中" : "刷新"}</span>
               </button>
             </div>
-            <div className="space-y-1">
-              {activeModelCards.map((m) => {
-                const active = model === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setModel(m.id)}
-                    className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer border transition-all ${
-                      active
-                        ? "p-card-selected"
-                        : "z-border z-canvas z-ghost-btn z-text-sec"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={
-                          active
-                            ? "status-dot-indigo"
-                            : "w-2 h-2 rounded-full border z-border shrink-0 opacity-60"
-                        }
-                      />
-                      <div className="min-w-0">
-                        <div className="font-mono-num font-medium truncate">
-                          {m.id}
-                        </div>
-                        <div className="text-[11px] z-text-muted truncate mt-0.5">
-                          {m.desc}
-                        </div>
-                      </div>
-                    </div>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[10px] shrink-0 ${
+            {activeModelCards.length > 0 && (
+              <div className="space-y-1">
+                {activeModelCards.map((m) => {
+                  const active = model === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setModel(m.id)}
+                      className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer border transition-all ${
                         active
-                          ? "p-badge-indigo font-medium"
-                          : "z-border z-muted z-text-muted"
+                          ? "p-card-selected"
+                          : "z-border z-canvas z-ghost-btn z-text-sec"
                       }`}
                     >
-                      {m.tag}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={
+                            active
+                              ? "status-dot-indigo"
+                              : "w-2 h-2 rounded-full border z-border shrink-0 opacity-60"
+                          }
+                        />
+                        <div className="min-w-0">
+                          <div className="font-mono-num font-medium truncate">
+                            {m.id}
+                          </div>
+                          <div className="text-[11px] z-text-muted truncate mt-0.5">
+                            {m.desc}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md border text-[10px] shrink-0 ${
+                          active
+                            ? "p-badge-indigo font-medium"
+                            : "z-border z-muted z-text-muted"
+                        }`}
+                      >
+                        {m.tag}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {unavailableImageChannels.length > 0 && (
+              <div className="rounded-xl border z-border bg-[var(--bg-input)] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowUnavailableChannels((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] z-text-muted hover:z-text cursor-pointer"
+                  aria-expanded={showUnavailableChannels}
+                >
+                  <span>未配置 / 暂无额度渠道 ({unavailableImageChannels.length})</span>
+                  <ChevronRight
+                    size={12}
+                    className={`transition-transform ${showUnavailableChannels ? "rotate-90" : ""}`}
+                  />
+                </button>
+                {showUnavailableChannels && (
+                  <div className="border-t z-border divide-y divide-[var(--hairline)]">
+                    {unavailableImageChannels.map((ch) => (
+                      <div
+                        key={ch.id}
+                        className="px-2.5 py-2 flex items-start justify-between gap-2 text-[11px]"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <ChannelMark channel={ch.id} />
+                          <div className="min-w-0">
+                            <div className="font-medium z-text truncate">{ch.name}</div>
+                            <div className="text-[10px] z-text-muted leading-snug mt-0.5">
+                              {ch.reason}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            window.location.hash = `#/pools?provider=${encodeURIComponent(ch.id)}`;
+                          }}
+                          className="shrink-0 rounded-md border z-border z-surface z-ghost-btn px-2 py-0.5 text-[10px] font-medium z-text-sec hover:z-text cursor-pointer"
+                        >
+                          去号池配置
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Prompt + 找灵感 ✦ 抽屉入口 + AI Expand + Random + Interactive Variables */}
@@ -3349,19 +3448,23 @@ export const ImageStudio: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
-                (imageCapableCount ?? 0) > 0 ? "z-pill-success" : "z-pill-warn"
+                (activeChannelCapableCount ?? imageCapableCount ?? 0) > 0
+                  ? "z-pill-success"
+                  : "z-pill-warn"
               }`}
             >
               <span
                 className={
-                  (imageCapableCount ?? 0) > 0
+                  (activeChannelCapableCount ?? imageCapableCount ?? 0) > 0
                     ? "status-dot-green"
                     : "status-dot-amber"
                 }
               />
               <span>
-                {imageCapableCount !== null
-                  ? `${imageCapableCount} 个生图专线账号就绪`
+                {activeChannelCapableCount !== null
+                  ? activeImageChannel
+                    ? `${activeImageChannel.name} · ${activeChannelCapableCount} 个生图专线账号就绪`
+                    : "暂无可用生图渠道 · 请先在号池配置"
                   : "正在检测生图池容量..."}
               </span>
             </span>

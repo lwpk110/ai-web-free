@@ -198,9 +198,22 @@ func isChatGPTImageModelID(id string) bool {
 	return strings.HasPrefix(lower, "gpt-image") || strings.HasPrefix(lower, "dall-e")
 }
 
+// ImageCapableCount 返回当前池内处于活跃、非冷却且具备生图能力（登录态）的 ChatGPT 账号数。
+func (p *ChatGPTProvider) ImageCapableCount() int {
+	if p == nil || p.pool == nil {
+		return 0
+	}
+	return p.pool.ImageCapableCount()
+}
+
 func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
-	featured := []string{}
+	active := 0
 	if p.pool != nil {
+		active = p.pool.Stats().Active
+	}
+	imageCapable := p.ImageCapableCount()
+	featured := []string{}
+	if p.pool != nil && active > 0 {
 		if cached, _ := p.pool.ProviderModels("chatgpt"); len(cached) > 0 {
 			seen := make(map[string]bool, len(cached))
 			merged := make([]string, 0, len(cached))
@@ -214,19 +227,41 @@ func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 			featured = merged
 		}
 	}
-	imageModels := make([]string, 0, len(defaultChatGPTImageModels)+4)
-	seenImage := make(map[string]bool, len(defaultChatGPTImageModels)+4)
-	for _, id := range defaultChatGPTImageModels {
-		if !seenImage[id] {
-			seenImage[id] = true
-			imageModels = append(imageModels, id)
+	var imageModels []string
+	if imageCapable > 0 {
+		imageModels = make([]string, 0, len(defaultChatGPTImageModels)+4)
+		seenImage := make(map[string]bool, len(defaultChatGPTImageModels)+4)
+		for _, id := range defaultChatGPTImageModels {
+			if !seenImage[id] {
+				seenImage[id] = true
+				imageModels = append(imageModels, id)
+			}
+		}
+		for _, id := range featured {
+			if isChatGPTImageModelID(id) && !seenImage[id] {
+				seenImage[id] = true
+				imageModels = append(imageModels, id)
+			}
 		}
 	}
-	for _, id := range featured {
-		if isChatGPTImageModelID(id) && !seenImage[id] {
-			seenImage[id] = true
-			imageModels = append(imageModels, id)
+	allCaps := []string{
+		"chat",
+		"responses",
+		"tool_calling",
+		"image_generation",
+		"image_edit",
+		"image_variation",
+		"tts",
+		"transcribe",
+		"file_upload",
+		"websocket",
+	}
+	caps := make([]string, 0, len(allCaps))
+	for _, capName := range allCaps {
+		if imageCapable <= 0 && (capName == "image_generation" || capName == "image_edit" || capName == "image_variation") {
+			continue
 		}
+		caps = append(caps, capName)
 	}
 	return ProviderDescriptor{
 		ID:          "chatgpt",
@@ -248,23 +283,13 @@ func (p *ChatGPTProvider) Descriptor() ProviderDescriptor {
 			"kami",
 			"sub2api_json",
 		},
-		Capabilities: []string{
-			"chat",
-			"responses",
-			"tool_calling",
-			"image_generation",
-			"image_edit",
-			"image_variation",
-			"tts",
-			"transcribe",
-			"file_upload",
-			"websocket",
-		},
-		FeaturedModels: featured,
-		ImageModels:    imageModels,
-		Tags:           MakeTags("daily-credits", "cookie-pool", "reverse-web"),
-		CostType:       "daily_credits",
-		AuthType:       "cookie",
+		Capabilities:          caps,
+		SupportedCapabilities: allCaps,
+		FeaturedModels:        featured,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("daily-credits", "cookie-pool", "reverse-web"),
+		CostType:              "daily_credits",
+		AuthType:              "cookie",
 	}
 }
 
@@ -1053,7 +1078,8 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		SupportedAccountTypes: []string{"free", "pro"},
 		CredentialFormats:     []string{"session_key", "oauth_token"},
 		Capabilities:          []string{"chat", "tool_calling", "file_upload"},
-		FeaturedModels:        []string{"claude-4-5-sonnet", "claude-4-5-haiku"},
+		SupportedCapabilities: []string{"chat", "tool_calling", "file_upload"},
+		FeaturedModels:        nil,
 	}))
 
 	// 注册 Google Gemini Web & Labs Flow/Whisk 号池插件
@@ -1081,7 +1107,8 @@ func RegisterDefaultProviders(reg *Registry, chatgptPlugin *ChatGPTProvider) {
 		SupportedAccountTypes: []string{"free"},
 		CredentialFormats:     []string{"user_token"},
 		Capabilities:          []string{"chat", "reasoning", "web_search"},
-		FeaturedModels:        []string{"deepseek-chat", "deepseek-reasoner"},
+		SupportedCapabilities: []string{"chat", "reasoning", "web_search"},
+		FeaturedModels:        nil,
 	}))
 }
 

@@ -93,7 +93,7 @@ export function orderedModels(rows: ModelRow[], order: string[]) {
 }
 
 export function buildRows(catalog: ChatCatalogItem[] | undefined, legacy: string[], custom: string[],
-  media: { id: string; provider?: string; category: "image" | "audio" | "chat" }[]) {
+  media: { id: string; provider?: string; category: "image" | "audio" | "chat" | "video" }[]) {
   const channels = new Map<string, Set<string>>();
   for (const item of catalog || []) {
     const group = channels.get(item.id) ?? new Set<string>();
@@ -112,7 +112,9 @@ export function buildRows(catalog: ChatCatalogItem[] | undefined, legacy: string
   }
   if (!catalog) legacy.forEach(id => add(id, "旧版目录", "legacy"));
   for (const item of media) {
-    if (item.category !== "chat") add(item.id, item.provider || "专用模型", item.category);
+    if (item.category === "image" || item.category === "audio") {
+      add(item.id, item.provider || "专用模型", item.category);
+    }
   }
   custom.forEach(id => add(id, "自定义", "custom"));
   return rows;

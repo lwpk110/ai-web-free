@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildChatGPTImageModelCards,
   buildImageChannels,
+  buildUnavailableImageChannels,
   guessProviderForModel,
   isChatGPTImageModelId,
   isChatGPTModelId,
@@ -26,6 +27,7 @@ const KNOWN_CARDS = [
   { id: "imagen-3", desc: "Imagen 3", tag: "Imagen 3" },
   { id: "nano-banana", desc: "Nano Banana", tag: "Nano Banana" },
   { id: "grok-2-image", desc: "xAI Aurora 原生文生图", tag: "生图" },
+  { id: "flux-schnell", desc: "FLUX.1 极速生图", tag: "生图" },
 ];
 
 test("guessProviderForModel and ChatGPT predicates classify non-ChatGPT models accurately", () => {
@@ -48,7 +50,7 @@ test("guessProviderForModel and ChatGPT predicates classify non-ChatGPT models a
   assert.equal(isChatGPTImageModelId("grok-2-image"), false);
 });
 
-test("buildChatGPTImageModelCards filters out Gemini, Grok, and custom non-ChatGPT models", () => {
+test("buildChatGPTImageModelCards filters non-ChatGPT models and does not silently fallback when empty", () => {
   const cards = buildChatGPTImageModelCards({
     catalogModels: [
       { id: "gpt-image-2.5-sunburst", category: "image", provider: "chatgpt", subtitle: "精绘", tag: "精绘" },
@@ -75,111 +77,91 @@ test("buildChatGPTImageModelCards filters out Gemini, Grok, and custom non-ChatG
     cards.map((c) => c.id),
     ["gpt-image-2.5-sunburst", "gpt-image-2.5", "gpt-image-1", "dall-e-3"]
   );
+
+  // When both catalog and provider image models are empty, do not fabricate static fallback cards.
+  const emptyCards = buildChatGPTImageModelCards({
+    catalogModels: [],
+    providerImageModels: [],
+    fallbackCards: FALLBACK_CHATGPT_CARDS,
+    knownCards: KNOWN_CARDS,
+  });
+  assert.deepEqual(emptyCards, []);
 });
 
-test("buildImageChannels isolates chatgpt while keeping gemini and grok channels intact", () => {
-  const mixedCatalog = [
-    { id: "gpt-image-2.5-sunburst", category: "image", provider: "chatgpt", subtitle: "高细节精绘", tag: "精绘" },
-    { id: "gpt-image-2.5", category: "image", provider: "chatgpt", subtitle: "标准生图", tag: "标准" },
-    { id: "gpt-image-1", category: "image", provider: "chatgpt", subtitle: "兼容别名", tag: "兼容" },
-    { id: "dall-e-3", category: "image", provider: "chatgpt", subtitle: "标准映射", tag: "兼容" },
-    { id: "gemini-2.5-flash-image", category: "image", provider: "gemini", subtitle: "Nano Banana", tag: "Gemini生图" },
-    { id: "gemini-3-pro-image", category: "image", provider: "gemini", subtitle: "Nano Banana Pro", tag: "Gemini旗舰" },
-    { id: "imagen-4", category: "image", provider: "gemini", subtitle: "Imagen 4", tag: "Imagen 4" },
-    { id: "imagen-3", category: "image", provider: "gemini", subtitle: "Imagen 3", tag: "Imagen 3" },
-    { id: "nano-banana", category: "image", provider: "gemini", subtitle: "Nano Banana", tag: "Nano Banana" },
-    { id: "grok-2-image", category: "image", provider: "grok", subtitle: "xAI Aurora", tag: "生图" },
+test("buildImageChannels only shows ready channels and buildUnavailableImageChannels lists unconfigured/no-quota channels", () => {
+  const providers = [
+    {
+      id: "chatgpt",
+      name: "ChatGPT Web",
+      status: "enabled",
+      available: true,
+      image_capable: 5,
+      capabilities: ["chat", "image_generation", "image_edit"],
+      supported_capabilities: ["chat", "image_generation", "image_edit"],
+      image_models: ["gpt-image-2.5-sunburst", "gpt-image-1"],
+      stats: { active: 5, total: 10 },
+    },
+    {
+      id: "grok",
+      name: "xAI Grok",
+      status: "enabled",
+      available: true,
+      image_capable: 0,
+      capabilities: ["chat"],
+      supported_capabilities: ["chat", "image_generation"],
+      image_models: [],
+      image_unavailable_reason: "当前活跃账号均无生图额度（免费账号不含生图能力）",
+      stats: { active: 18, total: 61, image_limited: 18 },
+    },
+    {
+      id: "gemini",
+      name: "Google Gemini & Flow",
+      status: "enabled",
+      available: false,
+      image_capable: 0,
+      capabilities: ["chat", "image_generation"],
+      supported_capabilities: ["chat", "image_generation"],
+      image_models: [],
+      unavailable_reason: "尚未导入账号凭据",
+      image_unavailable_reason: "尚未导入账号凭据",
+      stats: { active: 0, total: 0 },
+    },
+    {
+      id: "siliconflow",
+      name: "SiliconFlow (硅基流动)",
+      status: "enabled",
+      available: true,
+      image_capable: 1,
+      capabilities: ["chat", "image_generation"],
+      supported_capabilities: ["chat", "image_generation"],
+      image_models: ["flux-schnell"],
+      stats: { active: 1, total: 1 },
+    },
   ];
 
   const channels = buildImageChannels({
-    providers: [
-      {
-        id: "gemini",
-        name: "Google Gemini & Flow",
-        status: "enabled",
-        capabilities: ["chat", "image_generation"],
-        image_models: [
-          "gemini-2.5-flash-image",
-          "gemini-3-pro-image",
-          "imagen-3",
-          "imagen-4",
-          "nano-banana",
-        ],
-      },
-      {
-        id: "grok",
-        name: "xAI Grok",
-        status: "enabled",
-        capabilities: ["chat", "image_generation"],
-        image_models: ["grok-2-image"],
-      },
-      {
-        id: "chatgpt",
-        name: "ChatGPT Web",
-        status: "enabled",
-        capabilities: ["chat", "image_generation", "image_edit"],
-        image_models: [
-          "gpt-image-2.5-sunburst",
-          "gpt-image-2.5-flare",
-          "gpt-image-2.5",
-          "gpt-image-2.6",
-          "gpt-image-1",
-          "dall-e-3",
-        ],
-      },
+    providers,
+    chatgptCatalogModels: [
+      { id: "gpt-image-2.5-sunburst", category: "image", provider: "chatgpt", subtitle: "精绘", tag: "精绘" },
     ],
-    chatgptCatalogModels: mixedCatalog.filter((m) => m.provider === "chatgpt"),
-    allImageCatalogModels: mixedCatalog,
-    fallbackChatGPTCards: FALLBACK_CHATGPT_CARDS,
+    allImageCatalogModels: [],
     knownCards: KNOWN_CARDS,
   });
 
   assert.deepEqual(
     channels.map((c) => c.id),
-    ["chatgpt", "gemini", "grok"]
+    ["chatgpt", "siliconflow"]
   );
 
-  const chatgptChannel = channels.find((c) => c.id === "chatgpt");
-  assert.ok(chatgptChannel);
+  const unavailable = buildUnavailableImageChannels(
+    providers,
+    new Set(channels.map((c) => c.id))
+  );
   assert.deepEqual(
-    chatgptChannel.models.map((m) => m.id),
+    unavailable.map((u) => ({ id: u.id, reason: u.reason })),
     [
-      "gpt-image-2.5-sunburst",
-      "gpt-image-2.5",
-      "gpt-image-1",
-      "dall-e-3",
-      "gpt-image-2.5-flare",
-      "gpt-image-2.6",
+      { id: "gemini", reason: "尚未导入账号凭据" },
+      { id: "grok", reason: "当前活跃账号均无生图额度（免费账号不含生图能力）" },
     ]
-  );
-  assert.equal(
-    chatgptChannel.models.some(
-      (m) =>
-        m.id.includes("gemini") ||
-        m.id.includes("imagen") ||
-        m.id.includes("nano-banana") ||
-        m.id.includes("grok")
-    ),
-    false
-  );
-
-  const geminiChannel = channels.find((c) => c.id === "gemini");
-  assert.ok(geminiChannel);
-  assert.deepEqual(
-    geminiChannel.models.map((m) => m.id),
-    [
-      "gemini-2.5-flash-image",
-      "gemini-3-pro-image",
-      "imagen-3",
-      "imagen-4",
-      "nano-banana",
-    ]
-  );
-
-  const grokChannel = channels.find((c) => c.id === "grok");
-  assert.ok(grokChannel);
-  assert.deepEqual(
-    grokChannel.models.map((m) => m.id),
-    ["grok-2-image"]
   );
 });

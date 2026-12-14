@@ -149,6 +149,9 @@ func TestGrokRefreshModelsFetchesLiveCatalog(t *testing.T) {
 			"models": [
 				{"modelId": "grok-live-4"},
 				{"modelId": "grok-live-4"},
+				{"modelId": "grok-plugins-4p5-excel"},
+				{"modelId": "imagine-agent-mode"},
+				{"modelId": "imagine-video-prompt-enhance"},
 				{"modelId": ""}
 			],
 			"defaultFreeModel": "grok-live-default"
@@ -162,7 +165,7 @@ func TestGrokRefreshModelsFetchesLiveCatalog(t *testing.T) {
 		t.Fatalf("refresh models: %v", err)
 	}
 	if len(models) != 1 || models[0] != "grok-live-4" {
-		t.Fatalf("unexpected live models: %v", models)
+		t.Fatalf("unexpected live models (noise should be filtered): %v", models)
 	}
 	if len(requests) != 1 || requests[0].Locale != "en-US" {
 		t.Fatalf("unexpected catalog requests: %+v", requests)
@@ -179,11 +182,56 @@ func TestGrokRefreshModelsFetchesLiveCatalog(t *testing.T) {
 	if provider.ModelsCachedAt().IsZero() {
 		t.Fatal("expected model cache timestamp")
 	}
-	if featured := provider.Descriptor().FeaturedModels; len(featured) != 1 || featured[0] != "grok-live-4" {
-		t.Fatalf("unexpected descriptor models: %v", featured)
+
+	// 0 accounts: Descriptor should not expose models or image capability.
+	if featured := provider.Descriptor().FeaturedModels; len(featured) != 0 {
+		t.Fatalf("expected empty featured models with 0 accounts, got: %v", featured)
 	}
-	if imageModels := provider.Descriptor().ImageModels; len(imageModels) != 1 || imageModels[0] != "grok-2-image" {
-		t.Fatalf("unexpected image models: %v", imageModels)
+	if imageModels := provider.Descriptor().ImageModels; len(imageModels) != 0 {
+		t.Fatalf("expected empty image models with 0 image-capable accounts, got: %v", imageModels)
+	}
+
+	// Active free account without image quota: chat models exposed, image_generation/ImageModels hidden, Stats.ImageLimited=1.
+	provider.AddAccounts([]string{"free@example.com----sso=free-cookie"}, false)
+	noQuota := false
+	provider.mu.Lock()
+	provider.accounts[0].ImageQuotaAvailable = &noQuota
+	provider.mu.Unlock()
+
+	if stats := provider.Stats(); stats.Active != 1 || stats.ImageLimited != 1 {
+		t.Fatalf("expected Active=1 ImageLimited=1, got %+v", stats)
+	}
+	if provider.ImageCapableCount() != 0 {
+		t.Fatalf("expected ImageCapableCount=0, got %d", provider.ImageCapableCount())
+	}
+	freeDesc := EnrichDescriptor(provider)
+	if len(freeDesc.FeaturedModels) != 1 || freeDesc.FeaturedModels[0] != "grok-live-4" {
+		t.Fatalf("unexpected descriptor models for active free account: %v", freeDesc.FeaturedModels)
+	}
+	if len(freeDesc.ImageModels) != 0 || freeDesc.ImageCapable != 0 || freeDesc.ImageUnavailableReason == "" {
+		t.Fatalf("expected grok image disabled for free account, got %+v", freeDesc)
+	}
+	for _, capName := range freeDesc.Capabilities {
+		if capName == "image_generation" {
+			t.Fatalf("did not expect image_generation in active capabilities when ImageCapableCount=0: %v", freeDesc.Capabilities)
+		}
+	}
+
+	// Account with confirmed image quota: image_generation & grok-2-image exposed.
+	hasQuota := true
+	provider.mu.Lock()
+	provider.accounts[0].ImageQuotaAvailable = &hasQuota
+	provider.mu.Unlock()
+
+	if stats := provider.Stats(); stats.Active != 1 || stats.ImageLimited != 0 {
+		t.Fatalf("expected Active=1 ImageLimited=0, got %+v", stats)
+	}
+	if provider.ImageCapableCount() != 1 {
+		t.Fatalf("expected ImageCapableCount=1, got %d", provider.ImageCapableCount())
+	}
+	paidDesc := EnrichDescriptor(provider)
+	if len(paidDesc.ImageModels) != 1 || paidDesc.ImageModels[0] != "grok-2-image" || paidDesc.ImageCapable != 1 || paidDesc.ImageUnavailableReason != "" {
+		t.Fatalf("expected grok-2-image enabled for image-capable account, got %+v", paidDesc)
 	}
 }
 

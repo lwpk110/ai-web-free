@@ -178,6 +178,7 @@ export const OverviewView: React.FC<{
     catalog,
     chatModels,
     imageModels,
+    videoModels,
     audioModels,
     source: modelsSource,
   } = useModelsCatalog();
@@ -1761,9 +1762,9 @@ export const OverviewView: React.FC<{
                 模型目录
               </span>
               <span className="z-text-muted leading-relaxed">
-                {modelsSource === "fallback"
-                  ? `暂无实时模型，点击查看 →`
-                  : `已缓存 ${catalog.length} 个可用模型：对话 ${chatModels.length} · 生图 ${imageModels.length} · 语音 ${audioModels.length}，点击查看 →`}
+                {modelsSource === "fallback" || catalog.length === 0
+                  ? `暂无可用实时模型，点击查看 →`
+                  : `已加载 ${catalog.length} 个可用模型：对话 ${chatModels.length} · 生图 ${imageModels.length} · 视频 ${videoModels.length} · 语音 ${audioModels.length}，点击查看 →`}
               </span>
             </button>
           </div>

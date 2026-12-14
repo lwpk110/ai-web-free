@@ -153,16 +153,8 @@ func (e *GatewayDramaExecutor) imageProviderForModel(model string) string {
 }
 
 func (e *GatewayDramaExecutor) hasImageProviderCreds(prov string) bool {
-	switch prov {
-	case "chatgpt":
-		if e.pool == nil {
-			return false
-		}
-		st := e.pool.Stats()
-		return (st.Active - st.NoAuthCount) > 0
-	default:
-		return e.hasRegistryCreds(prov)
-	}
+	avail, _, _ := dramaProviderCapabilityActive(e.pool, e.registry, prov, "image_generation")
+	return avail
 }
 
 func (e *GatewayDramaExecutor) deterministicImageCandidate(policy, override string, allowed []string) (prov string, model string) {

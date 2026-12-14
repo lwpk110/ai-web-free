@@ -161,7 +161,7 @@ func NewGeminiProvider(pPool *proxy.Pool) *GeminiProvider {
 		browserLocks:   make(map[string]*sync.Mutex),
 	}
 	p.loadFromDatabase()
-	if len(p.accounts) > 0 {
+	if p.Stats().Active > 0 {
 		p.cachedModels = defaultGeminiModels()
 		p.modelsCachedAt = time.Now()
 	}
@@ -589,10 +589,41 @@ func (p *GeminiProvider) deleteAccountFromDB(id string) {
 	_ = database.Where("provider = ? AND (id = ? OR email = ?)", "gemini", id, id).Delete(&db.ProviderAccountRecord{}).Error
 }
 
+func defaultGeminiImageModels() []string {
+	return []string{
+		"gemini-2.5-flash-image",
+		"gemini-3-pro-image",
+		"imagen-3",
+		"imagen-4",
+		"nano-banana",
+	}
+}
+
+// ImageCapableCount 返回当前可用于生图的 Gemini 活跃账号数。
+func (p *GeminiProvider) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.Stats().Active
+}
+
 func (p *GeminiProvider) Descriptor() ProviderDescriptor {
-	models := p.CachedModels()
-	if len(models) == 0 {
-		models = defaultGeminiModels()
+	active := p.Stats().Active
+	var models []string
+	var imageModels []string
+	if active > 0 {
+		models = p.CachedModels()
+		if len(models) == 0 {
+			models = defaultGeminiModels()
+		}
+		imageModels = defaultGeminiImageModels()
+	}
+	caps := []string{
+		"chat",
+		"image_generation",
+		"image_edit",
+		"video_generation",
+		"file_upload",
 	}
 	return ProviderDescriptor{
 		ID:                    "gemini",
@@ -603,24 +634,13 @@ func (p *GeminiProvider) Descriptor() ProviderDescriptor {
 		Description:           "Google Gemini Web 与 Labs Flow/Whisk 号池插件（支持持久化本地浏览器授权、Nano Banana/Imagen 生图编辑、Veo 2/3 视频生成与粘性代理指纹隔离）",
 		SupportedAccountTypes: []string{"cookie", "local_profile"},
 		CredentialFormats:     []string{"cookie", "cookie_editor_json", "browser_login"},
-		Capabilities: []string{
-			"chat",
-			"image_generation",
-			"image_edit",
-			"video_generation",
-			"file_upload",
-		},
-		FeaturedModels: models,
-		ImageModels: []string{
-			"gemini-2.5-flash-image",
-			"gemini-3-pro-image",
-			"imagen-3",
-			"imagen-4",
-			"nano-banana",
-		},
-		Tags:     MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx", "video-gen", "proxy-bound"),
-		CostType: "daily_credits",
-		AuthType: "cookie",
+		Capabilities:          caps,
+		SupportedCapabilities: append([]string(nil), caps...),
+		FeaturedModels:        models,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx", "video-gen", "proxy-bound"),
+		CostType:              "daily_credits",
+		AuthType:              "cookie",
 	}
 }
 
@@ -634,6 +654,9 @@ func (p *GeminiProvider) ensureModelsCacheLoaded() {
 }
 
 func (p *GeminiProvider) CachedModels() []string {
+	if p.Stats().Active <= 0 {
+		return nil
+	}
 	p.modelMu.RLock()
 	defer p.modelMu.RUnlock()
 	if len(p.cachedModels) == 0 {

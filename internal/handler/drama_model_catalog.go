@@ -37,6 +37,43 @@ func dramaProviderActive(pool *accounts.Pool, registry *provider.Registry, id st
 	return st.Active > 0, st.Active
 }
 
+func dramaProviderCapabilityActive(pool *accounts.Pool, registry *provider.Registry, id, capability string) (bool, int, string) {
+	if capability == "image_generation" {
+		if id == "chatgpt" {
+			if pool == nil {
+				return false, 0, "供应商未配置或暂无活跃凭据"
+			}
+			capable := pool.ImageCapableCount()
+			if capable > 0 {
+				return true, capable, ""
+			}
+			if pool.Stats().Active > 0 {
+				return false, 0, "暂无可生图的登录态账号（匿名账号或生图冷却账号不可用）"
+			}
+			return false, 0, "供应商未配置或暂无活跃凭据"
+		}
+		if registry != nil {
+			if p, ok := registry.Get(id); ok && p != nil {
+				if imgP, ok := p.(provider.ImageCapableProvider); ok {
+					capable := imgP.ImageCapableCount()
+					if capable > 0 {
+						return true, capable, ""
+					}
+					if p.Stats().Active > 0 && id == "grok" {
+						return false, 0, "当前活跃账号均无生图额度（免费账号不含生图能力）"
+					}
+					return false, 0, "供应商未配置或暂无活跃凭据"
+				}
+			}
+		}
+	}
+	avail, active := dramaProviderActive(pool, registry, id)
+	if !avail {
+		return false, 0, "供应商未配置或暂无活跃凭据"
+	}
+	return true, active, ""
+}
+
 func looksLikeTextModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m == "" || m == "auto" {
@@ -151,8 +188,12 @@ func dramaModelCatalog(pool *accounts.Pool, registry *provider.Registry, capabil
 		registry = provider.NewRegistry()
 	}
 	for _, desc := range registry.ListDescriptors() {
+		declaredCaps := desc.SupportedCapabilities
+		if len(declaredCaps) == 0 {
+			declaredCaps = desc.Capabilities
+		}
 		hasCapability := false
-		for _, item := range desc.Capabilities {
+		for _, item := range declaredCaps {
 			if item == capabilityName {
 				hasCapability = true
 				break
@@ -161,16 +202,25 @@ func dramaModelCatalog(pool *accounts.Pool, registry *provider.Registry, capabil
 		if !hasCapability {
 			continue
 		}
-		available, active := dramaProviderActive(pool, registry, desc.ID)
+		available, active, capReason := dramaProviderCapabilityActive(pool, registry, desc.ID, capabilityName)
+		if desc.Status != "enabled" {
+			available = false
+			active = 0
+		}
 		models := dramaModelsForProvider(desc.ID, desc.FeaturedModels, cachedChatGPT, capabilityName)
 		if len(models) == 0 {
 			continue
 		}
 		reason := ""
 		if !available {
-			reason = "供应商未配置或暂无活跃凭据"
+			reason = capReason
+			if reason == "" {
+				reason = "供应商未配置或暂无活跃凭据"
+			}
 			if desc.Status == "planned" {
 				reason = "预留供应商，执行器尚未接入"
+			} else if desc.Status == "disabled" {
+				reason = "该渠道已停用或退役"
 			}
 		}
 		out = append(out, dramaModelProviderInfo{

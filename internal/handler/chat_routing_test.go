@@ -85,7 +85,7 @@ func TestChatCatalogGroupAndWorkspace(t *testing.T) {
 	}
 	for _, space := range []string{"a", "b"} {
 		w = chatRequest(r, "", "Team-Account-ID", "space-"+space)
-		if strings.Count(w.Body.String(), `"id":"known-`) != 1 || !strings.Contains(w.Body.String(), `"id":"known-`+space+`"`) || !strings.Contains(w.Body.String(), `"availability":"unknown"`) {
+		if strings.Count(w.Body.String(), `"id":"known-`) != 1 || !strings.Contains(w.Body.String(), `"id":"known-`+space+`"`) || strings.Contains(w.Body.String(), `"availability":"unknown"`) {
 			t.Fatal(w.Body.String())
 		}
 	}
@@ -398,5 +398,40 @@ func TestChatRecoveryNoNestedAttempts(t *testing.T) {
 	if w.Code != 503 || w.Header().Get("Retry-After") != "9" || !strings.Contains(w.Body.String(), `"retryable":true`) ||
 		calls.Load() != 1 || len(entries) != 1 || entries[0].AttemptCount != 1 {
 		t.Fatalf("calls=%d, status=%d body=%s", calls.Load(), w.Code, w.Body.String())
+	}
+}
+
+func TestChatCatalogExcludesInactiveProvidersAndStaleBaseModels(t *testing.T) {
+	isolateChatProvider(t)
+	reg := provider.NewRegistry()
+	reg.Register(provider.NewGeminiProvider(nil))
+	reg.Register(provider.NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{}))
+	reg.Register(provider.NewDashScopeProvider(nil, ""))
+
+	a := modelTestAccount(accounts.TypeFree, &modelsTestClient{})
+	a.Models = []string{"gpt-6"}
+	r, _ := chatTestRouter(accounts.NewPool([]*accounts.Account{a}), &config.Config{}, reg, nil)
+
+	w := chatRequest(r, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var list struct {
+		Data []chatModel `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := make([]string, 0, len(list.Data))
+	for _, m := range list.Data {
+		gotIDs = append(gotIDs, m.ID)
+	}
+	if !slices.Contains(gotIDs, "auto") || !slices.Contains(gotIDs, "gpt-6") {
+		t.Fatalf("expected auto and gpt-6, got %v", gotIDs)
+	}
+	for _, forbidden := range []string{"gpt-4o", "gpt-5-3", "gemini-2.5-flash", "grok", "qwen-plus"} {
+		if slices.Contains(gotIDs, forbidden) {
+			t.Fatalf("did not expect stale or inactive provider model %q in chat catalog: %v", forbidden, gotIDs)
+		}
 	}
 }

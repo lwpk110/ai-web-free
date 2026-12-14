@@ -183,7 +183,39 @@ func (p *SiliconFlowProvider) reportStatus(idx int, success bool, isRateLimit bo
 	}
 }
 
+// ImageCapableCount 返回当前可用于生图的硅基流动活跃 API Key 数。
+func (p *SiliconFlowProvider) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.Stats().Active
+}
+
 func (p *SiliconFlowProvider) Descriptor() ProviderDescriptor {
+	active := p.Stats().Active
+	var featured []string
+	var imageModels []string
+	if active > 0 {
+		featured = []string{
+			"black-forest-labs/FLUX.1-schnell",
+			"flux-schnell",
+			"FunAudioLLM/CosyVoice2-0.5B",
+			"cosyvoice-v1",
+			"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+			"THUDM/CogVideoX-5b",
+			"THUDM/CogVideoX-2b",
+		}
+		imageModels = []string{
+			"flux-schnell",
+			"black-forest-labs/FLUX.1-schnell",
+		}
+	}
+	caps := []string{
+		"chat",
+		"image_generation",
+		"tts",
+		"video_generation",
+	}
 	return ProviderDescriptor{
 		ID:                    "siliconflow",
 		Name:                  "SiliconFlow (硅基流动)",
@@ -193,24 +225,13 @@ func (p *SiliconFlowProvider) Descriptor() ProviderDescriptor {
 		Description:           "硅基流动永久免费模型号池（FLUX.1-schnell 极速生图、CosyVoice 情感人声合成与 Qwen/DeepSeek 免费对话）",
 		SupportedAccountTypes: []string{"free", "apikey"},
 		CredentialFormats:     []string{"api_key"},
-		Capabilities: []string{
-			"chat",
-			"image_generation",
-			"tts",
-			"video_generation",
-		},
-		FeaturedModels: []string{
-			"black-forest-labs/FLUX.1-schnell",
-			"flux-schnell",
-			"FunAudioLLM/CosyVoice2-0.5B",
-			"cosyvoice-v1",
-			"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-			"THUDM/CogVideoX-5b",
-			"THUDM/CogVideoX-2b",
-		},
-		Tags:     MakeTags("permanent-free", "apikey-pool", "official-sla", "img-flux-wanx", "tts-presets", "video-gen"),
-		CostType: "permanent_free",
-		AuthType: "api_key",
+		Capabilities:          caps,
+		SupportedCapabilities: append([]string(nil), caps...),
+		FeaturedModels:        featured,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("permanent-free", "apikey-pool", "official-sla", "img-flux-wanx", "tts-presets", "video-gen"),
+		CostType:              "permanent_free",
+		AuthType:              "api_key",
 	}
 }
 

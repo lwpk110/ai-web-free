@@ -399,8 +399,26 @@ func TestChatGPTProviderDescriptorImageModelsIsolation(t *testing.T) {
 	pool := accounts.NewPool(nil)
 	p := NewChatGPTProvider(pool, nil, &config.Config{}, nil)
 
-	// 1. 冷启动时即返回 ChatGPT 标准生图模型列表，且不包含其他供应商模型
-	coldDesc := p.Descriptor()
+	// 1. 0 账号时不暴露静态生图模型
+	coldDesc := EnrichDescriptor(p)
+	if len(coldDesc.ImageModels) != 0 || coldDesc.ImageCapable != 0 {
+		t.Fatalf("expected empty image models with 0 accounts, got %+v", coldDesc)
+	}
+
+	// 2. 仅匿名账号仍不可生图
+	noAuth := accounts.NewAccount("noauth-1", accounts.TypeNoAuth, "uuid-1")
+	noAuth.Status = accounts.StatusActive
+	pool.AddAccount(noAuth)
+	if p.ImageCapableCount() != 0 || len(p.Descriptor().ImageModels) != 0 {
+		t.Fatalf("expected noauth-only pool to expose 0 image models, got %+v", p.Descriptor().ImageModels)
+	}
+
+	// 3. 加入活跃登录账号后，返回 ChatGPT 标准生图模型列表，且池内混入 Gemini / Grok 模型时仍严格隔离
+	freeAcct := accounts.NewAccount("acct-1", accounts.TypeFree, "tok-1")
+	freeAcct.Status = accounts.StatusActive
+	pool.AddAccount(freeAcct)
+
+	activeDesc := EnrichDescriptor(p)
 	wantDefaults := []string{
 		"gpt-image-2.5-sunburst",
 		"gpt-image-2.5-flare",
@@ -411,18 +429,17 @@ func TestChatGPTProviderDescriptorImageModelsIsolation(t *testing.T) {
 	}
 	for _, want := range wantDefaults {
 		found := false
-		for _, got := range coldDesc.ImageModels {
+		for _, got := range activeDesc.ImageModels {
 			if got == want {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("expected default ChatGPT image model %q in Descriptor().ImageModels, got %+v", want, coldDesc.ImageModels)
+			t.Fatalf("expected default ChatGPT image model %q in Descriptor().ImageModels, got %+v", want, activeDesc.ImageModels)
 		}
 	}
 
-	// 2. 池内混入 Gemini / Grok 动态模型缓存以及误记录的非 ChatGPT 模型时，ChatGPT Descriptor 仍严格隔离
 	pool.RecordProviderModelsAt("gemini", []string{"gemini-2.5-flash-image", "gemini-3-pro-image", "imagen-4", "nano-banana"}, time.Now())
 	pool.RecordProviderModelsAt("grok", []string{"grok-3", "grok-2-image"}, time.Now())
 	pool.RecordAccountModels("acct-1", []string{
@@ -456,6 +473,59 @@ func TestChatGPTProviderDescriptorImageModelsIsolation(t *testing.T) {
 				t.Fatalf("unexpected non-ChatGPT model %q in ChatGPT Descriptor().FeaturedModels: %+v", m, desc.FeaturedModels)
 			}
 		}
+	}
+}
+
+func TestProviderDescriptorsHideModelsWithoutActiveAccounts(t *testing.T) {
+	prevDB := db.GetDB()
+	db.SetDB(nil)
+	t.Cleanup(func() { db.SetDB(prevDB) })
+
+	// Gemini with 0 accounts must expose no models and Available=false.
+	gem := NewGeminiProvider(nil)
+	gemDesc := EnrichDescriptor(gem)
+	if gemDesc.Available == nil || *gemDesc.Available {
+		t.Fatalf("expected gemini Available=false with 0 accounts, got %+v", gemDesc)
+	}
+	if len(gemDesc.FeaturedModels) != 0 || len(gemDesc.ImageModels) != 0 || gemDesc.ImageCapable != 0 {
+		t.Fatalf("expected gemini models empty with 0 accounts, got featured=%v image=%v", gemDesc.FeaturedModels, gemDesc.ImageModels)
+	}
+
+	// Gemini with an expired-only account must also expose no models.
+	gem.mu.Lock()
+	gem.accounts = append(gem.accounts, &geminiAccount{ID: "gem-exp", Email: "exp@google.local", Cookie: "__Secure-1PSID=x", Status: "expired"})
+	gem.mu.Unlock()
+	if len(gem.Descriptor().FeaturedModels) != 0 || len(gem.Descriptor().ImageModels) != 0 || len(gem.CachedModels()) != 0 {
+		t.Fatalf("expected expired-only gemini to expose no models, got %+v", gem.Descriptor())
+	}
+
+	// SiliconFlow / DashScope / Jimeng: 0 keys => empty models; active key => exposes FeaturedModels + ImageModels.
+	sfEmpty := EnrichDescriptor(NewSiliconFlowProvider(nil, ""))
+	if len(sfEmpty.FeaturedModels) != 0 || len(sfEmpty.ImageModels) != 0 || sfEmpty.ImageCapable != 0 {
+		t.Fatalf("expected empty siliconflow models without key, got %+v", sfEmpty)
+	}
+	sfActive := EnrichDescriptor(NewSiliconFlowProvider([]string{"sk-sf-1"}, ""))
+	if len(sfActive.ImageModels) == 0 || sfActive.ImageCapable != 1 {
+		t.Fatalf("expected active siliconflow to expose image_models and ImageCapable=1, got %+v", sfActive)
+	}
+
+	dsEmpty := EnrichDescriptor(NewDashScopeProvider(nil, ""))
+	if len(dsEmpty.FeaturedModels) != 0 || len(dsEmpty.ImageModels) != 0 || dsEmpty.ImageCapable != 0 {
+		t.Fatalf("expected empty dashscope models without key, got %+v", dsEmpty)
+	}
+	dsActive := EnrichDescriptor(NewDashScopeProvider([]string{"sk-ds-1"}, ""))
+	if len(dsActive.ImageModels) == 0 || dsActive.ImageCapable != 1 {
+		t.Fatalf("expected active dashscope to expose image_models and ImageCapable=1, got %+v", dsActive)
+	}
+
+	jmEmpty := EnrichDescriptor(NewJimengProvider(nil))
+	if len(jmEmpty.FeaturedModels) != 0 || len(jmEmpty.ImageModels) != 0 || jmEmpty.ImageCapable != 0 {
+		t.Fatalf("expected empty jimeng models without account, got %+v", jmEmpty)
+	}
+
+	jyDesc := EnrichDescriptor(NewJianYingProvider(nil))
+	if len(jyDesc.FeaturedModels) != 0 || (jyDesc.Available != nil && *jyDesc.Available) {
+		t.Fatalf("expected retired jianying to expose no models, got %+v", jyDesc)
 	}
 }
 

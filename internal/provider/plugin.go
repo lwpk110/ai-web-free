@@ -24,20 +24,28 @@ type ChannelTag struct {
 
 // ProviderDescriptor 描述供应商插件的元信息、支持的能力与凭据格式
 type ProviderDescriptor struct {
-	ID                    string       `json:"id"`
-	Name                  string       `json:"name"`
-	Vendor                string       `json:"vendor"`
-	Status                string       `json:"status"` // "enabled" | "planned"
-	Version               string       `json:"version"`
-	Description           string       `json:"description"`
-	SupportedAccountTypes []string     `json:"supported_account_types"`
-	CredentialFormats     []string     `json:"credential_formats"`
-	Capabilities          []string     `json:"capabilities"`
-	FeaturedModels        []string     `json:"featured_models"`
-	ImageModels           []string     `json:"image_models,omitempty"`
-	Tags                  []ChannelTag `json:"tags,omitempty"`
-	CostType              string       `json:"cost_type,omitempty"` // "permanent_free" | "daily_credits" | "trial_quota"
-	AuthType              string       `json:"auth_type,omitempty"` // "no_auth" | "cookie" | "api_key"
+	ID                     string              `json:"id"`
+	Name                   string              `json:"name"`
+	Vendor                 string              `json:"vendor"`
+	Status                 string              `json:"status"` // "enabled" | "planned" | "disabled"
+	Version                string              `json:"version"`
+	Description            string              `json:"description"`
+	SupportedAccountTypes  []string            `json:"supported_account_types"`
+	CredentialFormats      []string            `json:"credential_formats"`
+	Capabilities           []string            `json:"capabilities"`
+	SupportedCapabilities  []string            `json:"supported_capabilities,omitempty"`
+	FeaturedModels         []string            `json:"featured_models"`
+	ImageModels            []string            `json:"image_models,omitempty"`
+	Tags                   []ChannelTag        `json:"tags,omitempty"`
+	CostType               string              `json:"cost_type,omitempty"` // "permanent_free" | "daily_credits" | "trial_quota"
+	AuthType               string              `json:"auth_type,omitempty"` // "no_auth" | "cookie" | "api_key"
+	Stats                  *accounts.PoolStats `json:"stats,omitempty"`
+	Available              *bool               `json:"available,omitempty"`
+	ChatCapable            int                 `json:"chat_capable,omitempty"`
+	ImageCapable           int                 `json:"image_capable,omitempty"`
+	VideoCapable           int                 `json:"video_capable,omitempty"`
+	UnavailableReason      string              `json:"unavailable_reason,omitempty"`
+	ImageUnavailableReason string              `json:"image_unavailable_reason,omitempty"`
 }
 
 // ImportRequest 批量导入号池凭据请求
@@ -86,6 +94,91 @@ type ModelCatalogProvider interface {
 	CachedModels() []string
 	ModelsCachedAt() time.Time
 	RefreshModels(ctx context.Context) ([]string, error)
+}
+
+// ImageCapableProvider 返回当前具备真实生图能力（含额度/登录态约束）的活跃账号数。
+type ImageCapableProvider interface {
+	ImageCapableCount() int
+}
+
+func descriptorHasCapability(caps []string, target string) bool {
+	for _, c := range caps {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+// EnrichDescriptor 为供应商元信息附加实时账号池统计与能力级可用状态，供管理台与各创作工坊统一消费。
+func EnrichDescriptor(p ProviderPlugin) ProviderDescriptor {
+	if p == nil {
+		return ProviderDescriptor{}
+	}
+	desc := p.Descriptor()
+	st := p.Stats()
+	desc.Stats = &st
+	if len(desc.SupportedCapabilities) == 0 && len(desc.Capabilities) > 0 {
+		desc.SupportedCapabilities = append([]string(nil), desc.Capabilities...)
+	}
+
+	if desc.Status != "enabled" {
+		avail := false
+		desc.Available = &avail
+		if desc.Status == "planned" {
+			desc.UnavailableReason = "预留供应商，执行器尚未接入"
+		} else {
+			desc.UnavailableReason = "该渠道已停用或退役"
+		}
+		return desc
+	}
+
+	avail := st.Active > 0
+	desc.Available = &avail
+	declaredCaps := desc.SupportedCapabilities
+	if len(declaredCaps) == 0 {
+		declaredCaps = desc.Capabilities
+	}
+
+	if descriptorHasCapability(declaredCaps, "chat") {
+		desc.ChatCapable = st.Active
+	}
+	if descriptorHasCapability(declaredCaps, "image_generation") {
+		if imgP, ok := p.(ImageCapableProvider); ok {
+			desc.ImageCapable = imgP.ImageCapableCount()
+		} else {
+			desc.ImageCapable = st.Active
+		}
+	}
+	if descriptorHasCapability(declaredCaps, "video_generation") {
+		desc.VideoCapable = st.Active
+	}
+
+	if !avail {
+		switch {
+		case desc.AuthType == "api_key":
+			desc.UnavailableReason = "未配置有效 API Key"
+		case desc.ID == "local_tts":
+			desc.UnavailableReason = "未配置外部语音端点"
+		case st.Total > 0:
+			desc.UnavailableReason = "号池内暂无活跃可用账号（可能已失效或冷却中）"
+		default:
+			desc.UnavailableReason = "尚未导入账号凭据"
+		}
+	}
+	if descriptorHasCapability(declaredCaps, "image_generation") && desc.ImageCapable <= 0 {
+		switch {
+		case !avail:
+			desc.ImageUnavailableReason = desc.UnavailableReason
+		case desc.ID == "grok":
+			desc.ImageUnavailableReason = "当前活跃账号均无生图额度（免费账号不含生图能力）"
+		case desc.ID == "chatgpt":
+			desc.ImageUnavailableReason = "暂无可生图的登录态账号（匿名账号或生图冷却账号不可用）"
+		default:
+			desc.ImageUnavailableReason = "暂无可用生图账号或配额"
+		}
+	}
+	return desc
 }
 
 // BannedDataPurgeResult 记录一次一键清理封禁账号及关联数据的执行结果。
@@ -166,6 +259,24 @@ func (r *Registry) ListDescriptors() []ProviderDescriptor {
 		if p, ok := r.providers[id]; ok {
 			out = append(out, p.Descriptor())
 		}
+	}
+	return out
+}
+
+// ListEnrichedDescriptors 返回附带实时账号池统计与能力可用状态的供应商元信息列表。
+func (r *Registry) ListEnrichedDescriptors() []ProviderDescriptor {
+	r.mu.RLock()
+	plugins := make([]ProviderPlugin, 0, len(r.order))
+	for _, id := range r.order {
+		if p, ok := r.providers[id]; ok {
+			plugins = append(plugins, p)
+		}
+	}
+	r.mu.RUnlock()
+
+	out := make([]ProviderDescriptor, 0, len(plugins))
+	for _, p := range plugins {
+		out = append(out, EnrichDescriptor(p))
 	}
 	return out
 }

@@ -74,17 +74,25 @@ export interface ProviderDescriptor {
   id: string;
   name: string;
   vendor: string;
-  status: "enabled" | "planned" | string;
+  status: "enabled" | "planned" | "disabled" | string;
   version: string;
   description: string;
   supported_account_types: string[];
   credential_formats: string[];
   capabilities: string[];
+  supported_capabilities?: string[];
   featured_models?: string[];
   image_models?: string[];
   tags?: ChannelTag[];
   cost_type?: string;
   auth_type?: string;
+  stats?: PoolStats;
+  available?: boolean;
+  chat_capable?: number;
+  image_capable?: number;
+  video_capable?: number;
+  unavailable_reason?: string;
+  image_unavailable_reason?: string;
 }
 
 export interface VoiceDescriptor {
@@ -200,9 +208,11 @@ export interface VideoModelInfo {
   description: string;
   max_duration: number;
   resolutions: string[];
+  aspect_ratios?: string[];
   supports_i2v: boolean;
   supports_a2v: boolean;
   is_free_tier: boolean;
+  available?: boolean;
   tag: string;
 }
 
