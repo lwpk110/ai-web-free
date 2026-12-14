@@ -500,7 +500,19 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   const title = useAuiState((s) => s.threadListItem.title) || "新对话";
   const failed = !!remoteId && historyErrors.has(remoteId);
   const loadingHistory = useAuiState((s) => s.thread.isLoading);
-  const switchingFailed = useAuiState((s) => !!s.threads.switchError);
+  const switchError = useAuiState((s) => s.threads.switchError);
+  const switchingFailed = !!switchError;
+  const [leaving, setLeaving] = useState<string>();
+  React.useLayoutEffect(() => { setLeaving(undefined); }, [threadId, switchError]);
+  const switchThread = useCallback((id?: string, search = false) => {
+    // 列表先响应点击，目标会话异步挂载。这段时间不能把新文字写到仍可见的旧草稿。
+    const list = aui.threads();
+    const current = list.getState();
+    const same = id ? id === threadId || id === remoteId : current.newThreadId === current.mainThreadId;
+    setLeaving(same ? undefined : threadId);
+    if (id) list.switchToThread(id, search ? { unarchive: false } : undefined);
+    else list.switchToNewThread();
+  }, [aui, remoteId, threadId]);
   const [notice, setNotice] = useState("");
   const positions = useRef(new Map<string, HistoryAnchor>());
   const [target, setTarget] = useState<{ thread: string; message: string }>();
@@ -748,6 +760,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       change={change}
       presets={presets}
       selectAgent={selectAgent}
+      switchThread={switchThread}
       dismiss={() => setDrawer(false)}
       importJson={handleImportJson}
       search={() => {
@@ -797,7 +810,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               <button className="chat-icon" aria-label="搜索会话" onClick={() => setSearchMode("search")}>
                 <Search size={16} />
               </button>
-              <button className="chat-icon" aria-label="新对话" onClick={() => aui.threads().switchToNewThread()}>
+              <button className="chat-icon" aria-label="新对话" onClick={() => switchThread()}>
                 <SquarePen size={16} />
               </button>
             </>
@@ -962,6 +975,8 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 presets={presets}
                 conflict={conflict}
                 loading={loadingHistory}
+                leaving={leaving === threadId}
+                newThread={switchThread}
                 editingImage={!!pendingRemix}
                 openAssets={() => setVaultPickerOpen(true)}
                 openHistory={() => setSearchMode("reference")}
@@ -1008,7 +1023,10 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
       {searchMode && (
         <ThreadSearch
-          locate={(thread, message) => setTarget(message ? { thread, message } : undefined)}
+          locate={(thread, message) => {
+            setTarget(message ? { thread, message } : undefined);
+            switchThread(thread, true);
+          }}
           close={() => setSearchMode(undefined)}
           reference={searchMode === "reference" ? (hit) => cite("会话", hit.conversation_title, hit.snippet) : undefined}
         />

@@ -63,6 +63,8 @@ def exercise(browser, dist, shots, width, theme):
     if width < 640:
         page.get_by_title("展开会话列表").click()
     page.locator(".chat-sidebar").get_by_role("button", name=thread["title"], exact=True).click()
+    # 切换是异步的，不能向仍留在页面上的上一会话填写新问题。
+    expect(page.locator(".chat-header h1")).to_have_text(thread["title"])
     draft = page.get_by_role("textbox", name="消息", exact=True)
     details = page.get_by_role("button", name=re.compile("^路由详情"))
     picker = page.get_by_role("button", name=re.compile("^选择模型，"))

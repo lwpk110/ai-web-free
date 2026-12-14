@@ -130,6 +130,8 @@ type Props = {
   selectors: ReactNode;
   conflict: string;
   loading: boolean;
+  leaving: boolean;
+  newThread: () => void;
   editingImage: boolean;
   presets?: ServerChatPreset[];
   openAssets: () => void;
@@ -150,6 +152,8 @@ export function ChatComposer({
   selectors,
   conflict,
   loading,
+  leaving,
+  newThread,
   editingImage,
   presets,
   openAssets,
@@ -172,7 +176,7 @@ export function ChatComposer({
     const text = s.composer.text.trim();
     return (editingImage && !text.startsWith("/")) || isImageCommand(text) || /^\/(crawl|voice|crawl-voice)\b/i.test(text);
   });
-  const blocked = loading || (!!conflict && !exempt);
+  const blocked = leaving || loading || (!!conflict && !exempt);
   const slash = match?.token.startsWith("/");
   const q = match?.token.slice(1).toLowerCase() || "";
 
@@ -212,7 +216,7 @@ export function ChatComposer({
           run: () => {
             if (s.command === "/clear") {
               replace();
-              aui.threads().switchToNewThread();
+              newThread();
             } else {
               // 从菜单插入命令时保留已经写好的正文。
               const text = aui.composer().getState().text;
@@ -312,6 +316,7 @@ export function ChatComposer({
         </div>
         <ComposerPrimitive.Input
           rows={1}
+          disabled={leaving}
           cancelOnEscape={!running}
           maxRows={6}
           ref={box}
