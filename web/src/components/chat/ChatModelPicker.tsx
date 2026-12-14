@@ -3,7 +3,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Eye, EyeOff, Refresh
 import { ChannelMark } from "../branding/ChannelMark";
 import { chatModelReason } from "../../lib/chat/selection";
 import {
-  automatic, checkSelection, modelChoice, modelConflict, modelGroups, modelKey, modelName, orderedModels, strategies, type Strategy,
+  automatic, autoRouteHint, checkSelection, modelChoice, modelConflict, modelGroups, modelKey, modelName, orderedModels, strategies, type Strategy,
   type ModelChoice, type ModelPolicy, type ModelRow,
 } from "../../lib/chat/modelPreferences";
 import type { ChangePreferences } from "../../lib/chat/useModelPreferences";
@@ -73,6 +73,7 @@ export function ChatModelPicker(props: PickerProps) {
   const order = orderedModels(rows, prefs.order).map(modelKey);
   const positions = new Map(order.map((key, i) => [key, i]));
   const autoConflict = checkSelection(policy, automatic).conflict;
+  const autoHint = autoRouteHint(autoConflict, props.error, current.candidates.length);
   const preferred = prefs.strategy === "quality" ? "qualityModel" : prefs.strategy === "quota" ? "quotaModel" : undefined;
   function reset(managing = manage) {
     setManage(managing);
@@ -283,7 +284,7 @@ export function ChatModelPicker(props: PickerProps) {
               onClick={() => choose(automatic, once)}>
               <Sparkles size={20} className={`shrink-0 ${accent}`} />
               <span className="flex-1"><b className="font-semibold">智能路由</b>
-                <span className={`mt-0.5 block text-[11px] ${autoConflict ? warning : "z-text-sec"}`}>{autoConflict || `由系统按意图选择 · ${current.candidates.length} 个对话候选`}</span>
+                <span className={`mt-0.5 block text-[11px] ${autoConflict ? warning : "z-text-sec"}`}>{autoHint}</span>
               </span>
               {current.automatic && <Check size={16} className={accent} />}
             </button>

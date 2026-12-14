@@ -30,10 +30,13 @@ def exercise(browser, dist, shots, width, theme):
                 return route.fulfill(path=file)
             return route.abort()
         data = {}
-        if path == "/v1/models":
+        if path == "/admin/api/v1/chat/models":
+            catalog_requests.append(("admin", req.headers.get("authorization")))
+            return route.fulfill(status=401, json={"error": "private"})
+        elif path == "/v1/models":
             if url.query == "chat_catalog=1":
-                catalog_requests.append(req.headers.get("authorization"))
-                if catalog_requests[-1] != "Bearer test-chat":
+                catalog_requests.append(("gateway", req.headers.get("authorization")))
+                if catalog_requests[-1][1] != "Bearer test-chat":
                     return route.fulfill(status=401, json={"error": "private"})
             data = {"data": [dict(id=name, display_name=name, provider="chatgpt", availability="available",
                                   capabilities=dict(images=True, tools=True)) for name in ("alpha", "beta", "auto")]}
@@ -45,7 +48,7 @@ def exercise(browser, dist, shots, width, theme):
                 data = thread
             else:
                 data = {"conversation": thread, "messages": []}
-        elif path == "/v1/chat/completions":
+        elif path in ("/admin/api/v1/chat/completions", "/v1/chat/completions"):
             model = req.post_data_json["model"]
             calls.append((model, req.headers.get("x-chat-mode"), req.headers.get("x-chat-recovery")))
             headers = {"X-Request-ID": "diagnostic-" + str(len(calls))}
@@ -65,18 +68,21 @@ def exercise(browser, dist, shots, width, theme):
     page.route("**/*", serve)
     page.goto("http://127.0.0.1/#/chat")
     banner = page.locator(".chat-studio main > [role=status]")
-    expect(banner).to_contain_text("需要 API Key")
+    expect(banner).to_contain_text("ADMIN_TOKEN")
     expect(banner).not_to_contain_text("private")
     expect(banner.get_by_role("button", name="选择模型")).to_have_count(0)
     capture("access")
     page.evaluate("window.dispatchEvent(new Event('focus'))")
-    with page.expect_response(lambda r: "chat_catalog=1" in r.url and r.status == 401):
+    with page.expect_response(lambda r: "/admin/api/v1/chat/models" in r.url and r.status == 401):
         banner.get_by_role("button", name="重试").click()
     expect(banner.get_by_role("button", name="重试")).to_be_enabled()
-    assert catalog_requests == [None, None], catalog_requests
+    assert catalog_requests == [("admin", None), ("admin", None)], catalog_requests
     if width < 640:
         page.get_by_role("button", name=re.compile("^选择模型，")).click()
-        page.get_by_role("dialog", name="选择模型").get_by_role("button", name="配置授权").click()
+        picker_dialog = page.get_by_role("dialog", name="选择模型")
+        expect(picker_dialog).not_to_contain_text("权限待确认")
+        expect(picker_dialog.get_by_text("HTTP 401")).to_have_count(1)
+        picker_dialog.get_by_role("button", name="配置授权").click()
     else:
         banner.get_by_role("button", name="配置授权").click()
     access = page.get_by_role("dialog", name="对话详情")
@@ -87,7 +93,7 @@ def exercise(browser, dist, shots, width, theme):
     page.once("dialog", lambda dialog: dialog.accept())
     access.get_by_role("button", name="应用授权").click()
     expect(banner).to_have_count(0)
-    assert catalog_requests[-1] == "Bearer test-chat"
+    assert catalog_requests[-1] == ("gateway", "Bearer test-chat")
     assert not calls
     if width < 640:
         page.get_by_title("展开会话列表").click()

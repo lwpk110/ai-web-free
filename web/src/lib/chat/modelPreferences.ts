@@ -186,6 +186,16 @@ export function checkSelection(policy: ModelPolicy, choice: ModelChoice) {
   return { candidates, conflict, row, automatic };
 }
 
+export function autoRouteHint(autoConflict: string, error: string | undefined, candidateCount: number) {
+  if (!autoConflict) return `由系统按意图选择 · ${candidateCount} 个对话候选`;
+  if (error && autoConflict === error) return "目录暂未就绪，恢复后可自动选择";
+  return autoConflict;
+}
+
+export function isCatalogBlocked(catalog: ChatCatalogItem[] | undefined, error?: string, accessDenied?: boolean) {
+  return !!accessDenied || (!!error && (!catalog || catalog.length === 0));
+}
+
 export type PendingChoice = { choice: ModelChoice; token: string };
 export function consumeChoice(pending: PendingChoice | undefined, completedToken?: string) {
   return pending && pending.token === completedToken ? undefined : pending;

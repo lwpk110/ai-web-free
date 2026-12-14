@@ -53,7 +53,9 @@ async function adminFetch(input: RequestInfo | URL, init?: RequestInit): Promise
     headers: buildAdminHeaders(init?.headers),
   });
   if (res.status === 401) {
-    window.dispatchEvent(new Event("admin-unauthorized"));
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("admin-unauthorized"));
+    }
     throw new AdminUnauthorizedError();
   }
   return res;
@@ -2236,16 +2238,19 @@ export async function uploadOpenAIFile(
   const form = new FormData();
   form.append("file", file);
   form.append("purpose", "assistants");
-  const headers: Record<string, string> = {};
-  if (apiKey) {
-    headers["Authorization"] = `Bearer ${apiKey}`;
-  }
-  const res = await fetch("/v1/files", {
-    method: "POST",
-    headers,
-    body: form,
-    signal,
-  });
+  const customKey = apiKey?.trim();
+  const res = customKey
+    ? await fetch("/v1/files", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${customKey}` },
+        body: form,
+        signal,
+      })
+    : await adminFetch("/admin/api/v1/chat/files", {
+        method: "POST",
+        body: form,
+        signal,
+      });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error?.message || data?.error || `File upload failed: HTTP ${res.status}`);
@@ -2255,27 +2260,47 @@ export async function uploadOpenAIFile(
 
 export class ChatCatalogError extends Error {
   readonly accessDenied: boolean;
+  readonly adminUnauthorized: boolean;
 
-  constructor(status: number, hasKey: boolean) {
+  constructor(status: number, hasKey: boolean, adminUnauthorized = false) {
     // 网关可能返回内部诊断信息，界面只展示可操作的状态说明。
     const reason = status === 401
-      ? (hasKey ? "网关 API Key 未通过验证，请检查或更换" : "此网关需要 API Key 才能加载模型")
+      ? (adminUnauthorized
+        ? "管理端已启用 ADMIN_TOKEN 保护，请先解锁管理端或配置网关 API Key"
+        : hasKey ? "网关 API Key 未通过验证，请检查或更换" : "此网关需要 API Key 才能加载模型")
       : status === 403 ? "当前授权无权访问模型目录，请检查网关权限"
       : status === 429 ? "模型目录请求过于频繁，请稍后重试"
       : "模型目录服务暂不可用，请稍后重试";
     super(`${reason}（HTTP ${status}）`);
     this.accessDenied = status === 401 || status === 403;
+    this.adminUnauthorized = adminUnauthorized;
   }
 }
 
-// 目录沿用对话请求的授权范围，不把用户的授权状态写入全局模型缓存。
+// 未填写自定义网关 Key 时走管理台账号池直连路由；填写后沿用该网关 Key 的授权范围。
 export async function fetchChatCatalog(apiKey?: string, signal?: AbortSignal): Promise<ChatCatalogItem[] | undefined> {
-  const res = await fetch("/v1/models?chat_catalog=1", {
-    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-    cache: "no-store",
-    signal,
-  });
-  if (!res.ok) throw new ChatCatalogError(res.status, !!apiKey);
+  const customKey = apiKey?.trim();
+  let res: Response;
+  if (customKey) {
+    res = await fetch("/v1/models?chat_catalog=1", {
+      headers: { Authorization: `Bearer ${customKey}` },
+      cache: "no-store",
+      signal,
+    });
+  } else {
+    try {
+      res = await adminFetch("/admin/api/v1/chat/models", {
+        cache: "no-store",
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof AdminUnauthorizedError) {
+        throw new ChatCatalogError(401, false, true);
+      }
+      throw err;
+    }
+  }
+  if (!res.ok) throw new ChatCatalogError(res.status, Boolean(customKey));
   const { data } = await res.json();
   // 旧服务器可能忽略查询参数，只返回标准模型列表。
   if (!Array.isArray(data) || data.some((item) => !item.capabilities || !item.availability)) return undefined;
@@ -2319,23 +2344,29 @@ export async function streamChatCompletion(params: {
   if (params.source) headers["X-Chat-Source"] = params.source;
   if (params.mode) headers["X-Chat-Mode"] = params.mode;
   if (params.mode === "auto" && params.singleAttempt) headers["X-Chat-Recovery"] = "single";
-  if (params.apiKey) {
-    headers["Authorization"] = `Bearer ${params.apiKey}`;
-  }
   if (params.openuiMode) {
     headers["X-OpenUI-Lang"] = "true";
   }
 
-  const res = await fetch("/v1/chat/completions", {
-    method: "POST",
-    headers,
-    signal: params.signal,
-    body: JSON.stringify({
-      model: params.model,
-      stream: true,
-      messages: params.messages,
-    }),
+  const customKey = params.apiKey?.trim();
+  const body = JSON.stringify({
+    model: params.model,
+    stream: true,
+    messages: params.messages,
   });
+  const res = customKey
+    ? await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { ...headers, Authorization: `Bearer ${customKey}` },
+        signal: params.signal,
+        body,
+      })
+    : await adminFetch("/admin/api/v1/chat/completions", {
+        method: "POST",
+        headers,
+        signal: params.signal,
+        body,
+      });
 
   params.signal?.throwIfAborted();
   const readUsage = (tokens: unknown) => {

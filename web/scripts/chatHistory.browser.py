@@ -46,7 +46,7 @@ def fixture(case):
 STREAM = r"""
 const realFetch = window.fetch;
 window.fetch = (url, init) => {
-  if (url !== "/v1/chat/completions") return realFetch(url, init);
+  if (url !== "/admin/api/v1/chat/completions" && url !== "/v1/chat/completions") return realFetch(url, init);
   window.sent = JSON.parse(init.body);
   const encoder = new TextEncoder();
   const stream = new ReadableStream({

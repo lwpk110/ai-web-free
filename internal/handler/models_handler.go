@@ -50,11 +50,16 @@ func buildOpenAIModelsResponse(slugs []string) (officialtypes.ModelsResponse, []
 	return result, upstream
 }
 
+// ListChatCatalog 返回主对话工作台使用的实时模型能力目录（聚合号池与已启用插件状态）。
+func (h *ModelsHandler) ListChatCatalog(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": newChatCatalog(c, h.accountPool, h.cfg, h.registry).list()})
+}
+
 // ListModels 将 ChatGPT 网页模型 slug 映射为 OpenAI 模型 ID。
 func (h *ModelsHandler) ListModels(c *gin.Context) {
 	if c.Query("chat_catalog") == "1" {
-		c.Header("Cache-Control", "private, no-store")
-		c.JSON(http.StatusOK, gin.H{"object": "list", "data": newChatCatalog(c, h.accountPool, h.cfg, h.registry).list()})
+		h.ListChatCatalog(c)
 		return
 	}
 	if cached, ok := gatewayModelsResponse(c, h.accountPool); ok {
