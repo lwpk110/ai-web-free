@@ -855,7 +855,9 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
             policy={policy}
             change={change}
             temporary={temporary}
-            {...catalogState}
+            loading={catalogState.loading}
+            error={catalogState.error}
+            checkedAt={catalogState.checkedAt}
             configureAccess={configureAccess}
             refresh={refresh}
             anchor={picker.anchor}
