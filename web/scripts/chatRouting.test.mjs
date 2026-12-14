@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
 import { fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity } from "../src/api/client.ts";
-import { resolveSemanticModelRoute } from "../src/lib/model-router.ts";
+import { BranchSamples, taskFor, planModels, sendRoutedChat } from "../src/lib/chat/smartRouting.ts";
+import { resolveContextualModelRoute, resolveSemanticModelRoute } from "../src/lib/model-router.ts";
 
 import {
   automatic, automaticCandidates, buildRows, checkSelection, consumeChoice, effectiveChoice,
@@ -293,4 +294,190 @@ test("同页面切换管理身份时通知 Chat，取消订阅后不再回调", 
   stop();
   setStoredAdminToken("test-space-B");
   assert.deepEqual(seen, ["test-space-A", ""]);
+});
+
+test("自动策略使用当前分支的真实样本，隐藏和跨渠道候选不能成为备用", () => {
+  const rows = [entry("a"), entry("b"), entry("hidden"), entry("other", { provider: "another" }), entry("research")];
+  const prefs = parsePreferences('{"strategy":"unknown"}');
+  assert.equal(prefs.strategy, "balanced");
+  prefs.hidden = [modelKey(rows[2])];
+  const samples = new BranchSamples();
+  const ids = [];
+  function history(id, model, firstMs) {
+    samples.save(id, "one", { task: "general", strategy: "balanced", attempts: [{ model, outcome: "done", firstMs }] });
+    ids.push({ id });
+  }
+  history("1", "b", 150);
+  const plan = (task = "general", scope = "one") => planModels({ rows, prefs, needs },
+    automaticCandidates(rows, prefs, needs), task, samples.recent(scope, ids));
+  assert.deepEqual(plan().models, ["b", "a"]);
+  assert.deepEqual(plan("general", "two").models, ["a", "b"]);
+  assert.deepEqual(samples.recent("one", [{ id: "another-branch" }]), []);
+  assert.equal(plan("code").models[0], "a");
+  prefs.strategy = "speed";
+  assert.match(plan().reason, /不足/);
+  history("2", "b", 100);
+  history("3", "a", 900);
+  history("4", "a", 800);
+  assert.equal(plan().models[0], "b");
+  assert.match(plan().reason, /125 ms/);
+  prefs.strategy = "quality";
+  prefs.qualityModel = modelKey(rows[1]);
+  assert.equal(plan().models[0], "b");
+  prefs.strategy = "quota";
+  prefs.quotaModel = modelKey(rows[2]);
+  assert.equal(plan().models[0], "a");
+  assert.match(plan().reason, /不可用/);
+  prefs.quotaModel = modelKey(rows[1]);
+  assert.equal(plan().models[0], "b");
+  rows[0].capabilities.context_tokens = 64000;
+  rows[1].capabilities.context_tokens = 8000;
+  assert.equal(plan("long").models[0], "a");
+  prefs.excluded = rows.map(modelKey);
+  assert.deepEqual(plan().models, []);
+});
+
+test("识别长文、视觉、工具及创作任务，写提示词和配音稿不直接发起创作", () => {
+  assert.equal(taskFor("代码", false, false, 0), "code");
+  assert.equal(taskFor("继续", false, false, 30000), "long");
+  assert.equal(taskFor("看图", true, false, 0), "image");
+  assert.equal(taskFor("检索", false, true, 0), "tools");
+  assert.equal(taskFor("写配音稿", false, false, 0), "creative");
+  const route = promptText => resolveContextualModelRoute({
+    promptText, history: [], autoSwitchEnabled: true, hasExplicitModelOverride: false,
+    selectedModel: "alpha", availableChatModels: ["alpha", "beta", "research"],
+    availableImageModels: [], availableAudioModels: [],
+  });
+  assert.equal(route("生成一张海报").modality, "image");
+  assert.equal(route("帮我写一段生成图片用的提示词").modality, "chat");
+  assert.equal(route("给我写一份配音稿").modality, "chat");
+  assert.equal(route("请用 beta 写代码").explicit, true);
+  assert.equal(route("深度研究光学").targetModel, "research");
+});
+
+const trial = (overrides = {}) => ({
+  models: ["alpha", "beta", "third", "fourth"],
+  messages: [{ role: "user", content: "private-body" }], signal: new AbortController().signal,
+  record: { task: "general", strategy: "balanced", source: "agent", reason: "按候选顺序", candidates: 4, attempts: [] },
+  onDelta() {}, ...overrides,
+});
+const unavailable = (status = 503, code = "no_account", retryable = true, wait = "") =>
+  Response.json({ error: { code, retryable, message: "private-error" } },
+    { status, headers: { "Retry-After": wait, "X-Request-ID": "diag-1" } });
+const reply = () => Response.json({ model: "reported", choices: [{ message: { content: "回答" } }] });
+
+for (const [status, code] of [[503, "no_account"], [504, "first_token_timeout"], [429, "model_cooldown"], [502, "upstream_error"]]) {
+  test(`网关确认首字前可恢复 ${code}，仅收到一次有效回答`, async t => {
+    const calls = [], text = [];
+    t.mock.method(globalThis, "fetch", async (_, init) => {
+      assert.equal(init.headers["X-Chat-Recovery"], "single");
+      assert.equal(init.headers["X-Chat-Source"], "agent");
+      calls.push(JSON.parse(init.body).model);
+      return calls.length === 1 ? unavailable(status, code) : reply();
+    });
+    const options = trial({ onDelta: (_, full) => text.push(full) });
+    assert.equal(await sendRoutedChat(options), "回答");
+    assert.deepEqual(calls, ["alpha", "beta"]);
+    assert.deepEqual(text, ["回答"]);
+    const record = options.record;
+    assert.equal(record.reported, "reported");
+    assert.equal(record.attempts[0].requestId, "diag-1");
+    assert.equal(record.attempts[1].outcome, "done");
+    assert.doesNotMatch(JSON.stringify(record), /private/);
+  });
+}
+
+test("首字前总预算、重复候选、Retry-After 和最大次数", async t => {
+  const calls = [];
+  let wait = "";
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    calls.push(JSON.parse(init.body).model);
+    return unavailable(503, "upstream_error", true, wait);
+  });
+  await assert.rejects(sendRoutedChat(trial({ models: ["a", "a", "b", "c", "d"] })));
+  assert.deepEqual(calls, ["a", "b", "c"]);
+  for (wait of ["600", "invalid"]) {
+    calls.length = 0;
+    await assert.rejects(sendRoutedChat(trial({ budgetMs: 200 })));
+    assert.deepEqual(calls, ["alpha"]);
+  }
+  await assert.rejects(sendRoutedChat(trial({ models: [] })));
+  assert.deepEqual(calls, ["alpha"]);
+});
+
+test("固定、附件、工具、无恢复许可、权限、限流、能力和网络中断一律不重发", async t => {
+  let response;
+  const fetch = t.mock.method(globalThis, "fetch", async () => response());
+  for (const [options, make] of [
+    [trial({ record: { strategy: "fixed", attempts: [] } }), unavailable],
+    [trial({ messages: [{ role: "tool", content: "result" }] }), unavailable],
+    [trial({ messages: [{ role: "user", content: [{ type: "file" }] }] }), unavailable],
+    [trial(), () => unavailable(503, "no_account", false)],
+    [trial(), () => unavailable(403, "model_not_allowed")],
+    [trial(), () => unavailable(429, "rate_limited")],
+    [trial(), () => unavailable(400, "tools_unsupported")],
+    [trial(), () => unavailable(400, "context_exceeded")],
+    [trial(), () => { throw new TypeError("disconnected"); }],
+  ]) {
+    response = make;
+    const before = fetch.mock.callCount();
+    await assert.rejects(sendRoutedChat(options));
+    assert.equal(fetch.mock.callCount(), before + 1);
+    assert.equal(options.record.attempts.length, 1);
+  }
+});
+
+test("SSE 部分内容后错误、缺终态断流、工具事件后出错不跨模型拼接", async t => {
+  let body;
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(body));
+  const error = 'data: {"error":{"code":"no_account","retryable":true}}\n\n';
+  for (body of [frame + error, frame, 'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n\n' + error]) {
+    const text = [];
+    const before = fetch.mock.callCount();
+    const options = trial({ onDelta: (_, full) => text.push(full) });
+    await assert.rejects(sendRoutedChat(options));
+    assert.equal(fetch.mock.callCount(), before + 1);
+    assert.deepEqual(text, body.startsWith(frame) ? ["雨"] : []);
+    if (text.length) assert.equal(options.record.attempts[0].outcome, "interrupted");
+  }
+});
+
+test("取消等待及本地首字超时不能自动重发", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_, init) =>
+    new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason))));
+  const timed = trial({ budgetMs: 25 });
+  await assert.rejects(sendRoutedChat(timed));
+  assert.equal(timed.record.attempts[0].outcome, "timeout");
+  const cancel = new AbortController();
+  const aborted = trial({ signal: cancel.signal });
+  const result = sendRoutedChat(aborted);
+  cancel.abort();
+  await assert.rejects(result);
+  assert.equal(aborted.record.attempts[0].outcome, "canceled");
+  assert.equal(fetch.mock.callCount(), 2);
+  fetch.mock.mockImplementation(async () => unavailable(503, "no_account", true, "3"));
+  const delay = new AbortController();
+  const retry = trial({ signal: delay.signal });
+  const pending = sendRoutedChat(retry);
+  setTimeout(() => delay.abort(), 20);
+  await assert.rejects(pending);
+  assert.equal(retry.record.attempts[0].outcome, "canceled");
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+test("轮到备用候选前再次校验身份、渠道和候选范围", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => unavailable());
+  const denied = trial({ allowNext: id => { assert.equal(id, "beta"); return false; } });
+  await assert.rejects(sendRoutedChat(denied));
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(denied.record.attempts.length, 1);
+});
+
+test("路由记录仅保留经过筛选的请求标识和响应型号", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    model: "sk-synthetic-secret", choices: [{ message: { content: "ok" } }],
+  }, { headers: { "X-Request-ID": "token-secret" } }));
+  const options = trial();
+  await sendRoutedChat(options);
+  assert.doesNotMatch(JSON.stringify(options.record), /secret/);
 });

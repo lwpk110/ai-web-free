@@ -14,7 +14,9 @@ import (
 	"ai-web-free/internal/audit"
 	"ai-web-free/internal/chatgpt"
 	"ai-web-free/internal/config"
+	"ai-web-free/internal/provider"
 	chatgpttypes "ai-web-free/typings/chatgpt"
+	officialtypes "ai-web-free/typings/official"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -25,13 +27,16 @@ const chatTraceKey = "chat_route_trace"
 var errFirstToken = errors.New("first_token_timeout")
 
 type chatTrace struct {
-	start       time.Time
-	entry       audit.Entry
-	route       *audit.ChatRoute
-	eligible    map[string]bool
-	cancel      context.CancelCauseFunc
-	timer       *time.Timer
-	knownModels []string
+	start         time.Time
+	entry         audit.Entry
+	route         *audit.ChatRoute
+	eligible      map[string]bool
+	cancel        context.CancelCauseFunc
+	timer         *time.Timer
+	knownModels   []string
+	singleAttempt bool
+	attempt       provider.ChatAttempt
+	recovery      bool
 }
 
 func chatTraceFor(c *gin.Context) *chatTrace {
@@ -64,9 +69,20 @@ func beginChat(c *gin.Context, cfg *config.Config) *chatTrace {
 	c.Header("X-Request-ID", tr.entry.ID)
 	ctx, cancel := context.WithCancelCause(c.Request.Context())
 	tr.cancel = cancel
+	var timeout time.Duration
+	if cfg != nil {
+		timeout = cfg.ChatFirstTokenTimeout
+	}
+	tr.singleAttempt = mode == "auto" && c.GetHeader("X-Chat-Recovery") == "single"
+	if tr.singleAttempt {
+		ctx = provider.WithSingleChatAttempt(ctx, &tr.attempt)
+		if timeout <= 0 || timeout > 40*time.Second {
+			timeout = 40 * time.Second
+		}
+	}
 	c.Request = c.Request.WithContext(ctx)
-	if cfg != nil && cfg.ChatFirstTokenTimeout > 0 {
-		tr.timer = time.AfterFunc(cfg.ChatFirstTokenTimeout, func() { cancel(errFirstToken) })
+	if timeout > 0 {
+		tr.timer = time.AfterFunc(timeout, func() { cancel(errFirstToken) })
 	}
 	return tr
 }
@@ -161,6 +177,34 @@ func chatCancelReason(c *gin.Context) string {
 	return "canceled"
 }
 
+// 只有主对话的纯文本请求可以交给客户端恢复。工具结果和附件也可能已经产生副作用。
+func plainChatRequest(req officialtypes.APIRequest) bool {
+	if len(req.Tools) != 0 || original_requestHasFiles(req) || req.ArtifactDelivery != "" {
+		return false
+	}
+	for _, m := range req.Messages {
+		if m.HasToolCalls() || m.IsToolResult() || m.ToolCallID != "" || len(m.Attachments) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *chatTrace) canRecover(status int, code string) bool {
+	if tr == nil || !tr.recovery || tr.attempt.InvalidDelay || tr.route.FirstTokenMs != nil || len(tr.route.Attempts) > 1 {
+		return false
+	}
+	switch code {
+	case "model_cooldown", "no_account", "first_token_timeout":
+		return true
+	case "upstream_error":
+		// 无 HTTP 响应时无法判断上游是否已经处理。只接受明确的临时失败。
+		return len(tr.route.Attempts) == 1 && tr.route.Attempts[0] == status &&
+			(status == 500 || status == 502 || status == 503 || status == 504)
+	}
+	return false
+}
+
 func failChat(c *gin.Context, status int, code string) {
 	if c.Request.Context().Err() != nil {
 		code = chatCancelReason(c)
@@ -187,8 +231,15 @@ func failChat(c *gin.Context, status int, code string) {
 	if status < 500 && status != 429 {
 		kind = "invalid_request_error"
 	}
-	payload := gin.H{"error": gin.H{"message": message, "type": kind, "param": "model", "code": code}}
+	detail := gin.H{"message": message, "type": kind, "param": "model", "code": code}
+	payload := gin.H{"error": detail}
 	if !c.Writer.Written() {
+		if tr := chatTraceFor(c); tr.canRecover(status, code) {
+			detail["retryable"] = true
+			if tr.attempt.RetryAfter != "" {
+				c.Header("Retry-After", tr.attempt.RetryAfter)
+			}
+		}
 		c.Header("Content-Type", "application/json; charset=utf-8")
 		c.JSON(status, payload)
 		return

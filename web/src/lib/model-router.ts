@@ -46,6 +46,7 @@ export interface ModelRouteDecision {
   switched: boolean;
   isAutoImage: boolean;
   reason?: string;
+  explicit?: boolean;
   needsContextExtraction: boolean;
   cleanedPrompt: string;
   extractedPrompt?: string;
@@ -171,6 +172,7 @@ export function detectNaturalImageIntent(promptText: string): boolean {
   if (!trimmed || trimmed.startsWith("/")) return false;
   if (IMAGE_STUDIO_WIDGET_RE.test(trimmed)) return false;
   if (IMAGE_HOWTO_RE.test(trimmed)) return false;
+  if (/(?:写|润色|优化|整理|提供|设计|翻译).{0,40}(?:提示词|prompt)|(?:不要|无需|不需要|别)(?:直接)?(?:出图|生图|画|生成图片)/i.test(trimmed)) return false;
   if (
     PROMPT_WRITING_ONLY_RE.test(trimmed) &&
     !/(出图|生图|画图|生成图片|生成图像|画一张)/i.test(trimmed)
@@ -183,7 +185,7 @@ export function detectNaturalImageIntent(promptText: string): boolean {
 export function detectNaturalAudioIntent(promptText: string): boolean {
   const trimmed = promptText.trim();
   if (!trimmed || trimmed.startsWith("/")) return false;
-  if (AUDIO_HOWTO_RE.test(trimmed)) return false;
+  if (AUDIO_HOWTO_RE.test(trimmed) || /配音(?:稿|文案|脚本)|(?:不要|无需|别)(?:朗读|配音|转语音)/.test(trimmed)) return false;
   return NATURAL_AUDIO_GEN_RE.test(trimmed);
 }
 
@@ -406,6 +408,7 @@ export function resolveContextualModelRoute(
       targetModel: mentionedModel,
       switched: mentionedModel.toLowerCase() !== selectedModel.toLowerCase(),
       isAutoImage: false,
+      explicit: true,
       reason: "对话指定模型",
       needsContextExtraction: false,
       cleanedPrompt: promptText,

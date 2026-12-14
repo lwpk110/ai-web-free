@@ -2367,7 +2367,7 @@ func (p *GrokProvider) chatCompletion(ctx context.Context, originalReq officialt
 	}
 
 	excluded := make(map[string]bool)
-	maxAttempts := 10
+	maxAttempts := chatAttemptLimit(ctx, 10)
 	p.mu.RLock()
 	if totalAccs := len(p.accounts); totalAccs > 0 && totalAccs < maxAttempts {
 		maxAttempts = totalAccs
@@ -2410,6 +2410,7 @@ func (p *GrokProvider) chatCompletion(ctx context.Context, originalReq officialt
 		result.StatusCode = 0
 		if resp != nil {
 			result.StatusCode = resp.StatusCode
+			RecordChatRetryAfter(ctx, resp.Header.Get("Retry-After"))
 		}
 		result.Statuses = append(result.Statuses, result.StatusCode)
 		if reqErr != nil {

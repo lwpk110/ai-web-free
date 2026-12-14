@@ -101,3 +101,19 @@ test("主动停止仅取消对应的读取，runtime 取消向下传递，旧读
   second.close();
   assert.ok(!registry.stop("a") && !registry.stop("b"));
 });
+
+test("身份切换时终止所有活动读取，不影响新身份的请求", () => {
+  const streams = new TextStreams();
+  const parent = new AbortController();
+  const a = streams.open("a", parent.signal);
+  const b = streams.open("b", parent.signal);
+  streams.stopAll();
+  assert.ok(a.signal.aborted && b.signal.aborted);
+  assert.equal(parent.signal.aborted, false);
+  assert.equal(streams.stop("a"), false);
+  const next = streams.open("a", parent.signal);
+  a.close();
+  assert.equal(next.signal.aborted, false);
+  next.close();
+  b.close();
+});
