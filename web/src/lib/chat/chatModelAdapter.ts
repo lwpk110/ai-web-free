@@ -36,6 +36,7 @@ import { base64ToBlob, saveUnifiedImage, type CopilotSkill } from "../storage";
 import type { ChatCatalogItem, ChatSource } from "./selection";
 import { checkSelection, modelChoice, type ModelChoice, type ModelPolicy } from "./modelPreferences";
 import { hasChatFiles } from "./attachments";
+import { TextStreams, textFrames } from "./textStream";
 import { sanitizeMessagesForLLM } from "./sanitizer";
 
 export interface ChatRuntimeConfig {
@@ -502,7 +503,8 @@ async function urlToBlob(url: string): Promise<Blob> {
 }
 
 export function createChatModelAdapter(
-  getConfig: () => ChatRuntimeConfig
+  getConfig: () => ChatRuntimeConfig,
+  streams = new TextStreams(),
 ): ChatModelAdapter {
   return {
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
@@ -1133,23 +1135,11 @@ export function createChatModelAdapter(
       // 前端工作台已精准注入渐进式披露后的 System Prompt，故不重复触发后端全量覆盖。
       const useHeaderFallback = false;
 
-      // 使用推拉队列把 SSE onDelta 转成标准 AsyncGenerator 流式帧
       let latestText = "";
-      let streamDone = false;
-      let streamError: unknown = null;
-      let notifyNext: (() => void) | null = null;
-
-      const wakeUp = () => {
-        if (notifyNext) {
-          const fn = notifyNext;
-          notifyNext = null;
-          fn();
-        }
-      };
-
       let requestId: string | undefined;
       let promptTokens: number | undefined;
-      const runPromise = streamChatCompletion({
+      const reader = streams.open(options.unstable_assistantMessageId, abortSignal);
+      const frames = textFrames(publish => streamChatCompletion({
         source: customRun.overrideChoice ? "override" : cfg.source || "global",
         mode: automatic ? "auto" : "fixed",
         onModel: (id) => { reportedModel = id; },
@@ -1159,27 +1149,14 @@ export function createChatModelAdapter(
         model: activeChatModel,
         openuiMode: useHeaderFallback,
         apiKey: cfg.apiKey,
-        signal: abortSignal,
-        onDelta: (_delta, fullText) => {
-          latestText = fullText;
-          wakeUp();
-        },
-      })
-        .then((finalText) => {
-          latestText = sanitizeOpenUIHtmlText(finalText || latestText, "markdown");
-          streamDone = true;
-          wakeUp();
-        })
-        .catch((err) => {
-          streamError = err;
-          streamDone = true;
-          wakeUp();
-        });
-
-      let lastYielded = "";
-      while (!streamDone) {
-        if (latestText !== lastYielded) {
-          lastYielded = latestText;
+        signal: reader.signal,
+        onDelta: (_, fullText) => publish(fullText),
+      }), messages.length > 2000 ? 160 : 48);
+      try {
+        while (true) {
+          const frame = await frames.next();
+          latestText = frame.value;
+          if (frame.done) break;
           yield {
             content: [{ type: "text", text: latestText }],
             status: { type: "running" },
@@ -1193,19 +1170,11 @@ export function createChatModelAdapter(
             },
           };
         }
-        if (!streamDone) {
-          await new Promise<void>((resolve) => {
-            notifyNext = resolve;
-          });
-        }
-      }
-
-      await runPromise;
-
-      if (streamError) {
-        if (abortSignal.aborted) {
+        latestText = sanitizeOpenUIHtmlText(latestText, "markdown");
+      } catch (streamError) {
+        if (reader.signal.aborted) {
           yield {
-            content: [{ type: "text", text: latestText || "" }],
+            content: [{ type: "text", text: latestText }],
             status: { type: "incomplete", reason: "cancelled" },
             metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
           };
@@ -1214,7 +1183,7 @@ export function createChatModelAdapter(
         if (latestText || !automatic || (effectiveSkill !== "diagnose" && effectiveSkill !== "fix")) {
           const error = streamError instanceof Error ? streamError.message : "对话未完成";
           yield {
-            content: [{ type: "text", text: [latestText, error].filter(Boolean).join("\n\n") }],
+            content: [{ type: "text", text: latestText || error }],
             status: { type: "incomplete", reason: "error", error },
             metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
           };
@@ -1248,6 +1217,9 @@ export function createChatModelAdapter(
           }
         }
         throw streamError;
+      } finally {
+        reader.close();
+        await frames.return("");
       }
 
       const elapsedMs = Date.now() - startTime;

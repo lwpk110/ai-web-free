@@ -63,6 +63,9 @@ import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { ChatDialog } from "./ChatDialog";
 import { ChatComposer } from "./ChatComposer";
+import { TextStreams } from "../../lib/chat/textStream";
+import { HistoryWindow } from "./HistoryWindow";
+import type { HistoryAnchor } from "../../lib/chat/historyLayout";
 import { ThreadSearch } from "./ThreadSearch";
 import { textReference } from "../../lib/chat/conversation";
 import { checkSelection } from "../../lib/chat/modelPreferences";
@@ -414,6 +417,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
             {hasOpenUI && (
               <button
                 type="button"
+                data-chat-persist={showSource || undefined}
                 onClick={() => setShowSource((v) => !v)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border z-border bg-[var(--bg-surface)] hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
               >
@@ -460,6 +464,7 @@ function ContextUsage({ limit }: { limit?: number }) {
 const assetTypes: UserAsset["type"][] = ["prompt", "image", "character", "scene", "prop", "text", "file"];
 
 interface ChatWorkspaceInnerProps {
+  streams: TextStreams;
   themeMode: "light" | "dark";
   historyErrors: Set<string>;
   config: ChatRuntimeConfig;
@@ -473,6 +478,7 @@ interface ChatWorkspaceInnerProps {
 
 const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   themeMode,
+  streams,
   config: base,
   historyErrors,
   onUpdateConfig,
@@ -494,6 +500,14 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   const loadingHistory = useAuiState((s) => s.thread.isLoading);
   const switchingFailed = useAuiState((s) => !!s.threads.switchError);
   const [notice, setNotice] = useState("");
+  const positions = useRef(new Map<string, HistoryAnchor>());
+  const [target, setTarget] = useState<{ thread: string; message: string }>();
+  const [fullThread, setFullThread] = useState<string>();
+  useEffect(() => setFullThread(undefined), [threadId]);
+  const located = useCallback((found: boolean) => {
+    setTarget(undefined);
+    if (!found) setNotice("无法定位该消息，请确认分支存在且已停止生成");
+  }, []);
   const [details, setDetails] = useState(false);
   const [agentMenu, setAgentMenu] = useState(false);
   const [searchMode, setSearchMode] = useState<"search" | "reference">();
@@ -651,6 +665,10 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         vaultPickerOpen
       )
         return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey) {
+        // 交给浏览器原生查找，同时把未挂载的历史加入可查找范围。
+        setFullThread(threadId);
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && e.shiftKey) {
         e.preventDefault();
         setSearchMode("search");
@@ -658,7 +676,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [vaultPickerOpen]);
+  }, [vaultPickerOpen, threadId]);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -797,6 +815,11 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           <h1 className="flex-1 truncate font-medium" title={title}>
             {title}
           </h1>
+          {fullThread === threadId && (
+            <button className="text-xs z-text-sec" onClick={() => setFullThread(undefined)}>
+              恢复按需显示
+            </button>
+          )}
           {!sidebarOpen && (
             <>
               <button className="chat-icon" aria-label="搜索会话" onClick={() => setSearchMode("search")}>
@@ -856,54 +879,62 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           </div>
         )}
         <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0 relative">
-          <ThreadPrimitive.Viewport className="chat-log">
-            {loadingHistory ? (
-              <div className="chat-welcome" role="status">
-                正在加载消息…
-              </div>
-            ) : failed ? (
-              <div className="chat-welcome" role="alert">
-                <h2>历史消息加载失败</h2>
-                <button
-                  className="chat-primary"
-                  onClick={() =>
-                    void aui
-                      .threads()
-                      .reloadMainThread()
-                      .catch(() => setNotice("重新加载失败"))
-                  }
-                >
-                  重新加载
-                </button>
-              </div>
-            ) : (
-              <ThreadPrimitive.Empty>
-                <div className="chat-welcome">
-                  <span className="chat-mark">
-                    <Sparkles size={26} />
-                  </span>
-                  <h2>今天想聊些什么？</h2>
-                  <p>和 {activePreset?.name || "Copilot"} 一起分析问题、整理资料或构思新作品。</p>
-                  <div className="flex items-center gap-2">
-                    <button onClick={() => setVaultPickerOpen(true)}>
-                      <FolderHeart size={15} />
-                      引用资产
-                    </button>
-                    <button onClick={() => setSearchMode("reference")}>
-                      <Search size={15} />
-                      引用历史
-                    </button>
-                  </div>
+          <ThreadPrimitive.ViewportProvider>
+            <div className="chat-log" tabIndex={0} role="region" aria-label="消息记录">
+              {loadingHistory ? (
+                <div className="chat-welcome" role="status">
+                  正在加载消息…
                 </div>
-              </ThreadPrimitive.Empty>
-            )}
+              ) : failed ? (
+                <div className="chat-welcome" role="alert">
+                  <h2>历史消息加载失败</h2>
+                  <button
+                    className="chat-primary"
+                    onClick={() =>
+                      void aui
+                        .threads()
+                        .reloadMainThread()
+                        .catch(() => setNotice("重新加载失败"))
+                    }
+                  >
+                    重新加载
+                  </button>
+                </div>
+              ) : (
+                <ThreadPrimitive.Empty>
+                  <div className="chat-welcome">
+                    <span className="chat-mark">
+                      <Sparkles size={26} />
+                    </span>
+                    <h2>今天想聊些什么？</h2>
+                    <p>和 {activePreset?.name || "Copilot"} 一起分析问题、整理资料或构思新作品。</p>
+                    <div className="flex items-center gap-2">
+                      <button onClick={() => setVaultPickerOpen(true)}>
+                        <FolderHeart size={15} />
+                        引用资产
+                      </button>
+                      <button onClick={() => setSearchMode("reference")}>
+                        <Search size={15} />
+                        引用历史
+                      </button>
+                    </div>
+                  </div>
+                </ThreadPrimitive.Empty>
+              )}
 
-            <ChatMessageViewContext.Provider value={messageViewContextValue}>
-              <ThreadPrimitive.Messages components={THREAD_MESSAGE_COMPONENTS} />
-            </ChatMessageViewContext.Provider>
-
-            <ThreadPrimitive.ScrollToBottom className="chat-bottom disabled:hidden">↓ 回到最新</ThreadPrimitive.ScrollToBottom>
-          </ThreadPrimitive.Viewport>
+              <ChatMessageViewContext.Provider value={messageViewContextValue}>
+                <HistoryWindow
+                  key={threadId}
+                  threadId={threadId}
+                  positions={positions.current}
+                  full={fullThread === threadId}
+                  target={target?.thread === remoteId ? target?.message : undefined}
+                  onLocated={located}
+                  components={THREAD_MESSAGE_COMPONENTS}
+                />
+              </ChatMessageViewContext.Provider>
+            </div>
+          </ThreadPrimitive.ViewportProvider>
 
           {!failed && (
             <div className="chat-dock">
@@ -954,6 +985,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 </div>
               )}
               <ChatComposer
+                stopStream={() => streams.stop(aui.thread().getState().messages.at(-1)?.id)}
                 key={threadId}
                 presets={presets}
                 conflict={conflict}
@@ -1004,6 +1036,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
       {searchMode && (
         <ThreadSearch
+          locate={(thread, message) => setTarget(message ? { thread, message } : undefined)}
           close={() => setSearchMode(undefined)}
           reference={searchMode === "reference" ? (hit) => cite("会话", hit.conversation_title, hit.snippet) : undefined}
         />
@@ -1042,6 +1075,14 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         <ChatDialog title="对话详情" close={() => setDetails(false)} variant="details">
           <div className="space-y-5">
             <h3 className="break-all font-medium text-base">{title}</h3>
+            <label className="flex gap-2 items-center">
+              <input
+                type="checkbox"
+                checked={fullThread === threadId}
+                onChange={(e) => setFullThread(e.target.checked ? threadId : undefined)}
+              />
+              展开全部消息，便于浏览器查找和跨段复制（长会话较慢）
+            </label>
             <ContextUsage limit={model.automatic ? undefined : model.row?.capabilities.context_tokens} />
             <div className="space-y-1 break-all">
               <p>Agent · {activePreset?.name || (activePresetId ? "预设不可用" : "OpenUI Copilot")}</p>
@@ -1266,9 +1307,10 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
   );
 }
 
-function ChatSession(props: Omit<ChatWorkspaceInnerProps, "runtimeConfig" | "historyErrors">) {
+function ChatSession(props: Omit<ChatWorkspaceInnerProps, "runtimeConfig" | "historyErrors" | "streams">) {
   const configRef = useRef(props.config);
-  const chatModelAdapter = useMemo(() => createChatModelAdapter(() => configRef.current), []);
+  const [streams] = useState(() => new TextStreams());
+  const chatModelAdapter = useMemo(() => createChatModelAdapter(() => configRef.current, streams), [streams]);
   const attachmentAdapter = useMemo(() => createChatAttachmentAdapter(() => configRef.current.apiKey), []);
   const [historyErrors, setHistoryErrors] = useState(new Set<string>());
   const threadListAdapter = useMemo(
@@ -1304,7 +1346,7 @@ function ChatSession(props: Omit<ChatWorkspaceInnerProps, "runtimeConfig" | "his
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ChatWorkspaceInner {...props} historyErrors={historyErrors} runtimeConfig={configRef} />
+      <ChatWorkspaceInner {...props} streams={streams} historyErrors={historyErrors} runtimeConfig={configRef} />
     </AssistantRuntimeProvider>
   );
 }

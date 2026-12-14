@@ -89,6 +89,7 @@ def exercise(browser, width, theme):
     expect(page.get_by_text("消息 199", exact=True)).to_be_visible()
     expect(draft).to_have_value("")
     expect(chip).to_have_count(0)
+    page.wait_for_timeout(200)
     # 记录 DOM 身份，避免只校验内容相同而漏掉长历史被整体替换。
     page.evaluate('window.originalRows = [...document.querySelectorAll(".chat-log .copilot-md")]')
     draft.press_sequentially("abcdefghijklmnop")
@@ -98,7 +99,7 @@ def exercise(browser, width, theme):
     expect(model).to_be_focused()
     expect(model).to_contain_text("other")
     expect(draft).to_have_value("abcdefghijklmnop")
-    assert page.evaluate("originalRows.length === 100 && originalRows.every(el => el.isConnected)")
+    assert page.evaluate("originalRows.length > 0 && originalRows.length < 20 && originalRows.every(el => el.isConnected)")
     expect(page.locator(".chat-log")).to_contain_text("historical")
     switch("新对话")
     expect(draft).to_have_value("保留草稿 ")

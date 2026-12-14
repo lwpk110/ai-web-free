@@ -76,6 +76,7 @@
 .chat-header { gap: 6px; height: 52px; padding: 0 18px; flex: none; font-size: 14px; }
 .chat-warning { gap: 8px; padding: 4px 16px; color: var(--pill-warn-text); }
 .chat-log {
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -98,9 +99,12 @@
 .chat-log .chat-actions { color: var(--chat-dim); font-size: 12px; }
 .chat-actions:focus-within { opacity: 1; }
 .chat-actions button { min-height: 28px; }
-.chat-bottom {
+.chat-bottom-slot {
   position: sticky;
-  bottom: 6px;
+  height: 0;
+  bottom: 46px;
+}
+.chat-bottom {
   display: block;
   margin: auto;
   background: var(--chat-paper);
