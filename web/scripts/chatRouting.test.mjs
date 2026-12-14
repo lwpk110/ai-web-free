@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
+import { chatModelReason, eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
 import { AdminUnauthorizedError, ChatCatalogError, fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity, uploadOpenAIFile } from "../src/api/client.ts";
 import { BranchSamples, taskFor, planModels, sendRoutedChat } from "../src/lib/chat/smartRouting.ts";
 import { resolveContextualModelRoute, resolveSemanticModelRoute } from "../src/lib/model-router.ts";
@@ -600,4 +600,67 @@ test("目录加载报错时屏蔽静态媒体占位，且选择器内智能路�
   assert.equal(autoRouteHint("管理端未解锁（HTTP 401）", "管理端未解锁（HTTP 401）", 0), "目录暂未就绪，恢复后可自动选择");
   assert.equal(autoRouteHint("没有符合条件的自动候选", undefined, 0), "没有符合条件的自动候选");
   assert.equal(autoRouteHint("", undefined, 3), "由系统按意图选择 · 3 个对话候选");
+});
+
+test("生图模型保留后端真实可用状态、支持生图/识图分栏置顶、推荐分节折叠长尾模型并忽略连字符搜索", () => {
+  const catalog = [
+    entry("auto"),
+    entry("gpt-6"),
+    entry("grok-3", { provider: "grok", capabilities: { images: false, tools: false } }),
+    entry("grok-plugins-4p5-excel", { provider: "grok", capabilities: { images: false, tools: false } }),
+    entry("imagine-agent-mode", { provider: "grok", capabilities: { images: false, tools: false } }),
+    entry("chatgpt_alpha_model_external_access_reserved_gate_13"),
+    entry("grok-2-image", { provider: "grok", kind: "image", availability: "unavailable", reason: "image_plan_required", capabilities: { images: false, tools: false } }),
+    entry("gpt-image-2.5", { provider: "chatgpt", kind: "image", availability: "available", reason: "", capabilities: { images: false, tools: false } }),
+    entry("gpt-image-2.5-sunburst", { provider: "chatgpt", kind: "image", availability: "available", reason: "", capabilities: { images: false, tools: false } }),
+    entry("gpt-image-2.6", { provider: "chatgpt", kind: "image", availability: "available", reason: "", capabilities: { images: false, tools: false } }),
+  ];
+  // 静态 media 中的同名生图模型不应覆盖后端返回的真实可用状态。
+  const rows = buildRows(catalog, [], [], [
+    { id: "gpt-image-2.5", provider: "chatgpt", category: "image" },
+    { id: "grok-2-image", provider: "grok", category: "image" },
+    { id: "tts-1", provider: "chatgpt", category: "audio" },
+  ]);
+  const prefs = parsePreferences(null);
+
+  // 1. 后端生图模型不进入对话自动候选，且保留真实状态与原因文案。
+  assert.deepEqual(eligibleChatModels(catalog, false), [
+    "auto", "gpt-6", "grok-3", "grok-plugins-4p5-excel", "imagine-agent-mode",
+    "chatgpt_alpha_model_external_access_reserved_gate_13",
+  ]);
+  assert.equal(rows.find(r => r.id === "gpt-image-2.5")?.availability, "available");
+  assert.equal(rows.find(r => r.id === "grok-2-image")?.availability, "unavailable");
+  assert.equal(chatModelReason(rows.find(r => r.id === "grok-2-image")), "当前方案不含生图额度");
+  assert.equal(chatModelReason({ id: "x", display_name: "x", provider: "grok", availability: "unavailable", reason: "image_quota_exhausted", capabilities: { images: false, tools: false } }), "生图额度已用尽");
+
+  // 2. 「生图」Tab 仅含生图模型，且可用模型排在不可用模型前面。
+  const genGroups = modelGroups(rows, prefs, "", "", "生图", false);
+  assert.equal(genGroups.length, 1);
+  assert.equal(genGroups[0].label, "生图模型");
+  assert.deepEqual(genGroups[0].rows.map(r => r.id), ["gpt-image-2.5", "gpt-image-2.5-sunburst", "gpt-image-2.6", "grok-2-image"]);
+
+  // 3. 「识图」Tab 仅含支持传图的对话模型，不含生图模型。
+  const visionGroups = modelGroups(rows, prefs, "", "", "识图", false);
+  assert.deepEqual(visionGroups[0].rows.map(r => r.id), ["auto", "gpt-6", "chatgpt_alpha_model_external_access_reserved_gate_13"]);
+
+  // 4. 兼容「图像」筛选：置顶「生图模型」，下方展示「支持识图/传图」。
+  const imgGroups = modelGroups(rows, prefs, "", "", "图像", false);
+  assert.deepEqual(imgGroups.map(g => g.label), ["生图模型", "支持识图/传图"]);
+  assert.equal(imgGroups[0].rows[0].id, "gpt-image-2.5");
+
+  // 5. 「推荐」Tab 单独分节展示「生图模型」，并将长尾插件/实验模型折叠在最后。
+  const recGroups = modelGroups(rows, prefs, "", "", "推荐", false);
+  const nonEmpty = recGroups.filter(g => g.rows.length > 0);
+  assert.deepEqual(nonEmpty.map(g => g.label), ["对话模型", "生图模型", "语音模型", "扩展与实验模型"]);
+  assert.deepEqual(nonEmpty[0].rows.map(r => r.id), ["auto", "gpt-6", "grok-3"]);
+  assert.deepEqual(nonEmpty[1].rows.map(r => r.id), ["gpt-image-2.5", "gpt-image-2.5-sunburst", "gpt-image-2.6", "grok-2-image"]);
+  assert.equal(nonEmpty[3].collapsedByDefault, true);
+  assert.deepEqual(nonEmpty[3].rows.map(r => r.id), ["grok-plugins-4p5-excel", "imagine-agent-mode", "chatgpt_alpha_model_external_access_reserved_gate_13"]);
+
+  // 6. 忽略连字符/下划线/空格搜索：image2.5 命中 gpt-image-2.5*，不误中 gpt-image-2.6。
+  for (const q of ["image2.5", "image 2.5", "gpt_image_2.5", "IMAGE-2.5"]) {
+    const found = modelGroups(rows, prefs, q, "", "推荐", false)[0].rows.map(r => r.id);
+    assert.deepEqual(found, ["gpt-image-2.5", "gpt-image-2.5-sunburst"]);
+  }
+  assert.ok(modelGroups(rows, prefs, "生图", "", "推荐", false)[0].rows.some(r => r.id === "gpt-image-2.5"));
 });

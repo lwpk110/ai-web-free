@@ -1226,20 +1226,8 @@ function useIdentityKey(identity?: string) {
 
 function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
   const { imageModels, audioModels, customModels } = useModelsCatalog({ autoLoad: false });
-  const media = useMemo(
-    () => [...imageModels, ...audioModels].filter((m) => m.source !== "custom"),
-    [imageModels, audioModels],
-  );
   const [catalogState, setCatalogState] = useState<ChatWorkspaceInnerProps["catalogState"]>({ loading: true });
   const [refreshId, setRefreshId] = useState(0);
-
-  const availableImageModels = useMemo(() => {
-    return imageModels.map((m) => m.id);
-  }, [imageModels]);
-
-  const availableAudioModels = useMemo(() => {
-    return audioModels.map((m) => m.id);
-  }, [audioModels]);
 
   const [config, setConfig] = useState<ChatRuntimeConfig>(() => ({
     ...resolveSelection(),
@@ -1249,6 +1237,27 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
     availableImageModels: getGlobalImageModels().map((m) => m.id),
     availableAudioModels: getGlobalAudioModels().map((m) => m.id),
   }));
+
+  const media = useMemo(() => {
+    const fallbackAudio = audioModels.filter((m) => m.source !== "custom");
+    // 填写自定义网关 API Key 时严格以服务端授权目录为准，避免静态本地生图模型越权展示。
+    if (config.apiKey?.trim() && config.catalog) {
+      return fallbackAudio;
+    }
+    return [...imageModels, ...audioModels].filter((m) => m.source !== "custom");
+  }, [config.apiKey, config.catalog, imageModels, audioModels]);
+
+  const availableImageModels = useMemo(() => {
+    const catalogImages = (config.catalog || []).filter((m) => m.kind === "image").map((m) => m.id);
+    if (config.apiKey?.trim() && config.catalog) {
+      return Array.from(new Set(catalogImages));
+    }
+    return Array.from(new Set([...catalogImages, ...imageModels.map((m) => m.id)]));
+  }, [config.apiKey, config.catalog, imageModels]);
+
+  const availableAudioModels = useMemo(() => {
+    return audioModels.map((m) => m.id);
+  }, [audioModels]);
 
   useEffect(() => {
     setConfig((prev) => ({
@@ -1271,7 +1280,11 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
         const catalog = await fetchChatCatalog(config.apiKey, controller.signal);
         if (controller.signal.aborted || generation !== current) return;
         setCatalogState({ loading: false, checkedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) });
-        setConfig((prev) => ({ ...prev, catalog, availableChatModels: catalog?.map((m) => m.id) ?? DEFAULT_CHAT_MODELS }));
+        setConfig((prev) => ({
+          ...prev,
+          catalog,
+          availableChatModels: catalog?.filter((m) => !m.kind).map((m) => m.id) ?? DEFAULT_CHAT_MODELS,
+        }));
       } catch (err) {
         if (!controller.signal.aborted && generation === current) {
           accessDenied = err instanceof ChatCatalogError && err.accessDenied;
