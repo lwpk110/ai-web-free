@@ -85,6 +85,11 @@ import { toThumbImageUrl } from "../lib/mediaUrl";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
 import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
 import { VideoModelSelect } from "../components/studio/VideoModelSelect";
+import { ChannelMark } from "../components/branding/ChannelMark";
+import {
+  partitionVideoModelGroups,
+  resolvePreferredVideoModel,
+} from "../lib/videoChannelModels";
 import { MuseChatModal } from "../components/MuseChatModal";
 import {
   formatMuseSessionRoleLabel,
@@ -177,9 +182,11 @@ export function VideoStudio(): React.JSX.Element {
   );
   const [imageUrl, setImageUrl] = useState<string>("");
   const [audioUrl, setAudioUrl] = useState<string>("");
-  const [model, setModel] = useState<string>("THUDM/CogVideoX-5b");
+  const [model, setModel] = useState<string>("");
   const [duration, setDuration] = useState<number>(5);
   const [modelsList, setModelsList] = useState<VideoModelInfo[]>([]);
+  const [modelsLoading, setModelsLoading] = useState<boolean>(true);
+  const [showUnavailableVideoChannels, setShowUnavailableVideoChannels] = useState<boolean>(false);
 
   // 归属工程与短剧镜头/角色上下文 + 血缘来源追踪（ADR-0027 决策 8 & 12 + ADR-0028 隔离透传）
   const [dramaProjects, setDramaProjects] = useState<DramaProjectRecord[]>([]);
@@ -656,13 +663,15 @@ export function VideoStudio(): React.JSX.Element {
   }, []);
 
   const loadModels = useCallback(async () => {
+    setModelsLoading(true);
     try {
       const models = await fetchVideoModels();
-      if (models && models.length > 0) {
-        setModelsList(models);
-      }
+      setModelsList(models || []);
+      setModel((prev) => resolvePreferredVideoModel(prev, models || []));
     } catch {
       // ignore
+    } finally {
+      setModelsLoading(false);
     }
   }, []);
 
@@ -918,7 +927,10 @@ export function VideoStudio(): React.JSX.Element {
     });
     setEnhanceLang("zh");
     setPrompt(preset.examplePromptZh);
-    if (preset.recommendedModel) {
+    if (
+      preset.recommendedModel &&
+      modelsList.some((m) => m.id === preset.recommendedModel && m.available === true)
+    ) {
       setModel(preset.recommendedModel);
     }
     setCameraDrawerOpen(false);
@@ -1298,6 +1310,10 @@ export function VideoStudio(): React.JSX.Element {
     e?.preventDefault();
     if (!prompt.trim() && !imageUrl.trim()) return;
     if (submitting) return;
+    if (!model.trim()) {
+      setErrorMsg("当前暂无可用视频模型，请先前往号池控制台导入视频账号或配置云端 API Key。");
+      return;
+    }
     setSubmitting(true);
     setErrorMsg(null);
 
@@ -2232,6 +2248,10 @@ export function VideoStudio(): React.JSX.Element {
     );
   };
 
+  const { availableModels: availableVideoModels, unavailableGroups: unavailableVideoGroups } = useMemo(
+    () => partitionVideoModelGroups(modelsList),
+    [modelsList],
+  );
   const currentModelMeta = modelsList.find((m) => m.id === model);
   const readyMuseAccounts = museAccounts.filter(
     (a) => a.status === "active" || a.status === "standby",
@@ -2343,11 +2363,79 @@ export function VideoStudio(): React.JSX.Element {
             <label htmlFor="video-studio-model" className="text-xs font-medium z-text-sec">
               视频模型
             </label>
-            <VideoModelSelect id="video-studio-model" value={model} onValueChange={setModel} />
+            <VideoModelSelect
+              id="video-studio-model"
+              value={model}
+              models={modelsList}
+              loading={modelsLoading}
+              onValueChange={setModel}
+            />
             {currentModelMeta?.description && (
               <p className="text-[11px] z-text-muted leading-snug">
                 {currentModelMeta.description}
               </p>
+            )}
+            {!modelsLoading && availableVideoModels.length === 0 && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-[11px] space-y-1.5">
+                <div className="font-medium text-amber-700 dark:text-amber-400">
+                  暂无可用视频渠道
+                </div>
+                <div className="z-text-muted leading-snug">
+                  请先在号池控制台导入 Meta Muse / Gemini / 即梦账号，或点击上方 Key 配置硅基流动 / 百炼 API Key。
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.location.hash = "#/pools";
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                >
+                  <KeyRound className="w-3 h-3" />
+                  <span>前往号池配置</span>
+                </button>
+              </div>
+            )}
+            {unavailableVideoGroups.length > 0 && (
+              <div className="rounded-xl border z-border bg-[var(--bg-input)] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowUnavailableVideoChannels((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] z-text-muted hover:z-text cursor-pointer"
+                  aria-expanded={showUnavailableVideoChannels}
+                >
+                  <span>未配置 / 暂无额度渠道 ({unavailableVideoGroups.length})</span>
+                  <span>{showUnavailableVideoChannels ? "收起" : "展开"}</span>
+                </button>
+                {showUnavailableVideoChannels && (
+                  <div className="border-t z-border divide-y divide-[var(--hairline)]">
+                    {unavailableVideoGroups.map((group) => (
+                      <div
+                        key={group.channel}
+                        className="px-2.5 py-2 flex items-start justify-between gap-2 text-[11px]"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <ChannelMark channel={group.channel} />
+                          <div className="min-w-0">
+                            <div className="font-medium z-text truncate">{group.label}</div>
+                            <div className="text-[10px] z-text-muted leading-snug mt-0.5">
+                              包含 {group.models.length} 个模型 · 尚未配置有效凭据或账号
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            window.location.hash = `#/pools?provider=${encodeURIComponent(group.channel)}`;
+                          }}
+                          className="shrink-0 rounded-md border z-border z-surface z-ghost-btn px-2 py-0.5 text-[10px] font-medium z-text-sec hover:z-text cursor-pointer"
+                        >
+                          去号池配置
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -2824,9 +2912,17 @@ export function VideoStudio(): React.JSX.Element {
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border z-border z-surface text-[11px] font-medium z-text">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  availableVideoModels.length > 0 ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
               <span>
-                {modelsList.length > 0 ? `${modelsList.length} 个视频模型就绪` : "云端视频引擎就绪"}
+                {modelsLoading
+                  ? "正在检测视频模型..."
+                  : availableVideoModels.length > 0
+                    ? `${availableVideoModels.length} 个视频模型就绪`
+                    : "暂无可用视频模型 · 请配置凭据"}
               </span>
             </span>
 

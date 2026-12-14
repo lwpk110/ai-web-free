@@ -405,7 +405,7 @@ export const ImageStudioCard = defineComponent({
     const { imageModels } = useModelsCatalog();
     const [prompt, setPrompt] = useState(props.prompt || "");
     const [model, setModel] = useState(
-      props.model || imageModels[0]?.id || "gpt-image-2.5-sunburst"
+      props.model || imageModels[0]?.id || ""
     );
     const [size, setSize] = useState(props.size || "1024x1024");
     const [quality] = useState(props.quality || "hd");
@@ -413,14 +413,20 @@ export const ImageStudioCard = defineComponent({
     const [imageUrl, setImageUrl] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
 
+    const effectiveModel = model || imageModels[0]?.id || "";
+
     const handleGenerate = async () => {
       if (!prompt.trim() || loading) return;
+      if (!effectiveModel) {
+        setError("当前暂无可用生图模型，请先在号池控制台配置具备生图能力的账号或 API Key");
+        return;
+      }
       setLoading(true);
       setError(null);
       try {
         const res = await generateImage({
           prompt,
-          model,
+          model: effectiveModel,
           size,
           quality,
         });

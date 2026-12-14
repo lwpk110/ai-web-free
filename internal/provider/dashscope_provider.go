@@ -217,7 +217,38 @@ func (p *DashScopeProvider) reportStatus(idx int, success bool, isExhausted bool
 	}
 }
 
+// ImageCapableCount 返回当前可用于生图的阿里云百炼活跃 API Key 数。
+func (p *DashScopeProvider) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	return p.Stats().Active
+}
+
 func (p *DashScopeProvider) Descriptor() ProviderDescriptor {
+	active := p.Stats().Active
+	var featured []string
+	var imageModels []string
+	if active > 0 {
+		featured = []string{
+			"wanx-v1",
+			"cosyvoice-v1",
+			"cosyvoice-v3-flash",
+			"wan-video-v1",
+			"qwen-plus",
+		}
+		imageModels = []string{
+			"wanx-v1",
+		}
+	}
+	caps := []string{
+		"chat",
+		"image_generation",
+		"tts",
+		"voice_design",
+		"voice_cloning",
+		"video_generation",
+	}
 	return ProviderDescriptor{
 		ID:                    "dashscope",
 		Name:                  "Aliyun DashScope (阿里云百炼)",
@@ -227,24 +258,13 @@ func (p *DashScopeProvider) Descriptor() ProviderDescriptor {
 		Description:           "阿里云百炼官方多模态号池（通义万相文生图、CosyVoice 零样本声音复刻与自然语言捏声音、Wan 视频大模型）",
 		SupportedAccountTypes: []string{"free_tier", "apikey"},
 		CredentialFormats:     []string{"api_key"},
-		Capabilities: []string{
-			"chat",
-			"image_generation",
-			"tts",
-			"voice_design",
-			"voice_cloning",
-			"video_generation",
-		},
-		FeaturedModels: []string{
-			"wanx-v1",
-			"cosyvoice-v1",
-			"cosyvoice-v3-flash",
-			"wan-video-v1",
-			"qwen-plus",
-		},
-		Tags:     MakeTags("trial-quota", "apikey-pool", "official-sla", "tts-voice-clone", "tts-voice-design", "video-gen", "img-flux-wanx"),
-		CostType: "trial_quota",
-		AuthType: "api_key",
+		Capabilities:          caps,
+		SupportedCapabilities: append([]string(nil), caps...),
+		FeaturedModels:        featured,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("trial-quota", "apikey-pool", "official-sla", "tts-voice-clone", "tts-voice-design", "video-gen", "img-flux-wanx"),
+		CostType:              "trial_quota",
+		AuthType:              "api_key",
 	}
 }
 

@@ -18,11 +18,30 @@ export interface ImageProviderDescriptorLike {
   status?: string;
   description?: string;
   capabilities?: string[];
+  supported_capabilities?: string[];
   image_models?: string[];
+  stats?: {
+    active?: number;
+    total?: number;
+    image_limited?: number;
+  };
+  available?: boolean;
+  image_capable?: number;
+  unavailable_reason?: string;
+  image_unavailable_reason?: string;
 }
 
 export interface ImageChannel extends ImageProviderDescriptorLike {
   models: ImageModelCard[];
+}
+
+export interface UnavailableImageChannel {
+  id: string;
+  name: string;
+  description?: string;
+  reason: string;
+  activeAccounts: number;
+  totalAccounts: number;
 }
 
 const NON_CHATGPT_PREFIXES = [
@@ -61,18 +80,20 @@ export function guessProviderForModel(id: string): string {
     lower.startsWith("flux") ||
     lower.startsWith("black-forest-labs/") ||
     lower.startsWith("funaudiollm/") ||
-    lower.startsWith("deepseek-ai/")
+    lower.startsWith("deepseek-ai/") ||
+    lower.startsWith("thudm/")
   ) {
     return "siliconflow";
   }
   if (
     lower.startsWith("wanx") ||
+    lower.startsWith("wan-video") ||
     lower.startsWith("qwen") ||
     lower.startsWith("cosyvoice")
   ) {
     return "dashscope";
   }
-  if (lower.startsWith("jimeng") && !lower.includes("video")) {
+  if (lower.startsWith("jimeng")) {
     return "jimeng";
   }
   if (lower.startsWith("muse") || lower.startsWith("meta-muse")) {
@@ -80,7 +101,6 @@ export function guessProviderForModel(id: string): string {
   }
   if (lower.startsWith("claude")) return "claude";
   if (lower.startsWith("deepseek")) return "deepseek";
-  if (lower.startsWith("wan-video") || lower.includes("video")) return "video";
   return "chatgpt";
 }
 
@@ -99,11 +119,32 @@ export function isChatGPTImageModelId(id: string): boolean {
   return lower.startsWith("gpt-image-") || lower.startsWith("gpt-image") || lower.startsWith("dall-e");
 }
 
+export function providerSupportsImageGeneration(provider: ImageProviderDescriptorLike): boolean {
+  const declared =
+    provider.supported_capabilities && provider.supported_capabilities.length > 0
+      ? provider.supported_capabilities
+      : provider.capabilities || [];
+  return declared.includes("image_generation");
+}
+
+export function isImageProviderReady(provider: ImageProviderDescriptorLike): boolean {
+  if (provider.status && provider.status !== "enabled") return false;
+  if (typeof provider.image_capable === "number") {
+    return provider.image_capable > 0;
+  }
+  if (provider.available === false) return false;
+  if (provider.stats && typeof provider.stats.active === "number" && provider.stats.active <= 0) {
+    return false;
+  }
+  return (provider.capabilities || []).includes("image_generation");
+}
+
 export function buildChatGPTImageModelCards(params: {
   catalogModels: ImageCatalogEntry[];
   providerImageModels?: string[];
-  fallbackCards: ImageModelCard[];
+  fallbackCards?: ImageModelCard[];
   knownCards?: ImageModelCard[];
+  allowFallback?: boolean;
 }): ImageModelCard[] {
   const metaById = new Map<string, ImageModelCard>();
 
@@ -112,7 +153,7 @@ export function buildChatGPTImageModelCards(params: {
       metaById.set(card.id, card);
     }
   }
-  for (const card of params.fallbackCards) {
+  for (const card of params.fallbackCards || []) {
     if (card?.id && isChatGPTModelId(card.id) && !metaById.has(card.id)) {
       metaById.set(card.id, card);
     }
@@ -154,7 +195,10 @@ export function buildChatGPTImageModelCards(params: {
   }
 
   if (orderedIds.length === 0) {
-    return params.fallbackCards.filter((card) => isChatGPTImageModelId(card.id));
+    if (params.allowFallback && params.fallbackCards) {
+      return params.fallbackCards.filter((card) => isChatGPTImageModelId(card.id));
+    }
+    return [];
   }
 
   return orderedIds.map((id) => {
@@ -173,7 +217,7 @@ export function buildImageChannels(params: {
   providers: ImageProviderDescriptorLike[];
   chatgptCatalogModels: ImageCatalogEntry[];
   allImageCatalogModels?: ImageCatalogEntry[];
-  fallbackChatGPTCards: ImageModelCard[];
+  fallbackChatGPTCards?: ImageModelCard[];
   knownCards?: ImageModelCard[];
 }): ImageChannel[] {
   const knownById = new Map<string, ImageModelCard>();
@@ -186,6 +230,7 @@ export function buildImageChannels(params: {
   }
 
   return params.providers
+    .filter((provider) => isImageProviderReady(provider))
     .map((provider) => {
       if (provider.id === "chatgpt") {
         return {
@@ -195,6 +240,7 @@ export function buildImageChannels(params: {
             providerImageModels: provider.image_models,
             fallbackCards: params.fallbackChatGPTCards,
             knownCards: params.knownCards,
+            allowFallback: false,
           }),
         };
       }
@@ -222,4 +268,38 @@ export function buildImageChannels(params: {
       if (b.id === "chatgpt") return 1;
       return a.name.localeCompare(b.name);
     });
+}
+
+export function buildUnavailableImageChannels(
+  providers: ImageProviderDescriptorLike[],
+  readyChannelIds: Set<string>
+): UnavailableImageChannel[] {
+  return providers
+    .filter(
+      (provider) =>
+        provider.status === "enabled" &&
+        providerSupportsImageGeneration(provider) &&
+        !readyChannelIds.has(provider.id)
+    )
+    .map((provider) => {
+      const activeAccounts = provider.stats?.active ?? 0;
+      const totalAccounts = provider.stats?.total ?? 0;
+      const reason =
+        provider.image_unavailable_reason ||
+        provider.unavailable_reason ||
+        (activeAccounts > 0
+          ? "当前活跃账号均无可用生图额度"
+          : totalAccounts > 0
+            ? "号池内暂无活跃可用账号"
+            : "尚未导入账号或配置 API Key");
+      return {
+        id: provider.id,
+        name: provider.name,
+        description: provider.description,
+        reason,
+        activeAccounts,
+        totalAccounts,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
 }

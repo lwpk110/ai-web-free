@@ -428,7 +428,19 @@ func (p *MetaMuseProvider) RecordCall(emailOrID string, success bool, errMsg str
 	}
 }
 
+func defaultMetaMuseModels() []string {
+	return []string{
+		"muse-video",
+		"muse-talk",
+		"meta-muse-1.0",
+	}
+}
+
 func (p *MetaMuseProvider) Descriptor() ProviderDescriptor {
+	var featured []string
+	if p.Stats().Active > 0 {
+		featured = defaultMetaMuseModels()
+	}
 	return ProviderDescriptor{
 		ID:                    "meta_muse",
 		Name:                  "Meta AI Muse (MuseTalk)",
@@ -441,14 +453,13 @@ func (p *MetaMuseProvider) Descriptor() ProviderDescriptor {
 		Capabilities: []string{
 			"video_generation",
 		},
-		FeaturedModels: []string{
-			"muse-video",
-			"muse-talk",
-			"meta-muse-1.0",
+		SupportedCapabilities: []string{
+			"video_generation",
 		},
-		Tags:     MakeTags("permanent-free", "reverse-web", "video-gen", "web-oauth", "cookie-pool"),
-		CostType: "permanent_free",
-		AuthType: "cookie",
+		FeaturedModels: featured,
+		Tags:           MakeTags("permanent-free", "reverse-web", "video-gen", "web-oauth", "cookie-pool"),
+		CostType:       "permanent_free",
+		AuthType:       "cookie",
 	}
 }
 
@@ -1051,7 +1062,7 @@ func (p *MetaMuseProvider) ExecuteAccountActionWithOpts(id, action string, headl
 			}, nil
 		}
 
-		models := p.Descriptor().FeaturedModels
+		models := defaultMetaMuseModels()
 		return map[string]interface{}{
 			"id":           target.SessionID,
 			"ok":           true,

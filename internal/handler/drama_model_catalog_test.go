@@ -3,6 +3,7 @@ package handler
 import (
 	"testing"
 
+	"ai-web-free/internal/accounts"
 	"ai-web-free/internal/provider"
 )
 
@@ -87,5 +88,15 @@ func TestDramaModelCatalogAggregatesExecutableModels(t *testing.T) {
 	providerPicked := randomDramaProviderModel(textCatalog, func(id string) bool { return id == "dashscope" })
 	if providerPicked != "qwen-plus" {
 		t.Fatalf("expected filtered DashScope model, got %s", providerPicked)
+	}
+
+	// Grok free account without image quota must NOT be marked available for image_generation.
+	grok := provider.NewGrokProvider(nil, "https://grok.com", "", accounts.PoolPolicy{})
+	grok.AddAccounts([]string{"free-grok@example.com----sso=test-cookie"}, false)
+	regWithGrok := provider.NewRegistry()
+	regWithGrok.Register(grok)
+	grokImgCatalog := dramaModelCatalog(nil, regWithGrok, "image_generation", nil)
+	if len(grokImgCatalog) != 1 || grokImgCatalog[0].ID != "grok" || grokImgCatalog[0].Available || grokImgCatalog[0].Active != 0 {
+		t.Fatalf("expected grok without image quota to be unavailable for drama image_generation, got %+v", grokImgCatalog)
 	}
 }

@@ -183,6 +183,10 @@ func (p *LocalTTSProvider) Configure(baseURL, apiKey, defaultModel string) {
 }
 
 func (p *LocalTTSProvider) Descriptor() ProviderDescriptor {
+	var featured []string
+	if p.Stats().Active > 0 {
+		featured = []string{"tts-1", "kokoro"}
+	}
 	return ProviderDescriptor{
 		ID:                    "local_tts",
 		Name:                  "OpenAI 兼容云端 / 自定义 TTS",
@@ -193,7 +197,8 @@ func (p *LocalTTSProvider) Descriptor() ProviderDescriptor {
 		SupportedAccountTypes: []string{"no_auth", "api_key"},
 		CredentialFormats:     []string{"endpoint_url"},
 		Capabilities:          []string{"tts"},
-		FeaturedModels:        []string{"tts-1", "kokoro"},
+		SupportedCapabilities: []string{"tts"},
+		FeaturedModels:        featured,
 		CostType:              "permanent_free",
 		AuthType:              "no_auth",
 		Tags: []ChannelTag{

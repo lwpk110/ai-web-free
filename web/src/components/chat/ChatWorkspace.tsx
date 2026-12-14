@@ -58,7 +58,6 @@ import { CompareAnswers } from "./CompareAnswers";
 import { StudioPanel, TemplatePanel } from "./CreationPanel";
 import { ContextPanel } from "./ContextPanel";
 import { getGlobalAudioModels, getGlobalImageModels, useModelsCatalog, type CatalogModel } from "../../lib/models";
-import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
 import { containsOpenUIDSL } from "../MarkdownContent";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
@@ -1225,7 +1224,7 @@ function useIdentityKey(identity?: string) {
 }
 
 function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
-  const { imageModels, audioModels, customModels } = useModelsCatalog({ autoLoad: false });
+  const { imageModels, audioModels, customModels } = useModelsCatalog({ autoLoad: true });
   const [catalogState, setCatalogState] = useState<ChatWorkspaceInnerProps["catalogState"]>({ loading: true });
   const [refreshId, setRefreshId] = useState(0);
 
@@ -1283,7 +1282,7 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
         setConfig((prev) => ({
           ...prev,
           catalog,
-          availableChatModels: catalog?.filter((m) => !m.kind).map((m) => m.id) ?? DEFAULT_CHAT_MODELS,
+          availableChatModels: catalog?.filter((m) => !m.kind).map((m) => m.id) ?? [],
         }));
       } catch (err) {
         if (!controller.signal.aborted && generation === current) {

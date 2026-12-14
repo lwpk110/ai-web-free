@@ -30,17 +30,6 @@ func NewJianYingProvider(proxyPool *proxy.Pool) *JianYingProvider {
 }
 
 func (p *JianYingProvider) Descriptor() ProviderDescriptor {
-	featured := []string{
-		"tts-1",
-		"zh_female_shuangkuai",
-		"zh_male_chunhou",
-		"zh_male_houge",
-		"zh_male_dongbeilaozong",
-		"zh_female_sichuan",
-		"zh_female_tianmei",
-		"en_female_emotional",
-	}
-
 	return ProviderDescriptor{
 		ID:                    "jianying",
 		Name:                  "JianYing TTS (剪映语音 · 已退役)",
@@ -54,7 +43,11 @@ func (p *JianYingProvider) Descriptor() ProviderDescriptor {
 			"tts",
 			"stream",
 		},
-		FeaturedModels: featured,
+		SupportedCapabilities: []string{
+			"tts",
+			"stream",
+		},
+		FeaturedModels: nil,
 		Tags:           MakeTags("permanent-free", "no-auth", "tts-presets", "proxy-bound"),
 		CostType:       "permanent_free",
 		AuthType:       "no_auth",

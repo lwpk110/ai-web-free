@@ -252,7 +252,10 @@ export function getChannelDisplayName(summary: ProviderSummary): string {
 }
 
 export function normalizeProviderCapabilities(summary: ProviderSummary): CapabilityCategory[] {
-  const rawCaps = summary.descriptor.capabilities || [];
+  const rawCaps =
+    summary.descriptor.supported_capabilities?.length
+      ? summary.descriptor.supported_capabilities
+      : summary.descriptor.capabilities || [];
   const set = new Set<CapabilityCategory>();
   for (const raw of rawCaps) {
     const c = raw.toLowerCase();

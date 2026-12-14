@@ -264,3 +264,36 @@ func TestNewPoolAndSyncPersistentAccounts_DefensiveDedup(t *testing.T) {
 		t.Fatalf("expected in-place banned update preserving pointer, got %+v", after)
 	}
 }
+
+func TestPoolRecordProviderModelsAtClearsWhenEmptyAndImageCapableCount(t *testing.T) {
+	noauth := NewAccount("na-1", TypeNoAuth, "uuid-1")
+	noauth.Status = StatusActive
+	freeOK := NewAccount("free-ok", TypeFree, "tok-ok")
+	freeOK.Status = StatusActive
+	freeImgLimited := NewAccount("free-img-lim", TypeFree, "tok-lim")
+	freeImgLimited.Status = StatusActive
+	freeImgLimited.ImageCooldownUntil = time.Now().Add(10 * time.Minute)
+	freeExpired := NewAccount("free-exp", TypeFree, "tok-exp")
+	freeExpired.Status = StatusExpired
+
+	p := NewPool([]*Account{noauth, freeOK, freeImgLimited, freeExpired})
+	if got := p.ImageCapableCount(); got != 1 {
+		t.Fatalf("expected ImageCapableCount=1, got %d", got)
+	}
+
+	now := time.Now()
+	p.RecordProviderModelsAt("chatgpt", []string{"gpt-6"}, now)
+	p.RecordProviderModelsAt("gemini", []string{"gemini-2.5-flash"}, now)
+	if all, _ := p.CachedModels(); len(all) != 2 {
+		t.Fatalf("expected 2 cached models, got %v", all)
+	}
+
+	// Clearing gemini must remove stale gemini models while keeping chatgpt intact.
+	p.RecordProviderModelsAt("gemini", nil, time.Time{})
+	if gemModels, _ := p.ProviderModels("gemini"); len(gemModels) != 0 {
+		t.Fatalf("expected gemini provider cache cleared, got %v", gemModels)
+	}
+	if all, _ := p.CachedModels(); len(all) != 1 || all[0] != "gpt-6" {
+		t.Fatalf("expected only gpt-6 remaining after clearing gemini, got %v", all)
+	}
+}

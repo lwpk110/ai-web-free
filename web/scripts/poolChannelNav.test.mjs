@@ -49,9 +49,25 @@ test("studio video trigger uses the same mark as the pool and falls back for an 
   try {
     const { ChannelMark } = await vite.ssrLoadModule("/src/components/branding/ChannelMark.tsx");
     const { VideoModelSelect } = await vite.ssrLoadModule("/src/components/studio/VideoModelSelect.tsx");
+    const sampleModels = [
+      {
+        id: "veo-3-flow",
+        name: "Google Flow Veo 3 (Labs 专属)",
+        provider: "gemini",
+        description: "Flow Veo 3",
+        max_duration: 8,
+        resolutions: ["1280x720 (16:9)"],
+        supports_i2v: true,
+        supports_a2v: false,
+        is_free_tier: true,
+        available: true,
+        tag: "Labs Flow 专线",
+      },
+    ];
     const renderTrigger = (value) => renderToStaticMarkup(createElement(VideoModelSelect, {
       id: "video-studio-model",
       value,
+      models: sampleModels,
       onValueChange: () => assert.fail("rendering must not change the selected model"),
     }));
 

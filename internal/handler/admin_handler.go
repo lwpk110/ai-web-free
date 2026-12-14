@@ -213,12 +213,13 @@ func buildProxySummary(nodes []proxy.NodeStatus) gin.H {
 
 // Overview 返回网关全局总览、代理池健康摘要、卡密队列状态及供应商插件统计。
 func (h *AdminHandler) Overview(c *gin.Context) {
-	descriptors := h.registry.ListDescriptors()
+	descriptors := h.registry.ListEnrichedDescriptors()
 	providerSummaries := make([]gin.H, 0, len(descriptors))
 	for _, desc := range descriptors {
-		p, _ := h.registry.Get(desc.ID)
 		var stats interface{}
-		if p != nil {
+		if desc.Stats != nil {
+			stats = *desc.Stats
+		} else if p, ok := h.registry.Get(desc.ID); ok && p != nil {
 			stats = p.Stats()
 		}
 		providerSummaries = append(providerSummaries, gin.H{
@@ -272,10 +273,10 @@ func (h *AdminHandler) Overview(c *gin.Context) {
 	})
 }
 
-// ListProviders 返回所有已注册供应商插件
+// ListProviders 返回所有已注册供应商插件（附带实时账号池统计与能力可用状态）
 func (h *AdminHandler) ListProviders(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"providers": h.registry.ListDescriptors(),
+		"providers": h.registry.ListEnrichedDescriptors(),
 	})
 }
 
@@ -304,7 +305,7 @@ func (h *AdminHandler) ProviderStats(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"provider":   providerID,
-		"descriptor": p.Descriptor(),
+		"descriptor": provider.EnrichDescriptor(p),
 		"stats":      p.Stats(),
 	})
 }
@@ -2893,14 +2894,17 @@ func (h *AdminHandler) syncDynamicModelCatalogs(reqCtx context.Context, pool *ac
 		if !ok {
 			continue
 		}
+		if plugin.Stats().Active == 0 {
+			if pool != nil {
+				pool.RecordProviderModelsAt(descriptor.ID, nil, time.Time{})
+			}
+			continue
+		}
 		cached := catalog.CachedModels()
 		if len(cached) > 0 && !force {
 			if pool != nil {
 				pool.RecordProviderModelsAt(descriptor.ID, cached, catalog.ModelsCachedAt())
 			}
-			continue
-		}
-		if len(cached) == 0 && plugin.Stats().Active == 0 {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(reqCtx, probeTimeout)

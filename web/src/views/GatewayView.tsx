@@ -392,10 +392,11 @@ export const GatewayView: React.FC = () => {
     const all = modelsCatalog.catalog.length;
     const chat = modelsCatalog.chatModels.length;
     const image = modelsCatalog.imageModels.length;
+    const video = modelsCatalog.videoModels.length;
     const audio = modelsCatalog.audioModels.length;
     const upstream = modelsCatalog.catalog.filter((m) => m.source === "upstream").length;
-    return { all, chat, image, audio, upstream };
-  }, [modelsCatalog.catalog, modelsCatalog.chatModels, modelsCatalog.imageModels, modelsCatalog.audioModels]);
+    return { all, chat, image, video, audio, upstream };
+  }, [modelsCatalog.catalog, modelsCatalog.chatModels, modelsCatalog.imageModels, modelsCatalog.videoModels, modelsCatalog.audioModels]);
 
   const filteredCatalogModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -875,6 +876,7 @@ main().catch(console.error);`;
                   { k: "all", label: `全部模型 (${modelCounts.all})` },
                   { k: "chat", label: `对话与推理 (${modelCounts.chat})` },
                   { k: "image", label: `图像创作 (${modelCounts.image})` },
+                  { k: "video", label: `视频生成 (${modelCounts.video})` },
                   { k: "audio", label: `语音 TTS / Whisper (${modelCounts.audio})` },
                 ] as const
               ).map((tab) => (

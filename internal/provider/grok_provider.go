@@ -776,6 +776,16 @@ func (p *GrokProvider) modelCatalogTarget() (string, string) {
 	return "", ""
 }
 
+func isGrokInternalNoiseModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return true
+	}
+	return strings.HasPrefix(m, "grok-plugins-") ||
+		strings.HasPrefix(m, "imagine-agent-mode") ||
+		m == "imagine-video-prompt-enhance"
+}
+
 // RefreshModels 调用 Grok Web 实时模型目录端点并更新本地缓存。
 func (p *GrokProvider) RefreshModels(ctx context.Context) ([]string, error) {
 	cookie, proxyURL := p.modelCatalogTarget()
@@ -809,22 +819,30 @@ func (p *GrokProvider) RefreshModels(ctx context.Context) ([]string, error) {
 
 	seen := make(map[string]bool)
 	models := make([]string, 0, len(payload.Models))
+	rawModels := make([]string, 0, len(payload.Models))
 	for _, item := range payload.Models {
 		model := strings.TrimSpace(item.ModelID)
 		if model == "" || seen[model] {
 			continue
 		}
 		seen[model] = true
+		rawModels = append(rawModels, model)
+		if isGrokInternalNoiseModel(model) {
+			continue
+		}
 		models = append(models, model)
 	}
-	if len(models) == 0 {
+	if len(rawModels) == 0 {
 		return nil, errors.New("grok models returned an empty catalog")
+	}
+	if len(models) == 0 {
+		models = rawModels
 	}
 	defaultModel := payload.DefaultFreeModel
 	if defaultModel == "" {
 		defaultModel = payload.DefaultAnonModel
 	}
-	if defaultModel == "" {
+	if defaultModel == "" || isGrokInternalNoiseModel(defaultModel) {
 		defaultModel = models[0]
 	}
 
@@ -1338,9 +1356,46 @@ func (p *GrokProvider) doRequestReportingProxyErrors(ctx context.Context, primar
 	return nil, primaryProxy, lastErr
 }
 
+// ImageCapableCount 返回当前号池中活跃、非冷却/非失效且已确认具备可用生图额度的账号数。
+func (p *GrokProvider) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.imageCapableCountLocked(time.Now())
+}
+
+func (p *GrokProvider) imageCapableCountLocked(now time.Time) int {
+	count := 0
+	for _, a := range p.accounts {
+		if a == nil || a.Cookie == "" || invalidGrokAccount(a) {
+			continue
+		}
+		if a.Status != accounts.StatusActive || a.IsInCooldown(now) {
+			continue
+		}
+		if a.ImageQuotaAvailable != nil && *a.ImageQuotaAvailable && !a.imageQuotaLimited(now) {
+			count++
+		}
+	}
+	return count
+}
+
 // Descriptor 返回供应商插件元信息
 func (p *GrokProvider) Descriptor() ProviderDescriptor {
-	models := p.CachedModels()
+	stats := p.Stats()
+	imageCapable := p.ImageCapableCount()
+	var models []string
+	if stats.Active > 0 {
+		models = p.CachedModels()
+	}
+	caps := []string{"chat"}
+	var imageModels []string
+	if imageCapable > 0 {
+		caps = append(caps, "image_generation")
+		imageModels = []string{"grok-2-image"}
+	}
 	return ProviderDescriptor{
 		ID:                    "grok",
 		Name:                  "xAI Grok",
@@ -1350,15 +1405,13 @@ func (p *GrokProvider) Descriptor() ProviderDescriptor {
 		Description:           "Grok.com / X 免登与 SSO 免费号池插件（支持实时模型目录与 Aurora Image 逆向生图）",
 		SupportedAccountTypes: []string{"free", "sso_cookie", "kami"},
 		CredentialFormats:     []string{"auto", "kami", "cookie"},
-		Capabilities: []string{
-			"chat",
-			"image_generation",
-		},
-		FeaturedModels: models,
-		ImageModels:    []string{"grok-2-image"},
-		Tags:           MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx"),
-		CostType:       "daily_credits",
-		AuthType:       "cookie",
+		Capabilities:          caps,
+		SupportedCapabilities: []string{"chat", "image_generation"},
+		FeaturedModels:        models,
+		ImageModels:           imageModels,
+		Tags:                  MakeTags("daily-credits", "cookie-pool", "reverse-web", "img-flux-wanx"),
+		CostType:              "daily_credits",
+		AuthType:              "cookie",
 	}
 }
 
@@ -1379,6 +1432,9 @@ func (p *GrokProvider) Stats() accounts.PoolStats {
 				stats.RateLimited++
 			} else {
 				stats.Active++
+				if a.imageQuotaLimited(now) {
+					stats.ImageLimited++
+				}
 			}
 		case accounts.StatusStandby:
 			stats.Standby++

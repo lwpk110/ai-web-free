@@ -230,13 +230,13 @@ export function PromptChatAssistantHost(): React.JSX.Element | null {
           <div className="flex shrink-0 items-center gap-1.5">
             <select
               aria-label="对话模型"
-              value={model || chatModels[0]?.id || "gpt-5-mini"}
+              value={model || chatModels[0]?.id || "auto"}
               onChange={(event) => setModel(event.target.value)}
               className="w-28 max-w-32 rounded-md border z-border z-surface px-2 py-1.5 text-[11px] z-text"
             >
               {chatModels.length > 0 ? chatModels.map((item) => (
                 <option key={item.id} value={item.id}>{item.id}</option>
-              )) : <option value="gpt-5-mini">gpt-5-mini</option>}
+              )) : <option value="auto">auto</option>}
             </select>
             <button
               type="button"

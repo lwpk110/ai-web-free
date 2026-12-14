@@ -89,7 +89,7 @@ func newChatCatalog(c *gin.Context, pool *accounts.Pool, cfg *config.Config, reg
 	return cat
 }
 
-var chatBaseModels = []string{"auto", "gpt-5-6", "gpt-5-3", "gpt-5-mini", "gpt-4o", "gpt-4o-mini", "o3-mini", "o1", "gpt-6", "research"}
+var chatBaseModels = []string{"auto"}
 
 var chatImageBaseModels = []string{
 	"gpt-image-2.5",
@@ -101,7 +101,10 @@ var chatImageBaseModels = []string{
 }
 
 func (cat *chatCatalog) ids() []string {
-	ids := slices.Clone(chatBaseModels)
+	var ids []string
+	if len(cat.candidates) > 0 || cat.external || cat.group != nil {
+		ids = slices.Clone(chatBaseModels)
+	}
 	for _, a := range cat.candidates {
 		ids = append(ids, a.Models...)
 	}
@@ -114,20 +117,15 @@ func (cat *chatCatalog) ids() []string {
 		sort.Strings(aliases)
 		ids = append(ids, aliases...)
 	} else if !cat.external && cat.workspace == "" && cat.reg != nil {
-		for _, id := range []string{"grok", "gemini", "dashscope"} {
+		for _, id := range []string{"grok", "gemini"} {
 			p, ok := cat.reg.Get(id)
-			if !ok {
+			if !ok || p == nil || p.Stats().Active <= 0 {
 				continue
 			}
-			switch id {
-			case "dashscope":
-				ids = append(ids, "qwen-plus")
-			case "grok":
+			if id == "grok" {
 				ids = append(ids, "grok")
 			}
-			if id != "dashscope" {
-				ids = append(ids, p.Descriptor().FeaturedModels...)
-			}
+			ids = append(ids, p.Descriptor().FeaturedModels...)
 		}
 	}
 	return ids
@@ -264,6 +262,9 @@ func (cat *chatCatalog) imageModels() []chatModel {
 				if looksLikeImageModel(id) {
 					modelIDs = append(modelIDs, id)
 				}
+			}
+			if len(modelIDs) == 0 {
+				modelIDs = dramaModelsForProvider(providerID, desc.FeaturedModels, nil, "image_generation")
 			}
 		}
 		if len(modelIDs) == 0 {

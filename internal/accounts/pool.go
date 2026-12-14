@@ -913,6 +913,32 @@ func (p *Pool) Stats() PoolStats {
 	return stats
 }
 
+// ImageCapableCount 返回当前池内处于活跃、非冷却且具备生图能力（登录态）的账号数。
+func (p *Pool) ImageCapableCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	count := 0
+	for _, list := range [][]*Account{p.free, p.puid} {
+		for _, a := range list {
+			if a == nil || a.Status != StatusActive {
+				continue
+			}
+			if !a.Type.Satisfies(CapImageGenerate) {
+				continue
+			}
+			if a.IsInCooldown(now) || a.IsImageInCooldown(now) {
+				continue
+			}
+			count++
+		}
+	}
+	return count
+}
+
 // ListSnapshots 按条件过滤返回账号快照列表
 func (p *Pool) ListSnapshots(typeFilter, statusFilter, search string) []AccountSnapshot {
 	p.mu.Lock()
@@ -1465,12 +1491,24 @@ func (p *Pool) RecordAccountModels(acctID string, slugs []string) {
 }
 
 // RecordProviderModelsAt 记录某个供应商实时模型目录，并重建全站合并缓存。
+// 当 models 为空时，清除该供应商陈旧缓存并重建全站缓存。
 func (p *Pool) RecordProviderModelsAt(provider string, models []string, cachedAt time.Time) {
-	clean := normalizeModelIDs(models)
-	if p == nil || provider == "" || len(clean) == 0 {
+	if p == nil || provider == "" {
 		return
 	}
+	clean := normalizeModelIDs(models)
 	p.mu.Lock()
+	if len(clean) == 0 {
+		if p.providerModels != nil {
+			delete(p.providerModels, provider)
+		}
+		if p.providerModelsCachedAt != nil {
+			delete(p.providerModelsCachedAt, provider)
+		}
+		p.rebuildModelsLocked()
+		p.mu.Unlock()
+		return
+	}
 	if p.providerModels == nil {
 		p.providerModels = make(map[string][]string)
 	}

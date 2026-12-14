@@ -87,11 +87,15 @@ func (h *DramaHandler) chatGPTStats() (active int, paid int) {
 // 实时探测脚本分析、角色/分镜生图、图生图改图、TTS配音、Whisper转写与视频/口型合成可用性
 func (h *DramaHandler) Capabilities(c *gin.Context) {
 	cgptActive, cgptPaid := h.chatGPTStats()
+	cgptImageCapable := 0
+	if h.pool != nil {
+		cgptImageCapable = h.pool.ImageCapableCount()
+	}
 	_, dsActive := h.providerActive("dashscope")
 	_, sfActive := h.providerActive("siliconflow")
 	_, jmActive := h.providerActive("jimeng")
 	_, museActive := h.providerActive("meta_muse")
-	_, grokActive := h.providerActive("grok")
+	_, grokImageCapable, _ := dramaProviderCapabilityActive(h.pool, h.registry, "grok", "image_generation")
 	_, geminiActive := h.providerActive("gemini")
 	localConfigured, localActive := h.providerActive("local_tts")
 
@@ -147,7 +151,7 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		},
 	}
 
-	imageAvailable := cgptActive > 0 || sfActive > 0 || dsActive > 0 || jmActive > 0 || grokActive > 0 || geminiActive > 0
+	imageAvailable := cgptImageCapable > 0 || sfActive > 0 || dsActive > 0 || jmActive > 0 || grokImageCapable > 0 || geminiActive > 0
 	videoAvailable := sfActive > 0 || dsActive > 0 || museActive > 0 || jmActive > 0 || geminiActive > 0
 
 	pickVideo := func(order ...string) string {
@@ -182,7 +186,7 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		for _, candidate := range order {
 			switch candidate {
 			case "gpt-image-1":
-				if cgptActive > 0 {
+				if cgptImageCapable > 0 {
 					return candidate
 				}
 			case "flux-schnell":
@@ -213,7 +217,15 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		})
 	}
 	llmCatalog := dramaModelCatalog(h.pool, h.registry, "chat", cachedLLMModels)
-	llmModels := append([]string{"auto"}, flattenDramaModelCatalog(llmCatalog, false)...)
+	availableLLMModels := flattenDramaModelCatalog(llmCatalog, true)
+	llmModels := append([]string{"auto"}, availableLLMModels...)
+	pickLLM := func() string {
+		if len(availableLLMModels) > 0 {
+			return availableLLMModels[0]
+		}
+		return "auto"
+	}
+	recommendedLLM := pickLLM()
 	llmAvailable := false
 	llmActive := 0
 	for _, item := range llmCatalog {
@@ -258,7 +270,7 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		},
 		"image": gin.H{
 			"available":      imageAvailable,
-			"edit_available": cgptActive > 0 || geminiActive > 0,
+			"edit_available": cgptImageCapable > 0 || geminiActive > 0,
 			"default_model":  defaultImageModel,
 			"providers":      imageProviders,
 			"reason": func() string {
@@ -309,21 +321,21 @@ func (h *DramaHandler) Capabilities(c *gin.Context) {
 		},
 		"recommended": gin.H{
 			"free_first": gin.H{
-				"llm_model":     "gpt-4o",
+				"llm_model":     recommendedLLM,
 				"image_model":   pickImage("flux-schnell", "gemini-2.5-flash-image", "jimeng-4.5", "wanx-v1", "gpt-image-1"),
 				"tts_voice":     "zh-CN-YunxiNeural",
 				"video_model":   pickVideo("THUDM/CogVideoX-5b", "veo-3-fast", "wan-video-v1", "jimeng-video-2.0", "muse-video"),
 				"fallback_mode": "ken_burns",
 			},
 			"quality_first": gin.H{
-				"llm_model":     "gpt-4o",
+				"llm_model":     recommendedLLM,
 				"image_model":   pickImage("gpt-image-1", "gemini-3-pro-image", "jimeng-4.5", "flux-schnell", "wanx-v1"),
 				"tts_voice":     "zh-CN-XiaoxiaoNeural",
 				"video_model":   pickVideo("muse-talk", "veo-3", "jimeng-video-2.0", "THUDM/CogVideoX-5b", "wan-video-v1"),
 				"fallback_mode": "ken_burns",
 			},
 			"fast": gin.H{
-				"llm_model":     "gpt-4o",
+				"llm_model":     recommendedLLM,
 				"image_model":   pickImage("flux-schnell", "gemini-2.5-flash-image", "wanx-v1", "jimeng-4.5", "gpt-image-1"),
 				"tts_voice":     "zh-CN-YunxiNeural",
 				"video_model":   pickVideo("THUDM/CogVideoX-2b", "veo-3-fast", "wan-video-v1", "muse-video", "jimeng-video-2.0"),
