@@ -134,6 +134,7 @@ type Props = {
   newThread: () => void;
   editingImage: boolean;
   presets?: ServerChatPreset[];
+  openTemplates: () => void;
   openAssets: () => void;
   openHistory: () => void;
   citeAgent: (agent: ServerChatPreset) => void;
@@ -156,6 +157,7 @@ export function ChatComposer({
   newThread,
   editingImage,
   presets,
+  openTemplates,
   openAssets,
   openHistory,
   citeAgent,
@@ -236,6 +238,11 @@ export function ChatComposer({
               replace();
               files.current?.click();
             },
+          },
+          {
+            label: "提示词模板",
+            icon: Sparkles,
+            run: () => { replace(); openTemplates(); },
           },
           {
             label: "资产库",
@@ -361,7 +368,7 @@ export function ChatComposer({
             type="button"
             className="chat-icon"
             aria-label="添加引用"
-            title="引用文件、资产、会话或 Agent"
+            title="引用文件、模板、资产、会话或 Agent"
             onClick={() => open("@")}
           >
             <Plus size={19} />
