@@ -31,6 +31,7 @@ interface SidebarProps {
   change: ChangePreferences;
   presets?: ServerChatPreset[];
   selectAgent: (id: string) => void;
+  switchThread: (id?: string) => void;
   dismiss: () => void;
   search: () => void;
   importJson: (file: File) => void;
@@ -46,6 +47,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   change,
   presets,
   selectAgent,
+  switchThread,
   dismiss,
   search,
   importJson,
@@ -151,7 +153,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               setMenu({ thread: item.id });
               return;
             }
-            aui.threads().switchToThread(item.id);
+            switchThread(item.id);
             dismiss();
           }}
         >
@@ -173,7 +175,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         className="chat-primary"
         onClick={() => {
           setMode("all");
-          aui.threads().switchToNewThread();
+          switchThread();
           dismiss();
         }}
       >

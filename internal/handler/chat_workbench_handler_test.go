@@ -57,6 +57,7 @@ func setupTestChatDB(t *testing.T) (*gorm.DB, *ChatWorkbenchHandler, *gin.Engine
 		admin.POST("/chat/conversations/import", h.ImportConversations)
 		admin.GET("/chat/search", h.SearchChat)
 		admin.GET("/chat/presets", h.ListPresets)
+		admin.GET("/chat/presets/:id/versions", h.PresetVersions)
 		admin.POST("/chat/presets", h.SavePreset)
 		admin.DELETE("/chat/presets/:id", h.DeletePreset)
 	}
@@ -431,5 +432,112 @@ func TestChatWorkbench_BranchingAndAppend(t *testing.T) {
 	}
 	if detail.Messages[0].AttachmentsJSON == "" || detail.Messages[1].ParentID != "u1" || detail.Messages[1].Content != "分支 A 回答（已更新）" {
 		t.Errorf("unexpected branch message records: %+v", detail.Messages)
+	}
+}
+
+func TestAgentRevisionAndIsolation(t *testing.T) {
+	_, _, router := setupTestChatDB(t)
+	const path = "/admin/api/v1/chat/presets"
+	request := func(method, url string, body any, code int) []byte {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, url, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != code {
+			t.Fatalf("got %d expected %d: %s", w.Code, code, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	save := func(p db.ChatPreset) db.ChatPreset {
+		t.Helper()
+		var next db.ChatPreset
+		if err := json.Unmarshal(request(http.MethodPost, path, p, 200), &next); err != nil {
+			t.Fatal(err)
+		}
+		if next.IsBuiltin || len(next.Versions) != 0 {
+			t.Fatal("unexpected builtin or history in save response")
+		}
+		return next
+	}
+	p := db.ChatPreset{ID: "preset-copilot", Name: "角色", SystemPrompt: "指令", IsBuiltin: true, Revision: 90, Versions: []db.ChatPresetRevision{{Name: "伪造版本"}}}
+	request(http.MethodPost, path, p, 403)
+	p.ID = ""
+	p = save(p)
+	if p.Revision != 1 || p.Settings != nil || p.ID == "" {
+		t.Fatalf("invalid legacy preset %+v", p)
+	}
+	p.Settings = &db.ChatAgentSettings{Memory: "unknown"}
+	request(http.MethodPost, path, p, 400)
+	p.Settings = &db.ChatAgentSettings{Memory: "single", Provider: "channel", Knowledge: "资料仅在旧版", Images: true}
+	p.DefaultModel = "auto"
+	old := p
+	p = save(p)
+	request(http.MethodPost, path, old, 409)
+	old.Revision = 0
+	old.Settings = nil
+	request(http.MethodPost, path, old, 409)
+	p.Settings = &db.ChatAgentSettings{Memory: "recent"}
+	p.Name = "新名称"
+	p = save(p)
+	if p.Revision != 3 || !p.CreatedAt.Equal(old.CreatedAt) {
+		t.Fatalf("unexpected revision %+v", p)
+	}
+	list := request(http.MethodGet, path, nil, 200)
+	if bytes.Contains(list, []byte("资料仅在旧版")) || bytes.Contains(list, []byte("versions")) || !bytes.Contains(list, []byte("recent")) {
+		t.Fatalf("unexpected list %s", list)
+	}
+	var hist struct {
+		Revision int
+		Versions []db.ChatPresetRevision
+	}
+	versions := func() {
+		t.Helper()
+		if err := json.Unmarshal(request(http.MethodGet, path+"/"+p.ID+"/versions", nil, 200), &hist); err != nil {
+			t.Fatal(err)
+		}
+	}
+	versions()
+	if hist.Revision != 3 || len(hist.Versions) != 2 || hist.Versions[0].Settings == nil || !hist.Versions[0].Settings.Images || hist.Versions[0].Settings.Knowledge != "资料仅在旧版" || hist.Versions[1].Settings != nil {
+		t.Fatalf("unexpected versions %+v", hist)
+	}
+	p.Settings = hist.Versions[0].Settings
+	for i := 0; i < maxPresetHistory+1; i++ {
+		p = save(p)
+	}
+	versions()
+	if len(hist.Versions) != maxPresetHistory || hist.Versions[0].Revision != p.Revision-1 {
+		t.Fatal("history is unbounded or stale")
+	}
+	request(http.MethodDelete, path+"/"+p.ID, nil, 200)
+	request(http.MethodPost, path, p, 404)
+	request(http.MethodGet, path+"/"+p.ID+"/versions", nil, 404)
+}
+
+func TestChatPresetUpgradeFromLegacyTable(t *testing.T) {
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟已有部署首次启动新版，旧行不得被初始化为空白草稿或丢掉原来的选模。
+	if err := database.Exec(`CREATE TABLE chat_presets (
+		id text PRIMARY KEY, name text NOT NULL, description text, icon text, system_prompt text NOT NULL,
+		default_model text, is_builtin numeric DEFAULT false, sort_order integer DEFAULT 0,
+		created_at datetime, updated_at datetime)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Exec(`INSERT INTO chat_presets(id,name,system_prompt,default_model) VALUES ('old','旧角色','旧指令','legacy-model')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AutoMigrate(&db.ChatPreset{}); err != nil {
+		t.Fatal(err)
+	}
+	var p db.ChatPreset
+	if err := database.First(&p, "id = ?", "old").Error; err != nil {
+		t.Fatal(err)
+	}
+	if p.Revision != 1 || p.Settings != nil || len(p.Versions) != 0 || p.Name != "旧角色" || p.SystemPrompt != "旧指令" || p.DefaultModel != "legacy-model" {
+		t.Fatalf("unexpected migrated role %+v", p)
 	}
 }

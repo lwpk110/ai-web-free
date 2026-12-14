@@ -414,6 +414,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/chat/conversations/import", chatWorkbenchHandler.ImportConversations)
 		adminGroup.GET("/chat/search", chatWorkbenchHandler.SearchChat)
 		adminGroup.GET("/chat/presets", chatWorkbenchHandler.ListPresets)
+		adminGroup.GET("/chat/presets/:id/versions", chatWorkbenchHandler.PresetVersions)
 		adminGroup.POST("/chat/presets", chatWorkbenchHandler.SavePreset)
 		adminGroup.DELETE("/chat/presets/:id", chatWorkbenchHandler.DeletePreset)
 

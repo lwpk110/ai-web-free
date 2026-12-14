@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { useAui } from "@assistant-ui/react";
 import { MessageSquare, Search } from "lucide-react";
 import { fetchServerConversations, searchServerChat, type ServerSearchHit } from "../../api/client";
 import { ChatDialog } from "./ChatDialog";
@@ -13,7 +12,6 @@ export function ThreadSearch({
   close: () => void;
   reference?: (hit: ServerSearchHit) => void;
 }) {
-  const aui = useAui();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ServerSearchHit[]>([]);
   const [error, setError] = useState("");
@@ -64,10 +62,7 @@ export function ThreadSearch({
 
   function choose(hit: ServerSearchHit) {
     if (reference) reference(hit);
-    else {
-      locate(hit.conversation_id, hit.message_id);
-      aui.threads().switchToThread(hit.conversation_id, { unarchive: false });
-    }
+    else locate(hit.conversation_id, hit.message_id);
     close();
   }
 

@@ -10,7 +10,7 @@ export function ChatDialog({
   title: string;
   close: () => void;
   children: ReactNode;
-  variant?: "drawer" | "details" | "compact" | "";
+  variant?: "drawer" | "details" | "compact" | "agents" | "";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
@@ -38,7 +38,7 @@ export function ChatDialog({
     <dialog
       aria-label={title}
       ref={ref}
-      onCancel={close}
+      onCancel={(event) => { event.preventDefault(); close(); }}
       className={"chat-dialog " + variant}
       onClick={(e) => {
         if (e.target === e.currentTarget) close();

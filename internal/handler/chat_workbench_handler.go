@@ -644,47 +644,12 @@ func (h *ChatWorkbenchHandler) ListPresets(c *gin.Context) {
 	}
 
 	var presets []db.ChatPreset
-	if err := h.db.Order("sort_order asc, created_at asc").Find(&presets).Error; err != nil {
+	if err := h.db.Omit("Versions").Order("sort_order asc, created_at asc").Find(&presets).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"presets": presets})
-}
-
-// SavePreset 保存自定义角色预设
-func (h *ChatWorkbenchHandler) SavePreset(c *gin.Context) {
-	if h.db == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database not initialized"})
-		return
-	}
-
-	var preset db.ChatPreset
-	if err := c.ShouldBindJSON(&preset); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	preset.Name = strings.TrimSpace(preset.Name)
-	preset.SystemPrompt = strings.TrimSpace(preset.SystemPrompt)
-	if preset.Name == "" || preset.SystemPrompt == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "name and system_prompt are required"})
-		return
-	}
-
-	if preset.ID == "" {
-		preset.ID = "preset-custom-" + uuid.NewString()[:8]
-		preset.CreatedAt = time.Now().UTC()
-		preset.IsBuiltin = false
-	}
-	preset.UpdatedAt = time.Now().UTC()
-
-	if err := h.db.Save(&preset).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, preset)
 }
 
 // DeletePreset 删除自定义角色预设

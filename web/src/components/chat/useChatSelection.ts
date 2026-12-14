@@ -3,6 +3,7 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import type { ServerChatPreset } from "../../api/client";
 import type { CatalogModel } from "../../lib/models";
 import type { ChatRuntimeConfig } from "../../lib/chat/chatModelAdapter";
+import { agentHistory, agentPrompt } from "../../lib/chat/agents";
 import { hasChatFiles, isReadableTextFile } from "../../lib/chat/attachments";
 import {
   buildRows, checkSelection, consumeChoice, effectiveChoice, modelKey, withRecent,
@@ -39,20 +40,25 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
 
   // 仅在分支末端变化时检查历史附件，打字和流式正文更新不扫描长会话。
   const tail = useAuiState(s => s.thread.messages.at(-1)?.id);
-  const historyImages = useMemo(() => hasChatFiles(aui.thread().getState().messages), [aui, threadId, tail]);
+  const settings = activePreset?.settings;
+  const memory = settings?.memory;
+  const historyImages = useMemo(() => hasChatFiles(agentHistory(aui.thread().getState().messages, memory, true)),
+    [aui, threadId, tail, memory]);
   const draftImages = useAuiState(s => s.composer.attachments.some(a => a.type === "image" ||
     (a.file ? !isReadableTextFile(a.file) : a.content?.some(p => p.type === "image" || p.type === "file"))));
-  const requirements = prefs.agents[activePresetId];
+  const legacy = prefs.agents[activePresetId];
+  const requirements = settings ?? legacy;
   const rows = useMemo(() => buildRows(base.catalog, base.availableChatModels, prefs.custom, media),
     [base.catalog, base.availableChatModels, prefs.custom, media]);
   const unavailable = !ready ? "正在读取模型偏好" : activePresetId && !activePreset
     ? (presets ? "角色预设不可用，请切换 Agent" : "正在读取角色预设") : undefined;
   const needs = useMemo(() => ({ images: !!requirements?.images, tools: !!requirements?.tools }), [requirements]);
-  const policy = useMemo(() => ({ rows, prefs, needs, unavailable }), [rows, prefs, needs, unavailable]);
+  const policy = useMemo(() => ({ rows, prefs, needs, unavailable, requireAvailable: !!settings }), [rows, prefs, needs, unavailable, settings]);
   const pickerPolicy = { ...policy, needs: { ...needs, images: needs.images || (picker?.retry
     ? !!picker.retryImages : historyImages || draftImages) } };
   const session = typeof model === "string" && model ? { id: model, provider: typeof provider === "string" && provider || undefined } : undefined;
-  const selection = effectiveChoice(once?.choice, session, activePreset?.default_model, prefs.defaultChoice, requirements?.autoProvider);
+  const selection = effectiveChoice(once?.choice, session, activePreset?.default_model, prefs.defaultChoice,
+    settings ? settings.provider : activePreset?.default_model === "auto" ? legacy?.autoProvider : undefined);
   const choice = { id: selection.model, provider: selection.provider };
   const checked = checkSelection(pickerPolicy, choice);
 
@@ -61,10 +67,10 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
     change(prev => withRecent(prev, modelKey(used)));
   }, [change, pendingKey]);
   const config = useMemo<ChatRuntimeConfig>(() => ({
-    ...base, ...selection, policy, routingScope: pendingKey, onceToken: once?.token, onSuccess,
-    systemPrompt: activePreset?.system_prompt || base.systemPrompt,
+    ...base, ...selection, policy, memory, routingScope: JSON.stringify([pendingKey, activePreset?.revision]), onceToken: once?.token, onSuccess,
+    systemPrompt: activePreset?.system_prompt ? agentPrompt(activePreset) : base.systemPrompt,
   }), [base, selection.model, selection.provider, selection.source, selection.autoSwitchModel,
-    policy, pendingKey, once, onSuccess, activePreset]);
+    policy, memory, pendingKey, once, onSuccess, activePreset]);
 
   useLayoutEffect(() => { runtime.current = config; }, [runtime, config]);
 
@@ -88,6 +94,7 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
     if (!value) updateSession({ model: next?.id || "", modelProvider: next?.provider || "", inheritModel: !next });
   }
   function selectPreset(presetId: string) {
+    if (activePresetId === presetId) return;
     setPending(prev => ({ ...prev, [pendingKey]: undefined }));
     updateSession({ presetId });
   }
