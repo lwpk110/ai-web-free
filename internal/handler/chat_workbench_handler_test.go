@@ -514,3 +514,30 @@ func TestAgentRevisionAndIsolation(t *testing.T) {
 	request(http.MethodPost, path, p, 404)
 	request(http.MethodGet, path+"/"+p.ID+"/versions", nil, 404)
 }
+
+func TestChatPresetUpgradeFromLegacyTable(t *testing.T) {
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟已有部署首次启动新版，旧行不得被初始化为空白草稿或丢掉原来的选模。
+	if err := database.Exec(`CREATE TABLE chat_presets (
+		id text PRIMARY KEY, name text NOT NULL, description text, icon text, system_prompt text NOT NULL,
+		default_model text, is_builtin numeric DEFAULT false, sort_order integer DEFAULT 0,
+		created_at datetime, updated_at datetime)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Exec(`INSERT INTO chat_presets(id,name,system_prompt,default_model) VALUES ('old','旧角色','旧指令','legacy-model')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AutoMigrate(&db.ChatPreset{}); err != nil {
+		t.Fatal(err)
+	}
+	var p db.ChatPreset
+	if err := database.First(&p, "id = ?", "old").Error; err != nil {
+		t.Fatal(err)
+	}
+	if p.Revision != 1 || p.Settings != nil || len(p.Versions) != 0 || p.Name != "旧角色" || p.SystemPrompt != "旧指令" || p.DefaultModel != "legacy-model" {
+		t.Fatalf("unexpected migrated role %+v", p)
+	}
+}

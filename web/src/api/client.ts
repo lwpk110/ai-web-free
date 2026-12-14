@@ -2875,7 +2875,17 @@ export interface ServerConversation {
   updated_at: string;
 }
 
+export interface ChatAgentSettings {
+  provider?: string;
+  images: boolean;
+  tools: boolean;
+  memory: "branch" | "recent" | "single";
+  knowledge?: string;
+}
+
 export interface ServerChatPreset {
+  revision?: number;
+  settings?: ChatAgentSettings;
   id: string;
   name: string;
   description: string;
@@ -3073,6 +3083,17 @@ export async function fetchServerChatPresets(): Promise<ServerChatPreset[]> {
   return data?.presets || [];
 }
 
+export type ChatPresetRevision = Omit<ServerChatPreset, "id" | "is_builtin" | "icon" | "sort_order" | "created_at">;
+
+export async function fetchPresetVersions(id: string): Promise<{ revision: number; versions: ChatPresetRevision[] }> {
+  const res = await adminFetch(`/admin/api/v1/chat/presets/${encodeURIComponent(id)}/versions`, { cache: "no-store" });
+  if (!res.ok) throw new Error("读取版本失败");
+  const data = await res.json();
+  return { revision: data.revision, versions: data.versions || [] };
+}
+
+export class PresetConflictError extends Error {}
+
 export async function saveServerChatPreset(preset: Partial<ServerChatPreset>): Promise<ServerChatPreset> {
   const res = await adminFetch("/admin/api/v1/chat/presets", {
     method: "POST",
@@ -3081,6 +3102,7 @@ export async function saveServerChatPreset(preset: Partial<ServerChatPreset>): P
   });
   const data = await res.json();
   if (!res.ok) {
+    if (res.status === 409 || res.status === 404) throw new PresetConflictError();
     throw new Error(data?.error || `Save preset failed: HTTP ${res.status}`);
   }
   return data;

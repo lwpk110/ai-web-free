@@ -27,20 +27,16 @@ import {
   Info,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
   RefreshCw,
   Search,
   Sparkles,
   SquarePen,
-  Trash2,
   X,
 } from "lucide-react";
 import {
-  deleteServerChatPreset,
   fetchServerChatPresets,
   fetchChatCatalog,
   importServerConversations,
-  saveServerChatPreset,
   getStoredAdminToken,
   subscribeAdminIdentity,
   type ServerChatPreset,
@@ -61,6 +57,9 @@ import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
 import { containsOpenUIDSL } from "../MarkdownContent";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
+import { AgentPicker } from "./AgentPicker";
+import { AgentStudio } from "./AgentStudio";
+import { agentHistory } from "../../lib/chat/agents";
 import { ChatDialog } from "./ChatDialog";
 import { ChatComposer } from "./ChatComposer";
 import { TextStreams } from "../../lib/chat/textStream";
@@ -176,6 +175,7 @@ const EditUserComposer: React.FC = React.memo(() => {
 interface ChatMessageViewContextValue {
   themeMode: "light" | "dark";
   openPicker: (target: PickerTarget) => void;
+  memory?: ChatRuntimeConfig["memory"];
 }
 
 const ChatMessageViewContext = createContext<ChatMessageViewContextValue>({
@@ -227,7 +227,7 @@ const ASSISTANT_MESSAGE_PARTS_COMPONENTS = {
 };
 
 const AssistantMessageRow: React.FC = React.memo(() => {
-  const { themeMode, openPicker } = useContext(ChatMessageViewContext);
+  const { themeMode, openPicker, memory } = useContext(ChatMessageViewContext);
   const aui = useAui();
   const msg = useAuiState((s) => s.message);
   const isLast = useAuiState((s) => s.message.isLast);
@@ -367,7 +367,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
                     onClick={(e) =>
                       openPicker({
                         anchor: e.currentTarget,
-                        retryImages: hasChatFiles(aui.thread().getState().messages.slice(0, msg.index)),
+                        retryImages: hasChatFiles(agentHistory(aui.thread().getState().messages.slice(0, msg.index), memory)),
                         retry: (choice) => aui.message().reload({ runConfig: { custom: { overrideChoice: choice } } }),
                       })
                     }
@@ -531,6 +531,8 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     [base, prompt],
   );
   const [presets, setPresets] = useState<ServerChatPreset[]>();
+  const [presetLoadFailed, setPresetLoadFailed] = useState(false);
+  const [presetLoad, setPresetLoad] = useState(0);
   const {
     config,
     choice,
@@ -548,10 +550,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     saveError,
   } = useChatSelection(scoped, runtimeConfig, presets, customModels, media);
   const [showPresetModal, setShowPresetModal] = useState(false);
-  const [presetError, setPresetError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [newPresetName, setNewPresetName] = useState("");
-  const [newPresetPrompt, setNewPresetPrompt] = useState("");
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [remixes, setRemixes] = useState(new Map<string, PendingChatRemix>());
   const pendingRemix = remixes.get(threadId);
@@ -636,10 +634,19 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   }, [applyUserAssetToChat]);
 
   useEffect(() => {
+    let current = true;
+    setPresetLoadFailed(false);
+    setPresets(undefined);
     fetchServerChatPresets()
-      .then((list) => setPresets(list))
-      .catch(() => setPresets([]));
-  }, []);
+      .then((list) => { if (current) setPresets(list); })
+      .catch(() => {
+        if (current) {
+          setPresetLoadFailed(true);
+          setPresets([]);
+        }
+      });
+    return () => { current = false; };
+  }, [presetLoad]);
 
   useEffect(() => {
     const initial = consumePendingChatRemix();
@@ -719,43 +726,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     });
   }, [aui, config, pendingRemix, threadId]);
 
-  const handleSaveCustomPreset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (saving || !newPresetName.trim() || !newPresetPrompt.trim()) return;
-    setPresetError("");
-    setSaving(true);
-    try {
-      const saved = await saveServerChatPreset({
-        name: newPresetName.trim(),
-        system_prompt: newPresetPrompt.trim(),
-        default_model: config.model,
-      });
-      // 旧预设接口只保存模型 ID，供应商 auto 的固定语义随工作空间偏好保留。
-      if (config.model === "auto" && config.provider) {
-        change((p) => ({
-          ...p,
-          agents: {
-            ...p.agents,
-            [saved.id]: {
-              images: false,
-              tools: false,
-              autoProvider: config.provider,
-            },
-          },
-        }));
-      }
-      setPresets((prev) => [...(prev || []), saved]);
-      if (threadId === aui.threadListItem().getState().id) selectAgent(saved.id);
-      setNewPresetName("");
-      setNewPresetPrompt("");
-      setShowPresetModal(false);
-    } catch {
-      setPresetError("保存 Agent 失败，请重试");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleImportJson = useCallback(
     async (file: File) => {
       try {
@@ -788,7 +758,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   );
 
   // 目录刷新、收藏和临时选模不改变消息上下文，避免逐条渲染历史记录。
-  const messageViewContextValue = useMemo(() => ({ themeMode, openPicker: setPicker }), [themeMode, setPicker]);
+  const messageViewContextValue = useMemo(() => ({ themeMode, openPicker: setPicker, memory: config.memory }), [themeMode, setPicker, config.memory]);
 
   return (
     <div ref={root} className="chat-studio">
@@ -848,7 +818,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
             anchor={picker.anchor}
             once={once}
             retry={!!picker.retry}
-            agent={activePreset && !activePreset.is_builtin ? activePreset.id : undefined}
+            agent={activePreset && !activePreset.is_builtin && !activePreset.settings ? activePreset.id : undefined}
             close={() => setPicker(undefined)}
             choose={choose}
           />
@@ -1045,32 +1015,18 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       )}
 
       {agentMenu && (
-        <ChatDialog title="选择 Agent" close={() => setAgentMenu(false)} variant="compact">
-          <button data-initial className="chat-link" aria-pressed={!activePresetId} onClick={() => selectAgent("")}>
-            <Bot size={16} />
-            OpenUI Copilot
-          </button>
-          {presets?.map((p) => (
-            <button key={p.id} className="chat-link" aria-pressed={activePresetId === p.id} onClick={() => selectAgent(p.id)}>
-              <Bot size={16} />
-              <span className="min-w-0">
-                <span className="block truncate">{p.name}</span>
-                <small className="block truncate z-text-sec">{p.description || p.default_model}</small>
-              </span>
-            </button>
-          ))}
-          <button
-            className="chat-link mt-2"
-            onClick={() => {
-              setPresetError("");
-              setAgentMenu(false);
-              setShowPresetModal(true);
-            }}
-          >
-            <Plus size={15} />
-            新建或管理 Agent
-          </button>
-        </ChatDialog>
+        <AgentPicker
+          presets={presets}
+          activeId={activePresetId}
+          failed={presetLoadFailed}
+          retry={() => setPresetLoad(n => n + 1)}
+          choose={selectAgent}
+          close={() => setAgentMenu(false)}
+          manage={() => {
+            setAgentMenu(false);
+            setShowPresetModal(true);
+          }}
+        />
       )}
 
       {details && (
@@ -1131,78 +1087,20 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       )}
 
       {showPresetModal && (
-        <ChatDialog title="新建或管理 Agent" close={() => setShowPresetModal(false)}>
-          {presetError && (
-            <p role="alert" className="text-rose-500">
-              {presetError}
-            </p>
-          )}
-          <form onSubmit={handleSaveCustomPreset} className="space-y-3">
-            <input
-              required
-              data-initial
-              aria-label="预设名称"
-              value={newPresetName}
-              onChange={(e) => setNewPresetName(e.target.value)}
-              placeholder="预设名称（如：SQL 性能优化专家）"
-              className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none"
-            />
-            <textarea
-              required
-              aria-label="系统提示词"
-              value={newPresetPrompt}
-              onChange={(e) => setNewPresetPrompt(e.target.value)}
-              rows={4}
-              placeholder="系统提示词 (System Prompt)..."
-              className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none resize-y"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowPresetModal(false)}
-                className="rounded-xl border z-border px-3 py-1.5 text-xs z-text-sec hover:bg-[var(--bg-muted)]"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={saving || !newPresetName.trim() || !newPresetPrompt.trim()}
-                className="rounded-xl z-primary-btn px-3.5 py-1.5 text-xs font-medium cursor-pointer"
-              >
-                保存并启用
-              </button>
-            </div>
-          </form>
-
-          {presets?.some((p) => !p.is_builtin) && (
-            <div className="border-t z-border pt-3 space-y-1.5">
-              <div className="text-[11px] font-medium z-text-muted">已保存的自定义预设</div>
-              {presets
-                .filter((p) => !p.is_builtin)
-                .map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between text-xs rounded-lg px-2 py-1 bg-[var(--bg-muted)]/60"
-                  >
-                    <span className="truncate">{p.name}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!window.confirm("删除此 Agent？使用它的会话需要重新选择。")) return;
-                        void deleteServerChatPreset(p.id)
-                          .then(() => setPresets((prev) => prev?.filter((item) => item.id !== p.id)))
-                          .catch(() => setPresetError("删除 Agent 失败，请重试"));
-                      }}
-                      aria-label={"删除 Agent " + p.name}
-                      className="text-rose-500 hover:bg-rose-500/10 p-1 rounded cursor-pointer"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-            </div>
-          )}
-        </ChatDialog>
+        <AgentStudio
+          key={threadId}
+          presets={presets || []}
+          active={activePreset}
+          policy={{ ...policy, unavailable: catalogState.error }}
+          apiKey={config.apiKey}
+          refresh={refresh}
+          close={() => setShowPresetModal(false)}
+          onChange={setPresets}
+          onUse={(id) => {
+            if (threadId === aui.threadListItem().getState().id) selectAgent(id);
+            setShowPresetModal(false);
+          }}
+        />
       )}
       <AssetVaultPickerModal
         allowedTypes={assetTypes}

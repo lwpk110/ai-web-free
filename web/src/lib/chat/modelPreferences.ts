@@ -30,9 +30,9 @@ export const modelName = (row: ModelRow, prefs: ModelPreferences) =>
   prefs.names[modelKey(row)]?.trim() || row.display_name || row.id;
 
 export function effectiveChoice(once: ModelChoice | undefined, session: ModelChoice | undefined,
-  agent: string | undefined, global: ModelChoice, autoProvider?: string) {
+  agent: string | undefined, global: ModelChoice, agentProvider?: string) {
   const selection = resolveSelection(once?.id, session?.id, agent, global.id);
-  const agentChoice = agent === "auto" && autoProvider ? { id: agent, provider: autoProvider } : undefined;
+  const agentChoice = agent && agentProvider ? { id: agent, provider: agentProvider } : undefined;
   const choice = { override: once, session, agent: agentChoice, global }[selection.source];
   return { ...selection, provider: choice?.provider, autoSwitchModel: selection.autoSwitchModel && !choice?.provider };
 }
@@ -164,12 +164,13 @@ export type ModelPolicy = {
   prefs: ModelPreferences;
   needs: Requirements;
   unavailable?: string;
+  requireAvailable?: boolean;
 };
 
 export function checkSelection(policy: ModelPolicy, choice: ModelChoice) {
   const { rows, needs, prefs } = policy;
   const candidates = automaticCandidates(rows, prefs, needs);
-  const placeholder = choice.provider === "自定义" || choice.provider === "旧版目录";
+  const placeholder = !policy.requireAvailable && (choice.provider === "自定义" || choice.provider === "旧版目录");
   const row = rows.find(r => r.id === choice.id && (!choice.provider || placeholder || choice.provider === r.provider));
   const automatic = choice.id === "auto" && !choice.provider;
   let conflict = policy.unavailable || "";
@@ -178,6 +179,9 @@ export function checkSelection(policy: ModelPolicy, choice: ModelChoice) {
   } else if (!conflict && !automatic) {
     if (row) conflict = modelConflict(row, needs);
     else if (choice.provider || needs.images || needs.tools) conflict = "目录中找不到符合要求的模型，请更换模型";
+    if (!conflict && policy.requireAvailable && (!row || row.availability !== "available" || row.kind)) {
+      conflict = "无法确认模型权限，请刷新目录或更换模型";
+    }
   }
   return { candidates, conflict, row, automatic };
 }

@@ -12,6 +12,7 @@ import {
   generateImage,
   streamChatCompletion,
   synthesizeSpeech,
+  type ChatAgentSettings,
   type CrawlerMediaKind,
   type DiagnosticsReport,
   type OpenAIChatContentPart,
@@ -34,6 +35,7 @@ import {
 import { base64ToBlob, saveUnifiedImage, type CopilotSkill } from "../storage";
 import type { ChatCatalogItem, ChatSource } from "./selection";
 import { checkSelection, modelChoice, type ModelChoice, type ModelPolicy } from "./modelPreferences";
+import { agentHistory } from "./agents";
 import { hasChatFiles } from "./attachments";
 import { TextStreams, textFrames } from "./textStream";
 import { BranchSamples, outcomes, planModels, sendRoutedChat, taskFor, type RouteRecord } from "./smartRouting";
@@ -51,6 +53,7 @@ export interface ChatRuntimeConfig {
   openuiMode: boolean;
   autoSwitchModel: boolean;
   systemPrompt?: string;
+  memory?: ChatAgentSettings["memory"];
   apiKey?: string;
   availableChatModels: string[];
   availableImageModels: string[];
@@ -438,7 +441,7 @@ export function createChatModelAdapter(
   const samples = new BranchSamples();
   return {
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
-      const { messages, runConfig, abortSignal } = options;
+      const { runConfig, abortSignal } = options;
       const customRun = (runConfig?.custom || {}) as {
         snapshot?: () => ChatRuntimeConfig;
         overrideChoice?: ModelChoice;
@@ -450,6 +453,8 @@ export function createChatModelAdapter(
 
       // 附件异步处理可能跨越切换会话，使用发送时捕获的配置，不把授权写入消息元数据。
       const cfg = customRun.snapshot?.() ?? getConfig();
+      // 在附件检查、上下文提取和正式调用之前统一裁剪，不改变本地历史与分支。
+      const messages = agentHistory(options.messages, cfg.memory);
       const choice = customRun.overrideChoice ?? { id: cfg.model, provider: cfg.provider };
       const token = customRun.overrideChoice ? customRun.retryToken : cfg.onceToken;
       const targetModel = choice.id;
