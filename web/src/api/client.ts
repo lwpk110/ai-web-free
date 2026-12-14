@@ -2253,6 +2253,21 @@ export async function uploadOpenAIFile(
   return data;
 }
 
+export class ChatCatalogError extends Error {
+  readonly accessDenied: boolean;
+
+  constructor(status: number, hasKey: boolean) {
+    // 网关可能返回内部诊断信息，界面只展示可操作的状态说明。
+    const reason = status === 401
+      ? (hasKey ? "网关 API Key 未通过验证，请检查或更换" : "此网关需要 API Key 才能加载模型")
+      : status === 403 ? "当前授权无权访问模型目录，请检查网关权限"
+      : status === 429 ? "模型目录请求过于频繁，请稍后重试"
+      : "模型目录服务暂不可用，请稍后重试";
+    super(`${reason}（HTTP ${status}）`);
+    this.accessDenied = status === 401 || status === 403;
+  }
+}
+
 // 目录沿用对话请求的授权范围，不把用户的授权状态写入全局模型缓存。
 export async function fetchChatCatalog(apiKey?: string, signal?: AbortSignal): Promise<ChatCatalogItem[] | undefined> {
   const res = await fetch("/v1/models?chat_catalog=1", {
@@ -2260,7 +2275,7 @@ export async function fetchChatCatalog(apiKey?: string, signal?: AbortSignal): P
     cache: "no-store",
     signal,
   });
-  if (!res.ok) throw new Error(`读取对话模型失败（HTTP ${res.status}）`);
+  if (!res.ok) throw new ChatCatalogError(res.status, !!apiKey);
   const { data } = await res.json();
   // 旧服务器可能忽略查询参数，只返回标准模型列表。
   if (!Array.isArray(data) || data.some((item) => !item.capabilities || !item.availability)) return undefined;

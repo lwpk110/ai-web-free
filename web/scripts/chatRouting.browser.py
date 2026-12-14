@@ -14,7 +14,7 @@ def exercise(browser, dist, shots, width, theme):
                             has_touch=width < 640, service_workers="block")
     page.set_default_timeout(8000)
     page.add_init_script(f'localStorage.setItem("ai_web_free_theme_mode", "{theme}")')
-    calls, errors = [], []
+    calls, errors, catalog_requests = [], [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
     thread = dict(id="sample", title="折射与色散", model="auto")
 
@@ -31,6 +31,10 @@ def exercise(browser, dist, shots, width, theme):
             return route.abort()
         data = {}
         if path == "/v1/models":
+            if url.query == "chat_catalog=1":
+                catalog_requests.append(req.headers.get("authorization"))
+                if catalog_requests[-1] != "Bearer test-chat":
+                    return route.fulfill(status=401, json={"error": "private"})
             data = {"data": [dict(id=name, display_name=name, provider="chatgpt", availability="available",
                                   capabilities=dict(images=True, tools=True)) for name in ("alpha", "beta", "auto")]}
         elif path.endswith("/conversations"):
@@ -60,8 +64,48 @@ def exercise(browser, dist, shots, width, theme):
 
     page.route("**/*", serve)
     page.goto("http://127.0.0.1/#/chat")
+    banner = page.locator(".chat-studio main > [role=status]")
+    expect(banner).to_contain_text("需要 API Key")
+    expect(banner).not_to_contain_text("private")
+    expect(banner.get_by_role("button", name="选择模型")).to_have_count(0)
+    capture("access")
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    with page.expect_response(lambda r: "chat_catalog=1" in r.url and r.status == 401):
+        banner.get_by_role("button", name="重试").click()
+    expect(banner.get_by_role("button", name="重试")).to_be_enabled()
+    assert catalog_requests == [None, None], catalog_requests
+    if width < 640:
+        page.get_by_role("button", name=re.compile("^选择模型，")).click()
+        page.get_by_role("dialog", name="选择模型").get_by_role("button", name="配置授权").click()
+    else:
+        banner.get_by_role("button", name="配置授权").click()
+    access = page.get_by_role("dialog", name="对话详情")
+    key = access.get_by_label("网关 API Key")
+    expect(key).to_be_focused()
+    capture("access-settings")
+    key.fill("test-chat")
+    page.once("dialog", lambda dialog: dialog.accept())
+    access.get_by_role("button", name="应用授权").click()
+    expect(banner).to_have_count(0)
+    assert catalog_requests[-1] == "Bearer test-chat"
+    assert not calls
     if width < 640:
         page.get_by_title("展开会话列表").click()
+    new_chat = page.locator(".chat-sidebar > .chat-primary")
+    expect(new_chat).to_be_visible()
+    # 移动端抽屉展开后，鼠标仍停在新对话按钮上。移开并等待悬停过渡结束。
+    page.mouse.move(1, 1)
+    background, foreground = page.evaluate("""() => {
+        const brand = document.createElement("span");
+        brand.style.cssText = "background:var(--brand-primary);color:var(--brand-fg)";
+        document.body.append(brand);
+        const colors = [getComputedStyle(brand).backgroundColor, getComputedStyle(brand).color];
+        brand.remove();
+        return colors;
+    }""")
+    expect(new_chat).to_have_css("background-color", background)
+    expect(new_chat).to_have_css("color", foreground)
+    capture("sidebar")
     page.locator(".chat-sidebar").get_by_role("button", name=thread["title"], exact=True).click()
     # 切换是异步的，不能向仍留在页面上的上一会话填写新问题。
     expect(page.locator(".chat-header h1")).to_have_text(thread["title"])

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
-import { fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity } from "../src/api/client.ts";
+import { ChatCatalogError, fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity } from "../src/api/client.ts";
 import { BranchSamples, taskFor, planModels, sendRoutedChat } from "../src/lib/chat/smartRouting.ts";
 import { resolveContextualModelRoute, resolveSemanticModelRoute } from "../src/lib/model-router.ts";
 
@@ -52,6 +52,32 @@ test("绑定本次授权的目录保留未知状态，自动候选排除未知�
   assert.deepEqual(eligibleChatModels(items, true), ["image"]);
   assert.deepEqual(eligibleChatModels(items, false), ["text", "image"]);
   assert.deepEqual(eligibleChatModels([], false), []);
+});
+
+test("目录请求区分未配置、授权被拒和服务异常，不暴露响应内容或回退管理目录", async t => {
+  let status;
+  const fetch = t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "/v1/models?chat_catalog=1");
+    return Response.json({ error: "private-detail" }, { status });
+  });
+  for (const [code, key, expected] of [
+    [401, undefined, /需要 API Key/],
+    [401, "synthetic", /未通过验证/],
+    [403, "synthetic", /无权访问/],
+    [429, undefined, /过于频繁/],
+    [503, undefined, /暂不可用/],
+  ]) {
+    status = code;
+    await assert.rejects(fetchChatCatalog(key), err => {
+      assert.ok(err instanceof ChatCatalogError);
+      assert.equal(err.accessDenied, code === 401 || code === 403);
+      assert.match(err.message, expected);
+      assert.ok(err.message.includes(`HTTP ${code}`));
+      assert.doesNotMatch(err.message, /private-detail|synthetic/);
+      return true;
+    });
+  }
+  assert.equal(fetch.mock.callCount(), 5);
 });
 
 const frame = 'data: {"choices":[{"delta":{"content":"雨"}}]}\r\n\r\n';

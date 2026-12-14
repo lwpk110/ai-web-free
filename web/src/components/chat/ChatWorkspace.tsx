@@ -36,6 +36,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  ChatCatalogError,
   fetchServerChatPresets,
   fetchChatCatalog,
   importServerConversations,
@@ -483,7 +484,7 @@ interface ChatWorkspaceInnerProps {
   customModels: string[];
   media: CatalogModel[];
   runtimeConfig: React.RefObject<ChatRuntimeConfig>;
-  catalogState: { loading: boolean; error?: string; checkedAt?: string };
+  catalogState: { loading: boolean; error?: string; accessDenied?: boolean; checkedAt?: string };
   refresh: () => void;
 }
 
@@ -575,7 +576,11 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     temporary,
     once,
     saveError,
-  } = useChatSelection(scoped, runtimeConfig, presets, customModels, media);
+  } = useChatSelection(scoped, runtimeConfig, presets, customModels, media, catalogState.accessDenied ? catalogState.error : undefined);
+  const configureAccess = catalogState.accessDenied ? () => {
+    setPicker(undefined);
+    setDetails(true);
+  } : undefined;
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
   const [remixes, setRemixes] = useState(new Map<string, PendingChatRemix>());
@@ -850,7 +855,10 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
             policy={policy}
             change={change}
             temporary={temporary}
-            {...catalogState}
+            loading={catalogState.loading}
+            error={catalogState.error}
+            checkedAt={catalogState.checkedAt}
+            configureAccess={configureAccess}
             refresh={refresh}
             anchor={picker.anchor}
             once={once}
@@ -861,17 +869,23 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           />
         )}
 
-        {(saveError || conflict || catalogState.error) && (
+        {(saveError || catalogState.error || (!catalogState.loading && conflict)) && (
           <div
             role="status"
-            className="flex flex-wrap items-center gap-2 border-b z-border px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400"
+            className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b z-border px-4 py-2 text-xs text-[var(--pill-warn-text)]"
           >
-            {saveError || catalogState.error || conflict}
-            <button className="underline" onClick={(e) => setPicker({ anchor: e.currentTarget })}>
-              选择模型
-            </button>
+            <span>{catalogState.error || saveError || conflict}</span>
+            {configureAccess ? (
+              <button className="font-medium underline underline-offset-4" onClick={configureAccess}>
+                配置授权
+              </button>
+            ) : !catalogState.error && (
+              <button className="underline" onClick={(e) => setPicker({ anchor: e.currentTarget })}>
+                选择模型
+              </button>
+            )}
             {catalogState.error && (
-              <button className="underline" onClick={refresh}>
+              <button className="underline underline-offset-4" disabled={catalogState.loading} onClick={refresh}>
                 重试
               </button>
             )}
@@ -1131,20 +1145,29 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 if (apiKey !== (config.apiKey || "")) {
                   if (!window.confirm("切换授权会关闭当前页面的所有对话草稿和附件。确认切换？")) return;
                   onUpdateConfig((prev) => ({ ...prev, apiKey, catalog: [], availableChatModels: [] }));
+                } else {
+                  refresh();
                 }
                 setDetails(false);
               }}
             >
               <label>
-                Gateway Bearer Key（可选）
+                网关 API Key
                 <input
                   type="password"
                   name="key"
+                  data-initial={catalogState.accessDenied || undefined}
+                  aria-describedby="chat-gateway-hint"
                   autoComplete="off"
                   defaultValue={config.apiKey}
                   className="chat-field w-full mt-2"
                 />
               </label>
+              <p id="chat-gateway-hint" className="text-xs leading-relaxed z-text-sec">
+                {catalogState.accessDenied ? catalogState.error : "未启用网关鉴权时可留空。"}
+                {" "}仅在当前页面使用，刷新后需重新填写。
+                {" "}<a className="underline underline-offset-4" href="#/gateway" target="_blank" rel="noopener noreferrer">管理网关密钥</a>
+              </p>
               <button className="chat-primary mt-2">应用授权</button>
             </form>
           </div>
@@ -1228,19 +1251,29 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
   }, [availableImageModels.join(","), availableAudioModels.join(",")]);
 
   useEffect(() => {
-    setCatalogState({ loading: true });
+    setCatalogState((prev) => prev.accessDenied ? { ...prev, loading: true } : { loading: true });
     const controller = new AbortController();
     let generation = 0;
+    let accessDenied = false;
     const refresh = async () => {
+      // 已拒绝的授权等待显式重试或切换，避免每次切回页面都重复发送失败请求。
+      if (accessDenied) return;
       const current = ++generation;
       try {
         const catalog = await fetchChatCatalog(config.apiKey, controller.signal);
         if (controller.signal.aborted || generation !== current) return;
         setCatalogState({ loading: false, checkedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) });
         setConfig((prev) => ({ ...prev, catalog, availableChatModels: catalog?.map((m) => m.id) ?? DEFAULT_CHAT_MODELS }));
-      } catch {
+      } catch (err) {
         if (!controller.signal.aborted && generation === current) {
-          setCatalogState({ loading: false, error: "读取模型目录失败，请检查授权或网络" });
+          accessDenied = err instanceof ChatCatalogError && err.accessDenied;
+          if (accessDenied) {
+            setConfig((prev) => ({ ...prev, catalog: [], availableChatModels: [] }));
+          }
+          const error = err instanceof ChatCatalogError ? err.message
+            : err instanceof SyntaxError ? "模型目录返回格式异常，请检查网关地址"
+            : "无法连接模型目录，请检查网络后重试";
+          setCatalogState({ loading: false, error, accessDenied });
         }
       }
     };
