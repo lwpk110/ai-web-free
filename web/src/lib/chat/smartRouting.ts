@@ -1,4 +1,4 @@
-import { ChatRequestError, streamChatCompletion } from "../../api/client.ts";
+import { AdminUnauthorizedError, ChatRequestError, streamChatCompletion } from "../../api/client.ts";
 import { modelKey, type ModelPolicy, type ModelRow, type Strategy } from "./modelPreferences.ts";
 import type { ChatSource } from "./selection.ts";
 
@@ -128,6 +128,7 @@ export function planModels(policy: ModelPolicy, candidates: string[], task: Task
 
 function outcomeFor(error: unknown, partial: boolean): Outcome {
   if (partial) return "interrupted";
+  if (error instanceof AdminUnauthorizedError) return "permission";
   if (!(error instanceof ChatRequestError)) return "failed";
   if (error.status === 401 || error.status === 403 || error.code === "permission_unknown") return "permission";
   if (error.status === 429) return "limit";

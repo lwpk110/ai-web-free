@@ -71,7 +71,7 @@ test("对比前重新校验目录，重复选择或授权变化不触发模型�
   let requests = 0;
   t.mock.method(globalThis, "fetch", async url => {
     requests++;
-    assert.equal(url, "/v1/models?chat_catalog=1");
+    assert.equal(url, "/admin/api/v1/chat/models");
     return Response.json({ data: catalog.slice(0, 1) });
   });
   const signal = new AbortController().signal;
@@ -84,12 +84,13 @@ test("对比前重新校验目录，重复选择或授权变化不触发模型�
 test("两路固定选模仅发送原问题，不转发指令或工具，单路失败不覆盖另一侧", async t => {
   const results = [], calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
-    if (url === "/v1/models?chat_catalog=1") return Response.json({ data: catalog });
-    assert.equal(url, "/v1/chat/completions");
+    if (url === "/admin/api/v1/chat/models") return Response.json({ data: catalog });
+    assert.equal(url, "/admin/api/v1/chat/completions");
     const body = JSON.parse(init.body);
     calls.push(body);
-    assert.equal(init.headers["X-Chat-Mode"], "fixed");
-    assert.equal(init.headers["X-OpenUI-Lang"], undefined);
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("X-Chat-Mode"), "fixed");
+    assert.equal(headers.get("X-OpenUI-Lang"), null);
     if (body.model === "b") return Response.json({ error: { message: "私有诊断" } }, { status: 503 });
     return Response.json({ model: "actual", choices: [{ message: { content: "回答" } }] });
   });
@@ -106,7 +107,7 @@ test("对比中止后两边均不可采用迟到的回复", async t => {
   const controller = new AbortController();
   const results = [];
   t.mock.method(globalThis, "fetch", async url => {
-    if (url === "/v1/models?chat_catalog=1") return Response.json({ data: catalog });
+    if (url === "/admin/api/v1/chat/models") return Response.json({ data: catalog });
     queueMicrotask(() => controller.abort());
     return Response.json({ choices: [{ message: { content: "迟到的回复" } }] });
   });

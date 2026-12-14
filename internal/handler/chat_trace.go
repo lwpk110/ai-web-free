@@ -63,8 +63,12 @@ func beginChat(c *gin.Context, cfg *config.Config) *chatTrace {
 	if c.GetHeader("X-Chat-Mode") == "auto" {
 		mode = "auto"
 	}
+	path := "/v1/chat/completions"
+	if c != nil && c.Request != nil && c.Request.URL != nil && c.Request.URL.Path != "" {
+		path = c.Request.URL.Path
+	}
 	route := &audit.ChatRoute{Source: source, Mode: mode}
-	tr := &chatTrace{start: time.Now(), route: route, entry: audit.Entry{ID: uuid.NewString(), Kind: "request", Method: http.MethodPost, Path: "/v1/chat/completions", Route: route}}
+	tr := &chatTrace{start: time.Now(), route: route, entry: audit.Entry{ID: uuid.NewString(), Kind: "request", Method: http.MethodPost, Path: path, Route: route}}
 	c.Set(chatTraceKey, tr)
 	c.Header("X-Request-ID", tr.entry.ID)
 	ctx, cancel := context.WithCancelCause(c.Request.Context())

@@ -467,7 +467,7 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.POST("/audio/voices/custom/:id/clone", audioHandler.CloneCustomVoice)
 		adminGroup.DELETE("/audio/voices/custom/:id", audioHandler.DeleteCustomVoice)
 
-		// 语音工坊、视频工坊与图像工坊管理台直连路由（走 AdminAuthorization，不受 /v1/* 对外 API Authorization 密钥拦截）
+		// 语音工坊、视频工坊、图像工坊与对话工坊管理台直连路由（走 AdminAuthorization，不受 /v1/* 对外 API Authorization 密钥拦截）
 		adminGroup.GET("/audio/voices", audioHandler.ListVoices)
 		adminGroup.GET("/audio/voices/:id/preview", audioHandler.PreviewVoice)
 		adminGroup.GET("/audio/voice-preview", audioHandler.PreviewVoice)
@@ -484,6 +484,9 @@ func RegisterRouterWithDeps(deps RouterDeps) *gin.Engine {
 		adminGroup.GET("/videos/tasks/:id", videoHandler.GetTask)
 		adminGroup.POST("/images/generations", stripAdminAuthorizationHeader, imageHandler.Generations)
 		adminGroup.POST("/images/edits", stripAdminAuthorizationHeader, imageHandler.Edits)
+		adminGroup.GET("/chat/models", stripAdminAuthorizationHeader, modelsHandler.ListChatCatalog)
+		adminGroup.POST("/chat/completions", stripAdminAuthorizationHeader, chatHandler.Nightmare)
+		adminGroup.POST("/chat/files", stripAdminAuthorizationHeader, chatHandler.Files)
 
 		// AI 羊毛与福利线报（4小时定时更新与热度排序）
 		dealsHandler := NewDealsHandler(nil)

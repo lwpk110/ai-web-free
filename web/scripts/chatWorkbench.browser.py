@@ -33,7 +33,7 @@ def exercise(browser, dist, shots, width, theme):
                 return route.fulfill(path=file)
             return route.abort()
         data = {}
-        if path == "/v1/models":
+        if path in ("/admin/api/v1/chat/models", "/v1/models"):
             data = {"data": [dict(id=name, display_name=name, provider="demo", availability="available",
                                   capabilities=dict(images=False, tools=False)) for name in ("alpha", "beta", "auto", *[f"model-{i}" for i in range(8)])]}
         elif path.endswith("/conversations"):
@@ -48,7 +48,7 @@ def exercise(browser, dist, shots, width, theme):
         elif path == "/admin/api/v1/assets":
             data = dict(items=[dict(type="prompt", title="季刊封面", content="场景为[地点]",
                                     variables_json=json.dumps([dict(key="地点", default_value="湖畔")]))])
-        elif path == "/v1/chat/completions":
+        elif path in ("/admin/api/v1/chat/completions", "/v1/chat/completions"):
             calls.append(req.post_data_json)
             model = calls[-1]["model"]
             if len(calls) <= 2 and model == "alpha":

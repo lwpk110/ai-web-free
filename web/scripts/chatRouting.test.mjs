@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.ts";
-import { ChatCatalogError, fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity } from "../src/api/client.ts";
+import { AdminUnauthorizedError, ChatCatalogError, fetchChatCatalog, getStoredAdminToken, setStoredAdminToken, streamChatCompletion, subscribeAdminIdentity, uploadOpenAIFile } from "../src/api/client.ts";
 import { BranchSamples, taskFor, planModels, sendRoutedChat } from "../src/lib/chat/smartRouting.ts";
 import { resolveContextualModelRoute, resolveSemanticModelRoute } from "../src/lib/model-router.ts";
 
 import {
-  automatic, automaticCandidates, buildRows, checkSelection, consumeChoice, effectiveChoice,
-  loadPreferences, modelGroups, modelKey, parsePreferences, preferenceKey, withRecent,
+  automatic, automaticCandidates, autoRouteHint, buildRows, checkSelection, consumeChoice, effectiveChoice,
+  isCatalogBlocked, loadPreferences, modelGroups, modelKey, parsePreferences, preferenceKey, withRecent,
 } from "../src/lib/chat/modelPreferences.ts";
 
 import {
@@ -54,30 +54,105 @@ test("绑定本次授权的目录保留未知状态，自动候选排除未知�
   assert.deepEqual(eligibleChatModels([], false), []);
 });
 
-test("目录请求区分未配置、授权被拒和服务异常，不暴露响应内容或回退管理目录", async t => {
+test("目录请求区分管理台直连、自定义网关 Key 与异常状态，不暴露响应内容", async t => {
+  const previous = globalThis.window;
+  const events = [];
+  const store = new Map([["ai_web_free_admin_token", "adm-tok"]]);
+  globalThis.window = {
+    sessionStorage: {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+    },
+    dispatchEvent: ev => { events.push(ev?.type || String(ev)); return true; },
+  };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+
   let status;
-  const fetch = t.mock.method(globalThis, "fetch", async url => {
-    assert.equal(url, "/v1/models?chat_catalog=1");
+  const seen = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    const h = new Headers(init?.headers);
+    seen.push({ url, auth: h.get("Authorization"), admin: h.get("X-Admin-Token") });
     return Response.json({ error: "private-detail" }, { status });
   });
-  for (const [code, key, expected] of [
-    [401, undefined, /需要 API Key/],
-    [401, "synthetic", /未通过验证/],
-    [403, "synthetic", /无权访问/],
-    [429, undefined, /过于频繁/],
-    [503, undefined, /暂不可用/],
+  for (const [code, key, expectedUrl, expectedMsg] of [
+    [401, undefined, "/admin/api/v1/chat/models", /ADMIN_TOKEN/],
+    [401, "synthetic", "/v1/models?chat_catalog=1", /未通过验证/],
+    [403, "synthetic", "/v1/models?chat_catalog=1", /无权访问/],
+    [429, undefined, "/admin/api/v1/chat/models", /过于频繁/],
+    [503, undefined, "/admin/api/v1/chat/models", /暂不可用/],
   ]) {
     status = code;
     await assert.rejects(fetchChatCatalog(key), err => {
       assert.ok(err instanceof ChatCatalogError);
       assert.equal(err.accessDenied, code === 401 || code === 403);
-      assert.match(err.message, expected);
+      assert.equal(err.adminUnauthorized, code === 401 && !key);
+      assert.match(err.message, expectedMsg);
       assert.ok(err.message.includes(`HTTP ${code}`));
-      assert.doesNotMatch(err.message, /private-detail|synthetic/);
+      assert.doesNotMatch(err.message, /private-detail|synthetic|adm-tok/);
       return true;
     });
+    assert.equal(seen.at(-1).url, expectedUrl);
+    if (key) {
+      assert.equal(seen.at(-1).auth, `Bearer ${key}`);
+      assert.equal(seen.at(-1).admin, null);
+    } else {
+      assert.equal(seen.at(-1).auth, null);
+      assert.equal(seen.at(-1).admin, "adm-tok");
+    }
   }
+  assert.deepEqual(events, ["admin-unauthorized"]);
   assert.equal(fetch.mock.callCount(), 5);
+});
+
+test("对话、模型目录与文件上传默认走管理台直连路由，填写自定义网关 API Key 时切换 /v1/*", async t => {
+  const previous = globalThis.window;
+  const store = new Map([["ai_web_free_admin_token", "adm-secret"]]);
+  globalThis.window = {
+    sessionStorage: {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+    },
+    dispatchEvent: () => true,
+  };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const h = new Headers(init?.headers);
+    calls.push({ url, auth: h.get("Authorization"), admin: h.get("X-Admin-Token") });
+    if (String(url).includes("models")) {
+      return Response.json({ data: [{ id: "gpt-5-3", display_name: "gpt-5-3", provider: "chatgpt", availability: "available", reason: "", capabilities: { images: true, tools: true } }] });
+    }
+    if (String(url).includes("files")) {
+      return Response.json({ id: "file-1", filename: "doc.pdf", bytes: 4 });
+    }
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  });
+
+  await fetchChatCatalog();
+  await fetchChatCatalog("  sk-gw-custom  ");
+  await streamChatCompletion(request);
+  await streamChatCompletion({ ...request, apiKey: "  sk-gw-custom  " });
+  const file = new File(["test"], "doc.pdf", { type: "application/pdf" });
+  await uploadOpenAIFile(file);
+  await uploadOpenAIFile(file, "  sk-gw-custom  ");
+
+  assert.deepEqual(calls, [
+    { url: "/admin/api/v1/chat/models", auth: null, admin: "adm-secret" },
+    { url: "/v1/models?chat_catalog=1", auth: "Bearer sk-gw-custom", admin: null },
+    { url: "/admin/api/v1/chat/completions", auth: null, admin: "adm-secret" },
+    { url: "/v1/chat/completions", auth: "Bearer sk-gw-custom", admin: null },
+    { url: "/admin/api/v1/chat/files", auth: null, admin: "adm-secret" },
+    { url: "/v1/files", auth: "Bearer sk-gw-custom", admin: null },
+  ]);
 });
 
 const frame = 'data: {"choices":[{"delta":{"content":"雨"}}]}\r\n\r\n';
@@ -85,8 +160,9 @@ const request = { messages: [], model: "gpt-4o", openuiMode: false, onDelta() {}
 
 test("分块 UTF-8、CRLF、无换行尾帧、usage 及旧客户端兼容", async (t) => {
   const bytes = new TextEncoder().encode(frame + 'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{}}');
-  t.mock.method(globalThis, "fetch", async (_, init) => {
-    assert.equal(init.headers["X-Chat-Mode"], undefined);
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "/admin/api/v1/chat/completions");
+    assert.equal(new Headers(init.headers).get("X-Chat-Mode"), null);
     return new Response(new ReadableStream({
       start(controller) {
         for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
@@ -100,9 +176,11 @@ test("分块 UTF-8、CRLF、无换行尾帧、usage 及旧客户端兼容", asyn
 test("DONE 即释放连接，发送来源并关联请求标识", async (t) => {
   let canceled = false;
   let requestId;
-  t.mock.method(globalThis, "fetch", async (_, init) => {
-    assert.equal(init.headers["X-Chat-Source"], "session");
-    assert.equal(init.headers["X-Chat-Mode"], "fixed");
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "/admin/api/v1/chat/completions");
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("X-Chat-Source"), "session");
+    assert.equal(headers.get("X-Chat-Mode"), "fixed");
     return new Response(new ReadableStream({
       start(controller) { controller.enqueue(new TextEncoder().encode(frame + "data: [DONE]\n\n")); },
       cancel() { canceled = true; },
@@ -396,8 +474,9 @@ for (const [status, code] of [[503, "no_account"], [504, "first_token_timeout"],
   test(`网关确认首字前可恢复 ${code}，仅收到一次有效回答`, async t => {
     const calls = [], text = [];
     t.mock.method(globalThis, "fetch", async (_, init) => {
-      assert.equal(init.headers["X-Chat-Recovery"], "single");
-      assert.equal(init.headers["X-Chat-Source"], "agent");
+      const headers = new Headers(init.headers);
+      assert.equal(headers.get("X-Chat-Recovery"), "single");
+      assert.equal(headers.get("X-Chat-Source"), "agent");
       calls.push(JSON.parse(init.body).model);
       return calls.length === 1 ? unavailable(status, code) : reply();
     });
@@ -443,6 +522,7 @@ test("固定、附件、工具、无恢复许可、权限、限流、能力和�
     [trial(), () => unavailable(429, "rate_limited")],
     [trial(), () => unavailable(400, "tools_unsupported")],
     [trial(), () => unavailable(400, "context_exceeded")],
+    [trial(), () => Response.json({ error: { code: "admin_unauthorized" } }, { status: 401 })],
     [trial(), () => { throw new TypeError("disconnected"); }],
   ]) {
     response = make;
@@ -451,6 +531,10 @@ test("固定、附件、工具、无恢复许可、权限、限流、能力和�
     assert.equal(fetch.mock.callCount(), before + 1);
     assert.equal(options.record.attempts.length, 1);
   }
+  const adminDenied = trial();
+  response = () => Response.json({ error: { code: "admin_unauthorized" } }, { status: 401 });
+  await assert.rejects(sendRoutedChat(adminDenied), AdminUnauthorizedError);
+  assert.equal(adminDenied.record.attempts[0].outcome, "permission");
 });
 
 test("SSE 部分内容后错误、缺终态断流、工具事件后出错不跨模型拼接", async t => {
@@ -506,4 +590,14 @@ test("路由记录仅保留经过筛选的请求标识和响应型号", async t 
   const options = trial();
   await sendRoutedChat(options);
   assert.doesNotMatch(JSON.stringify(options.record), /secret/);
+});
+
+test("目录加载报错时屏蔽静态媒体占位，且选择器内智能路由副标题不重复渲染相同错误", () => {
+  assert.equal(isCatalogBlocked([], "服务不可用（HTTP 503）", false), true);
+  assert.equal(isCatalogBlocked([entry("gpt-5-3")], "服务不可用（HTTP 503）", false), false);
+  assert.equal(isCatalogBlocked([entry("gpt-5-3")], "权限不足（HTTP 401）", true), true);
+  assert.equal(isCatalogBlocked([entry("gpt-5-3")], undefined, false), false);
+  assert.equal(autoRouteHint("管理端未解锁（HTTP 401）", "管理端未解锁（HTTP 401）", 0), "目录暂未就绪，恢复后可自动选择");
+  assert.equal(autoRouteHint("没有符合条件的自动候选", undefined, 0), "没有符合条件的自动候选");
+  assert.equal(autoRouteHint("", undefined, 3), "由系统按意图选择 · 3 个对话候选");
 });

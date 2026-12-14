@@ -44,7 +44,7 @@ def exercise(browser, width, theme):
                 return route.fulfill(path=file)
             return route.abort()
         data = {}
-        if path == "/v1/models":
+        if path in ("/admin/api/v1/chat/models", "/v1/models"):
             data = {"data": [
                 {"id": name, "provider": "chatgpt", "availability": "available",
                  "capabilities": {"images": True, "tools": True}}
@@ -60,7 +60,7 @@ def exercise(browser, width, theme):
                 data = thread
             else:
                 data = {"conversation": thread, "messages": messages}
-        elif path == "/v1/chat/completions":
+        elif path in ("/admin/api/v1/chat/completions", "/v1/chat/completions"):
             calls.append(path)
             return route.abort()
         return route.fulfill(json=data)

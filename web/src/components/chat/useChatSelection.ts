@@ -49,8 +49,10 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
     (a.file ? !isReadableTextFile(a.file) : a.content?.some(p => p.type === "image" || p.type === "file"))));
   const legacy = prefs.agents[activePresetId];
   const requirements = settings ?? legacy;
-  const rows = useMemo(() => buildRows(base.catalog, base.availableChatModels, prefs.custom, media),
-    [base.catalog, base.availableChatModels, prefs.custom, media]);
+  const rows = useMemo(
+    () => accessError ? [] : buildRows(base.catalog, base.availableChatModels, prefs.custom, media),
+    [accessError, base.catalog, base.availableChatModels, prefs.custom, media],
+  );
   const unavailable = accessError || (!ready ? "正在读取模型偏好" : activePresetId && !activePreset
     ? (presets ? "角色预设不可用，请切换 Agent" : "正在读取角色预设") : undefined);
   const needs = useMemo(() => ({ images: !!requirements?.images, tools: !!requirements?.tools }), [requirements]);

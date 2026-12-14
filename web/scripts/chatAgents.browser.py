@@ -34,7 +34,7 @@ def exercise(browser, dist, shots, width, theme):
                 return route.fulfill(path=file)
             return route.abort()
         data = {}
-        if path == "/v1/models":
+        if path in ("/admin/api/v1/chat/models", "/v1/models"):
             data = {"data": [dict(id=name, display_name=name, provider="demo", availability="available",
                                   capabilities=dict(images=name == "vision", tools=False)) for name in ("plain", "vision")]}
         elif path.endswith("/presets"):
@@ -60,7 +60,7 @@ def exercise(browser, dist, shots, width, theme):
                 data = {"conversation": thread, "messages": [
                     dict(id="1", role="user", content="保密历史提问"),
                     dict(id="2", parent_id="1", role="assistant", content="保密历史回答")]}
-        elif path == "/v1/chat/completions":
+        elif path in ("/admin/api/v1/chat/completions", "/v1/chat/completions"):
             calls.append(req.post_data_json)
             data = {"model": "plain", "choices": [{"message": {"content": "先总结变动，再列出可核实的待办。"}}]}
         elif "/messages" in path:

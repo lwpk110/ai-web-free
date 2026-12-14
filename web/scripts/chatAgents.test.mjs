@@ -103,7 +103,7 @@ test("试运行只发送草稿和单个问题，AI 辅助只发送任务，不�
 test("执行前重新核验权限，目录失效和取消均不得进入推理", async t => {
   let requests = 0;
   t.mock.method(globalThis, "fetch", async url => {
-    assert.equal(url, "/v1/models?chat_catalog=1");
+    assert.equal(url, "/admin/api/v1/chat/models");
     requests++;
     return Response.json({ data: requests === 1 ? [] : catalog });
   });

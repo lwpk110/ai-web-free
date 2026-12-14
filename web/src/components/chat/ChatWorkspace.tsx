@@ -72,7 +72,7 @@ import { HistoryWindow } from "./HistoryWindow";
 import type { HistoryAnchor } from "../../lib/chat/historyLayout";
 import { ThreadSearch } from "./ThreadSearch";
 import { textReference } from "../../lib/chat/conversation";
-import { checkSelection, strategies } from "../../lib/chat/modelPreferences";
+import { checkSelection, isCatalogBlocked, strategies } from "../../lib/chat/modelPreferences";
 import { ChatRouteDetails } from "./ChatRouteDetails";
 import "./chat.css";
 
@@ -561,6 +561,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   const [presets, setPresets] = useState<ServerChatPreset[]>();
   const [presetLoadFailed, setPresetLoadFailed] = useState(false);
   const [presetLoad, setPresetLoad] = useState(0);
+  const catalogBlocked = isCatalogBlocked(scoped.catalog, catalogState.error, catalogState.accessDenied);
   const {
     config,
     choice,
@@ -576,7 +577,14 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     temporary,
     once,
     saveError,
-  } = useChatSelection(scoped, runtimeConfig, presets, customModels, media, catalogState.accessDenied ? catalogState.error : undefined);
+  } = useChatSelection(
+    scoped,
+    runtimeConfig,
+    presets,
+    customModels,
+    catalogBlocked ? [] : media,
+    catalogState.accessDenied ? catalogState.error : undefined,
+  );
   const configureAccess = catalogState.accessDenied ? () => {
     setPicker(undefined);
     setDetails(true);
@@ -1164,7 +1172,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 />
               </label>
               <p id="chat-gateway-hint" className="text-xs leading-relaxed z-text-sec">
-                {catalogState.accessDenied ? catalogState.error : "未启用网关鉴权时可留空。"}
+                {catalogState.accessDenied ? catalogState.error : "留空默认通过管理台直连账号池；填写网关 API Key（sk-gw-*）可按指定分组权限调用。"}
                 {" "}仅在当前页面使用，刷新后需重新填写。
                 {" "}<a className="underline underline-offset-4" href="#/gateway" target="_blank" rel="noopener noreferrer">管理网关密钥</a>
               </p>
@@ -1279,6 +1287,7 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
     };
     const timer = window.setTimeout(refresh, config.apiKey ? 350 : 0);
     window.addEventListener("focus", refresh);
+    window.addEventListener("pool-updated", refresh);
     const interval = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, 60_000);
@@ -1286,6 +1295,7 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
       controller.abort();
       window.clearTimeout(timer);
       window.removeEventListener("focus", refresh);
+      window.removeEventListener("pool-updated", refresh);
       window.clearInterval(interval);
     };
   }, [config.apiKey, refreshId]);
