@@ -61,7 +61,7 @@ func GatewayKeyAuth(store *gatewaykeys.Store) gin.HandlerFunc {
 		c.Request.Header.Del("Authorization")
 
 		c.Next()
-		store.Record(key.ID, c.Writer.Status() >= http.StatusBadRequest)
+		store.Record(key.ID, c.Writer.Status() >= http.StatusBadRequest || c.GetBool("chat_failed"))
 	}
 }
 
@@ -112,7 +112,12 @@ func acquireForGateway(c *gin.Context, pool *accounts.Pool, needsPaid bool, capN
 		candidates = append(candidates, fb)
 	}
 	for _, g := range candidates {
-		a, e := pool.AcquireMatching(g.Types(), g.Match(), capName, exclude)
+		match := g.Match()
+		if tr := chatTraceFor(c); tr != nil {
+			inGroup := match
+			match = func(a *accounts.Account) bool { return inGroup(a) && tr.match(a) }
+		}
+		a, e := pool.AcquireMatching(g.Types(), match, capName, exclude)
 		if e != nil || a == nil {
 			continue
 		}

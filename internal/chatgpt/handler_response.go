@@ -151,6 +151,8 @@ func HandlerDetailedWithWebsocket(c *gin.Context, response *http.Response, clien
 
 // HandlerDetailedOptions 是 HandlerDetailedWithOptions 的可选参数。
 type HandlerDetailedOptions struct {
+	StrictStream     bool
+	OnFirstToken     func()
 	Websocket        *websocket.Conn
 	ClientState      *ChatClientState
 	ArtifactDelivery string
@@ -169,6 +171,13 @@ func HandlerDetailedWithOptions(c *gin.Context, response *http.Response, client 
 		options.ClientState.ApplyToRequest(&translated_request)
 	}
 	max_tokens := false
+	terminated := false
+	firstToken := func(text string) {
+		if text != "" && options.OnFirstToken != nil {
+			options.OnFirstToken()
+			options.OnFirstToken = nil
+		}
+	}
 
 	reader := bufio.NewReader(response.Body)
 	if wsConn != nil {
@@ -256,6 +265,7 @@ func HandlerDetailedWithOptions(c *gin.Context, response *http.Response, client 
 		if delta == "" {
 			return
 		}
+		firstToken(delta)
 		thinkingText += delta
 		emitSentinels([]map[string]interface{}{{
 			"event": "thinking",
@@ -303,10 +313,13 @@ readLoop:
 				break
 			}
 			if err != io.EOF {
-				return HandlerResult{}
+				return HandlerResult{Err: err}
 			}
 		}
 		if eventName, ok := sseparser.EventName(line); ok {
+			if options.StrictStream && eventName == "error" {
+				return HandlerResult{Err: fmt.Errorf("upstream stream error")}
+			}
 			currentEvent = eventName
 		}
 		for _, line := range sseparser.DataPayloads(line) {
@@ -322,9 +335,19 @@ readLoop:
 						continue readLoop
 					}
 				}
+				terminated = true
 				flushCites()
 				finalizeArtifacts()
 				break readLoop
+			}
+			if options.StrictStream && strings.Contains(line, `"error"`) {
+				var event struct {
+					Error any    `json:"error"`
+					Type  string `json:"type"`
+				}
+				if json.Unmarshal([]byte(line), &event) == nil && (event.Error != nil || event.Type == "error") {
+					return HandlerResult{Err: fmt.Errorf("upstream stream error")}
+				}
 			}
 			observeArtifacts(line)
 			if topicID, skip := sseparser.HandoffTopicFromPayload(line, currentEvent); skip {
@@ -452,6 +475,7 @@ readLoop:
 					}
 				}
 				if deltaText != "" {
+					firstToken(deltaText)
 					previous_text.Text += deltaText
 					visibleText.WriteString(deltaText)
 				}
@@ -499,6 +523,9 @@ readLoop:
 			}
 			original_response = streamEvent.response
 			if original_response.Error != nil {
+				if options.StrictStream {
+					return HandlerResult{Err: fmt.Errorf("upstream stream error")}
+				}
 				if !options.SuppressOutput && c != nil {
 					c.JSON(500, gin.H{"error": original_response.Error})
 				}
@@ -626,11 +653,12 @@ readLoop:
 				continue
 			}
 		endProcess:
+			firstToken(previous_text.Text)
 			isRole = false
 			if streamOutput {
 				_, err = c.Writer.WriteString(response_string)
 				if err != nil {
-					return HandlerResult{}
+					return HandlerResult{Err: err}
 				}
 				c.Writer.Flush()
 			}
@@ -671,6 +699,9 @@ readLoop:
 		if err == io.EOF {
 			break
 		}
+	}
+	if options.StrictStream && ((!terminated && !max_tokens) || (previous_text.Text == "" && thinkingText == "" && len(imgSource) == 0 && len(artifactState.ImageFileIDs) == 0)) {
+		return HandlerResult{Err: io.ErrUnexpectedEOF}
 	}
 	flushCites()
 	if !max_tokens {

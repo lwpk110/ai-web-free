@@ -22,6 +22,8 @@ type Config struct {
 	FilesReverseProxy        string
 	StreamMode               bool
 	MaxContinueCount         int
+	ChatContextTokens          int
+	ChatFirstTokenTimeout      time.Duration
 	EnableHistory            bool
 	EnableExternalToken      bool // 是否接受外部传入的 accessToken
 	ToolCallingEnabled       bool
@@ -142,6 +144,8 @@ func Load() Config {
 		FilesReverseProxy:        os.Getenv("FILES_REVERSE_PROXY"),
 		StreamMode:               getBoolEnv("STREAM_MODE", true),
 		MaxContinueCount:         getIntEnv("MAX_CONTINUE_COUNT", 3),
+		ChatContextTokens:          getIntEnv("CHAT_CONTEXT_TOKENS", 0),
+		ChatFirstTokenTimeout:      getDurationEnv("CHAT_FIRST_TOKEN_TIMEOUT", 120*time.Second),
 		EnableHistory:            getBoolEnv("ENABLE_HISTORY", false),
 		EnableExternalToken:      getBoolEnv("ENABLE_EXTERNAL_TOKEN", true),
 		ToolCallingEnabled:       getBoolEnv("TOOL_CALLING_ENABLED", true),

@@ -1,3 +1,5 @@
+import type { ChatCatalogItem, ChatSource } from "../lib/chat/selection";
+
 const ADMIN_TOKEN_STORAGE_KEY = "ai_web_free_admin_token";
 
 export class AdminUnauthorizedError extends Error {
@@ -2243,9 +2245,26 @@ export async function uploadOpenAIFile(
   return data;
 }
 
+// 目录沿用对话请求的授权范围，不把用户的授权状态写入全局模型缓存。
+export async function fetchChatCatalog(apiKey?: string, signal?: AbortSignal): Promise<ChatCatalogItem[] | undefined> {
+  const res = await fetch("/v1/models?chat_catalog=1", {
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) throw new Error(`读取对话模型失败（HTTP ${res.status}）`);
+  const { data } = await res.json();
+  // 旧服务器可能忽略查询参数，只返回标准模型列表。
+  if (!Array.isArray(data) || data.some((item) => !item.capabilities || !item.availability)) return undefined;
+  return data;
+}
+
 export async function streamChatCompletion(params: {
   messages: Array<{ role: string; content: string | OpenAIChatContentPart[] }>;
   model: string;
+  source?: ChatSource;
+  mode?: "auto" | "fixed";
+  onRequestId?: (id: string) => void;
   openuiMode: boolean;
   apiKey?: string;
   signal?: AbortSignal;
@@ -2254,6 +2273,8 @@ export async function streamChatCompletion(params: {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
+  if (params.source) headers["X-Chat-Source"] = params.source;
+  if (params.mode) headers["X-Chat-Mode"] = params.mode;
   if (params.apiKey) {
     headers["Authorization"] = `Bearer ${params.apiKey}`;
   }
@@ -2272,52 +2293,72 @@ export async function streamChatCompletion(params: {
     }),
   });
 
+  params.signal?.throwIfAborted();
+  const id = res.headers.get("X-Request-ID");
+  if (id) params.onRequestId?.(id);
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`HTTP ${res.status}: ${errText}`);
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error?.message || `对话请求失败（HTTP ${res.status}）`);
   }
-
-  if (!res.body) {
-    throw new Error("Empty response body");
+  if (res.headers.get("content-type")?.includes("application/json")) {
+    const data = await res.json();
+    const text = data.choices?.[0]?.message?.content;
+    params.signal?.throwIfAborted();
+    if (data.error || typeof text !== "string" || !text) throw new Error("对话未返回有效内容。");
+    params.onDelta(text, text);
+    return text;
   }
-
+  if (!res.body) throw new Error("对话响应为空。");
   const reader = res.body.getReader();
-  const decoder = new TextDecoder("utf-8");
+  const decoder = new TextDecoder();
   let buffer = "";
   let accumulated = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (payload === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(payload);
-        if (parsed?.error?.message && accumulated.length === 0) {
-          throw new Error(parsed.error.message);
+  let finished = false;
+  const consume = (line: string) => {
+    if (/^event:\s*error$/.test(line)) throw new Error("对话流返回错误。");
+    if (!line.startsWith("data:")) return false;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") return true;
+    if (!payload) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      throw new Error("对话响应格式异常，请检查已收到的内容。");
+    }
+    if (parsed.error || parsed.type === "error") throw new Error(parsed.error?.message || "对话流返回错误。");
+    const choice = parsed.choices?.[0];
+    if (choice?.finish_reason === "error") throw new Error("对话流异常结束。");
+    if (choice?.finish_reason) finished = true;
+    const delta = choice?.delta?.content;
+    if (typeof delta === "string" && delta) {
+      accumulated += delta;
+      params.onDelta(delta, accumulated);
+    }
+    return false;
+  };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      params.signal?.throwIfAborted();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop() || "";
+      for (const line of lines) {
+        if (consume(line.trim())) {
+          if (!accumulated) throw new Error("对话未返回有效内容。");
+          return accumulated;
         }
-        const delta = parsed?.choices?.[0]?.delta?.content;
-        if (typeof delta === "string" && delta.length > 0) {
-          accumulated += delta;
-          params.onDelta(delta, accumulated);
-        }
-      } catch (e) {
-        if (e instanceof Error && e.message && accumulated.length === 0 && payload.includes('"error"')) {
-          throw e;
-        }
-        // ignore partial JSON chunks
+      }
+      if (done) {
+        if (finished && accumulated) return accumulated;
+        throw new Error("对话流中断，请检查已收到的内容后重试。");
       }
     }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-
-  return accumulated;
 }
 
 export interface DiagnosticRootCauseItem {

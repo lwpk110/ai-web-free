@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,8 @@ func estTokens(text string) int {
 
 // cacheFP derives a stable key for a content block.
 func cacheFP(part string) string {
-	return part
+	sum := sha256.Sum256([]byte(part))
+	return string(sum[:])
 }
 
 // record processes the request text blocks and returns (cacheWriteTokens, cachedTokens).
@@ -54,10 +56,10 @@ func (t *cacheTracker) record(conversationID, instructions, input string) (cache
 	}
 	var blocks []block
 	if instructions != "" {
-		blocks = append(blocks, block{cacheFP("instructions:" + instructions), estTokens(instructions)})
+		blocks = append(blocks, block{cacheFP(conversationID + "\x00instructions:" + instructions), estTokens(instructions)})
 	}
 	if input != "" {
-		blocks = append(blocks, block{cacheFP("input:" + input), estTokens(input)})
+		blocks = append(blocks, block{cacheFP(conversationID + "\x00input:" + input), estTokens(input)})
 	}
 
 	for _, b := range blocks {

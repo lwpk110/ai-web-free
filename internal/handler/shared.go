@@ -88,6 +88,13 @@ func resolveAccountForCapability(c *gin.Context, pool *accounts.Pool, cfg *confi
 		if pool == nil {
 			return nil, http.StatusUnauthorized, ErrNoAvailable
 		}
+		if tr := chatTraceFor(c); tr != nil && tr.eligible != nil {
+			acct, err := pool.AcquireMatching([]accounts.AccountType{accounts.TypeFree, accounts.TypeNoAuth}, tr.match, capName, exclude)
+			if err != nil {
+				return nil, http.StatusServiceUnavailable, ErrNoAvailable
+			}
+			return acct, http.StatusOK, nil
+		}
 		acct, err := pool.AcquireForCapability(accounts.TypeFree, capName, exclude)
 		if err != nil || acct == nil {
 			if !needsPaid || len(exclude) == 0 {
@@ -119,8 +126,7 @@ func resolveAccountForCapability(c *gin.Context, pool *accounts.Pool, cfg *confi
 				proxyURL = cfg.HTTPProxy
 			}
 		}
-		acct := pool.GetOrCreateTempAccount(token, userAgent, proxyURL)
-		acct.TeamUserID = teamAccountID
+		acct := pool.TempAccountInWorkspace(token, userAgent, proxyURL, teamAccountID)
 		return acct, http.StatusOK, nil
 	}
 

@@ -22,6 +22,7 @@ import (
 	"ai-web-free/util"
 	"ai-web-free/web"
 
+	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -65,6 +66,11 @@ type chatAttemptBundle struct {
 	clientState *chatgpt.ChatClientState
 }
 
+// 上游会话标识只在对应账号和工作空间内有意义。摘要也避免缓存键保存外部账号标识。
+func chatScope(account *accounts.Account, conversationID string) string {
+	return cacheFP(account.ID + "\x00" + account.TeamUserID + "\x00" + account.ChatGPTAccountID + "\x00" + conversationID)
+}
+
 func (h *ChatHandler) runChatAttemptWithFailover(
 	c *gin.Context,
 	originalRequest officialtypes.APIRequest,
@@ -75,20 +81,54 @@ func (h *ChatHandler) runChatAttemptWithFailover(
 	reqModel string,
 ) (FailoverResult, error) {
 	rt := h.ensureRuntime()
+	maxAttempts := 0
+	if chatTraceFor(c) != nil && (needsPaid || len(originalRequest.Tools) > 0) {
+		// 附件上传和工具请求可能产生副作用，禁止在不确定的失败后重放。
+		maxAttempts = 1
+	}
 	return rt.RunWithFailover(c, h.accountPool, h.cfg, FailoverOptions{
-		NeedsPaid:  needsPaid,
-		Capability: capName,
-		Model:      reqModel,
+		MaxAttempts: maxAttempts,
+		NeedsPaid:   needsPaid,
+		Capability:  capName,
+		Model:       reqModel,
 	}, func(acct *accounts.Account, client *bogdanfinn.TlsClient) AttemptOutcome {
 		if !AccountSatisfies(acct, capName) {
 			return AttemptOutcome{StatusCode: 403, Err: errAccountCapDenied}
 		}
+		if chatTraceFor(c) != nil {
+			// 仅为本请求绑定上下文，同一账号的其他请求继续共用底层连接池。
+			scoped := *client
+			before := scoped.ReqBefore
+			ctx := c.Request.Context()
+			scoped.ReqBefore = func(r *fhttp.Request) error {
+				if before != nil {
+					if err := before(r); err != nil {
+						return err
+					}
+				}
+				*r = *r.WithContext(ctx)
+				return ctx.Err()
+			}
+			client = &scoped
+		}
 		translated := chatgptrequestconverter.ConvertAPIRequest(originalRequest, acct, acct.Proxy, client)
+		if tr := chatTraceFor(c); tr != nil {
+			// 新工作台的固定选择不能被 reasoning_effort 隐式改为 auto。
+			if c.GetHeader("X-Chat-Mode") == "fixed" && originalRequest.Model != "auto" &&
+				translated.Model == "auto" && !strings.EqualFold(originalRequest.Model, "gpt-5-6-thinking") &&
+				!strings.EqualFold(originalRequest.Model, "gpt-5-6-t-mini") {
+				translated.Model, translated.SystemHints = originalRequest.Model, nil
+			}
+			tr.route.Actual = tr.auditModel(translated.Model)
+			if c.Request.Context().Err() != nil {
+				return AttemptOutcome{Err: c.Request.Context().Err()}
+			}
+		}
 		var state *chatgpt.ChatClientState
 		if previousClientState != nil {
 			state = previousClientState
 		} else if translated.ConversationID != "" {
-			state = h.sessions.Get(translated.ConversationID)
+			state = h.sessions.Get(chatScope(acct, translated.ConversationID))
 		}
 		if state == nil {
 			state = chatgpt.NewChatClientState()
@@ -113,14 +153,16 @@ func (h *ChatHandler) runChatAttemptWithFailover(
 }
 
 func (h *ChatHandler) Nightmare(c *gin.Context) {
+	tr := beginChat(c, h.cfg)
+	defer tr.finish(c, h.ensureRuntime())
 	var original_request officialtypes.APIRequest
-	err := c.BindJSON(&original_request)
+	err := c.ShouldBindJSON(&original_request)
 	if err != nil {
 		c.JSON(400, gin.H{"error": gin.H{
 			"message": "Request must be proper JSON",
 			"type":    "invalid_request_error",
 			"param":   nil,
-			"code":    err.Error(),
+			"code":    "invalid_json",
 		}})
 		return
 	}
@@ -134,7 +176,19 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		return
 	}
 
-	if !applyGatewayModel(c, &original_request.Model) {
+	if original_request.ToolChoice.IsForcedNone() {
+		original_request.Tools = nil
+	}
+	catalog := newChatCatalog(c, h.accountPool, h.cfg, h.registry)
+	model := catalog.resolve(original_request.Model, original_requestHasFiles(original_request) || len(original_request.Tools) > 0)
+	tr.selected(model, catalog)
+	tr.route.Selected = tr.auditModel(model.ID)
+	original_request.Model = model.ID
+	if model.Provider == "chatgpt" {
+		original_request.Model = model.actual
+	}
+	if model.Availability == "unavailable" || (model.Availability == "unknown" && c.GetHeader("X-Chat-Mode") == "auto") {
+		failChat(c, 0, model.Reason)
 		return
 	}
 
@@ -160,12 +214,15 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 
 	input_tokens := countMessagesTokens(original_request.Messages)
 	uid := uuid.NewString()
-	reqModel := original_request.Model
-	if reqModel == "" {
-		reqModel = "auto"
+	reqModel := model.ID
+	if reason := model.validate(original_request, input_tokens); reason != "" {
+		failChat(c, 0, reason)
+		return
 	}
-
-	rt := h.ensureRuntime()
+	if c.Request.Context().Err() != nil {
+		failChat(c, 0, "canceled")
+		return
+	}
 	// 工具调用模式判定
 	toolsEnabled := toolCallingEnabled(original_request.Tools, h.cfg)
 	if toolsEnabled && h.cfg.StreamMode {
@@ -179,39 +236,21 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		return
 	}
 
-	if isGrokModelWithRegistry(h.registry, reqModel) {
-		if h.handleGrokChat(c, original_request, reqModel, input_tokens) {
-			return
-		}
-	}
-	if isGeminiChatModel(reqModel) {
-		if h.handleGeminiChat(c, original_request, reqModel, input_tokens) {
-			return
-		}
+	if model.Provider != "chatgpt" {
+		h.servePluginChat(c, model.Provider, original_request, reqModel, input_tokens)
+		return
 	}
 
 	needPaid := original_requestHasFiles(original_request)
 	res, err := h.runChatAttemptWithFailover(c, original_request, nil, original_request.Stream, needPaid, accounts.CapChat.Name, reqModel)
 	if err != nil {
-		errStatus := res.Outcome.StatusCode
-		if errStatus <= 0 {
-			errStatus = 400
+		if res.Outcome.Response != nil {
+			res.Outcome.Response.Body.Close()
 		}
-		errType := "request_conversion_error"
-		errParam := interface{}("model")
-		codeVal := interface{}("request_conversion_error")
-		if res.Attempts == 0 {
-			errType = "authorization_error"
-			errParam = "Authorization"
-			codeVal = 400
+		if res.Outcome.WSConn != nil {
+			res.Outcome.WSConn.Close()
 		}
-		c.JSON(errStatus, gin.H{"error": gin.H{
-			"message": err.Error(),
-			"type":    errType,
-			"param":   errParam,
-			"code":    codeVal,
-		}})
-		rt.RecordAudit(c, reqModel, res, errStatus, err)
+		failChat(c, res.Outcome.StatusCode, "upstream_error")
 		return
 	}
 
@@ -225,26 +264,19 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 	wsConn := res.Outcome.WSConn
 	turnStile := res.Outcome.TurnStile
 	defer response.Body.Close()
-	if chatgpt.Handle_request_error(c, response) {
+	if response.StatusCode != http.StatusOK {
 		if wsConn != nil {
 			wsConn.Close()
-			wsConn = nil
 		}
-		rt.RecordAudit(c, reqModel, res, response.StatusCode, FailoverStatusError(res, response.StatusCode))
+		failChat(c, response.StatusCode, "upstream_error")
 		return
 	}
-	rt.RecordAudit(c, reqModel, res, http.StatusOK, nil)
 	var full_response string
 	var full_thinking string
 	var conversationID string
 	var sentinel []map[string]interface{}
 	var stopSent bool
 	pingSent := false
-
-	// 记录请求开始时间，用于 TTFT / total-time 计时
-	startTime := time.Now()
-	ttftSet := false
-	var ttftMs int64
 
 	// 提取 instructions / input 用于缓存模拟（与 Responses 路径一致）
 	var instructions string
@@ -257,7 +289,7 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		}
 	}
 	inputText := strings.Join(inputTextParts, "\n")
-	cacheWriteTokens, cachedTokens := RecordCache(translated_request.ConversationID, instructions, inputText)
+	cacheWriteTokens, cachedTokens := RecordCache(chatScope(account, translated_request.ConversationID), instructions, inputText)
 
 	if !h.cfg.StreamMode {
 		original_request.Stream = false
@@ -268,38 +300,37 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		c.Writer.Header().Set("Connection", "keep-alive")
 		c.Writer.Header().Set("X-Accel-Buffering", "no")
 	}
-	for i := h.cfg.MaxContinueCount; i > 0; i-- {
+	for i := max(1, h.cfg.MaxContinueCount); i > 0; i-- {
 		var continue_info *chatgpt.ContinueInfo
-		result := chatgpt.HandlerDetailedWithOptions(c, response, client, account, uid, translated_request, original_request.Stream, reqModel, chatgpt.HandlerDetailedOptions{
+		result := readChatResult(c, response, bundle, account, uid, translated_request, original_request.Stream, reqModel, chatgpt.HandlerDetailedOptions{
 			Websocket:        wsConn,
 			ClientState:      clientState,
 			ArtifactDelivery: original_request.ArtifactDelivery,
 			ProxyURL:         proxyUrl,
 		})
 		wsConn = nil
+		if result.Err != nil || c.Request.Context().Err() != nil {
+			failChat(c, 0, "stream_error")
+			return
+		}
 		continue_info = result.Continue
 		full_response += result.Text
 		full_thinking += result.ThinkingText
-		// 首个输出 token 到达时记录 TTFT（text chunk 已在 HandlerDetailedWithOptions 内写出）
-		if result.Text != "" && !ttftSet {
-			ttftSet = true
-			ttftMs = time.Since(startTime).Milliseconds()
-		}
 		if result.ConversationID != "" {
 			conversationID = result.ConversationID
-			h.sessions.Register(conversationID, clientState)
+			h.sessions.Register(chatScope(account, conversationID), clientState)
 			if !pingSent && turnStile != nil {
 				pingSent = true
 				lastMsgID := result.ParentMessageID
-				pingClient := client
+				pingClient := EnsureAccountClient(account)
 				pingAccount := account
 				pingTurnStile := turnStile
-				go func() {
+				go func(conversationID string) {
 					perr := chatgpt.POSTSentinelPing(pingClient, pingAccount, pingTurnStile, conversationID, lastMsgID, clientState)
 					if h.cfg.DebugSentinel {
 						fmt.Printf("[sentinel-ping] conv=%s lastMsg=%s err=%v\n", conversationID, lastMsgID, perr)
 					}
-				}()
+				}(conversationID)
 			}
 		}
 		sentinel = append(sentinel, result.Sentinel...)
@@ -311,7 +342,7 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 			parentMessageID = continue_info.ParentID
 		}
 		clientState.NoteTurnResult(result.ConversationID, parentMessageID)
-		if continue_info == nil {
+		if continue_info == nil || i == 1 {
 			break
 		}
 		translated_request.Messages = nil
@@ -319,23 +350,22 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 		translated_request.ConversationID = continue_info.ConversationID
 		translated_request.ParentMessageID = continue_info.ParentID
 
-		var status int
-		response, wsConn, _, status, err = conversationClientOrder(&client, account, translated_request, proxyUrl, original_request.Stream, clientState, h.accountPool)
-		if err != nil {
-			c.JSON(status, gin.H{"error": gin.H{
-				"message": err.Error(),
-				"type":    "request_conversion_error",
-				"param":   "model",
-				"code":    "request_conversion_error",
-			}})
+		if c.Request.Context().Err() != nil {
+			failChat(c, 0, "canceled")
 			return
 		}
-		defer response.Body.Close()
-		if chatgpt.Handle_request_error(c, response) {
+		var status int
+		response, wsConn, _, status, err = conversationClientOrder(&client, account, translated_request, proxyUrl, original_request.Stream, clientState, h.accountPool)
+		if response != nil {
+			status = response.StatusCode
+			defer response.Body.Close()
+		}
+		tr.route.Attempts = append(tr.route.Attempts, status)
+		if err != nil || status != http.StatusOK {
 			if wsConn != nil {
 				wsConn.Close()
-				wsConn = nil
 			}
+			failChat(c, status, "upstream_error")
 			return
 		}
 	}
@@ -348,7 +378,12 @@ func (h *ChatHandler) Nightmare(c *gin.Context) {
 	} else {
 		if original_request.StreamOptions != nil && original_request.StreamOptions.IncludeUsage {
 			output_tokens := util.CountToken(full_response)
-			msSinceStart := time.Since(startTime).Milliseconds()
+			msSinceStart := time.Since(tr.start).Milliseconds()
+			var ttftMs int64
+			ttftSet := tr.route.FirstTokenMs != nil
+			if ttftSet {
+				ttftMs = *tr.route.FirstTokenMs
+			}
 			httpstream.WriteUsageChunk(c, reqModel, input_tokens, output_tokens, cachedTokens, cacheWriteTokens, msSinceStart, ttftMs, ttftSet)
 		}
 		writeChatCompletionStreamDone(c, stopSent, reqModel, conversationID)
@@ -449,15 +484,17 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 	inputText := strings.Join(inputTextParts, "\n")
 
 	streamRequested := responsesRequest.Stream && h.cfg.StreamMode
-	if isGrokModelWithRegistry(h.registry, reqModel) {
-		if h.handleGrokChat(c, original_request, reqModel, input_tokens) {
-			return
+	if isGrokModelWithRegistry(h.registry, reqModel) || isGeminiChatModel(reqModel) {
+		channel := "gemini"
+		if isGrokModelWithRegistry(h.registry, reqModel) {
+			channel = "grok"
 		}
-	}
-	if isGeminiChatModel(reqModel) {
-		if h.handleGeminiChat(c, original_request, reqModel, input_tokens) {
-			return
-		}
+		tr := beginChat(c, h.cfg)
+		defer tr.finish(c, rt)
+		tr.entry.Path = "/v1/responses"
+		tr.selected(chatModel{ID: reqModel, Provider: channel}, newChatCatalog(c, h.accountPool, h.cfg, h.registry))
+		h.servePluginChat(c, channel, original_request, reqModel, input_tokens)
+		return
 	}
 
 	needPaid := original_requestHasFiles(original_request)
@@ -507,7 +544,7 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 		return
 	}
 
-	cacheWriteTokens, cachedTokens := RecordCache(translated_request.ConversationID, instructions, inputText)
+	cacheWriteTokens, cachedTokens := RecordCache(chatScope(account, translated_request.ConversationID), instructions, inputText)
 
 	// 非流式路径：保持原有行为，使用新的 NewResponsesResponse 签名（含 reasoning + cache）
 	if !streamRequested {
@@ -531,7 +568,7 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 			clientState.NoteTurnResult(result.ConversationID, parentMessageID)
 			if result.ConversationID != "" {
 				conversationID = result.ConversationID
-				h.sessions.Register(conversationID, clientState)
+				h.sessions.Register(chatScope(account, conversationID), clientState)
 			}
 			if continue_info == nil {
 				break
@@ -659,7 +696,7 @@ func (h *ChatHandler) Responses(c *gin.Context) {
 		clientState.NoteTurnResult(result.ConversationID, parentMessageID)
 		if result.ConversationID != "" {
 			conversationID = result.ConversationID
-			h.sessions.Register(conversationID, clientState)
+			h.sessions.Register(chatScope(account, conversationID), clientState)
 		}
 		if continue_info == nil {
 			break
@@ -880,7 +917,7 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 		baseTranslated = chatgptrequestconverter.ConvertAPIRequest(*originalRequest, account, *proxyUrl, *client)
 		applyClientStateToToolRequest(&baseTranslated, *clientState)
 		if baseTranslated.ConversationID != "" {
-			*clientState = h.sessions.Get(baseTranslated.ConversationID)
+			*clientState = h.sessions.Get(chatScope(account, baseTranslated.ConversationID))
 		}
 		if *clientState == nil {
 			*clientState = chatgpt.NewChatClientState()
@@ -895,6 +932,10 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 	var lastSentinel []map[string]interface{}
 	var winRes FailoverResult
 
+	tr := chatTraceFor(c)
+	if tr != nil {
+		maxRefusalRetries = 1
+	}
 	for attempt := 0; attempt < maxRefusalRetries; attempt++ {
 		var response *http.Response
 		var translated chatgpt_types.ChatGPTRequest
@@ -910,6 +951,16 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 				errStatus := res.Outcome.StatusCode
 				if errStatus <= 0 {
 					errStatus = 400
+				}
+				if tr != nil {
+					if res.Outcome.Response != nil {
+						res.Outcome.Response.Body.Close()
+					}
+					if res.Outcome.WSConn != nil {
+						res.Outcome.WSConn.Close()
+					}
+					failChat(c, res.Outcome.StatusCode, "upstream_error")
+					return toolCallingResult{}, false
 				}
 				if err == errAccountCapDenied {
 					c.JSON(403, gin.H{"error": "Tool calling requires a logged-in ChatGPT account."})
@@ -937,6 +988,14 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 			baseTranslated = bundle.translated
 			translated = bundle.translated
 			response = res.Outcome.Response
+			if tr != nil && response.StatusCode != http.StatusOK {
+				if opts.Websocket != nil {
+					opts.Websocket.Close()
+				}
+				response.Body.Close()
+				failChat(c, response.StatusCode, "upstream_error")
+				return toolCallingResult{}, false
+			}
 			if chatgpt.Handle_request_error(c, response) {
 				if opts.Websocket != nil {
 					_ = opts.Websocket.Close()
@@ -976,15 +1035,19 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 				return toolCallingResult{}, false
 			}
 		}
-		result := chatgpt.HandlerDetailedWithOptions(c, response, *client, account, *uid, translated, false, *reqModel, opts)
+		result := readChatResult(c, response, chatAttemptBundle{client: *client}, account, *uid, translated, false, *reqModel, opts)
 		response.Body.Close()
+		if tr != nil && (result.Err != nil || c.Request.Context().Err() != nil) {
+			failChat(c, 0, "stream_error")
+			return toolCallingResult{}, false
+		}
 
 		lastText = result.Text
 		lastConversationID = result.ConversationID
 		lastSentinel = result.Sentinel
 		(*clientState).NoteTurnResult(result.ConversationID, result.ParentMessageID)
 		if result.ConversationID != "" {
-			h.sessions.Register(result.ConversationID, *clientState)
+			h.sessions.Register(chatScope(account, result.ConversationID), *clientState)
 		}
 
 		// 解析 <tool_call>{...}</tool_call>
@@ -1015,7 +1078,7 @@ func (h *ChatHandler) executeToolCalling(c *gin.Context, originalRequest *offici
 		}
 	}
 
-	if winRes.Attempts > 0 {
+	if tr == nil && winRes.Attempts > 0 {
 		rt.RecordAudit(c, *reqModel, winRes, http.StatusOK, nil)
 	}
 	return toolCallingResult{
@@ -1118,109 +1181,6 @@ func (h *ChatHandler) ChatGPTConversation(c *gin.Context) {
 	rt.RecordAudit(c, original_request.Model, res, http.StatusOK, nil)
 }
 
-func (h *ChatHandler) handleGrokChat(c *gin.Context, req officialtypes.APIRequest, reqModel string, inputTokens int) bool {
-	if h.registry == nil {
-		return false
-	}
-	p, ok := h.registry.Get("grok")
-	if !ok {
-		return false
-	}
-	grok, ok := p.(*provider.GrokProvider)
-	if !ok {
-		return false
-	}
-
-	tokenChan, cancel, err := grok.ChatCompletion(c.Request.Context(), req)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{
-			"message": "Grok upstream error: " + err.Error(),
-			"type":    "upstream_error",
-			"code":    "grok_error",
-		}})
-		return true
-	}
-	defer cancel()
-
-	created := time.Now().Unix()
-	respID := "chatcmpl-" + uuid.NewString()
-
-	if req.Stream {
-		c.Writer.Header().Set("Content-Type", "text/event-stream")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
-		c.Writer.WriteHeader(http.StatusOK)
-
-		for token := range tokenChan {
-			chunk := gin.H{
-				"id":      respID,
-				"object":  "chat.completion.chunk",
-				"created": created,
-				"model":   reqModel,
-				"choices": []gin.H{
-					{
-						"index":         0,
-						"delta":         gin.H{"content": token},
-						"finish_reason": nil,
-					},
-				},
-			}
-			chunkBytes, _ := json.Marshal(chunk)
-			_, _ = c.Writer.WriteString("data: " + string(chunkBytes) + "\n\n")
-			c.Writer.Flush()
-		}
-
-		stopChunk := gin.H{
-			"id":      respID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   reqModel,
-			"choices": []gin.H{
-				{
-					"index":         0,
-					"delta":         gin.H{},
-					"finish_reason": "stop",
-				},
-			},
-		}
-		stopBytes, _ := json.Marshal(stopChunk)
-		_, _ = c.Writer.WriteString("data: " + string(stopBytes) + "\n\n")
-		_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return true
-	}
-
-	var sb strings.Builder
-	for token := range tokenChan {
-		sb.WriteString(token)
-	}
-	fullText := sb.String()
-	outputTokens := util.CountToken(fullText)
-
-	c.JSON(http.StatusOK, gin.H{
-		"id":      respID,
-		"object":  "chat.completion",
-		"created": created,
-		"model":   reqModel,
-		"choices": []gin.H{
-			{
-				"index": 0,
-				"message": gin.H{
-					"role":    "assistant",
-					"content": fullText,
-				},
-				"finish_reason": "stop",
-			},
-		},
-		"usage": gin.H{
-			"prompt_tokens":     inputTokens,
-			"completion_tokens": outputTokens,
-			"total_tokens":      inputTokens + outputTokens,
-		},
-	})
-	return true
-}
-
 func isGrokModelWithRegistry(reg *provider.Registry, model string) bool {
 	m := strings.TrimSpace(model)
 	if m == "" || strings.EqualFold(m, "auto") {
@@ -1242,119 +1202,4 @@ func isGeminiChatModel(model string) bool {
 		return false
 	}
 	return !strings.Contains(m, "image") && !strings.Contains(m, "veo")
-}
-
-func (h *ChatHandler) handleGeminiChat(c *gin.Context, req officialtypes.APIRequest, reqModel string, inputTokens int) bool {
-	if h.registry == nil {
-		return false
-	}
-	p, ok := h.registry.Get("gemini")
-	if !ok {
-		return false
-	}
-	gemini, ok := p.(*provider.GeminiProvider)
-	if !ok {
-		return false
-	}
-
-	rt := h.ensureRuntime()
-	res, err := gemini.ChatCompletion(c.Request.Context(), req)
-	failoverRes := FailoverResult{
-		Account:  &accounts.Account{ID: res.AccountID, Email: res.Email, Proxy: res.Proxy},
-		Attempts: res.Attempts,
-		Trace:    res.Trace,
-	}
-	if err != nil {
-		status := res.StatusCode
-		if status <= 0 {
-			status = http.StatusBadGateway
-		}
-		rt.RecordAudit(c, reqModel, failoverRes, status, err)
-		c.JSON(status, gin.H{"error": gin.H{
-			"message": "Gemini upstream error: " + err.Error(),
-			"type":    "upstream_error",
-			"code":    "gemini_error",
-		}})
-		return true
-	}
-	defer res.Cancel()
-	rt.RecordAudit(c, reqModel, failoverRes, http.StatusOK, nil)
-
-	created := time.Now().Unix()
-	respID := "chatcmpl-" + uuid.NewString()
-
-	if req.Stream {
-		c.Writer.Header().Set("Content-Type", "text/event-stream")
-		c.Writer.Header().Set("Cache-Control", "no-cache")
-		c.Writer.Header().Set("Connection", "keep-alive")
-		c.Writer.WriteHeader(http.StatusOK)
-
-		for token := range res.TokenChan {
-			chunk := gin.H{
-				"id":      respID,
-				"object":  "chat.completion.chunk",
-				"created": created,
-				"model":   reqModel,
-				"choices": []gin.H{
-					{
-						"index":         0,
-						"delta":         gin.H{"content": token},
-						"finish_reason": nil,
-					},
-				},
-			}
-			chunkBytes, _ := json.Marshal(chunk)
-			_, _ = c.Writer.WriteString("data: " + string(chunkBytes) + "\n\n")
-			c.Writer.Flush()
-		}
-
-		stopChunk := gin.H{
-			"id":      respID,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   reqModel,
-			"choices": []gin.H{
-				{
-					"index":         0,
-					"delta":         gin.H{},
-					"finish_reason": "stop",
-				},
-			},
-		}
-		stopBytes, _ := json.Marshal(stopChunk)
-		_, _ = c.Writer.WriteString("data: " + string(stopBytes) + "\n\n")
-		_, _ = c.Writer.WriteString("data: [DONE]\n\n")
-		c.Writer.Flush()
-		return true
-	}
-
-	var sb strings.Builder
-	for token := range res.TokenChan {
-		sb.WriteString(token)
-	}
-	fullText := sb.String()
-	outputTokens := util.CountToken(fullText)
-
-	c.JSON(http.StatusOK, gin.H{
-		"id":      respID,
-		"object":  "chat.completion",
-		"created": created,
-		"model":   reqModel,
-		"choices": []gin.H{
-			{
-				"index": 0,
-				"message": gin.H{
-					"role":    "assistant",
-					"content": fullText,
-				},
-				"finish_reason": "stop",
-			},
-		},
-		"usage": gin.H{
-			"prompt_tokens":     inputTokens,
-			"completion_tokens": outputTokens,
-			"total_tokens":      inputTokens + outputTokens,
-		},
-	})
-	return true
 }

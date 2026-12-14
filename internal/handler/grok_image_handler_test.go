@@ -281,7 +281,7 @@ func TestGrokNonGrokPrefixedModelsRoutingImageAndChat(t *testing.T) {
 			} else {
 				seenChatModelNames = append(seenChatModelNames, body.ModelName)
 				payload := `data: {"result":{"response":{"token":"routed:` + body.ModelName + `"}}}`
-				_, _ = w.Write([]byte(payload + "\n\n"))
+				_, _ = w.Write([]byte(payload + "\n\ndata: [DONE]\n\n"))
 			}
 		case "/users/test/generated/img-agent/image.jpg":
 			w.Header().Set("Content-Type", "image/jpeg")

@@ -77,7 +77,7 @@ function toRemoteThreadMetadata(conv: ServerConversation): RemoteThreadMetadata 
     lastMessageAt: conv.updated_at ? new Date(conv.updated_at) : undefined,
     custom: {
       ...customFromJson,
-      model: conv.model || customFromJson.model,
+      model: customFromJson.inheritModel ? undefined : conv.model || customFromJson.model,
       presetId: conv.preset_id || customFromJson.presetId,
       isPinned: Boolean(conv.is_pinned),
       messageCount: conv.message_count ?? 0,
@@ -288,7 +288,7 @@ export function createBackendThreadListAdapter(
         title: "新建对话",
         model,
         preset_id: initOpts?.custom?.presetId as string | undefined,
-        custom_json: initOpts?.custom ? JSON.stringify(initOpts.custom) : undefined,
+        custom_json: JSON.stringify({ ...initOpts?.custom, inheritModel: !initOpts?.custom?.model }),
       });
       options.onThreadsChanged?.();
       return {
@@ -304,7 +304,7 @@ export function createBackendThreadListAdapter(
 
     async updateCustom(remoteId, custom) {
       await updateServerConversation(remoteId, {
-        custom_json: custom ? JSON.stringify(custom) : "",
+        custom_json: JSON.stringify({ ...custom, inheritModel: !custom?.model }),
         is_pinned: typeof custom?.isPinned === "boolean" ? custom.isPinned : undefined,
         model: typeof custom?.model === "string" ? custom.model : undefined,
         preset_id: typeof custom?.presetId === "string" ? custom.presetId : undefined,

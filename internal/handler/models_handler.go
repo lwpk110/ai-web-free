@@ -52,6 +52,11 @@ func buildOpenAIModelsResponse(slugs []string) (officialtypes.ModelsResponse, []
 
 // ListModels 将 ChatGPT 网页模型 slug 映射为 OpenAI 模型 ID。
 func (h *ModelsHandler) ListModels(c *gin.Context) {
+	if c.Query("chat_catalog") == "1" {
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(http.StatusOK, gin.H{"object": "list", "data": newChatCatalog(c, h.accountPool, h.cfg, h.registry).list()})
+		return
+	}
 	if cached, ok := gatewayModelsResponse(c, h.accountPool); ok {
 		c.JSON(http.StatusOK, cached)
 		return
@@ -113,7 +118,7 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 	// 仅将 ChatGPT 自身上游模型记入 ChatGPT 账号/供应商缓存，避免混入其他插件模型
 	_, chatgptSlugs := buildOpenAIModelsResponse(rawSlugs)
 	result, _ := buildOpenAIModelsResponse(h.mergeRegisteredProviderModels(rawSlugs))
-	if h.accountPool != nil && !hasTeamOverride && len(chatgptSlugs) > 0 {
+	if h.accountPool != nil && !account.IsTemporary && !hasTeamOverride && len(chatgptSlugs) > 0 {
 		h.accountPool.RecordAccountModels(account.ID, chatgptSlugs)
 	}
 	c.JSON(http.StatusOK, filterModelsForGateway(c, result))

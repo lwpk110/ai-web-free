@@ -213,3 +213,12 @@ type ChatPreset struct {
    - 前端代码修改后执行：`cd web && npm ci && npx tsc --noEmit && npm run build`。
    - Go 后端验证：`go test ./...`。
    - 静态构建验证：`CGO_ENABLED=0 go build -o ai-web-free .`。
+
+## 7. 主 Chat 选模与消息状态（Chat 2.0 第一期）
+
+主对话工作台通过 `ChatWorkspace` 读取会话的 `model`、`preset_id` 和 `custom_json`。本次「换模型」优先于会话设置，会话优先于 Agent 预设的 `default_model`，最后读取已有的浏览器默认值。没有任何设置时使用 `auto`。旧会话的非空模型继续生效。新会话在没有显式选择时记录 `inheritModel`，防止把继承值固化成会话设置。切换模型不订阅、替换或清空输入草稿。
+
+- 选择具体模型会固定本次或会话的模型，跳过语义分类。显式技能命令及图像、语音工作台保留各自入口。
+- 自动模式保留已有意图判断。只把可用且符合附件要求的对话模型交给分类器。上游的 `auto` 代表 ChatGPT 自适应，工作台的「智能路由」还负责语义判断。初次选择完成后不再跨模型重试。
+- 主对话只在当前组件中保存 `GET /v1/models?chat_catalog=1` 的结果，授权变化即清空并取消旧请求。重新聚焦和页面可见时定期刷新。第二阶段选择器可复用 `ChatCatalogItem`、`eligibleChatModels`、`chatModelLabel` 和 `resolveSelection`，无需再按名称推断渠道或冷却。
+- 消息元数据保留 `requestId` 和选中模型。收到 `[DONE]` 可立即结束读取，旧服务的有效 `finish_reason` 允许随后出现 usage 和正常 EOF。部分输出后的错误、无终态断流和取消均保留已收到的文本并标记未完成。离线诊断只能作为失败后的补充说明。

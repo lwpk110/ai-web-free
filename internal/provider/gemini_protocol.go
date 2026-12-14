@@ -62,6 +62,7 @@ type GeminiImageResult struct {
 }
 
 type GeminiChatResult struct {
+	Statuses   []int
 	TokenChan  <-chan string
 	Cancel     func()
 	AccountID  string
@@ -908,9 +909,14 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 	var traces []string
 	var lastErr error
 	lastStatus := http.StatusBadGateway
+	var statuses []int
 	attempts := 0
 
 	for attempt := 1; attempt <= 3; attempt++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
 		acct, err := p.leaseAccount(excluded, false, false)
 		if err != nil {
 			if lastErr == nil {
@@ -924,6 +930,11 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 
 		pg, st, pgErr := p.fetchGeminiPageContextWithRefresh(ctx, acct)
 		if pgErr != nil {
+			statuses = append(statuses, st)
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
 			p.reportAccountOutcome(acct.ID, false, st, false, pgErr.Error())
 			lastErr = pgErr
 			if st > 0 {
@@ -935,6 +946,11 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 
 		parsed, genStatus, genErr := p.executeGeminiStreamGenerate(ctx, acct, pg, prompt, req.Model, nil)
 		if genErr != nil {
+			statuses = append(statuses, genStatus)
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
 			p.reportAccountOutcome(acct.ID, false, genStatus, false, genErr.Error())
 			lastErr = genErr
 			if genStatus > 0 {
@@ -949,6 +965,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 			replyText = parsed.Images[0]
 		}
 		if replyText == "" {
+			statuses = append(statuses, http.StatusBadGateway)
 			emptyErr := errors.New("Gemini 未返回有效回复内容")
 			p.reportAccountOutcome(acct.ID, false, http.StatusBadGateway, false, emptyErr.Error())
 			lastErr = emptyErr
@@ -980,6 +997,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 		}(replyText)
 
 		return GeminiChatResult{
+			Statuses:   append(statuses, http.StatusOK),
 			TokenChan:  ch,
 			Cancel:     cancel,
 			AccountID:  acct.ID,
@@ -995,6 +1013,7 @@ func (p *GeminiProvider) ChatCompletion(ctx context.Context, req officialtypes.A
 		lastErr = ErrNoGeminiAccountAvailable
 	}
 	return GeminiChatResult{
+		Statuses:   statuses,
 		Attempts:   attempts,
 		Trace:      strings.Join(traces, " -> "),
 		StatusCode: lastStatus,

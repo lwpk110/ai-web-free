@@ -100,3 +100,19 @@
 - **存储**：GORM 表 `gateway_groups` / `gateway_keys`；Key 存 SHA-256 哈希（鉴权）+ AES-GCM 密文（可复制，密钥取 `GATEWAY_KEY_SECRET` 或 `ADMIN_TOKEN`）。
 - **Admin API**：`/admin/api/v1/gateway/groups[/:id]`、`/gateway/keys[/:id]`、`GET /gateway/keys/:id/secret`。
 - **范围**：Phase 1 仅 `/v1/chat/completions`、`/v1/responses`、`/v1/models`；图像/音频/视频沿用旧鉴权。
+
+## 主对话模型目录与诊断（Chat 2.0 第一期）
+
+`GET /v1/models?chat_catalog=1` 沿用对话鉴权，返回带 `Cache-Control: private, no-store` 的列表。省略查询参数仍使用原 OpenAI 模型列表。目录只读取内存快照，不轮询账号，也不发起上游权限探测。每项包含 `id`、`display_name`、`provider`、可选的 `alias`、`capabilities`（`images`、`tools`、可选的 `context_tokens`）、`availability` 和 `reason`。
+
+| 状态 | 决策依据与执行规则 |
+| --- | --- |
+| `available` | 当前范围有匹配且未冷却的候选，提交时仍须复核能力和授权 |
+| `unknown` | 缺少型号缓存或透传权限未知。明确指定和旧客户端可提交，工作台自动选模排除 |
+| `unavailable` | 没有可用账号、账号或型号冷却、渠道尚未接入等。拒绝请求并提供可操作原因 |
+
+分组白名单和别名解析先于取号，空模型按 `auto` 校验。未获授权的条目不进入目录。型号缓存、会话状态和请求范围按账号与工作空间隔离。插件缺少分组授权映射时不借用全局账号。Grok 使用已有静态归属、动态目录、别名映射和型号冷却。Gemini 按实际支持的对话系列筛选。DashScope 的工作空间授权管理和内部 DAG 仍独立运行，主 Chat 将 `qwen-plus` 标记为 `unsupported_channel`，不依据管理接口 403 判断推理权限。
+
+`POST /v1/chat/completions` 可带 `X-Chat-Source` 和 `X-Chat-Mode`（`auto` 或 `fixed`）。来源仅用于诊断，不授予权限。请求返回 `X-Request-ID`。管理员可在 `GET /admin/api/v1/logs?path=/v1/chat/completions` 按该 ID 查找记录。顶层 `model` 是期望值，`route` 包含选择来源、模式、选中值、实际发送的模型、渠道、可用性、按原因汇总的排除数、每次尝试的 HTTP 状态（0 表示无 HTTP 响应）、首字耗时和终态。上游自适应的实际发送值为 `auto`，无法据此推断其内部型号。未识别的模型标识使用 `[custom]`，不写正文、附件、密钥、账号、代理和原始异常。
+
+`CHAT_CONTEXT_TOKENS` 为输入文本、工具提示和预留输出的总预算，默认 0 表示未声明窗口。预算不估算图片的视觉 token。`CHAT_FIRST_TOKEN_TIMEOUT` 默认 120 秒，0 关闭。超时返回 `first_token_timeout`。已写出 SSE 时用错误帧终止，禁止追加成功结束标记。取消不重试，已输出、带附件或工具的对话不重放。Grok 的 SSE 要求有效终止信号，兼容原生 NDJSON 在完整行之后正常关闭。协议缺少显式结束标志时无法区分正常 EOF 和恰好落在完整行边界的截断。

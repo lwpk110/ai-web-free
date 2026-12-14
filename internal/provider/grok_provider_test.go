@@ -821,6 +821,13 @@ func TestGrokChatCompletionModelSpecificVsAccountRateLimit429(t *testing.T) {
 		t.Fatalf("expected error on grok-420 429")
 	}
 
+	if actual, reason := p.ChatModelState("grok-420"); actual != "grok-420" || reason != "model_cooldown" {
+		t.Fatalf("目录未反映型号冷却: %s %s", actual, reason)
+	}
+	if actual, reason := p.ChatModelState("grok"); actual != "grok-3" || reason != "" {
+		t.Fatalf("别名被其他型号冷却污染: %s %s", actual, reason)
+	}
+
 	p.mu.RLock()
 	acct := p.accounts[0]
 	statusAfter420 := acct.Status

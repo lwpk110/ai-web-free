@@ -342,6 +342,7 @@ type ContinueInfo struct {
 
 // HandlerResult 是 HandlerDetailedWithOptions 的返回值。
 type HandlerResult struct {
+	Err               error
 	Text              string
 	ThinkingText      string
 	ConversationID    string
