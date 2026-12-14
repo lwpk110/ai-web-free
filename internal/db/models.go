@@ -75,18 +75,41 @@ type ChatMessageRecord struct {
 	CreatedAt       time.Time `gorm:"index" json:"created_at"`
 }
 
+// ChatAgentSettings 只记录能力要求，不保存授权信息。旧角色为空，保留原来的浏览器偏好。
+type ChatAgentSettings struct {
+	Provider  string `json:"provider,omitempty"`
+	Images    bool   `json:"images"`
+	Tools     bool   `json:"tools"`
+	Memory    string `json:"memory"`
+	Knowledge string `json:"knowledge,omitempty"`
+}
+
+// ChatPresetRevision 只保留可编辑的配置，避免历史嵌套或回滚时覆盖服务端身份。
+type ChatPresetRevision struct {
+	Revision     int                `json:"revision"`
+	Name         string             `json:"name"`
+	Description  string             `json:"description"`
+	SystemPrompt string             `json:"system_prompt"`
+	DefaultModel string             `json:"default_model,omitempty"`
+	Settings     *ChatAgentSettings `json:"settings,omitempty"`
+	UpdatedAt    time.Time          `json:"updated_at"`
+}
+
 // ChatPreset AI 角色预设与系统提示词模板
 type ChatPreset struct {
-	ID           string    `gorm:"primaryKey;size:64" json:"id"`
-	Name         string    `gorm:"size:128;not null" json:"name"`
-	Description  string    `gorm:"size:255" json:"description"`
-	Icon         string    `gorm:"size:64" json:"icon"`
-	SystemPrompt string    `gorm:"type:text;not null" json:"system_prompt"`
-	DefaultModel string    `gorm:"size:64" json:"default_model,omitempty"`
-	IsBuiltin    bool      `gorm:"default:false;index" json:"is_builtin"`
-	SortOrder    int       `gorm:"default:0;index" json:"sort_order"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Revision     int                  `gorm:"not null;default:1" json:"revision"`
+	Settings     *ChatAgentSettings   `gorm:"serializer:json;type:text" json:"settings,omitempty"`
+	Versions     []ChatPresetRevision `gorm:"serializer:json;type:text" json:"versions,omitempty"`
+	ID           string               `gorm:"primaryKey;size:64" json:"id"`
+	Name         string               `gorm:"size:128;not null" json:"name"`
+	Description  string               `gorm:"size:255" json:"description"`
+	Icon         string               `gorm:"size:64" json:"icon"`
+	SystemPrompt string               `gorm:"type:text;not null" json:"system_prompt"`
+	DefaultModel string               `gorm:"size:64" json:"default_model,omitempty"`
+	IsBuiltin    bool                 `gorm:"default:false;index" json:"is_builtin"`
+	SortOrder    int                  `gorm:"default:0;index" json:"sort_order"`
+	CreatedAt    time.Time            `json:"created_at"`
+	UpdatedAt    time.Time            `json:"updated_at"`
 }
 
 // PromptFavorite 提示词广场收藏持久化模型
