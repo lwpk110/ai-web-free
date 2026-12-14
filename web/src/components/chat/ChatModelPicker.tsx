@@ -59,6 +59,7 @@ export function ChatModelPicker(props: PickerProps) {
   const [filter, setFilter] = useState("推荐");
   const [provider, setProvider] = useState("");
   const [expanded, setExpanded] = useState("");
+  const [openedGroups, setOpenedGroups] = useState<Record<string, boolean>>({});
   const [custom, setCustom] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -81,6 +82,7 @@ export function ChatModelPicker(props: PickerProps) {
     setFilter(managing ? "全部" : "推荐");
     setProvider("");
     setExpanded("");
+    setOpenedGroups({});
     search.current?.focus();
   }
 
@@ -134,7 +136,7 @@ export function ChatModelPicker(props: PickerProps) {
     const conflict = modelConflict(row, needs);
     const status = conflict ? "不可用 · " + conflict : (row.availability === "available" ? "可用" : "未知 · " + chatModelReason(row));
     const caps = [row.kind === "image" ? "生图" : row.kind === "audio" ? "语音" : "对话",
-      row.capabilities.images && "图像", row.capabilities.tools && "工具", row.alias && "别名"].filter(Boolean).join(" · ");
+      row.capabilities.images && "识图", row.capabilities.tools && "工具", row.alias && "别名"].filter(Boolean).join(" · ");
     const isDefault = modelKey(prefs.defaultChoice) === key ||
       (!prefs.defaultChoice.provider && prefs.defaultChoice.id === row.id && row.id !== "auto");
     const index = positions.get(key)!;
@@ -224,14 +226,14 @@ export function ChatModelPicker(props: PickerProps) {
             <label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border z-border bg-[var(--bg-input)] px-2.5 focus-within:border-[var(--ring-focus)]">
               <Search size={14} className="shrink-0 z-text-muted" />
               <input ref={search} type="search" value={query} onChange={e => setQuery(e.target.value)} aria-label="搜索模型"
-                placeholder="名称、ID、别名或渠道" className="h-9 min-w-0 flex-1 bg-transparent outline-none" />
+                placeholder="名称、ID、别名或渠道（如 image2.5）" className="h-9 min-w-0 flex-1 bg-transparent outline-none" />
             </label>
             {!manage && !retry && <select aria-label="选择范围" className={control} value={once ? "once" : "session"} onChange={e => setOnce(e.target.value === "once")}>
               <option value="session">本会话</option><option value="once">仅下一条</option>
             </select>}
           </div>
           <div className="flex flex-wrap items-center gap-1">
-            {(manage ? ["全部", "收藏", "图像", "工具"] : ["推荐", "全部", "图像", "工具", "收藏"]).map(f =>
+            {(manage ? ["全部", "生图", "识图", "工具", "收藏"] : ["推荐", "全部", "生图", "识图", "工具", "收藏"]).map(f =>
               <button key={f} aria-pressed={filter === f} className={`rounded-lg px-2 py-1.5 ${filter === f ? "bg-[var(--bg-muted)] font-medium " + accent : "z-text-sec hover:bg-[var(--bg-muted)]"}`} onClick={() => setFilter(f)}>{f}</button>)}
             <select aria-label="筛选渠道" value={provider} onChange={e => setProvider(e.target.value)} className={`${control} ml-auto max-w-32`}>
               <option value="">全部渠道</option>{providers.map(p => <option key={p}>{p}</option>)}
@@ -264,7 +266,7 @@ export function ChatModelPicker(props: PickerProps) {
                     const current = p.agents[agent] || { images: false, tools: false };
                     return { ...p, agents: { ...p.agents, [agent]: { ...current, [cap]: !current[cap] } } };
                   });
-                }} />{cap === "images" ? "图像" : "工具"}
+                }} />{cap === "images" ? "识图/附件" : "工具"}
               </label>)}
             </div>}
             <form className="flex gap-2" onSubmit={e => {
@@ -316,10 +318,31 @@ export function ChatModelPicker(props: PickerProps) {
               </p>
             </div>
           </div>}
-          {groups.map(group => group.rows.length > 0 && <section key={group.label}>
-            <h3 className="px-2.5 pt-2 pb-1 text-[11px] font-medium z-text-muted">{group.label} · {group.rows.length}</h3>
-            {group.rows.map(renderRow)}
-          </section>)}
+          {groups.map(group => {
+            if (!group.rows.length) return null;
+            const collapsed = !!group.collapsedByDefault && !openedGroups[group.label];
+            return (
+              <section key={group.label}>
+                {group.collapsedByDefault ? (
+                  <button
+                    type="button"
+                    aria-expanded={!collapsed}
+                    onClick={() => setOpenedGroups(prev => ({ ...prev, [group.label]: !prev[group.label] }))}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 pt-2 pb-1 text-[11px] font-medium z-text-muted hover:bg-[var(--bg-muted)] hover:z-text"
+                  >
+                    <span>{group.label} · {group.rows.length}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <span>{collapsed ? "展开" : "收起"}</span>
+                      <ChevronDown size={12} className={collapsed ? "" : "rotate-180"} />
+                    </span>
+                  </button>
+                ) : (
+                  <h3 className="px-2.5 pt-2 pb-1 text-[11px] font-medium z-text-muted">{group.label} · {group.rows.length}</h3>
+                )}
+                {!collapsed && group.rows.map(renderRow)}
+              </section>
+            );
+          })}
           {!showAuto && !props.loading && groups.every(g => !g.rows.length) && <div className="space-y-3 py-12 text-center z-text-sec">
             <p>没有匹配的模型</p><button className={accent} onClick={() => reset()}>清除筛选</button>
           </div>}

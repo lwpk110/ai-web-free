@@ -1,9 +1,12 @@
 export type ChatSource = "session" | "agent" | "global" | "override" | "classifier" | "intent";
 
+export type ChatModelKind = "image" | "audio" | "custom" | "legacy";
+
 export interface ChatCatalogItem {
   id: string;
   display_name: string;
   provider: string;
+  kind?: ChatModelKind;
   alias?: boolean;
   availability: "available" | "unknown" | "unavailable";
   reason: string;
@@ -26,7 +29,7 @@ export function resolveSelection(
 
 export function eligibleChatModels(items: ChatCatalogItem[], images: boolean, tools = false) {
   return items.filter((item) =>
-    item.availability === "available" && (!images || item.capabilities.images) && (!tools || item.capabilities.tools)
+    !item.kind && item.availability === "available" && (!images || item.capabilities.images) && (!tools || item.capabilities.tools)
   ).map((item) => item.id);
 }
 
@@ -41,6 +44,8 @@ const reasons: Record<string, string> = {
   no_account: "暂无可用账号",
   cooldown: "限流冷却中",
   model_cooldown: "模型冷却中",
+  image_plan_required: "当前方案不含生图额度",
+  image_quota_exhausted: "生图额度已用尽",
 };
 
 export function chatModelReason(item: ChatCatalogItem) {

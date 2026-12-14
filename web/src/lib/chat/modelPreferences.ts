@@ -4,7 +4,8 @@ import { chatModelReason, eligibleChatModels, resolveSelection, type ChatCatalog
 // 无渠道的 auto 表示系统路由。目录行始终绑定渠道，包括供应商自己的 auto。
 export type ModelChoice = { id: string; provider?: string };
 export type Requirements = { images: boolean; tools: boolean };
-export type ModelRow = ChatCatalogItem & { ambiguous?: boolean; kind?: "custom" | "image" | "audio" | "legacy" };
+export type ModelRow = ChatCatalogItem & { ambiguous?: boolean };
+export type ModelGroup = { label: string; rows: ModelRow[]; collapsedByDefault?: boolean };
 export const strategies = { balanced: "均衡", speed: "极速", quality: "质量优先", quota: "额度优先" } as const;
 export type Strategy = keyof typeof strategies;
 export type ModelPreferences = {
@@ -132,31 +133,142 @@ export function automaticCandidates(rows: ModelRow[], prefs: ModelPreferences, n
   return eligibleChatModels(orderedModels(allowed, prefs.order), needs.images, needs.tools);
 }
 
+const SEARCH_SEPARATOR_RE = /[-_\s]+/g;
+const LONG_TAIL_MODEL_RE = /^(grok-plugins-|imagine-agent-mode|imagine-video-|chatgpt_alpha_model_)/i;
+const AVAILABILITY_RANK: Record<ModelRow["availability"], number> = { available: 0, unknown: 1, unavailable: 2 };
+
+export function normalizeModelSearch(value: string) {
+  return value.toLowerCase().replace(SEARCH_SEPARATOR_RE, "");
+}
+
+export function isLongTailModel(row: ModelRow) {
+  return !row.kind && LONG_TAIL_MODEL_RE.test(row.id);
+}
+
+function matchesModelQuery(row: ModelRow, prefs: ModelPreferences, rawQuery: string) {
+  if (!rawQuery) return true;
+  const compactQuery = normalizeModelSearch(rawQuery);
+  const fields = [
+    row.id,
+    row.display_name,
+    modelName(row, prefs),
+    row.provider,
+    row.alias ? "别名" : "",
+    row.kind === "image" ? "生图 图像" : row.kind === "audio" ? "语音" : "",
+  ];
+  return fields.some(value => {
+    if (!value) return false;
+    const lower = value.toLowerCase();
+    return lower.includes(rawQuery) || (compactQuery !== "" && normalizeModelSearch(lower).includes(compactQuery));
+  });
+}
+
+function sortImageRows(rows: ModelRow[], order: string[]) {
+  const rank = new Map(order.map((key, i) => [key, i]));
+  return [...rows].sort((a, b) => {
+    const ra = rank.get(modelKey(a));
+    const rb = rank.get(modelKey(b));
+    if (ra !== undefined || rb !== undefined) {
+      return (ra ?? Infinity) - (rb ?? Infinity);
+    }
+    return (AVAILABILITY_RANK[a.availability] ?? 2) - (AVAILABILITY_RANK[b.availability] ?? 2);
+  });
+}
+
+function splitNonRecommendedGroups(matches: ModelRow[], order: string[], fallbackLabel: string, collapseLongTail: boolean): ModelGroup[] {
+  if (matches.length === 0) return [{ label: fallbackLabel, rows: [] }];
+  const chatRows: ModelRow[] = [];
+  const imageRows: ModelRow[] = [];
+  const audioRows: ModelRow[] = [];
+  const longTailRows: ModelRow[] = [];
+  for (const row of matches) {
+    if (row.kind === "image") imageRows.push(row);
+    else if (row.kind === "audio") audioRows.push(row);
+    else if (isLongTailModel(row)) longTailRows.push(row);
+    else chatRows.push(row);
+  }
+  const groups: ModelGroup[] = [];
+  if (chatRows.length) groups.push({ label: "对话模型", rows: chatRows });
+  if (imageRows.length) groups.push({ label: "生图模型", rows: sortImageRows(imageRows, order) });
+  if (audioRows.length) groups.push({ label: "语音模型", rows: audioRows });
+  if (longTailRows.length) groups.push({ label: "扩展与实验模型", rows: longTailRows, collapsedByDefault: collapseLongTail });
+  if (groups.length === 1 && !groups[0].collapsedByDefault && fallbackLabel !== "全部") {
+    return [{ label: fallbackLabel, rows: groups[0].rows }];
+  }
+  return groups;
+}
+
 export function modelGroups(rows: ModelRow[], prefs: ModelPreferences, query: string,
-  provider: string, filter: string, manage: boolean) {
+  provider: string, filter: string, manage: boolean): ModelGroup[] {
   const q = query.trim().toLowerCase();
   const matches = orderedModels(rows, prefs.order).filter(row => {
     const key = modelKey(row);
     if (!manage && prefs.hidden.includes(key)) return false;
     if (provider && provider !== row.provider) return false;
     if (filter === "收藏" && !prefs.favorites.includes(key)) return false;
-    if (filter === "图像" && !row.capabilities.images) return false;
+    if (filter === "生图" && row.kind !== "image") return false;
+    if (filter === "识图" && (row.kind || !row.capabilities.images)) return false;
+    if (filter === "图像" && row.kind !== "image" && !row.capabilities.images) return false;
     if (filter === "工具" && !row.capabilities.tools) return false;
-    return [row.id, row.display_name, modelName(row, prefs), row.provider, row.alias ? "别名" : ""]
-      .some(value => value?.toLowerCase().includes(q));
+    return matchesModelQuery(row, prefs, q);
   });
-  if (manage || q || provider || filter !== "推荐") return [{ label: q ? "搜索结果" : filter, rows: matches }];
+  if (q) return [{ label: "搜索结果", rows: matches }];
+  if (filter === "图像") {
+    const imageRows = matches.filter(r => r.kind === "image");
+    const visionRows = matches.filter(r => r.kind !== "image" && r.capabilities.images);
+    const out: ModelGroup[] = [];
+    if (imageRows.length) out.push({ label: "生图模型", rows: manage ? imageRows : sortImageRows(imageRows, prefs.order) });
+    if (visionRows.length) out.push({ label: "支持识图/传图", rows: visionRows });
+    return out.length ? out : [{ label: "图像", rows: [] }];
+  }
+  if (manage) return [{ label: filter, rows: matches }];
+  if (filter === "生图") {
+    return [{ label: "生图模型", rows: sortImageRows(matches, prefs.order) }];
+  }
+  if (filter === "识图") {
+    return [{ label: "支持识图/传图", rows: matches }];
+  }
+  if (filter === "全部" || provider) {
+    return splitNonRecommendedGroups(matches, prefs.order, provider ? filter : "全部", false);
+  }
+  if (filter !== "推荐") return [{ label: filter, rows: matches }];
   const rest = new Map(matches.map(row => [modelKey(row), row]));
   const take = (keys: string[]) => keys.flatMap(key => {
     const row = rest.get(key);
     rest.delete(key);
     return row ? [row] : [];
   });
-  return [
-    { label: "收藏", rows: take(prefs.favorites) },
-    { label: "最近使用", rows: take(prefs.recent) },
-    { label: "其他模型", rows: [...rest.values()] },
+  const favorites = take(prefs.favorites);
+  const recent = take(prefs.recent);
+  const remaining = [...rest.values()];
+  const chatRows: ModelRow[] = [];
+  const imageRows: ModelRow[] = [];
+  const audioRows: ModelRow[] = [];
+  const longTailRows: ModelRow[] = [];
+  for (const row of remaining) {
+    if (row.kind === "image") imageRows.push(row);
+    else if (row.kind === "audio") audioRows.push(row);
+    else if (isLongTailModel(row)) longTailRows.push(row);
+    else chatRows.push(row);
+  }
+  const groups: ModelGroup[] = [
+    { label: "收藏", rows: favorites },
+    { label: "最近使用", rows: recent },
   ];
+  const hasSecondary = imageRows.length > 0 || audioRows.length > 0 || longTailRows.length > 0;
+  if (chatRows.length || !hasSecondary) {
+    groups.push({ label: hasSecondary ? "对话模型" : "其他模型", rows: chatRows });
+  }
+  if (imageRows.length) {
+    groups.push({ label: "生图模型", rows: sortImageRows(imageRows, prefs.order) });
+  }
+  if (audioRows.length) {
+    groups.push({ label: "语音模型", rows: audioRows });
+  }
+  if (longTailRows.length) {
+    groups.push({ label: "扩展与实验模型", rows: longTailRows, collapsedByDefault: true });
+  }
+  return groups;
 }
 
 export type ModelPolicy = {

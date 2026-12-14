@@ -27,6 +27,7 @@ type chatModel struct {
 	ID           string           `json:"id"`
 	DisplayName  string           `json:"display_name"`
 	Provider     string           `json:"provider"`
+	Kind         string           `json:"kind,omitempty"`
 	Alias        bool             `json:"alias,omitempty"`
 	Capabilities chatCapabilities `json:"capabilities"`
 	Availability string           `json:"availability"`
@@ -90,6 +91,15 @@ func newChatCatalog(c *gin.Context, pool *accounts.Pool, cfg *config.Config, reg
 
 var chatBaseModels = []string{"auto", "gpt-5-6", "gpt-5-3", "gpt-5-mini", "gpt-4o", "gpt-4o-mini", "o3-mini", "o1", "gpt-6", "research"}
 
+var chatImageBaseModels = []string{
+	"gpt-image-2.5",
+	"gpt-image-2.5-sunburst",
+	"gpt-image-2.5-flare",
+	"gpt-image-2.6",
+	"gpt-image-1",
+	"dall-e-3",
+}
+
 func (cat *chatCatalog) ids() []string {
 	ids := slices.Clone(chatBaseModels)
 	for _, a := range cat.candidates {
@@ -126,7 +136,8 @@ func (cat *chatCatalog) ids() []string {
 func (cat *chatCatalog) list() []chatModel {
 	ids := cat.ids()
 	seen := make(map[string]bool)
-	out := make([]chatModel, 0, len(ids))
+	emitted := make(map[string]bool)
+	out := make([]chatModel, 0, len(ids)+len(chatImageBaseModels))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" || seen[id] {
@@ -137,9 +148,151 @@ func (cat *chatCatalog) list() []chatModel {
 		if m.Reason == "model_not_allowed" || m.Reason == "wrong_modality" {
 			continue
 		}
+		emitted[m.ID] = true
 		out = append(out, m)
 	}
+	for _, img := range cat.imageModels() {
+		if img.ID == "" || emitted[img.ID] {
+			continue
+		}
+		emitted[img.ID] = true
+		out = append(out, img)
+	}
 	return out
+}
+
+func (cat *chatCatalog) chatGPTImageAvailability() (string, string) {
+	if cat.external {
+		return "unknown", "permission_unknown"
+	}
+	hasCooling, needLogin := false, false
+	for _, a := range cat.candidates {
+		if !a.Login {
+			needLogin = true
+			continue
+		}
+		if a.Cooling || a.ImageCooling {
+			hasCooling = true
+			continue
+		}
+		return "available", ""
+	}
+	if hasCooling {
+		return "unavailable", "cooldown"
+	}
+	if needLogin {
+		return "unavailable", "login_required"
+	}
+	return "unavailable", "no_account"
+}
+
+func (cat *chatCatalog) imageModels() []chatModel {
+	out := make([]chatModel, 0, len(chatImageBaseModels)+10)
+	seen := make(map[string]bool)
+	appendUnique := func(ids []string, providerID, availability, reason string, checkGroup bool) {
+		for _, raw := range ids {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			alias := false
+			if checkGroup && cat.group != nil {
+				target, err := cat.group.ResolveModel(id)
+				if err != nil {
+					continue
+				}
+				alias = target != id
+			}
+			seen[id] = true
+			out = append(out, chatModel{
+				ID:           id,
+				DisplayName:  id,
+				Provider:     providerID,
+				Kind:         "image",
+				Alias:        alias,
+				Availability: availability,
+				Reason:       reason,
+			})
+		}
+	}
+
+	// 1. ChatGPT 生图模型：与对话目录共用本次请求的分组/工作区/号池快照。
+	chatgptIDs := slices.Clone(chatImageBaseModels)
+	if cat.reg != nil {
+		if p, ok := cat.reg.Get("chatgpt"); ok && p != nil {
+			chatgptIDs = append(chatgptIDs, p.Descriptor().ImageModels...)
+		}
+	}
+	if cat.group != nil {
+		for _, id := range cat.group.ModelAllowlist {
+			if looksLikeImageModel(id) {
+				chatgptIDs = append(chatgptIDs, id)
+			}
+		}
+		var aliases []string
+		for name, target := range cat.group.ModelAliases {
+			if looksLikeImageModel(name) || looksLikeImageModel(target) {
+				aliases = append(aliases, name)
+			}
+		}
+		sort.Strings(aliases)
+		chatgptIDs = append(chatgptIDs, aliases...)
+	}
+	cgAvail, cgReason := cat.chatGPTImageAvailability()
+	appendUnique(chatgptIDs, "chatgpt", cgAvail, cgReason, true)
+
+	// 分组、外部令牌或指定工作区仅作用于 ChatGPT 通道，不跨渠道暴露其他供应商。
+	if cat.group != nil || cat.external || cat.workspace != "" || cat.reg == nil {
+		return out
+	}
+
+	// 2. 其他已启用生图渠道，按渠道自身内存账号与额度状态判定。
+	for _, providerID := range []string{"gemini", "grok", "dashscope", "siliconflow", "jimeng"} {
+		p, ok := cat.reg.Get(providerID)
+		if !ok || p == nil {
+			continue
+		}
+		desc := p.Descriptor()
+		if desc.Status != "enabled" {
+			continue
+		}
+		var modelIDs []string
+		if len(desc.ImageModels) > 0 {
+			modelIDs = append(modelIDs, desc.ImageModels...)
+		} else {
+			for _, id := range desc.FeaturedModels {
+				if looksLikeImageModel(id) {
+					modelIDs = append(modelIDs, id)
+				}
+			}
+		}
+		if len(modelIDs) == 0 {
+			continue
+		}
+		for _, id := range modelIDs {
+			avail, reason := providerImageAvailability(p, id)
+			appendUnique([]string{id}, providerID, avail, reason, false)
+		}
+	}
+	return out
+}
+
+func providerImageAvailability(p provider.ProviderPlugin, model string) (string, string) {
+	switch prov := p.(type) {
+	case *provider.GrokProvider:
+		return prov.ImageModelState(model)
+	case *provider.GeminiProvider:
+		return prov.ImageModelState(model)
+	default:
+		st := p.Stats()
+		if st.Active > 0 {
+			return "available", ""
+		}
+		if st.RateLimited > 0 {
+			return "unavailable", "cooldown"
+		}
+		return "unavailable", "no_account"
+	}
 }
 
 func (m chatModel) unavailable(reason string) chatModel {
