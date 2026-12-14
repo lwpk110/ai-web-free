@@ -135,6 +135,7 @@ type Props = {
   openAssets: () => void;
   openHistory: () => void;
   citeAgent: (agent: ServerChatPreset) => void;
+  stopStream: () => boolean;
   onSend: () => void;
 };
 
@@ -155,6 +156,7 @@ export function ChatComposer({
   openHistory,
   citeAgent,
   onSend,
+  stopStream,
 }: Props) {
   const aui = useAui();
   const box = useRef<HTMLTextAreaElement>(null);
@@ -310,6 +312,7 @@ export function ChatComposer({
         </div>
         <ComposerPrimitive.Input
           rows={1}
+          cancelOnEscape={!running}
           maxRows={6}
           ref={box}
           aria-label="消息"
@@ -327,6 +330,11 @@ export function ChatComposer({
           onChange={(e) => detect(e.currentTarget)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return;
+            if (e.key === "Escape" && running && !options.length) {
+              e.preventDefault();
+              if (!stopStream()) aui.composer().cancel();
+              return;
+            }
             if (!options.length || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return;
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               e.preventDefault();
@@ -361,7 +369,13 @@ export function ChatComposer({
           </button>
           {selectors}
           {running ? (
-            <ComposerPrimitive.Cancel className="chat-send bg-rose-600" aria-label="停止生成">
+            <ComposerPrimitive.Cancel
+              onClick={(e) => {
+                if (stopStream()) e.preventDefault();
+              }}
+              className="chat-send bg-rose-600"
+              aria-label="停止生成"
+            >
               <Square size={14} fill="currentColor" />
             </ComposerPrimitive.Cancel>
           ) : (

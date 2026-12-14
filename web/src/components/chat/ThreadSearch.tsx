@@ -4,7 +4,15 @@ import { MessageSquare, Search } from "lucide-react";
 import { fetchServerConversations, searchServerChat, type ServerSearchHit } from "../../api/client";
 import { ChatDialog } from "./ChatDialog";
 
-export function ThreadSearch({ close, reference }: { close: () => void; reference?: (hit: ServerSearchHit) => void }) {
+export function ThreadSearch({
+  close,
+  reference,
+  locate,
+}: {
+  locate: (thread: string, message: string) => void;
+  close: () => void;
+  reference?: (hit: ServerSearchHit) => void;
+}) {
   const aui = useAui();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ServerSearchHit[]>([]);
@@ -28,7 +36,9 @@ export function ThreadSearch({ close, reference }: { close: () => void; referenc
         ]);
         if (cancelled) return;
         const snippets = messages.hits || [];
-        const threads = (titles?.conversations || []).filter((c) => !snippets.some((hit) => hit.conversation_id === c.id));
+        const threads = (titles?.conversations || []).filter(
+          (c) => !snippets.some((hit) => hit.conversation_id === c.id),
+        );
         setHits([
           ...threads.map((c) => ({
             conversation_id: c.id,
@@ -54,7 +64,10 @@ export function ThreadSearch({ close, reference }: { close: () => void; referenc
 
   function choose(hit: ServerSearchHit) {
     if (reference) reference(hit);
-    else aui.threads().switchToThread(hit.conversation_id, { unarchive: false });
+    else {
+      locate(hit.conversation_id, hit.message_id);
+      aui.threads().switchToThread(hit.conversation_id, { unarchive: false });
+    }
     close();
   }
 
