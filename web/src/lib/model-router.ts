@@ -101,16 +101,17 @@ export function isTtsModelId(
   return /(?:^tts-|-tts$)/i.test(modelId);
 }
 
+export function isImageCommand(rawText: string) {
+  const trimmed = rawText.trim();
+  return trimmed === "/image" || trimmed.startsWith("/image ") || trimmed.startsWith("/image\t");
+}
+
 export function parseImageCommand(
   rawText: string,
   candidateImageModels: string[]
 ): ParsedImageCommand {
   const trimmed = rawText.trim();
-  if (
-    trimmed !== "/image" &&
-    !trimmed.startsWith("/image ") &&
-    !trimmed.startsWith("/image\t")
-  ) {
+  if (!isImageCommand(trimmed)) {
     return { isImageCommand: false, prompt: "", model: "", isAuto: false };
   }
 
