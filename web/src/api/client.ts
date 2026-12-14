@@ -17,6 +17,13 @@ export function getStoredAdminToken(): string {
   }
 }
 
+// 同一文档写入 sessionStorage 不会触发 storage 事件。订阅者自行读取当前身份。
+const adminListeners = new Set<() => void>();
+export function subscribeAdminIdentity(notify: () => void) {
+  adminListeners.add(notify);
+  return () => { adminListeners.delete(notify); };
+}
+
 export function setStoredAdminToken(token: string): void {
   try {
     const trimmed = token.trim();
@@ -26,8 +33,9 @@ export function setStoredAdminToken(token: string): void {
       window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     }
   } catch {
-    // ignore storage errors
+    return;
   }
+  adminListeners.forEach(notify => notify());
 }
 
 function buildAdminHeaders(extra?: HeadersInit): Headers {
@@ -2266,6 +2274,7 @@ export async function streamChatCompletion(params: {
   mode?: "auto" | "fixed";
   onRequestId?: (id: string) => void;
   onModel?: (model: string) => void;
+  onPromptTokens?: (tokens: number) => void;
   openuiMode: boolean;
   apiKey?: string;
   signal?: AbortSignal;
@@ -2295,6 +2304,9 @@ export async function streamChatCompletion(params: {
   });
 
   params.signal?.throwIfAborted();
+  const readUsage = (tokens: unknown) => {
+    if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0) params.onPromptTokens?.(tokens);
+  };
   const id = res.headers.get("X-Request-ID");
   if (id) params.onRequestId?.(id);
   if (!res.ok) {
@@ -2307,6 +2319,7 @@ export async function streamChatCompletion(params: {
     params.signal?.throwIfAborted();
     if (data.error || typeof text !== "string" || !text) throw new Error("对话未返回有效内容。");
     if (typeof data.model === "string" && data.model.trim()) params.onModel?.(data.model);
+    readUsage(data.usage?.prompt_tokens);
     params.onDelta(text, text);
     return text;
   }
@@ -2330,6 +2343,7 @@ export async function streamChatCompletion(params: {
     }
     if (parsed.error || parsed.type === "error") throw new Error(parsed.error?.message || "对话流返回错误。");
     if (typeof parsed.model === "string" && parsed.model.trim()) params.onModel?.(parsed.model);
+    readUsage(parsed.usage?.prompt_tokens);
     const choice = parsed.choices?.[0];
     if (choice?.finish_reason === "error") throw new Error("对话流异常结束。");
     if (choice?.finish_reason) finished = true;

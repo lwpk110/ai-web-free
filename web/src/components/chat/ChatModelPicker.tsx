@@ -87,12 +87,28 @@ export function ChatModelPicker(props: PickerProps) {
       const bounds = anchor?.getBoundingClientRect();
       const mobile = window.innerWidth < 640;
       el.style.left = mobile ? "0" : Math.max(10, Math.min(bounds?.left ?? 10, window.innerWidth - el.offsetWidth - 12)) + "px";
-      el.style.top = mobile ? "auto" : Math.max(10, Math.min((bounds?.bottom ?? 0) + 6, window.innerHeight - el.offsetHeight - 12)) + "px";
+      const viewport = window.visualViewport;
+      const top = viewport?.offsetTop ?? 0;
+      const height = viewport?.height ?? window.innerHeight;
+      el.style.maxHeight = Math.max(0, height - 12) + "px";
+      const bottom = top + height - el.offsetHeight;
+      const above = (bounds?.top ?? 0) - el.offsetHeight - 6;
+      const below = (bounds?.bottom ?? 0) + 6;
+      const y = below <= bottom - 10 ? below : above >= top + 10 ? above : bottom - 10;
+      el.style.top = (mobile ? bottom : Math.max(top + 6, y)) + "px";
     };
     el.showModal();
     place();
     window.addEventListener("resize", place);
-    return () => { window.removeEventListener("resize", place); el.close(); anchor?.focus(); };
+    window.visualViewport?.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("scroll", place);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("scroll", place);
+      el.close();
+      anchor?.focus({ preventScroll: true });
+    };
   }, [anchor]);
 
   useLayoutEffect(() => {

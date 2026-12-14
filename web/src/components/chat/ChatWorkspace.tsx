@@ -1,17 +1,8 @@
-import React, {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionBarPrimitive,
   AssistantRuntimeProvider,
   AttachmentPrimitive,
-  AuiIf,
   BranchPickerPrimitive,
   ComposerPrimitive,
   MessagePrimitive,
@@ -24,7 +15,6 @@ import {
   type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import {
-  Activity,
   Bot,
   Check,
   ChevronDown,
@@ -34,22 +24,15 @@ import {
   Edit3,
   FileText,
   FolderHeart,
-  Globe,
-  ImagePlus,
-  KeyRound,
-  Layers,
+  Info,
+  PanelLeftClose,
   PanelLeftOpen,
-  Paperclip,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
-  SendHorizontal,
-  ShieldAlert,
   Sparkles,
-  Square,
+  SquarePen,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -58,45 +41,32 @@ import {
   fetchChatCatalog,
   importServerConversations,
   saveServerChatPreset,
-  searchServerChat,
+  getStoredAdminToken,
+  subscribeAdminIdentity,
   type ServerChatPreset,
-  type ServerSearchHit,
   type UserAsset,
 } from "../../api/client";
-import {
-  AssetVaultPickerModal,
-  QuickSaveAssetButton,
-} from "../AssetVaultPickerModal";
-import {
-  ASSET_DISPATCH_EVENT,
-  consumePendingAssetDispatch,
-  type AssetDispatchPayload,
-} from "../../lib/assetBridge";
-import {
-  CHAT_REMIX_EVENT,
-  consumePendingChatRemix,
-  type PendingChatRemix,
-} from "../../lib/chatRemixBridge";
+import { AssetVaultPickerModal, QuickSaveAssetButton } from "../AssetVaultPickerModal";
+import { ASSET_DISPATCH_EVENT, consumePendingAssetDispatch, type AssetDispatchPayload } from "../../lib/assetBridge";
+import { CHAT_REMIX_EVENT, consumePendingChatRemix, type PendingChatRemix } from "../../lib/chatRemixBridge";
 import { resolveSelection } from "../../lib/chat/selection";
 import { ChatModelPicker, ModelTrigger } from "./ChatModelPicker";
 import { useChatSelection, type PickerTarget } from "./useChatSelection";
 import { createChatAttachmentAdapter, hasChatFiles } from "../../lib/chat/attachments";
-import {
-  createChatModelAdapter,
-  type ChatMessageCustomMeta,
-  type ChatRuntimeConfig,
-} from "../../lib/chat/chatModelAdapter";
+import { createChatModelAdapter, type ChatMessageCustomMeta, type ChatRuntimeConfig } from "../../lib/chat/chatModelAdapter";
 import { createBackendThreadListAdapter } from "../../lib/chat/threadAdapters";
 import { dispatchDramaCanvas } from "../../lib/dramaCanvasBridge";
-import {
-  getGlobalAudioModels,
-  getGlobalImageModels,
-  useModelsCatalog,
-  type CatalogModel,
-} from "../../lib/models";
-import { DEFAULT_CHAT_MODELS, isImageCommand } from "../../lib/model-router";
+import { getGlobalAudioModels, getGlobalImageModels, useModelsCatalog, type CatalogModel } from "../../lib/models";
+import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
+import { containsOpenUIDSL } from "../MarkdownContent";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
+import { ChatDialog } from "./ChatDialog";
+import { ChatComposer } from "./ChatComposer";
+import { ThreadSearch } from "./ThreadSearch";
+import { textReference } from "../../lib/chat/conversation";
+import { checkSelection } from "../../lib/chat/modelPreferences";
+import "./chat.css";
 
 function formatDuration(ms?: number): string {
   if (!ms || ms <= 0) return "";
@@ -104,160 +74,18 @@ function formatDuration(ms?: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-interface SlashSkillDef {
-  command: string;
-  label: string;
-  description: string;
-  defaultPrompt: string;
-  icon: React.ComponentType<{ size?: number; className?: string }>;
-}
-
-const SLASH_SKILLS: SlashSkillDef[] = [
-  {
-    command: "/diagnose",
-    label: "诊断平台",
-    description: "采集号池/代理/卡密/审计实时遥测，输出 5 类根因分析与诊断卡",
-    defaultPrompt:
-      "/diagnose 请结合实时平台遥测数据，全面诊断当前号池熔断、账号封禁、403 WAF 拦截、401 过期、429 限流及代理异常的根因，并附带诊断卡片。",
-    icon: ShieldAlert,
-  },
-  {
-    command: "/fix",
-    label: "修复方案",
-    description: "分析可恢复故障并挂载一站式自愈与确认清理工作台",
-    defaultPrompt:
-      "/fix 请分析当前平台故障并给出分层修复方案（优先安全自愈：切换健康代理、续期过期账号、停用封禁或补充匿名 UUID），并生成一键修复面板。",
-    icon: Wrench,
-  },
-  {
-    command: "/openui",
-    label: "OpenUI 卡片",
-    description: "以纯 Thesys OpenUI Lang 流式构建交互式仪表盘与图表",
-    defaultPrompt:
-      "/openui 请使用 OpenUI Lang 生成一份包含 CardHeader、PoolOverviewCard、AccountDiagnosticTable 与维护建议 Callout 的号池交互大盘。",
-    icon: Sparkles,
-  },
-  {
-    command: "/image",
-    label: "AI 图像生成",
-    description: "调用图像生成模型（支持 /image [模型] 提示词，缺省 auto 自动选择）",
-    defaultPrompt: "/image 一个赛博朋克风格的微缩发光水晶立方体，棚拍微距，8k 高清",
-    icon: ImagePlus,
-  },
-  {
-    command: "/voice",
-    label: "音色爬虫克隆",
-    description: "先查本地系统音色库，未命中则搜索或爬取指定网页音频缓存到本地克隆入库",
-    defaultPrompt: "/voice 霸总低沉男声 短剧配音",
-    icon: Globe,
-  },
-  {
-    command: "/crawl",
-    label: "全工坊素材爬虫",
-    description: "从网络/指定 URL 搜索并缓存音色、参考图或视频素材写入系统库供各工坊复用",
-    defaultPrompt: "/crawl 古风仙侠女主立绘 参考图",
-    icon: Globe,
-  },
-  {
-    command: "/assets",
-    label: "资产库检索/保存",
-    description: "检索收藏的提示词/图片/设定，或让 Copilot 直接将当前产物保存到 #/assets",
-    defaultPrompt: "/assets ",
-    icon: FolderHeart,
-  },
-  {
-    command: "/clear",
-    label: "新建对话",
-    description: "开启一个全新分支会话线程",
-    defaultPrompt: "",
-    icon: RotateCcw,
-  },
-];
-
-const STARTER_PROMPTS = [
-  {
-    icon: Activity,
-    label: "诊断全平台为什么异常/熔断",
-    prompt:
-      "/diagnose 请检查当前所有账号与代理状态，说明导致不可用、封禁或 403/401 的真实根因与修复建议。",
-  },
-  {
-    icon: Wrench,
-    label: "生成自愈与代理恢复面板",
-    prompt: "/fix 帮我诊断当前损坏代理和过期账号，并展示一键自愈与账号诊断表格。",
-  },
-  {
-    icon: Globe,
-    label: "搜集短剧音色/素材入库",
-    prompt: "/voice 霸总低沉男声",
-  },
-  {
-    icon: ImagePlus,
-    label: "快捷生图 (/image)",
-    prompt: "/image 一个赛博朋克风格的微缩发光水晶立方体，棚拍微距，8k 高清",
-  },
-  {
-    icon: Layers,
-    label: "多供应商 Failover 矩阵",
-    prompt:
-      "/openui 请使用 OpenUI Lang 的 Tabs、Table 与 Callout 组件生成一份多供应商（ChatGPT Web、Claude、Gemini）能力对比矩阵与无损 Failover 策略说明。",
-  },
-];
-
-const QUICK_DOCK_CHIPS = [
-  { label: "/diagnose 诊断", prompt: SLASH_SKILLS[0].defaultPrompt },
-  { label: "/fix 自愈", prompt: SLASH_SKILLS[1].defaultPrompt },
-  { label: "/image 生图", prompt: "/image " },
-  { label: "/voice 音色", prompt: "/voice " },
-];
-
-const UserAttachmentChip: React.FC = () => {
-  const att = useAuiState((s) => s.attachment);
-  const previewSrc =
-    att.type === "image" && att.content
-      ? (att.content.find((p) => p.type === "image") as { image?: string } | undefined)
-          ?.image
-      : undefined;
-
-  return (
-    <AttachmentPrimitive.Root className="inline-flex items-center gap-1.5 rounded-lg border z-border bg-[var(--bg-canvas)] px-2 py-1 text-xs">
-      {previewSrc ? (
-        <img
-          src={previewSrc}
-          alt={att.name}
-          className="h-5 w-5 rounded object-cover shrink-0"
-        />
-      ) : (
-        <FileText size={12} className="z-text-sec shrink-0" />
-      )}
-      <span className="max-w-[160px] truncate z-text font-medium">
-        <AttachmentPrimitive.Name />
-      </span>
-      <AttachmentPrimitive.Remove className="ml-0.5 rounded p-0.5 z-text-muted hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer">
-        <X size={11} />
-      </AttachmentPrimitive.Remove>
-    </AttachmentPrimitive.Root>
-  );
-};
-
 const MessageAttachmentPreview: React.FC = () => {
   const att = useAuiState((s) => s.attachment);
-  const imagePart = att.content?.find(
-    (p): p is { type: "image"; image: string } => p.type === "image"
-  );
+  const imagePart = att.content?.find((p): p is { type: "image"; image: string } => p.type === "image");
   if (imagePart?.image) {
     return (
       <AttachmentPrimitive.Root className="overflow-hidden rounded-xl border z-border bg-[var(--bg-surface)] shadow-2xs max-w-[240px]">
-        <img
-          src={imagePart.image}
-          alt={att.name}
-          className="max-h-44 w-auto object-contain"
-        />
+        <img src={imagePart.image} alt={att.name} className="max-h-44 w-auto object-contain" />
       </AttachmentPrimitive.Root>
     );
   }
   return (
-    <AttachmentPrimitive.Root className="inline-flex items-center gap-1.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] z-text-sec">
+    <AttachmentPrimitive.Root className="inline-flex items-center max-w-full break-all gap-1.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1 text-xs z-text-sec">
       <FileText size={12} className="z-text-muted shrink-0" />
       <AttachmentPrimitive.Name />
     </AttachmentPrimitive.Root>
@@ -268,33 +96,43 @@ const USER_MESSAGE_ATTACHMENT_COMPONENTS = {
   Attachment: MessageAttachmentPreview,
 };
 
-const UserMessageTextPart: React.FC<TextMessagePartProps> = ({ text }) => (
-  <span>{text}</span>
-);
+const UserMessageTextPart: React.FC<TextMessagePartProps> = ({ text }) => <span>{text}</span>;
 
 const USER_MESSAGE_PARTS_COMPONENTS = {
   Text: UserMessageTextPart,
 };
 
-const COMPOSER_ATTACHMENT_COMPONENTS = {
-  Attachment: UserAttachmentChip,
-};
+function MessageBranches() {
+  return (
+    <BranchPickerPrimitive.Root
+      hideWhenSingleBranch
+      className="inline-flex items-center gap-1 rounded-md border z-border bg-[var(--bg-surface)] px-1.5 mr-1"
+    >
+      <BranchPickerPrimitive.Previous aria-label="上一分支" className="px-2 disabled:opacity-30">
+        ‹
+      </BranchPickerPrimitive.Previous>
+      <span className="font-mono-num text-[11px]">
+        <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
+      </span>
+      <BranchPickerPrimitive.Next aria-label="下一分支" className="px-2 disabled:opacity-30">
+        ›
+      </BranchPickerPrimitive.Next>
+    </BranchPickerPrimitive.Root>
+  );
+}
 
 const UserMessageRow: React.FC = React.memo(() => {
   return (
-    <MessagePrimitive.Root className="group flex w-full max-w-5xl flex-col items-end py-2 mx-auto">
-      <div className="flex flex-col items-end gap-1.5 max-w-[78ch]">
-        <MessagePrimitive.Attachments
-          components={USER_MESSAGE_ATTACHMENT_COMPONENTS}
-        />
-        <div className="rounded-2xl rounded-tr-sm border z-border bg-[var(--bg-muted)] z-text px-4 py-2.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words shadow-2xs">
-          <MessagePrimitive.Parts
-            components={USER_MESSAGE_PARTS_COMPONENTS}
-          />
+    <MessagePrimitive.Root className="group flex w-full max-w-[820px] flex-col items-end py-2 mx-auto">
+      <div className="flex flex-col items-end gap-1.5 max-w-[88%]">
+        <MessagePrimitive.Attachments components={USER_MESSAGE_ATTACHMENT_COMPONENTS} />
+        <div className="chat-bubble">
+          <MessagePrimitive.Parts components={USER_MESSAGE_PARTS_COMPONENTS} />
         </div>
       </div>
 
-      <div className="mt-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="chat-actions mt-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+        <MessageBranches />
         <ActionBarPrimitive.Root className="flex items-center gap-1 text-[11px] z-text-muted">
           <ActionBarPrimitive.Copy className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-muted)] hover:z-text cursor-pointer">
             <Copy size={11} />
@@ -312,7 +150,7 @@ const UserMessageRow: React.FC = React.memo(() => {
 
 const EditUserComposer: React.FC = React.memo(() => {
   return (
-    <MessagePrimitive.Root className="flex w-full max-w-5xl flex-col items-end py-2 mx-auto">
+    <MessagePrimitive.Root className="flex w-full max-w-[820px] flex-col items-end py-2 mx-auto">
       <ComposerPrimitive.Root className="w-full max-w-[78ch] rounded-2xl border z-border-strong p-surface p-3 space-y-2.5">
         <ComposerPrimitive.Input
           autoFocus
@@ -347,22 +185,15 @@ interface AssistantMessagePartsContextValue {
   isRunning: boolean;
 }
 
-const AssistantMessagePartsContext =
-  createContext<AssistantMessagePartsContextValue>({
-    themeMode: "dark",
-    showSource: false,
-    isRunning: false,
-  });
+const AssistantMessagePartsContext = createContext<AssistantMessagePartsContextValue>({
+  themeMode: "dark",
+  showSource: false,
+  isRunning: false,
+});
 
 const AssistantTextPart: React.FC<TextMessagePartProps> = (partProps) => {
   const { themeMode, showSource } = useContext(AssistantMessagePartsContext);
-  return (
-    <OpenUITextPart
-      {...partProps}
-      themeMode={themeMode}
-      showSource={showSource}
-    />
-  );
+  return <OpenUITextPart {...partProps} themeMode={themeMode} showSource={showSource} />;
 };
 
 const AssistantEmptyPart: React.FC = () => {
@@ -376,23 +207,10 @@ const AssistantEmptyPart: React.FC = () => {
   );
 };
 
-const AssistantToolFallbackPart: React.FC<ToolCallMessagePartProps> = ({
-  toolName,
-  status,
-}) => (
+const AssistantToolFallbackPart: React.FC<ToolCallMessagePartProps> = ({ toolName, status }) => (
   <div className="my-1 inline-flex items-center gap-2 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1 text-xs z-text-sec">
-    <span
-      className={`h-1.5 w-1.5 rounded-full ${
-        status.type === "running"
-          ? "animate-ping bg-sky-500"
-          : "bg-emerald-500"
-      }`}
-    />
-    <span>
-      {status.type === "running"
-        ? `正在检索数据 (${toolName})...`
-        : `数据已就绪 (${toolName})`}
-    </span>
+    <span className={`h-1.5 w-1.5 rounded-full ${status.type === "running" ? "animate-ping bg-sky-500" : "bg-emerald-500"}`} />
+    <span>{status.type === "running" ? `正在检索数据 (${toolName})...` : `数据已就绪 (${toolName})`}</span>
   </div>
 );
 
@@ -411,57 +229,52 @@ const AssistantMessageRow: React.FC = React.memo(() => {
   const isLast = useAuiState((s) => s.message.isLast);
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
 
   const isRunning = msg.status?.type === "running";
   const partsContextValue = useMemo<AssistantMessagePartsContextValue>(
     () => ({ themeMode, showSource, isRunning }),
-    [themeMode, showSource, isRunning]
+    [themeMode, showSource, isRunning],
   );
-  const customMeta = ((msg.metadata as { custom?: ChatMessageCustomMeta } | undefined)
-    ?.custom || {}) as ChatMessageCustomMeta;
+  const customMeta = ((msg.metadata as { custom?: ChatMessageCustomMeta } | undefined)?.custom || {}) as ChatMessageCustomMeta;
 
   const plainText = msg.content
     .filter((p): p is { type: "text"; text: string } => p.type === "text")
     .map((p) => p.text)
     .join("\n");
 
-  const hasOpenUI =
-    Boolean(customMeta.openuiMode) ||
-    plainText.includes("```openui") ||
-    /^\s*root\s*=\s*[A-Z]/m.test(plainText);
+  const hasOpenUI = containsOpenUIDSL(plainText);
+  const errorOnly = msg.status?.type === "incomplete" && msg.status.reason === "error" && msg.status.error === plainText;
 
   const formattedTime = formatDuration(customMeta.latencyMs);
 
   const handleCopy = async () => {
     try {
+      setCopyFailed(false);
       await navigator.clipboard.writeText(plainText);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore
+      setCopyFailed(true);
     }
   };
 
   return (
-    <MessagePrimitive.Root className="group flex w-full max-w-5xl flex-col py-2.5 mx-auto">
-      {/* 去套娃布局：助手消息采用无框流式正文 + 独立 OpenUI 画板卡片 */}
+    <MessagePrimitive.Root className="group flex w-full max-w-[820px] flex-col py-2.5 mx-auto">
       <div className="w-full space-y-2.5">
         <div className="flex items-center justify-between gap-2 text-[11px] z-text-muted">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border z-border bg-[var(--bg-surface)] z-text shadow-2xs">
-              <Bot size={12} className={isRunning ? "animate-pulse" : ""} />
+            <span className="chat-avatar">
+              <Bot size={16} className={isRunning ? "animate-pulse" : ""} />
             </span>
-            <span className="break-all font-mono font-medium z-text-sec">
-              {customMeta.model || "Copilot"}{customMeta.provider && " · " + customMeta.provider}
+            <span className="break-all text-[13px] font-medium z-text-sec">
+              {customMeta.model || "Copilot"}
+              {customMeta.provider && " · " + customMeta.provider}
             </span>
             {customMeta.isOfflineFallback && (
-              <span className="rounded-md border z-pill-warn px-1.5 py-0.5 text-[10px] font-medium">
-                离线诊断兜底
-              </span>
+              <span className="rounded-md border z-pill-warn px-1.5 py-0.5 text-[10px] font-medium">离线诊断兜底</span>
             )}
-            {formattedTime && (
-              <span className="font-mono-num opacity-75">· {formattedTime}</span>
-            )}
+            {formattedTime && <span className="font-mono-num opacity-75">· {formattedTime}</span>}
           </div>
           {isRunning && (
             <span className="inline-flex items-center gap-1.5 text-[11px] z-text-sec">
@@ -471,58 +284,46 @@ const AssistantMessageRow: React.FC = React.memo(() => {
           )}
         </div>
 
-        <div className="pl-7 space-y-2.5">
-          <AssistantMessagePartsContext.Provider value={partsContextValue}>
-            <MessagePrimitive.Parts
-              components={ASSISTANT_MESSAGE_PARTS_COMPONENTS}
-            />
-          </AssistantMessagePartsContext.Provider>
+        <div className="sm:pl-9 space-y-2.5">
+          {!errorOnly && (
+            <AssistantMessagePartsContext.Provider value={partsContextValue}>
+              <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS_COMPONENTS} />
+            </AssistantMessagePartsContext.Provider>
+          )}
+          {copyFailed && (
+            <p role="alert" className="text-xs z-text-sec">
+              无法写入剪贴板，请选中文本复制。
+            </p>
+          )}
 
+          {msg.status?.type === "incomplete" && msg.status.reason !== "error" && (
+            <p className="text-xs z-text-sec">已停止生成，可以重试或换模型。</p>
+          )}
           {msg.status?.type === "incomplete" && msg.status.reason === "error" && (
             <div className="max-w-[78ch] rounded-xl border z-pill-danger px-3 py-2 text-xs">
               请求执行中断：
-              {typeof msg.status.error === "string"
-                ? msg.status.error
-                : "上游响应异常，可点击下方重试或切换模型"}
+              {typeof msg.status.error === "string" ? msg.status.error : "上游响应异常，可点击下方重试或切换模型"}
             </div>
           )}
 
-          {/* 末条消息常驻操作栏，历史消息悬停静默显现 */}
           <div
-            className={`flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] z-text-muted transition-opacity ${
-              isLast
-                ? "opacity-100"
-                : "opacity-0 group-hover:opacity-100"
+            className={`chat-actions flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] z-text-muted transition-opacity ${
+              isLast ? "opacity-100" : "opacity-0 group-hover:opacity-100"
             }`}
           >
             <div className="flex flex-wrap items-center gap-1">
-              <BranchPickerPrimitive.Root
-                hideWhenSingleBranch
-                className="inline-flex items-center gap-1 rounded-md border z-border bg-[var(--bg-surface)] px-1.5 py-0.5 mr-1"
-              >
-                <BranchPickerPrimitive.Previous className="px-1 hover:z-text disabled:opacity-30 cursor-pointer">
-                  ‹
-                </BranchPickerPrimitive.Previous>
-                <span className="font-mono-num text-[11px]">
-                  <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
-                </span>
-                <BranchPickerPrimitive.Next className="px-1 hover:z-text disabled:opacity-30 cursor-pointer">
-                  ›
-                </BranchPickerPrimitive.Next>
-              </BranchPickerPrimitive.Root>
-
+              <MessageBranches />
               <button
                 type="button"
                 onClick={handleCopy}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
+                disabled={!plainText}
                 title="复制全文"
               >
                 {copied ? (
                   <>
                     <Check size={12} className="text-emerald-500" />
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                      已复制
-                    </span>
+                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">已复制</span>
                   </>
                 ) : (
                   <>
@@ -534,26 +335,45 @@ const AssistantMessageRow: React.FC = React.memo(() => {
 
               {!isRunning && (
                 <>
-                  <button type="button" className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
-                    onClick={() => aui.message().reload({ runConfig: { custom: {
-                      overrideChoice: customMeta.retryChoice || (customMeta.model && !customMeta.isOfflineFallback
-                        ? { id: customMeta.model, provider: customMeta.provider } : undefined),
-                      retryToken: customMeta.onceToken,
-                    } } })}>
-                    <RefreshCw size={12} />重试
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
+                    onClick={() =>
+                      aui.message().reload({
+                        runConfig: {
+                          custom: {
+                            overrideChoice:
+                              customMeta.retryChoice ||
+                              (customMeta.model && !customMeta.isOfflineFallback
+                                ? { id: customMeta.model, provider: customMeta.provider }
+                                : undefined),
+                            retryToken: customMeta.onceToken,
+                          },
+                        },
+                      })
+                    }
+                  >
+                    <RefreshCw size={12} />
+                    重试
                   </button>
-                  <button type="button" className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
-                    onClick={e => openPicker({
-                      anchor: e.currentTarget,
-                      retryImages: hasChatFiles(aui.thread().getState().messages.slice(0, msg.index)),
-                      retry: choice => aui.message().reload({ runConfig: { custom: { overrideChoice: choice } } }),
-                    })}>
-                    换模型<ChevronDown size={11} />
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
+                    onClick={(e) =>
+                      openPicker({
+                        anchor: e.currentTarget,
+                        retryImages: hasChatFiles(aui.thread().getState().messages.slice(0, msg.index)),
+                        retry: (choice) => aui.message().reload({ runConfig: { custom: { overrideChoice: choice } } }),
+                      })
+                    }
+                  >
+                    换模型
+                    <ChevronDown size={11} />
                   </button>
                 </>
               )}
 
-              {!isRunning && plainText.trim().length > 0 && (
+              {!isRunning && !errorOnly && plainText.trim().length > 0 && (
                 <>
                   <QuickSaveAssetButton
                     label="收藏"
@@ -576,9 +396,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
                     onClick={() =>
                       dispatchDramaCanvas({
                         type: "script",
-                        title:
-                          plainText.trim().split("\n")[0].slice(0, 22) ||
-                          "对话工坊剧本",
+                        title: plainText.trim().split("\n")[0].slice(0, 22) || "对话工坊剧本",
                         text: plainText,
                         sourceView: "chat",
                       })
@@ -616,72 +434,34 @@ const THREAD_MESSAGE_COMPONENTS = {
   AssistantMessage: AssistantMessageRow,
 };
 
-const selectSlashQuery = (s: { composer: { text: string } }): string => {
-  const trimmed = s.composer.text.trim();
-  if (!trimmed.startsWith("/") || trimmed.includes(" ")) return "";
-  return trimmed.toLowerCase();
-};
-
-// 点击发送与 Enter 都经过表单校验，输入就绪状态仅由按钮订阅。
-function ChatSendButton(props: React.ButtonHTMLAttributes<HTMLButtonElement>) {
-  const canSend = useAuiState(s => s.composer.canSend);
-  return <button type="submit" disabled={!canSend} {...props} />;
+function useNarrowScreen() {
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 960px)").matches);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 960px)");
+    const update = () => setNarrow(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return narrow;
 }
 
-const selectThreadNotRunning = (s: { thread: { isRunning: boolean } }): boolean =>
-  !s.thread.isRunning;
-
-const selectThreadRunning = (s: { thread: { isRunning: boolean } }): boolean =>
-  s.thread.isRunning;
-
-const SlashCommandPopover: React.FC = React.memo(() => {
-  const aui = useAui();
-  const slashQuery = useAuiState(selectSlashQuery);
-
-  const filteredSlashSkills = useMemo(() => {
-    if (!slashQuery) return [];
-    return SLASH_SKILLS.filter((s) => s.command.startsWith(slashQuery));
-  }, [slashQuery]);
-
-  if (filteredSlashSkills.length === 0) return null;
-
+function ContextUsage({ limit }: { limit?: number }) {
+  const count = useAuiState((s) => s.thread.messages.length);
+  const tokens = useAuiState((s) => s.thread.messages.at(-1)?.metadata?.custom?.promptTokens);
   return (
-    <div className="absolute bottom-full left-0 right-0 mb-2 z-20 rounded-xl border z-border p-surface p-1.5 space-y-0.5">
-      {filteredSlashSkills.map((sk) => {
-        const Icon = sk.icon;
-        return (
-          <button
-            key={sk.command}
-            type="button"
-            onClick={() => {
-              if (sk.command === "/clear") {
-                aui.composer().setText("");
-                aui.threads().switchToNewThread();
-              } else {
-                aui.composer().setText(sk.defaultPrompt);
-              }
-            }}
-            className="w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-surface-hover)] transition cursor-pointer"
-          >
-            <Icon size={14} className="z-text-sec shrink-0" />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-xs font-medium z-text">
-                <span className="font-mono">{sk.command}</span>
-                <span>{sk.label}</span>
-              </div>
-              <div className="text-[11px] z-text-muted truncate">
-                {sk.description}
-              </div>
-            </div>
-          </button>
-        );
-      })}
+    <div className="space-y-1">
+      <p>当前分支共 {count} 条消息</p>
+      {typeof tokens === "number" && tokens > 0 && <p>上次请求输入 {tokens.toLocaleString()} tokens</p>}
+      {!!limit && limit > 0 && <p>所选模型上下文上限 {limit.toLocaleString()} tokens</p>}
     </div>
   );
-});
+}
+
+const assetTypes: UserAsset["type"][] = ["prompt", "image", "character", "scene", "prop", "text", "file"];
 
 interface ChatWorkspaceInnerProps {
   themeMode: "light" | "dark";
+  historyErrors: Set<string>;
   config: ChatRuntimeConfig;
   onUpdateConfig: (updater: (prev: ChatRuntimeConfig) => ChatRuntimeConfig) => void;
   customModels: string[];
@@ -694,57 +474,133 @@ interface ChatWorkspaceInnerProps {
 const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   themeMode,
   config: base,
+  historyErrors,
   onUpdateConfig,
-  customModels, media, runtimeConfig, catalogState, refresh,
+  customModels,
+  media,
+  runtimeConfig,
+  catalogState,
+  refresh,
 }) => {
   const aui = useAui();
 
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const root = useRef<HTMLDivElement>(null);
+  const narrow = useNarrowScreen();
+  const [drawer, setDrawer] = useState(false);
+  const threadId = useAuiState((s) => s.threadListItem.id);
+  const remoteId = useAuiState((s) => s.threadListItem.remoteId);
+  const title = useAuiState((s) => s.threadListItem.title) || "新对话";
+  const failed = !!remoteId && historyErrors.has(remoteId);
+  const loadingHistory = useAuiState((s) => s.thread.isLoading);
+  const switchingFailed = useAuiState((s) => !!s.threads.switchError);
+  const [notice, setNotice] = useState("");
+  const [details, setDetails] = useState(false);
+  const [agentMenu, setAgentMenu] = useState(false);
+  const [searchMode, setSearchMode] = useState<"search" | "reference">();
+  const [activity, setActivity] = useState(new Map<string, Date>());
+  useEffect(
+    () =>
+      aui.on({ scope: "*", event: "thread.runStart" }, ({ threadId }) => {
+        const now = new Date();
+        setActivity((prev) => new Map(prev).set(threadId, now));
+      }),
+    [aui],
+  );
+
+  // 资产库传来的系统提示只影响目标会话。切换到自带提示的 Agent 时保留原选择。
+  const [prompts, setPrompts] = useState(new Map<string, UserAsset>());
+  const prompt = prompts.get(threadId);
+  const scoped = useMemo(
+    () => (prompt ? { ...base, systemPrompt: prompt.content || prompt.description } : base),
+    [base, prompt],
+  );
   const [presets, setPresets] = useState<ServerChatPreset[]>();
-  const { config, choice, conflict, policy, activePresetId, activePreset, picker, setPicker, change,
-    selectPreset: handleSelectPreset, choose, temporary, once, saveError } =
-    useChatSelection(base, runtimeConfig, presets, customModels, media);
+  const {
+    config,
+    choice,
+    conflict,
+    policy,
+    activePresetId,
+    activePreset,
+    picker,
+    setPicker,
+    change,
+    selectPreset: handleSelectPreset,
+    choose,
+    temporary,
+    once,
+    saveError,
+  } = useChatSelection(scoped, runtimeConfig, presets, customModels, media);
   const [showPresetModal, setShowPresetModal] = useState(false);
+  const [presetError, setPresetError] = useState("");
+  const [saving, setSaving] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetPrompt, setNewPresetPrompt] = useState("");
-  const [showApiKeyBar, setShowApiKeyBar] = useState(false);
-
-  const [showSearchModal, setShowSearchModal] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<ServerSearchHit[]>([]);
-  const [searching, setSearching] = useState(false);
-
-  const [pendingRemix, setPendingRemix] = useState<PendingChatRemix | null>(null);
-  const [remixMode, setRemixMode] = useState<"edit" | "chat">("edit");
   const [vaultPickerOpen, setVaultPickerOpen] = useState(false);
+  const [remixes, setRemixes] = useState(new Map<string, PendingChatRemix>());
+  const pendingRemix = remixes.get(threadId);
+  const setRemix = useCallback(
+    (value?: PendingChatRemix) => {
+      setRemixes((prev) => {
+        const next = new Map(prev);
+        if (value) next.set(threadId, value);
+        else next.delete(threadId);
+        return next;
+      });
+    },
+    [threadId],
+  );
+  const { organization } = policy.prefs;
+  const sidebarOpen = narrow ? drawer : !organization.collapsed;
+  const model = checkSelection(policy, choice);
 
-  const applyUserAssetToChat = React.useCallback(
+  function selectAgent(id: string) {
+    handleSelectPreset(id);
+    if (id)
+      change((p) => ({
+        ...p,
+        organization: {
+          ...p.organization,
+          recentAgents: [id, ...p.organization.recentAgents.filter((v) => v !== id)].slice(0, 4),
+        },
+      }));
+    setAgentMenu(false);
+  }
+
+  const cite = useCallback(
+    (kind: string, name: string, text: string) => {
+      const attachment = textReference(kind, name, text);
+      if (!attachment) {
+        setNotice("此项没有可引用的文字");
+        return;
+      }
+      void aui
+        .composer()
+        .addAttachment(attachment)
+        .catch(() => setNotice("添加引用失败，请重试"));
+    },
+    [aui],
+  );
+
+  const applyUserAssetToChat = useCallback(
     (asset: UserAsset) => {
-      if (asset.type === "prompt" && asset.sub_type === "chat_system") {
-        onUpdateConfig((prev) => ({
-          ...prev,
-          systemPrompt: asset.content || asset.description || prev.systemPrompt,
-        }));
-        return;
-      }
-      if (asset.type === "image" && asset.url) {
-        setPendingRemix({
-          id: asset.id,
-          imageUrl: asset.url,
-          prompt: asset.content || asset.title,
-        });
-        setRemixMode("chat");
-        if (asset.content) {
-          aui.composer().setText(asset.content);
-        }
-        return;
-      }
-      const textVal = (asset.content || asset.description || "").trim();
-      if (textVal) {
-        aui.composer().setText(textVal);
+      if (asset.type === "prompt" && asset.sub_type === "chat_system" && (asset.content || asset.description)) {
+        setPrompts((prev) => new Map(prev).set(threadId, asset));
+      } else if (asset.type === "image" && asset.url) {
+        void aui
+          .composer()
+          .addAttachment({
+            type: "image",
+            contentType: asset.mime_type || "image/*",
+            name: asset.title || "参考图",
+            content: [{ type: "image", image: asset.url }],
+          })
+          .catch(() => setNotice("添加图片失败，请重试"));
+      } else {
+        cite("资产", asset.title, asset.content || asset.description || "");
       }
     },
-    [aui, onUpdateConfig]
+    [aui, cite, threadId],
   );
 
   useEffect(() => {
@@ -771,68 +627,83 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
   useEffect(() => {
     const initial = consumePendingChatRemix();
-    if (initial) {
-      setPendingRemix(initial);
-      setRemixMode("edit");
-    }
+    if (initial) setRemix(initial);
     const onRemix = (e: Event) => {
       const detail = (e as CustomEvent<PendingChatRemix>).detail;
-      if (detail) {
-        setPendingRemix(detail);
-        setRemixMode("edit");
-      }
+      consumePendingChatRemix();
+      if (detail) setRemix(detail);
     };
     window.addEventListener(CHAT_REMIX_EVENT, onRemix);
     return () => window.removeEventListener(CHAT_REMIX_EVENT, onRemix);
-  }, []);
+  }, [setRemix]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (vaultPickerOpen && e.key === "Escape" && !e.isComposing) {
+        setVaultPickerOpen(false);
+        return;
+      }
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        !root.current?.getClientRects().length ||
+        document.querySelector("dialog[open]") ||
+        vaultPickerOpen
+      )
+        return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && e.shiftKey) {
         e.preventDefault();
-        setShowSearchModal(true);
+        setSearchMode("search");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [vaultPickerOpen]);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const resize = () => {
+      const node = root.current;
+      if (!node || !viewport) return;
+      const height = viewport.height + viewport.offsetTop - node.getBoundingClientRect().top;
+      node.style.maxHeight = narrow && viewport.scale === 1 && height > 0 ? height + "px" : "";
+    };
+    resize();
+    viewport?.addEventListener("resize", resize);
+    viewport?.addEventListener("scroll", resize);
+    return () => {
+      viewport?.removeEventListener("resize", resize);
+      viewport?.removeEventListener("scroll", resize);
+    };
+  }, [narrow]);
+
+  useEffect(() => {
+    // 主路由会保留 Chat 组件，切走时主动退出浏览器顶层弹窗。
+    const closeOverlays = () => {
+      if (location.hash.startsWith("#/chat")) return;
+      setPicker(undefined);
+      setSearchMode(undefined);
+      setDrawer(false);
+      setAgentMenu(false);
+      setShowPresetModal(false);
+      setVaultPickerOpen(false);
+      setDetails(false);
+    };
+    window.addEventListener("hashchange", closeOverlays);
+    return () => window.removeEventListener("hashchange", closeOverlays);
+  }, [setPicker]);
 
   React.useLayoutEffect(() => {
     aui.composer().setRunConfig({
-      custom: { snapshot: () => config, remixImageUrl: pendingRemix?.imageUrl, remixMode },
+      custom: { snapshot: () => config, remixImageUrl: pendingRemix?.imageUrl, remixMode: "edit" },
     });
-  }, [aui, config, pendingRemix, remixMode]);
-
-  useEffect(() => {
-    if (!showSearchModal) return;
-    const q = searchQuery.trim();
-    if (!q) {
-      setSearchHits([]);
-      return;
-    }
-    let cancelled = false;
-    setSearching(true);
-    const timer = window.setTimeout(() => {
-      searchServerChat(q, 20)
-        .then((res) => {
-          if (!cancelled) setSearchHits(res.hits || []);
-        })
-        .catch(() => {
-          if (!cancelled) setSearchHits([]);
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 220);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [searchQuery, showSearchModal]);
+  }, [aui, config, pendingRemix, threadId]);
 
   const handleSaveCustomPreset = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPresetName.trim() || !newPresetPrompt.trim()) return;
+    if (saving || !newPresetName.trim() || !newPresetPrompt.trim()) return;
+    setPresetError("");
+    setSaving(true);
     try {
       const saved = await saveServerChatPreset({
         name: newPresetName.trim(),
@@ -841,17 +712,27 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       });
       // 旧预设接口只保存模型 ID，供应商 auto 的固定语义随工作空间偏好保留。
       if (config.model === "auto" && config.provider) {
-        change(p => ({ ...p, agents: { ...p.agents, [saved.id]: {
-          images: false, tools: false, autoProvider: config.provider,
-        } } }));
+        change((p) => ({
+          ...p,
+          agents: {
+            ...p.agents,
+            [saved.id]: {
+              images: false,
+              tools: false,
+              autoProvider: config.provider,
+            },
+          },
+        }));
       }
       setPresets((prev) => [...(prev || []), saved]);
-      handleSelectPreset(saved.id);
+      if (threadId === aui.threadListItem().getState().id) selectAgent(saved.id);
       setNewPresetName("");
       setNewPresetPrompt("");
       setShowPresetModal(false);
     } catch {
-      // ignore
+      setPresetError("保存 Agent 失败，请重试");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -860,483 +741,428 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
-        const conversations = Array.isArray(parsed)
-          ? parsed
-          : parsed.conversations || [parsed];
+        const conversations = Array.isArray(parsed) ? parsed : parsed.conversations || [parsed];
         await importServerConversations({ conversations });
         await aui.threads().reload();
       } catch {
-        // ignore invalid file
+        setNotice("导入失败，请检查 JSON 会话文件");
       }
     },
-    [aui]
+    [aui],
   );
 
-  const handleCloseMobileSidebar = useCallback(() => {
-    setSidebarOpen(false);
-  }, []);
-
-  const handleOpenSearchModal = useCallback(() => {
-    setShowSearchModal(true);
-  }, []);
-
-  const handleImportJsonFile = useCallback(
-    (file: File) => {
-      void handleImportJson(file);
-    },
-    [handleImportJson]
+  const sidebar = (
+    <ThreadSidebar
+      activity={activity}
+      organization={organization}
+      change={change}
+      presets={presets}
+      selectAgent={selectAgent}
+      dismiss={() => setDrawer(false)}
+      importJson={handleImportJson}
+      search={() => {
+        setDrawer(false);
+        setSearchMode("search");
+      }}
+    />
   );
-
-  const handleQuickPrompt = (prompt: string) => {
-    if (!prompt.trim()) return;
-    if (prompt.trim() === "/clear") {
-      aui.threads().switchToNewThread();
-      return;
-    }
-    if (prompt.endsWith(" ")) {
-      aui.composer().setText(prompt);
-      return;
-    }
-    if (conflict && !isImageCommand(prompt)) {
-      if (!aui.composer().getState().text) aui.composer().setText(prompt);
-      return;
-    }
-    aui.thread().append({
-      role: "user",
-      content: [{ type: "text", text: prompt }],
-    });
-  };
 
   // 目录刷新、收藏和临时选模不改变消息上下文，避免逐条渲染历史记录。
   const messageViewContextValue = useMemo(() => ({ themeMode, openPicker: setPicker }), [themeMode, setPicker]);
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
-      <ThreadSidebar
-        open={sidebarOpen}
-        onCloseMobile={handleCloseMobileSidebar}
-        onOpenSearch={handleOpenSearchModal}
-        onImportJson={handleImportJsonFile}
-      />
-
-      <main className="flex flex-1 flex-col min-w-0 h-full bg-[var(--bg-canvas)] relative">
-        {/* 统一极简顶栏 */}
-        <header className="h-11 shrink-0 flex items-center justify-between gap-2 p-topbar px-3">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((v) => !v)}
-              className="h-7.5 w-7.5 inline-flex items-center justify-center rounded-lg border z-border z-surface z-ghost-btn z-text-sec cursor-pointer"
-              title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
-            >
-              <PanelLeftOpen size={13} />
-            </button>
-
-            <ModelTrigger choice={choice} policy={policy} once={once} open={anchor => setPicker({ anchor })} />
-
-            <select
-              value={activePresetId}
-              onChange={(e) => handleSelectPreset(e.target.value)}
-              className="h-7.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 text-xs z-text-sec outline-none min-w-12 max-w-[70px] sm:max-w-[165px] cursor-pointer"
-              title="选择角色预设"
-            >
-              <option value="">默认 OpenUI Copilot</option>
-              {activePresetId && !activePreset && <option value={activePresetId}>预设不可用</option>}
-              {presets?.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setShowPresetModal(true)}
-              className="h-7.5 inline-flex items-center gap-1 rounded-lg border z-border z-surface z-ghost-btn px-2 text-[11px] z-text-sec cursor-pointer"
-              title="新建/管理角色预设"
-            >
-              <Plus size={11} />
-              <span className="hidden sm:inline">预设</span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateConfig((prev) => ({ ...prev, openuiMode: !prev.openuiMode }))
-              }
-              className={`h-7.5 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition cursor-pointer ${
-                config.openuiMode
-                  ? "z-pill-success"
-                  : "z-border z-surface z-text-muted hover:bg-[var(--bg-muted)]"
-              }`}
-              title="开启后优先注入 X-OpenUI-Lang: true 生成交互看板"
-            >
-              <Sparkles size={12} />
-              <span className="hidden sm:inline">OpenUI 看板</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowApiKeyBar((v) => !v)}
-              className={`h-7.5 w-7.5 inline-flex items-center justify-center rounded-lg border transition cursor-pointer ${
-                config.apiKey
-                  ? "z-pill-info"
-                  : "z-border z-surface z-ghost-btn z-text-muted"
-              }`}
-              title="可选 Bearer API Key"
-            >
-              <KeyRound size={13} />
-            </button>
-          </div>
+    <div ref={root} className="chat-studio">
+      {sidebarOpen &&
+        (narrow ? (
+          <ChatDialog title="会话" variant="drawer" close={() => setDrawer(false)}>
+            {sidebar}
+          </ChatDialog>
+        ) : (
+          sidebar
+        ))}
+      <main className="flex flex-1 flex-col min-w-0 h-full relative">
+        <header className="chat-header">
+          <button
+            className="chat-icon"
+            aria-expanded={sidebarOpen}
+            onClick={() =>
+              narrow
+                ? setDrawer(!drawer)
+                : change((p) => ({ ...p, organization: { ...p.organization, collapsed: sidebarOpen } }))
+            }
+            title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+          >
+            {sidebarOpen ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
+          </button>
+          <h1 className="flex-1 truncate font-medium" title={title}>
+            {title}
+          </h1>
+          {!sidebarOpen && (
+            <>
+              <button className="chat-icon" aria-label="搜索会话" onClick={() => setSearchMode("search")}>
+                <Search size={16} />
+              </button>
+              <button className="chat-icon" aria-label="新对话" onClick={() => aui.threads().switchToNewThread()}>
+                <SquarePen size={16} />
+              </button>
+            </>
+          )}
+          <button className="chat-icon" aria-label="对话详情" title="对话详情" onClick={() => setDetails(true)}>
+            <Info size={17} />
+          </button>
         </header>
 
-        {picker && <ChatModelPicker choice={choice} policy={policy} change={change} temporary={temporary}
-          {...catalogState} refresh={refresh} anchor={picker.anchor} once={once} retry={!!picker.retry}
-          agent={activePreset && !activePreset.is_builtin ? activePreset.id : undefined}
-          close={() => setPicker(undefined)} choose={choose} />}
+        {picker && (
+          <ChatModelPicker
+            choice={choice}
+            policy={policy}
+            change={change}
+            temporary={temporary}
+            {...catalogState}
+            refresh={refresh}
+            anchor={picker.anchor}
+            once={once}
+            retry={!!picker.retry}
+            agent={activePreset && !activePreset.is_builtin ? activePreset.id : undefined}
+            close={() => setPicker(undefined)}
+            choose={choose}
+          />
+        )}
 
         {(saveError || conflict || catalogState.error) && (
-          <div role="status" className="flex flex-wrap items-center gap-2 border-b z-border px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 border-b z-border px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400"
+          >
             {saveError || catalogState.error || conflict}
-            <button className="underline" onClick={e => setPicker({ anchor: e.currentTarget })}>选择模型</button>
-            {catalogState.error && <button className="underline" onClick={refresh}>重试</button>}
+            <button className="underline" onClick={(e) => setPicker({ anchor: e.currentTarget })}>
+              选择模型
+            </button>
+            {catalogState.error && (
+              <button className="underline" onClick={refresh}>
+                重试
+              </button>
+            )}
           </div>
         )}
-        {showApiKeyBar && (
-          <div className="flex items-center gap-2 border-b z-border bg-[var(--bg-surface)] px-4 py-1.5 text-xs">
-            <span className="z-text-sec shrink-0">Gateway Bearer Key (可选):</span>
-            <input
-              type="password"
-              value={config.apiKey || ""}
-              onChange={(e) =>
-                onUpdateConfig((prev) => ({ ...prev, apiKey: e.target.value, catalog: [], availableChatModels: [] }))
-              }
-              placeholder="若服务端配置了 AUTHORIZATION，可在此填入密钥"
-              className="flex-1 rounded-md border z-border bg-[var(--bg-input)] px-2.5 py-1 text-xs z-text outline-none"
-            />
+        {(notice || switchingFailed) && (
+          <div className="chat-warning" role="alert">
+            {notice || "会话打开失败，请从列表重新选择"}
+            {notice && (
+              <button className="chat-icon" aria-label="关闭通知" onClick={() => setNotice("")}>
+                <X size={14} />
+              </button>
+            )}
           </div>
         )}
-
-        {/* 主消息流视口 */}
         <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0 relative">
-          <ThreadPrimitive.Viewport className="flex-1 overflow-y-auto px-4 sm:px-8 pt-5 pb-6 space-y-1">
-            <ThreadPrimitive.Empty>
-              <div className="mx-auto max-w-4xl py-8 space-y-5">
-                <div className="rounded-2xl p-card p-6 space-y-4">
-                  <div className="flex items-center gap-3">
-                    <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl border z-border bg-[var(--bg-canvas)] z-text shadow-2xs">
-                      <Sparkles size={17} />
-                    </span>
-                    <div>
-                      <h2 className="text-sm font-semibold z-text">
-                        AI-Web-Free Copilot · 分支工作台与 OpenUI
-                      </h2>
-                      <p className="text-xs z-text-muted mt-0.5">
-                        支持分支时间旅行、历史编辑分叉、CSV/JSON/截图上传生成交互看板与实时号池自愈
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {STARTER_PROMPTS.map((sp) => {
-                      const Icon = sp.icon;
-                      return (
-                        <button
-                          key={sp.label}
-                          type="button"
-                          onClick={() => handleQuickPrompt(sp.prompt)}
-                          className="flex items-center gap-2.5 rounded-xl p-card p-card-interactive px-3.5 py-3 text-left text-xs font-medium z-text cursor-pointer"
-                        >
-                          <Icon size={14} className="z-text-sec shrink-0" />
-                          <span className="truncate">{sp.label}</span>
-                        </button>
-                      );
-                    })}
+          <ThreadPrimitive.Viewport className="chat-log">
+            {loadingHistory ? (
+              <div className="chat-welcome" role="status">
+                正在加载消息…
+              </div>
+            ) : failed ? (
+              <div className="chat-welcome" role="alert">
+                <h2>历史消息加载失败</h2>
+                <button
+                  className="chat-primary"
+                  onClick={() =>
+                    void aui
+                      .threads()
+                      .reloadMainThread()
+                      .catch(() => setNotice("重新加载失败"))
+                  }
+                >
+                  重新加载
+                </button>
+              </div>
+            ) : (
+              <ThreadPrimitive.Empty>
+                <div className="chat-welcome">
+                  <span className="chat-mark">
+                    <Sparkles size={26} />
+                  </span>
+                  <h2>今天想聊些什么？</h2>
+                  <p>和 {activePreset?.name || "Copilot"} 一起分析问题、整理资料或构思新作品。</p>
+                  <div className="flex items-center gap-2">
+                    <button onClick={() => setVaultPickerOpen(true)}>
+                      <FolderHeart size={15} />
+                      引用资产
+                    </button>
+                    <button onClick={() => setSearchMode("reference")}>
+                      <Search size={15} />
+                      引用历史
+                    </button>
                   </div>
                 </div>
-              </div>
-            </ThreadPrimitive.Empty>
+              </ThreadPrimitive.Empty>
+            )}
 
             <ChatMessageViewContext.Provider value={messageViewContextValue}>
-              <ThreadPrimitive.Messages
-                components={THREAD_MESSAGE_COMPONENTS}
-              />
+              <ThreadPrimitive.Messages components={THREAD_MESSAGE_COMPONENTS} />
             </ChatMessageViewContext.Provider>
 
-            <ThreadPrimitive.ScrollToBottom className="sticky bottom-3 mx-auto flex items-center justify-center rounded-full border z-border p-surface px-3 py-1 text-xs z-text-sec hover:z-text cursor-pointer">
-              ↓ 回到最新
-            </ThreadPrimitive.ScrollToBottom>
+            <ThreadPrimitive.ScrollToBottom className="chat-bottom disabled:hidden">↓ 回到最新</ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Viewport>
 
-          {/* 悬浮输入坞 (Floating Composer Dock) */}
-          <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/95 to-transparent px-4 sm:px-8 pt-2 pb-3.5">
-            <div className="mx-auto max-w-4xl space-y-2 relative">
-              {pendingRemix && (
-                <div className="flex items-center justify-between gap-2 rounded-xl border z-pill-info px-3 py-2 text-xs">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <img
-                      src={pendingRemix.imageUrl}
-                      alt="Remix 参考图"
-                      className="h-9 w-9 rounded-lg object-cover border z-border shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium z-text truncate">
-                        已挂载参考图 ({pendingRemix.model || "image"})
-                      </div>
-                      <div className="text-[11px] z-text-muted truncate">
-                        {pendingRemix.prompt || "输入修改指令即可直接重绘或对话"}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRemixMode((m) => (m === "edit" ? "chat" : "edit"))
-                      }
-                      className="rounded-lg border z-border bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium z-text cursor-pointer"
-                    >
-                      {remixMode === "edit" ? "模式: 修图重绘" : "模式: 带图对话"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPendingRemix(null)}
-                      className="p-1 rounded hover:bg-[var(--bg-muted)] z-text-muted cursor-pointer"
-                    >
-                      <X size={13} />
-                    </button>
-                  </div>
+          {!failed && (
+            <div className="chat-dock">
+              {prompt && (
+                <div className="chat-remix">
+                  <span className="truncate flex-1">
+                    系统提示 · {prompt.title}
+                    {activePreset?.system_prompt && "（当前 Agent 已覆盖）"}
+                  </span>
+                  <button
+                    className="chat-icon"
+                    aria-label="移除系统提示"
+                    onClick={() =>
+                      setPrompts((prev) => {
+                        const next = new Map(prev);
+                        next.delete(threadId);
+                        return next;
+                      })
+                    }
+                  >
+                    <X size={15} />
+                  </button>
                 </div>
               )}
-
-              <SlashCommandPopover />
-
-              <ComposerPrimitive.AttachmentDropzone className="rounded-2xl">
-                <ComposerPrimitive.Root
-                  onSubmit={e => {
-                    const text = aui.composer().getState().text.trim();
-                    if (conflict && !(pendingRemix && remixMode === "edit" && !text.startsWith("/")) &&
-                        !isImageCommand(text) && !/^\/(crawl|voice|crawl-voice)\b/i.test(text)) {
-                      e.preventDefault();
-                      return;
-                    }
-                    if (pendingRemix) {
-                      window.setTimeout(() => setPendingRemix(null), 150);
-                    }
-                  }}
-                  className="flex flex-col gap-2 rounded-2xl p-surface p-3 focus-within:border-[var(--hairline-strong)] transition"
-                >
-                  <div className="flex flex-wrap gap-1.5 empty:hidden">
-                    <ComposerPrimitive.Attachments
-                      components={COMPOSER_ATTACHMENT_COMPONENTS}
-                    />
-                  </div>
-
-                  <ComposerPrimitive.Input
-                    rows={1}
-                    maxRows={6}
-                    placeholder="输入消息，输入 / 呼出技能，或拖拽 CSV / JSON / 截图生成 OpenUI 看板..."
-                    className="w-full resize-none bg-transparent px-1 py-0.5 text-[13.5px] z-text outline-none placeholder:z-text-muted"
-                  />
-
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t z-border">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <ComposerPrimitive.AddAttachment
-                        className="h-7 inline-flex items-center gap-1 rounded-lg border z-border bg-[var(--bg-canvas)] px-2 text-[11px] font-medium z-text-sec hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                        title="上传 CSV / JSON / 代码 / 图片 / PDF"
-                      >
-                        <Paperclip size={12} />
-                        <span>附件</span>
-                      </ComposerPrimitive.AddAttachment>
-                      <button
-                        type="button"
-                        onClick={() => setVaultPickerOpen(true)}
-                        className="h-7 inline-flex items-center gap-1 rounded-lg border z-border bg-[var(--bg-canvas)] px-2 text-[11px] font-medium z-text-sec hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                        title="从收藏与资产库引用提示词、角色设定或参考图"
-                      >
-                        <FolderHeart size={12} className="text-indigo-500" />
-                        <span>资产库</span>
-                      </button>
-                      {QUICK_DOCK_CHIPS.map((chip) => (
-                        <button
-                          key={chip.label}
-                          type="button"
-                          onClick={() => handleQuickPrompt(chip.prompt)}
-                          className="hidden sm:inline-flex h-7 items-center rounded-lg px-2 text-[11px] z-text-muted hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                        >
-                          {chip.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <AuiIf condition={selectThreadNotRunning}>
-                        <ChatSendButton
-                          className="h-7.5 inline-flex items-center gap-1.5 rounded-lg z-primary-btn px-3 text-xs font-medium transition cursor-pointer"
-                        >
-                          <SendHorizontal size={13} />
-                          <span>发送</span>
-                        </ChatSendButton>
-                      </AuiIf>
-                      <AuiIf condition={selectThreadRunning}>
-                        <ComposerPrimitive.Cancel className="h-7.5 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-3 text-xs font-medium transition cursor-pointer">
-                          <Square size={12} />
-                          <span>停止</span>
-                        </ComposerPrimitive.Cancel>
-                      </AuiIf>
-                    </div>
-                  </div>
-                </ComposerPrimitive.Root>
-              </ComposerPrimitive.AttachmentDropzone>
+              {pendingRemix && (
+                <div className="chat-remix">
+                  <img src={pendingRemix.imageUrl} alt="参考图" className="size-9 object-cover rounded" />
+                  <span className="truncate flex-1">修图重绘 · {pendingRemix.prompt}</span>
+                  <button
+                    onClick={() => {
+                      void aui
+                        .composer()
+                        .addAttachment({
+                          type: "image",
+                          contentType: "image/*",
+                          name: "参考图",
+                          content: [{ type: "image", image: pendingRemix.imageUrl }],
+                        })
+                        .then(() => setRemix())
+                        .catch(() => setNotice("添加图片失败"));
+                    }}
+                  >
+                    改为带图对话
+                  </button>
+                  <button className="chat-icon" aria-label="移除参考图" onClick={() => setRemix()}>
+                    <X size={15} />
+                  </button>
+                </div>
+              )}
+              <ChatComposer
+                key={threadId}
+                presets={presets}
+                conflict={conflict}
+                loading={loadingHistory}
+                editingImage={!!pendingRemix}
+                openAssets={() => setVaultPickerOpen(true)}
+                openHistory={() => setSearchMode("reference")}
+                citeAgent={(p) => cite("Agent", p.name, p.description || p.name)}
+                onSend={() => {
+                  if (pendingRemix) setRemix();
+                }}
+                selectors={
+                  <>
+                    <button
+                      type="button"
+                      className="chat-agent"
+                      aria-label="选择 Agent"
+                      title={activePreset?.name || "选择 Agent"}
+                      onClick={() => setAgentMenu(true)}
+                    >
+                      <Bot size={16} />
+                      <span className="truncate">{activePreset?.name || (activePresetId ? "不可用" : "Copilot")}</span>
+                      <ChevronDown size={12} />
+                    </button>
+                    <ModelTrigger choice={choice} policy={policy} once={once} open={(anchor) => setPicker({ anchor })} />
+                  </>
+                }
+              />
+              <div className="chat-source">
+                <span>
+                  {once
+                    ? "仅下一条"
+                    : config.source === "session"
+                      ? "会话设置"
+                      : config.source === "agent"
+                        ? "Agent 默认"
+                        : "全局默认"}
+                  {" · "}
+                  {model.automatic ? "智能路由" : choice.id === "auto" ? "供应商 auto" : "固定模型"}
+                </span>
+                {(once || config.source === "session") && <button onClick={() => choose()}>恢复 Agent 默认</button>}
+                {temporary && <span>偏好仅在本页生效</span>}
+              </div>
             </div>
-          </div>
+          )}
         </ThreadPrimitive.Root>
       </main>
 
-      {/* 全文检索模态框 */}
-      {showSearchModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 backdrop-blur-xs pt-20 p-4"
-          onClick={() => setShowSearchModal(false)}
-        >
-          <div
-            className="w-full max-w-lg rounded-2xl p-surface shadow-2xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 border-b z-border px-3.5 py-2.5">
-              <Search size={15} className="z-text-muted" />
-              <input
-                autoFocus
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索所有历史会话内容..."
-                className="flex-1 bg-transparent text-sm z-text outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setShowSearchModal(false)}
-                className="p-1 rounded hover:bg-[var(--bg-muted)] z-text-muted"
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="max-h-80 overflow-y-auto p-2 space-y-1">
-              {searching ? (
-                <div className="py-6 text-center text-xs z-text-muted">检索中...</div>
-              ) : searchHits.length === 0 ? (
-                <div className="py-6 text-center text-xs z-text-muted">
-                  {searchQuery.trim() ? "未找到匹配的历史消息" : "输入关键词以检索跨会话消息"}
-                </div>
-              ) : (
-                searchHits.map((hit) => (
-                  <button
-                    key={`${hit.conversation_id}-${hit.message_id}`}
-                    type="button"
-                    onClick={() => {
-                      aui.threads().switchToThread(hit.conversation_id);
-                      setShowSearchModal(false);
-                    }}
-                    className="w-full text-left rounded-xl px-3 py-2 hover:bg-[var(--bg-surface-hover)] transition space-y-0.5 cursor-pointer"
-                  >
-                    <div className="flex items-center justify-between text-xs font-medium z-text">
-                      <span className="truncate">{hit.conversation_title}</span>
-                      <span className="text-[10px] z-text-muted shrink-0 ml-2">
-                        {hit.role}
-                      </span>
-                    </div>
-                    <p className="text-[11px] z-text-muted line-clamp-2">{hit.snippet}</p>
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+      {searchMode && (
+        <ThreadSearch
+          close={() => setSearchMode(undefined)}
+          reference={searchMode === "reference" ? (hit) => cite("会话", hit.conversation_title, hit.snippet) : undefined}
+        />
       )}
 
-      {/* 角色预设管理模态框 */}
-      {showPresetModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
-          onClick={() => setShowPresetModal(false)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl p-surface shadow-2xl p-4 space-y-4"
-            onClick={(e) => e.stopPropagation()}
+      {agentMenu && (
+        <ChatDialog title="选择 Agent" close={() => setAgentMenu(false)} variant="compact">
+          <button data-initial className="chat-link" aria-pressed={!activePresetId} onClick={() => selectAgent("")}>
+            <Bot size={16} />
+            OpenUI Copilot
+          </button>
+          {presets?.map((p) => (
+            <button key={p.id} className="chat-link" aria-pressed={activePresetId === p.id} onClick={() => selectAgent(p.id)}>
+              <Bot size={16} />
+              <span className="min-w-0">
+                <span className="block truncate">{p.name}</span>
+                <small className="block truncate z-text-sec">{p.description || p.default_model}</small>
+              </span>
+            </button>
+          ))}
+          <button
+            className="chat-link mt-2"
+            onClick={() => {
+              setPresetError("");
+              setAgentMenu(false);
+              setShowPresetModal(true);
+            }}
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold z-text">新建自定义角色预设</h3>
+            <Plus size={15} />
+            新建或管理 Agent
+          </button>
+        </ChatDialog>
+      )}
+
+      {details && (
+        <ChatDialog title="对话详情" close={() => setDetails(false)} variant="details">
+          <div className="space-y-5">
+            <h3 className="break-all font-medium text-base">{title}</h3>
+            <ContextUsage limit={model.automatic ? undefined : model.row?.capabilities.context_tokens} />
+            <div className="space-y-1 break-all">
+              <p>Agent · {activePreset?.name || (activePresetId ? "预设不可用" : "OpenUI Copilot")}</p>
+              <p>
+                下一条 ·{" "}
+                {model.automatic ? "智能路由" : [choice.id, choice.provider || model.row?.provider].filter(Boolean).join(" · ")}
+              </p>
+              {!model.automatic && model.row?.capabilities.tools && <p>目录标记为支持工具调用</p>}
+            </div>
+            <label className="flex gap-2 items-center">
+              <input
+                type="checkbox"
+                checked={config.openuiMode}
+                onChange={() => onUpdateConfig((prev) => ({ ...prev, openuiMode: !prev.openuiMode }))}
+              />
+              优先使用 OpenUI 交互卡片
+            </label>
+            <form
+              className="space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const apiKey = String(new FormData(e.currentTarget).get("key") || "").trim();
+                if (apiKey !== (config.apiKey || "")) {
+                  if (!window.confirm("切换授权会关闭当前页面的所有对话草稿和附件。确认切换？")) return;
+                  onUpdateConfig((prev) => ({ ...prev, apiKey, catalog: [], availableChatModels: [] }));
+                }
+                setDetails(false);
+              }}
+            >
+              <label>
+                Gateway Bearer Key（可选）
+                <input
+                  type="password"
+                  name="key"
+                  autoComplete="off"
+                  defaultValue={config.apiKey}
+                  className="chat-field w-full mt-2"
+                />
+              </label>
+              <button className="chat-primary mt-2">应用授权</button>
+            </form>
+          </div>
+        </ChatDialog>
+      )}
+
+      {showPresetModal && (
+        <ChatDialog title="新建或管理 Agent" close={() => setShowPresetModal(false)}>
+          {presetError && (
+            <p role="alert" className="text-rose-500">
+              {presetError}
+            </p>
+          )}
+          <form onSubmit={handleSaveCustomPreset} className="space-y-3">
+            <input
+              required
+              data-initial
+              aria-label="预设名称"
+              value={newPresetName}
+              onChange={(e) => setNewPresetName(e.target.value)}
+              placeholder="预设名称（如：SQL 性能优化专家）"
+              className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none"
+            />
+            <textarea
+              required
+              aria-label="系统提示词"
+              value={newPresetPrompt}
+              onChange={(e) => setNewPresetPrompt(e.target.value)}
+              rows={4}
+              placeholder="系统提示词 (System Prompt)..."
+              className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none resize-y"
+            />
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowPresetModal(false)}
-                className="p-1 rounded hover:bg-[var(--bg-muted)] z-text-muted"
+                className="rounded-xl border z-border px-3 py-1.5 text-xs z-text-sec hover:bg-[var(--bg-muted)]"
               >
-                <X size={14} />
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={saving || !newPresetName.trim() || !newPresetPrompt.trim()}
+                className="rounded-xl z-primary-btn px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                保存并启用
               </button>
             </div>
-            <form onSubmit={handleSaveCustomPreset} className="space-y-3">
-              <input
-                value={newPresetName}
-                onChange={(e) => setNewPresetName(e.target.value)}
-                placeholder="预设名称（如：SQL 性能优化专家）"
-                className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none"
-              />
-              <textarea
-                value={newPresetPrompt}
-                onChange={(e) => setNewPresetPrompt(e.target.value)}
-                rows={4}
-                placeholder="系统提示词 (System Prompt)..."
-                className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs z-text outline-none resize-y"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowPresetModal(false)}
-                  className="rounded-xl border z-border px-3 py-1.5 text-xs z-text-sec hover:bg-[var(--bg-muted)]"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-xl z-primary-btn px-3.5 py-1.5 text-xs font-medium cursor-pointer"
-                >
-                  保存并启用
-                </button>
-              </div>
-            </form>
+          </form>
 
-            {presets?.some((p) => !p.is_builtin) && (
-              <div className="border-t z-border pt-3 space-y-1.5">
-                <div className="text-[11px] font-medium z-text-muted">已保存的自定义预设</div>
-                {presets
-                  .filter((p) => !p.is_builtin)
-                  .map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex items-center justify-between text-xs rounded-lg px-2 py-1 bg-[var(--bg-muted)]/60"
+          {presets?.some((p) => !p.is_builtin) && (
+            <div className="border-t z-border pt-3 space-y-1.5">
+              <div className="text-[11px] font-medium z-text-muted">已保存的自定义预设</div>
+              {presets
+                .filter((p) => !p.is_builtin)
+                .map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between text-xs rounded-lg px-2 py-1 bg-[var(--bg-muted)]/60"
+                  >
+                    <span className="truncate">{p.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!window.confirm("删除此 Agent？使用它的会话需要重新选择。")) return;
+                        void deleteServerChatPreset(p.id)
+                          .then(() => setPresets((prev) => prev?.filter((item) => item.id !== p.id)))
+                          .catch(() => setPresetError("删除 Agent 失败，请重试"));
+                      }}
+                      aria-label={"删除 Agent " + p.name}
+                      className="text-rose-500 hover:bg-rose-500/10 p-1 rounded cursor-pointer"
                     >
-                      <span className="truncate">{p.name}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void deleteServerChatPreset(p.id).then(() =>
-                            setPresets((prev) => prev?.filter((item) => item.id !== p.id))
-                          );
-                        }}
-                        className="text-rose-500 hover:bg-rose-500/10 p-1 rounded cursor-pointer"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  ))}
-              </div>
-            )}
-          </div>
-        </div>
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+            </div>
+          )}
+        </ChatDialog>
       )}
-
       <AssetVaultPickerModal
+        allowedTypes={assetTypes}
         open={vaultPickerOpen}
         onClose={() => setVaultPickerOpen(false)}
         onSelect={applyUserAssetToChat}
@@ -1351,12 +1177,22 @@ export interface ChatWorkspaceProps {
 }
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark" }) => {
-  const {
-    imageModels,
-    audioModels,
-    customModels,
-  } = useModelsCatalog({ autoLoad: false });
-  const media = useMemo(() => [...imageModels, ...audioModels].filter(m => m.source !== "custom"), [imageModels, audioModels]);
+  const admin = React.useSyncExternalStore(subscribeAdminIdentity, getStoredAdminToken);
+  const identity = useIdentityKey(admin);
+  return <ChatAccount key={identity} themeMode={themeMode} />;
+};
+
+// 组件键不包含明文授权。管理员变化时连同网关设置一起重置。
+function useIdentityKey(identity?: string) {
+  return useMemo(() => crypto.getRandomValues(new Uint32Array(4)).join("-"), [identity]);
+}
+
+function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
+  const { imageModels, audioModels, customModels } = useModelsCatalog({ autoLoad: false });
+  const media = useMemo(
+    () => [...imageModels, ...audioModels].filter((m) => m.source !== "custom"),
+    [imageModels, audioModels],
+  );
   const [catalogState, setCatalogState] = useState<ChatWorkspaceInnerProps["catalogState"]>({ loading: true });
   const [refreshId, setRefreshId] = useState(0);
 
@@ -1383,10 +1219,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
       availableImageModels,
       availableAudioModels,
     }));
-  }, [
-    availableImageModels.join(","),
-    availableAudioModels.join(","),
-  ]);
+  }, [availableImageModels.join(","), availableAudioModels.join(",")]);
 
   useEffect(() => {
     setCatalogState({ loading: true });
@@ -1418,22 +1251,40 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
     };
   }, [config.apiKey, refreshId]);
 
-  const configRef = useRef(config);
+  const session = useIdentityKey(config.apiKey);
+  return (
+    <ChatSession
+      key={session}
+      themeMode={themeMode}
+      config={config}
+      onUpdateConfig={setConfig}
+      customModels={customModels}
+      media={media}
+      refresh={() => setRefreshId((v) => v + 1)}
+      catalogState={catalogState}
+    />
+  );
+}
 
-  const chatModelAdapter = useMemo(
-    () => createChatModelAdapter(() => configRef.current),
-    []
-  );
-  const attachmentAdapter = useMemo(
-    () => createChatAttachmentAdapter(() => configRef.current.apiKey),
-    []
-  );
+function ChatSession(props: Omit<ChatWorkspaceInnerProps, "runtimeConfig" | "historyErrors">) {
+  const configRef = useRef(props.config);
+  const chatModelAdapter = useMemo(() => createChatModelAdapter(() => configRef.current), []);
+  const attachmentAdapter = useMemo(() => createChatAttachmentAdapter(() => configRef.current.apiKey), []);
+  const [historyErrors, setHistoryErrors] = useState(new Set<string>());
   const threadListAdapter = useMemo(
     () =>
       createBackendThreadListAdapter({
+        onHistoryLoad: (id, ok) =>
+          setHistoryErrors((prev) => {
+            if (prev.has(id) === !ok) return prev;
+            const next = new Set(prev);
+            if (ok) next.delete(id);
+            else next.add(id);
+            return next;
+          }),
         getDefaultModel: () => configRef.current.policy?.prefs.defaultChoice.id || "auto",
       }),
-    []
+    [],
   );
 
   const useLocalChatRuntime = useCallback(
@@ -1443,7 +1294,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
           attachments: attachmentAdapter,
         },
       }),
-    [chatModelAdapter, attachmentAdapter]
+    [chatModelAdapter, attachmentAdapter],
   );
 
   const runtime = useRemoteThreadListRuntime({
@@ -1453,16 +1304,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ChatWorkspaceInner
-        themeMode={themeMode}
-        config={config}
-        onUpdateConfig={setConfig}
-        customModels={customModels}
-        runtimeConfig={configRef}
-        media={media}
-        refresh={() => setRefreshId(v => v + 1)}
-        catalogState={catalogState}
-      />
+      <ChatWorkspaceInner {...props} historyErrors={historyErrors} runtimeConfig={configRef} />
     </AssistantRuntimeProvider>
   );
-};
+}

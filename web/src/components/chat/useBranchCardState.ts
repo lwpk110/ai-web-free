@@ -40,11 +40,8 @@ export function useBranchCardState(): BranchCardState {
 export function useDeriveBranchCardState(): BranchCardState {
   const messageId = useAuiState((s) => s.message.id);
   const isRunning = useAuiState((s) => s.message.status?.type === "running");
-  const nextMessage = useAuiState((s) => {
-    const idx = s.thread.messages.findIndex((m) => m.id === s.message.id);
-    if (idx === -1 || idx + 1 >= s.thread.messages.length) return null;
-    return s.thread.messages[idx + 1];
-  });
+  // 运行时已给出当前分支索引，避免每个消息订阅在输入时重复搜索整条分支。
+  const nextMessage = useAuiState(s => s.thread.messages[s.message.index + 1]);
 
   return useMemo<BranchCardState>(() => {
     if (!nextMessage) {
