@@ -19,6 +19,8 @@ import {
   Check,
   ChevronDown,
   Clapperboard,
+  Columns2,
+  Layers3,
   Code2,
   Copy,
   Edit3,
@@ -51,7 +53,9 @@ import { useChatSelection, type PickerTarget } from "./useChatSelection";
 import { createChatAttachmentAdapter, hasChatFiles } from "../../lib/chat/attachments";
 import { createChatModelAdapter, type ChatMessageCustomMeta, type ChatRuntimeConfig } from "../../lib/chat/chatModelAdapter";
 import { createBackendThreadListAdapter } from "../../lib/chat/threadAdapters";
-import { dispatchDramaCanvas } from "../../lib/dramaCanvasBridge";
+import { CompareAnswers } from "./CompareAnswers";
+import { StudioPanel, TemplatePanel } from "./CreationPanel";
+import { ContextPanel } from "./ContextPanel";
 import { getGlobalAudioModels, getGlobalImageModels, useModelsCatalog, type CatalogModel } from "../../lib/models";
 import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
 import { containsOpenUIDSL } from "../MarkdownContent";
@@ -59,7 +63,7 @@ import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { AgentPicker } from "./AgentPicker";
 import { AgentStudio } from "./AgentStudio";
-import { agentHistory } from "../../lib/chat/agents";
+import { messageText, planContext, type ContextRules } from "../../lib/chat/contextPlan";
 import { ChatDialog } from "./ChatDialog";
 import { ChatComposer } from "./ChatComposer";
 import { TextStreams } from "../../lib/chat/textStream";
@@ -125,6 +129,9 @@ function MessageBranches() {
 }
 
 const UserMessageRow: React.FC = React.memo(() => {
+  const { openPanel } = useContext(ChatMessageViewContext);
+  const msg = useAuiState(s => s.message);
+  const question = useMemo(() => messageText(msg).trim(), [msg]);
   return (
     <MessagePrimitive.Root className="group flex w-full max-w-[820px] flex-col items-end py-2 mx-auto">
       <div className="flex flex-col items-end gap-1.5 max-w-[88%]">
@@ -134,7 +141,7 @@ const UserMessageRow: React.FC = React.memo(() => {
         </div>
       </div>
 
-      <div className="chat-actions mt-1 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="chat-actions mt-1 flex flex-wrap justify-end items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
         <MessageBranches />
         <ActionBarPrimitive.Root className="flex items-center gap-1 text-[11px] z-text-muted">
           <ActionBarPrimitive.Copy className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-muted)] hover:z-text cursor-pointer">
@@ -145,6 +152,10 @@ const UserMessageRow: React.FC = React.memo(() => {
             <Edit3 size={11} />
             <span>编辑并分叉</span>
           </ActionBarPrimitive.Edit>
+          {question && <button type="button" className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--bg-muted)]"
+            onClick={() => openPanel({ kind: "compare", id: msg.id, question })}>
+            <Columns2 size={12} />对比回答
+          </button>}
         </ActionBarPrimitive.Root>
       </div>
     </MessagePrimitive.Root>
@@ -172,7 +183,12 @@ const EditUserComposer: React.FC = React.memo(() => {
   );
 });
 
+type WorkPanel = { kind: "compare"; id: string; question: string } | { kind: "context" } |
+  { kind: "template"; asset?: UserAsset } | { kind: "studio"; text: string };
+
 interface ChatMessageViewContextValue {
+  openPanel: (panel: WorkPanel) => void;
+  rules?: ContextRules;
   themeMode: "light" | "dark";
   openPicker: (target: PickerTarget) => void;
   memory?: ChatRuntimeConfig["memory"];
@@ -181,6 +197,7 @@ interface ChatMessageViewContextValue {
 const ChatMessageViewContext = createContext<ChatMessageViewContextValue>({
   themeMode: "dark",
   openPicker: () => {},
+  openPanel: () => {},
 });
 
 interface AssistantMessagePartsContextValue {
@@ -227,7 +244,7 @@ const ASSISTANT_MESSAGE_PARTS_COMPONENTS = {
 };
 
 const AssistantMessageRow: React.FC = React.memo(() => {
-  const { themeMode, openPicker, memory } = useContext(ChatMessageViewContext);
+  const { themeMode, openPicker, openPanel, memory, rules } = useContext(ChatMessageViewContext);
   const aui = useAui();
   const msg = useAuiState((s) => s.message);
   const isLast = useAuiState((s) => s.message.isLast);
@@ -242,12 +259,9 @@ const AssistantMessageRow: React.FC = React.memo(() => {
   );
   const customMeta = ((msg.metadata as { custom?: ChatMessageCustomMeta } | undefined)?.custom || {}) as ChatMessageCustomMeta;
 
-  const plainText = msg.content
-    .filter((p): p is { type: "text"; text: string } => p.type === "text")
-    .map((p) => p.text)
-    .join("\n");
+  const plainText = messageText(msg);
 
-  const hasOpenUI = containsOpenUIDSL(plainText);
+  const hasOpenUI = !customMeta.comparison && containsOpenUIDSL(plainText);
   const errorOnly = msg.status?.type === "incomplete" && msg.status.reason === "error" && msg.status.error === plainText;
 
   const formattedTime = formatDuration(customMeta.latencyMs);
@@ -275,6 +289,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
               {customMeta.model || "Copilot"}
               {customMeta.provider && " · " + customMeta.provider}
             </span>
+            {customMeta.comparison && <span>对比回答 · 仅问题正文</span>}
             {customMeta.isOfflineFallback && (
               <span className="rounded-md border z-pill-warn px-1.5 py-0.5 text-[10px] font-medium">离线诊断兜底</span>
             )}
@@ -289,7 +304,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
         </div>
 
         <div className="sm:pl-9 space-y-2.5">
-          {!errorOnly && (
+          {customMeta.comparison ? <div className="whitespace-pre-wrap break-words">{plainText}</div> : !errorOnly && (
             <AssistantMessagePartsContext.Provider value={partsContextValue}>
               <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS_COMPONENTS} />
             </AssistantMessagePartsContext.Provider>
@@ -367,7 +382,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
                     onClick={(e) =>
                       openPicker({
                         anchor: e.currentTarget,
-                        retryImages: hasChatFiles(agentHistory(aui.thread().getState().messages.slice(0, msg.index), memory)),
+                        retryImages: hasChatFiles(planContext(aui.thread().getState().messages.slice(0, msg.index), memory, rules).messages),
                         retry: (choice) => aui.message().reload({ runConfig: { custom: { overrideChoice: choice } } }),
                       })
                     }
@@ -398,19 +413,12 @@ const AssistantMessageRow: React.FC = React.memo(() => {
                   />
                   <button
                     type="button"
-                    onClick={() =>
-                      dispatchDramaCanvas({
-                        type: "script",
-                        title: plainText.trim().split("\n")[0].slice(0, 22) || "对话工坊剧本",
-                        text: plainText,
-                        sourceView: "chat",
-                      })
-                    }
+                    onClick={() => openPanel({ kind: "studio", text: plainText })}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                    title="将此段对话推送到短剧无限画布剧本节点"
+                    title="编辑并送到图像、视频、语音或短剧工坊"
                   >
                     <Clapperboard size={12} />
-                    <span>推至短剧</span>
+                    <span>送到工坊</span>
                   </button>
                 </>
               )}
@@ -463,6 +471,7 @@ function ContextUsage({ limit }: { limit?: number }) {
   );
 }
 
+const promptTypes: UserAsset["type"][] = ["prompt"];
 const assetTypes: UserAsset["type"][] = ["prompt", "image", "character", "scene", "prop", "text", "file"];
 
 interface ChatWorkspaceInnerProps {
@@ -535,12 +544,18 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     [aui],
   );
 
+  const [panel, setPanel] = useState<WorkPanel>();
+  const [templateVault, setTemplateVault] = useState(false);
+  const [contexts, setContexts] = useState(new Map<string, ContextRules>());
+  const rules = contexts.get(threadId);
+  const generating = useAuiState(s => s.thread.isRunning);
+  React.useLayoutEffect(() => { setPanel(undefined); setTemplateVault(false); }, [threadId]);
   // 资产库传来的系统提示只影响目标会话。切换到自带提示的 Agent 时保留原选择。
   const [prompts, setPrompts] = useState(new Map<string, UserAsset>());
   const prompt = prompts.get(threadId);
   const scoped = useMemo(
-    () => (prompt ? { ...base, systemPrompt: prompt.content || prompt.description } : base),
-    [base, prompt],
+    () => ({ ...base, contextRules: rules, systemPrompt: prompt ? prompt.content || prompt.description : base.systemPrompt }),
+    [base, prompt, rules],
   );
   const [presets, setPresets] = useState<ServerChatPreset[]>();
   const [presetLoadFailed, setPresetLoadFailed] = useState(false);
@@ -674,8 +689,9 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (vaultPickerOpen && e.key === "Escape" && !e.isComposing) {
+      if ((vaultPickerOpen || templateVault) && e.key === "Escape" && !e.isComposing) {
         setVaultPickerOpen(false);
+        setTemplateVault(false);
         return;
       }
       if (
@@ -683,7 +699,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         e.isComposing ||
         !root.current?.getClientRects().length ||
         document.querySelector("dialog[open]") ||
-        vaultPickerOpen
+        vaultPickerOpen || templateVault
       )
         return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !e.shiftKey) {
@@ -697,7 +713,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [vaultPickerOpen, threadId]);
+  }, [vaultPickerOpen, templateVault, threadId]);
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -727,6 +743,8 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       setShowPresetModal(false);
       setVaultPickerOpen(false);
       setDetails(false);
+      setPanel(undefined);
+      setTemplateVault(false);
     };
     window.addEventListener("hashchange", closeOverlays);
     return () => window.removeEventListener("hashchange", closeOverlays);
@@ -771,7 +789,9 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   );
 
   // 目录刷新、收藏和临时选模不改变消息上下文，避免逐条渲染历史记录。
-  const messageViewContextValue = useMemo(() => ({ themeMode, openPicker: setPicker, memory: config.memory }), [themeMode, setPicker, config.memory]);
+  const messageViewContextValue = useMemo(() => ({
+    themeMode, openPicker: setPicker, openPanel: setPanel, memory: config.memory, rules,
+  }), [themeMode, setPicker, config.memory, rules]);
 
   return (
     <div ref={root} className="chat-studio">
@@ -815,6 +835,10 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               </button>
             </>
           )}
+          <button className="chat-icon" aria-label="管理上下文" title="管理上下文" aria-pressed={!!rules}
+            disabled={generating || loadingHistory || failed || !!leaving} onClick={() => setPanel({ kind: "context" })}>
+            <Layers3 size={17} />
+          </button>
           <button className="chat-icon" aria-label="对话详情" title="对话详情" onClick={() => setDetails(true)}>
             <Info size={17} />
           </button>
@@ -978,6 +1002,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                 leaving={leaving === threadId}
                 newThread={switchThread}
                 editingImage={!!pendingRemix}
+                openTemplates={() => setPanel({ kind: "template" })}
                 openAssets={() => setVaultPickerOpen(true)}
                 openHistory={() => setSearchMode("reference")}
                 citeAgent={(p) => cite("Agent", p.name, p.description || p.name)}
@@ -1014,12 +1039,34 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                   {model.automatic ? "智能路由 · " + strategies[policy.prefs.strategy] : choice.id === "auto" ? "供应商 auto" : "固定模型"}
                 </span>
                 {(once || config.source === "session") && <button onClick={() => choose()}>恢复 Agent 默认</button>}
+                {rules && <button disabled={generating} onClick={() => setPanel({ kind: "context" })}>自定义上下文</button>}
                 {temporary && <span>偏好仅在本页生效</span>}
               </div>
             </div>
           )}
         </ThreadPrimitive.Root>
       </main>
+
+      {panel?.kind === "context" && <ContextPanel config={config} close={() => setPanel(undefined)}
+        apply={next => {
+          setContexts(prev => {
+            const copy = new Map(prev);
+            if (next.summary || next.turns || next.pinned.length || next.excluded.length) copy.set(threadId, next);
+            else copy.delete(threadId);
+            return copy;
+          });
+          setPanel(undefined);
+        }} />}
+      {panel?.kind === "compare" && config.policy && <CompareAnswers id={panel.id} question={panel.question}
+        policy={config.policy} apiKey={config.apiKey} refresh={refresh} close={() => setPanel(undefined)} />}
+      {panel?.kind === "studio" && <StudioPanel initial={panel.text} close={() => setPanel(undefined)} />}
+      {panel?.kind === "template" && <TemplatePanel asset={panel.asset} openVault={() => {
+        setPanel(undefined);
+        setTemplateVault(true);
+      }} close={() => setPanel(undefined)} />}
+      {templateVault && <AssetVaultPickerModal allowedTypes={promptTypes} defaultType="prompt" open
+        title="选择提示词模板" onClose={() => setTemplateVault(false)}
+        onSelect={asset => setPanel({ kind: "template", asset })} />}
 
       {searchMode && (
         <ThreadSearch

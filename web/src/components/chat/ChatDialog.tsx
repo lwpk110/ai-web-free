@@ -10,7 +10,7 @@ export function ChatDialog({
   title: string;
   close: () => void;
   children: ReactNode;
-  variant?: "drawer" | "details" | "compact" | "agents" | "";
+  variant?: "drawer" | "details" | "compact" | "agents" | "workbench" | "";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {

@@ -3,7 +3,8 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import type { ServerChatPreset } from "../../api/client";
 import type { CatalogModel } from "../../lib/models";
 import type { ChatRuntimeConfig } from "../../lib/chat/chatModelAdapter";
-import { agentHistory, agentPrompt } from "../../lib/chat/agents";
+import { planContext } from "../../lib/chat/contextPlan";
+import { agentPrompt } from "../../lib/chat/agents";
 import { hasChatFiles, isReadableTextFile } from "../../lib/chat/attachments";
 import {
   buildRows, checkSelection, consumeChoice, effectiveChoice, modelKey, withRecent,
@@ -42,8 +43,8 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
   const tail = useAuiState(s => s.thread.messages.at(-1)?.id);
   const settings = activePreset?.settings;
   const memory = settings?.memory;
-  const historyImages = useMemo(() => hasChatFiles(agentHistory(aui.thread().getState().messages, memory, true)),
-    [aui, threadId, tail, memory]);
+  const historyImages = useMemo(() => hasChatFiles(planContext(aui.thread().getState().messages, memory, base.contextRules, true).messages),
+    [aui, threadId, tail, memory, base.contextRules]);
   const draftImages = useAuiState(s => s.composer.attachments.some(a => a.type === "image" ||
     (a.file ? !isReadableTextFile(a.file) : a.content?.some(p => p.type === "image" || p.type === "file"))));
   const legacy = prefs.agents[activePresetId];
