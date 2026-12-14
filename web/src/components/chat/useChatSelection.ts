@@ -19,7 +19,7 @@ export type PickerTarget = {
 };
 
 export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<ChatRuntimeConfig>,
-  presets: ServerChatPreset[] | undefined, legacyCustom: string[], media: CatalogModel[]) {
+  presets: ServerChatPreset[] | undefined, legacyCustom: string[], media: CatalogModel[], accessError?: string) {
   const aui = useAui();
   const threadId = useAuiState(s => s.threadListItem.id);
   const saved = useAuiState(s => s.threadListItem.custom);
@@ -51,8 +51,8 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
   const requirements = settings ?? legacy;
   const rows = useMemo(() => buildRows(base.catalog, base.availableChatModels, prefs.custom, media),
     [base.catalog, base.availableChatModels, prefs.custom, media]);
-  const unavailable = !ready ? "正在读取模型偏好" : activePresetId && !activePreset
-    ? (presets ? "角色预设不可用，请切换 Agent" : "正在读取角色预设") : undefined;
+  const unavailable = accessError || (!ready ? "正在读取模型偏好" : activePresetId && !activePreset
+    ? (presets ? "角色预设不可用，请切换 Agent" : "正在读取角色预设") : undefined);
   const needs = useMemo(() => ({ images: !!requirements?.images, tools: !!requirements?.tools }), [requirements]);
   const policy = useMemo(() => ({ rows, prefs, needs, unavailable, requireAvailable: !!settings }), [rows, prefs, needs, unavailable, settings]);
   const pickerPolicy = { ...policy, needs: { ...needs, images: needs.images || (picker?.retry

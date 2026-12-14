@@ -15,6 +15,7 @@ export interface PickerProps {
   temporary?: boolean;
   loading: boolean;
   error?: string;
+  configureAccess?: () => void;
   checkedAt?: string;
   refresh: () => void;
   agent?: string;
@@ -27,7 +28,7 @@ export interface PickerProps {
 
 const control = "rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 py-1.5 z-text hover:bg-[var(--bg-muted)]";
 const icon = "inline-grid size-8 shrink-0 place-items-center rounded-lg hover:bg-[var(--bg-muted)] disabled:opacity-35";
-const accent = "text-emerald-700 dark:text-emerald-400";
+const accent = "text-[var(--brand-primary)]";
 const warning = "text-amber-700 dark:text-amber-400";
 const toggle = (keys: string[], key: string) => keys.includes(key) ? keys.filter(k => k !== key) : [key, ...keys];
 
@@ -137,7 +138,7 @@ export function ChatModelPicker(props: PickerProps) {
       (!prefs.defaultChoice.provider && prefs.defaultChoice.id === row.id && row.id !== "auto");
     const index = positions.get(key)!;
     return (
-      <div key={key} className={`mb-1 rounded-xl border ${selected ? "border-emerald-600/30 bg-emerald-500/[.07]" : "border-transparent hover:bg-[var(--bg-muted)]"}`}>
+      <div key={key} className={`mb-1 rounded-xl border ${selected ? "border-[var(--border-strong)] bg-[var(--bg-muted)]" : "border-transparent hover:bg-[var(--bg-muted)]"}`}>
         <div className="flex items-center gap-0.5 pr-1">
           <button type="button" data-pick="" disabled={!manage && !!conflict}
             aria-expanded={manage ? expanded === key : undefined} aria-pressed={manage ? undefined : selected}
@@ -208,7 +209,7 @@ export function ChatModelPicker(props: PickerProps) {
         e.preventDefault();
         picks[e.key === "ArrowDown" ? (index + 1) % picks.length : (index <= 0 ? picks.length : index) - 1].focus();
       }}
-      className="fixed inset-auto bottom-0 m-0 h-[min(660px,92dvh)] max-h-none w-full max-w-none overflow-hidden rounded-t-2xl border z-border bg-[var(--bg-surface)] p-0 text-xs z-text shadow-2xl backdrop:bg-black/20 sm:w-[510px] sm:rounded-2xl sm:backdrop:bg-transparent [&_button:enabled]:cursor-pointer [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-emerald-600">
+      className="fixed inset-auto bottom-0 m-0 h-[min(660px,92dvh)] max-h-none w-full max-w-none overflow-hidden rounded-t-2xl border z-border bg-[var(--bg-surface)] p-0 text-xs z-text shadow-2xl backdrop:bg-black/20 sm:w-[510px] sm:rounded-2xl sm:backdrop:bg-transparent [&_button:enabled]:cursor-pointer [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-[var(--ring-focus)]">
       <div className="flex h-full flex-col">
         <div className="space-y-3 border-b z-border px-4 pt-3 pb-2.5">
           <div className="flex items-center gap-2">
@@ -219,7 +220,7 @@ export function ChatModelPicker(props: PickerProps) {
             <button className={icon} aria-label="关闭" onClick={close}><X size={16} /></button>
           </div>
           <div className="flex gap-2">
-            <label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border z-border bg-[var(--bg-input)] px-2.5 focus-within:border-emerald-600">
+            <label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border z-border bg-[var(--bg-input)] px-2.5 focus-within:border-[var(--ring-focus)]">
               <Search size={14} className="shrink-0 z-text-muted" />
               <input ref={search} type="search" value={query} onChange={e => setQuery(e.target.value)} aria-label="搜索模型"
                 placeholder="名称、ID、别名或渠道" className="h-9 min-w-0 flex-1 bg-transparent outline-none" />
@@ -230,7 +231,7 @@ export function ChatModelPicker(props: PickerProps) {
           </div>
           <div className="flex flex-wrap items-center gap-1">
             {(manage ? ["全部", "收藏", "图像", "工具"] : ["推荐", "全部", "图像", "工具", "收藏"]).map(f =>
-              <button key={f} aria-pressed={filter === f} className={`rounded-lg px-2 py-1.5 ${filter === f ? "bg-emerald-500/10 font-medium " + accent : "z-text-sec hover:bg-[var(--bg-muted)]"}`} onClick={() => setFilter(f)}>{f}</button>)}
+              <button key={f} aria-pressed={filter === f} className={`rounded-lg px-2 py-1.5 ${filter === f ? "bg-[var(--bg-muted)] font-medium " + accent : "z-text-sec hover:bg-[var(--bg-muted)]"}`} onClick={() => setFilter(f)}>{f}</button>)}
             <select aria-label="筛选渠道" value={provider} onChange={e => setProvider(e.target.value)} className={`${control} ml-auto max-w-32`}>
               <option value="">全部渠道</option>{providers.map(p => <option key={p}>{p}</option>)}
             </select>
@@ -242,7 +243,11 @@ export function ChatModelPicker(props: PickerProps) {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 py-2" ref={list}>
-          {props.error && <p role="alert" className={`p-2 ${warning}`}>{props.error} <button className="underline" onClick={props.refresh}>重试</button></p>}
+          {props.error && <p role="alert" className={`flex flex-wrap gap-2 p-2 ${warning}`}>
+            <span>{props.error}</span>
+            {props.configureAccess && <button className="underline" onClick={props.configureAccess}>配置授权</button>}
+            <button className="underline" disabled={props.loading} onClick={props.refresh}>重试</button>
+          </p>}
           {props.loading && <p role="status" className="p-2 z-text-sec">正在校验模型目录…</p>}
           {manage && !query && !provider && filter === "全部" && <div className="mb-2 space-y-2.5 rounded-xl bg-[var(--bg-muted)] p-3">
             <div className="flex flex-wrap justify-between gap-2">
@@ -272,9 +277,9 @@ export function ChatModelPicker(props: PickerProps) {
               <button className={control} disabled={!custom.trim()}>添加或查看</button>
             </form>
           </div>}
-          {showAuto && <div className="mb-1 rounded-xl bg-emerald-500/[.07] p-1">
+          {showAuto && <div className="mb-1 rounded-xl bg-[var(--bg-muted)] p-1">
             <button type="button" data-pick="" aria-pressed={current.automatic} disabled={!!autoConflict}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-emerald-500/10"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-surface)]"
               onClick={() => choose(automatic, once)}>
               <Sparkles size={20} className={`shrink-0 ${accent}`} />
               <span className="flex-1"><b className="font-semibold">智能路由</b>
@@ -286,7 +291,7 @@ export function ChatModelPicker(props: PickerProps) {
               <div className="grid grid-cols-4 gap-0.5 rounded-lg border z-border p-0.5" role="group" aria-label="自动路由策略">
                 {Object.entries(strategies).map(([key, title]) =>
                   <button key={key} type="button" aria-pressed={prefs.strategy === key}
-                    className={`min-h-8 rounded-md text-[12px] ${prefs.strategy === key ? "bg-[var(--bg-surface)] font-medium shadow-sm " + accent : "z-text-sec hover:bg-emerald-500/10"}`}
+                    className={`min-h-8 rounded-md text-[12px] ${prefs.strategy === key ? "bg-[var(--bg-surface)] font-medium shadow-sm " + accent : "z-text-sec hover:bg-[var(--bg-surface)]"}`}
                     onClick={() => change(p => ({ ...p, strategy: key as Strategy }))}>{title}</button>)}
               </div>
               {preferred && <label className="flex items-center gap-2">
