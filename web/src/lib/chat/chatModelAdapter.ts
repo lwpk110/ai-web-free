@@ -29,20 +29,21 @@ import {
   isImageModelId,
   isTtsModelId,
   isImageCommand,
-  resolveSemanticModelRoute,
-  type SemanticRouteLLMResult,
+  resolveContextualModelRoute,
 } from "../model-router";
 import { base64ToBlob, saveUnifiedImage, type CopilotSkill } from "../storage";
 import type { ChatCatalogItem, ChatSource } from "./selection";
 import { checkSelection, modelChoice, type ModelChoice, type ModelPolicy } from "./modelPreferences";
 import { hasChatFiles } from "./attachments";
 import { TextStreams, textFrames } from "./textStream";
+import { BranchSamples, outcomes, planModels, sendRoutedChat, taskFor, type RouteRecord } from "./smartRouting";
 import { sanitizeMessagesForLLM } from "./sanitizer";
 
 export interface ChatRuntimeConfig {
   source?: ChatSource;
   provider?: string;
   policy?: ModelPolicy;
+  routingScope?: string;
   onceToken?: string;
   onSuccess?: (choice: ModelChoice, token?: string) => void;
   catalog?: ChatCatalogItem[];
@@ -57,6 +58,7 @@ export interface ChatRuntimeConfig {
 }
 
 export interface ChatMessageCustomMeta {
+  routing?: RouteRecord;
   promptTokens?: number;
   requestId?: string;
   retryChoice?: ModelChoice;
@@ -328,79 +330,6 @@ ${telemetryJson}
 请优先结合上述平台真实遥测给出 Markdown 诊断分析，并在回复末尾附带 \`\`\`openui 代码块渲染 PlatformDiagnosisCard 与 AccountDiagnosticTable 方便运维人员一键自愈。`;
 }
 
-async function classifySemanticRouteWithLLM(params: {
-  promptText: string;
-  history: Array<{ role: string; content: string }>;
-  chatModel: string;
-  chatModels: string[];
-  imageModels: string[];
-  audioModels: string[];
-  apiKey?: string;
-  signal?: AbortSignal;
-}): Promise<SemanticRouteLLMResult | null> {
-  const routeAbort = new AbortController();
-  const timeoutId = window.setTimeout(() => routeAbort.abort(), 12000);
-  const onParentAbort = () => routeAbort.abort();
-  params.signal?.addEventListener("abort", onParentAbort, { once: true });
-
-  const recentContext = params.history.slice(-6).map((m) => ({
-    role: m.role,
-    content: m.content.slice(0, 500),
-  }));
-
-  try {
-    const raw = await streamChatCompletion({
-      messages: [
-        {
-          role: "system",
-          content: [
-            "You are an intent & modality router. Decide which modality handles the user's latest request given the conversation history.",
-            'Modalities: "image" (generate/draw/redraw/modify an image, portrait, concept art, poster, etc. Note: asking only to write/refine a text prompt without generating an image is "chat"), "audio" (read aloud, TTS, voiceover), "research" (deep research/report), or "chat" (normal Q&A, coding, ops diagnostics, prompt writing).',
-            `Available image models: ${params.imageModels.slice(0, 8).join(", ")}`,
-            `Available audio models: ${params.audioModels.slice(0, 6).join(", ")}`,
-            `Available chat models: ${params.chatModels.slice(0, 10).join(", ")}`,
-            'Reply with ONLY a single-line valid JSON object (no markdown fences): {"modality":"chat|image|audio|research","targetModel":"","needsContextExtraction":false,"imagePrompt":"","reason":"short Chinese reason"}',
-            'If modality is "image", fill "imagePrompt" with a complete, self-contained image generation prompt combining the conversation history and the user\'s latest request/reference.',
-          ].join("\n"),
-        },
-        ...recentContext,
-        { role: "user", content: params.promptText },
-      ],
-      model: params.chatModel,
-      source: "classifier",
-      mode: "fixed",
-      openuiMode: false,
-      apiKey: params.apiKey,
-      signal: routeAbort.signal,
-      onDelta: () => {},
-    });
-
-    const trimmed = raw
-      .trim()
-      .replace(/^```(?:json)?\s*\n?/i, "")
-      .replace(/\n?```$/, "")
-      .trim();
-    const jsonMatch = /\{[\s\S]*\}/.exec(trimmed);
-    if (!jsonMatch) return null;
-    const parsed = JSON.parse(jsonMatch[0]) as SemanticRouteLLMResult;
-    if (
-      parsed &&
-      (parsed.modality === "chat" ||
-        parsed.modality === "image" ||
-        parsed.modality === "audio" ||
-        parsed.modality === "research")
-    ) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    window.clearTimeout(timeoutId);
-    params.signal?.removeEventListener("abort", onParentAbort);
-  }
-}
-
 async function extractImagePromptFromContext(params: {
   userRequest: string;
   history: Array<{ role: string; content: string }>;
@@ -506,6 +435,7 @@ export function createChatModelAdapter(
   getConfig: () => ChatRuntimeConfig,
   streams = new TextStreams(),
 ): ChatModelAdapter {
+  const samples = new BranchSamples();
   return {
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
       const { messages, runConfig, abortSignal } = options;
@@ -866,51 +796,24 @@ export function createChatModelAdapter(
         };
         return;
       }
-      const hasExplicitModelOverride = !automatic;
-      // 只在发送前选一次候选，流开始后不做跨模型恢复。
-      const initialModel = automatic && !imageCommand && !availableChatModels.includes(targetModel)
-        ? availableChatModels[0]
-        : targetModel;
-      const needsSemanticCheck =
-        automatic && !hasFiles && !policy?.needs.images && !policy?.needs.tools && availableChatModels.includes(initialModel) &&
-        !rawUserText.trim().startsWith("/") &&
-        !hasExplicitModelOverride &&
-        userImageUrls.length === 0 &&
-        !isImageModelId(targetModel, availableImageModels) &&
-        !isTtsModelId(targetModel, availableAudioModels);
-
-      if (needsSemanticCheck) {
-        yield {
-          content: [{ type: "text", text: "🧭 正在理解您的意图与模态..." }],
-          status: { type: "running" },
-        };
-      }
-
-      // 专用模态抽取上下文也只使用获准的对话候选。没有候选时使用本地文本。
+      const scope = cfg.routingScope || "";
+      const task = taskFor(rawUserText, hasFiles || !!policy?.needs.images, !!policy?.needs.tools,
+        historyPlain.reduce((n, m) => n + m.content.length, 0));
+      const ranked = automatic && policy
+        ? planModels(policy, availableChatModels, task, samples.recent(scope, messages))
+        : undefined;
+      const initialModel = automatic && !imageCommand ? ranked?.models[0] ?? availableChatModels[0] : targetModel;
       const routerChatModel = availableChatModels.includes(initialModel) ? initialModel : availableChatModels[0];
-
-      const route = await resolveSemanticModelRoute({
+      // 普通对话不另发分类请求。只在明确需要提取媒体内容时使用获准的对话候选。
+      const route = resolveContextualModelRoute({
         promptText: rawUserText,
         selectedModel: initialModel,
-        hasExplicitModelOverride,
+        hasExplicitModelOverride: !automatic,
         autoSwitchEnabled: automatic && !hasFiles && !policy?.needs.images && !policy?.needs.tools,
         history: historyPlain,
         availableChatModels,
         availableImageModels,
         availableAudioModels,
-        classifyWithLLM: needsSemanticCheck
-          ? (args) =>
-              classifySemanticRouteWithLLM({
-                promptText: args.promptText,
-                history: args.history,
-                chatModel: routerChatModel,
-                chatModels: args.chatModels,
-                imageModels: args.imageModels,
-                audioModels: args.audioModels,
-                apiKey: cfg.apiKey,
-                signal: abortSignal,
-              })
-          : undefined,
       });
 
       abortSignal.throwIfAborted();
@@ -940,6 +843,7 @@ export function createChatModelAdapter(
           });
         }
 
+        abortSignal.throwIfAborted();
         const imgRes = await generateImage({
           prompt: finalImagePrompt,
           model: chosenImageModel,
@@ -1024,6 +928,7 @@ export function createChatModelAdapter(
             signal: abortSignal,
           });
         }
+        abortSignal.throwIfAborted();
         const audioBlob = await synthesizeSpeech(
           speechText,
           "zh-CN-XiaoxiaoNeural",
@@ -1058,10 +963,6 @@ export function createChatModelAdapter(
       }
 
       // 4. 文本 / 平台诊断 / OpenUI 混合流式对话
-      const activeChatModel = route.targetModel;
-      const provider = policy?.rows.find(r => r.id === activeChatModel)?.provider;
-      const retryMeta = { retryChoice: { id: activeChatModel, provider }, onceToken: token, provider };
-      let reportedModel = activeChatModel;
       let effectiveSkill: CopilotSkill = customRun.skillHint || "auto";
       const trimmed = rawUserText.trim();
       if (/^\/diagnose\b/i.test(trimmed)) effectiveSkill = "diagnose";
@@ -1131,25 +1032,40 @@ export function createChatModelAdapter(
         ...sanitizedHistory,
       ];
 
-      // 注：仅当后端外部 API 需要兜底且客户端未注入 System Prompt 时才会用 X-OpenUI-Lang 注入 56KB 全量提示词；
-      // 前端工作台已精准注入渐进式披露后的 System Prompt，故不重复触发后端全量覆盖。
-      const useHeaderFallback = false;
-
+      // 不重放含工具、引用或附件的请求。指定型号和跨模态任务也只允许执行一次。
+      const safe = automatic && !route.explicit && !route.switched && task !== "research" && !hasFiles && !policy?.needs.images &&
+        !policy?.needs.tools && effectiveSkill === "auto" && !customRun.remixImageUrl &&
+        !messages.some(m => (m.role === "user" && m.attachments?.length) || m.content.some(p => p.type === "tool-call"));
+      const models = safe && ranked?.models.length ? ranked.models : [route.targetModel];
+      const routing: RouteRecord = {
+        source: customRun.overrideChoice ? "override" : cfg.source || "global",
+        strategy: automatic ? policy?.prefs.strategy || "balanced" : "fixed",
+        task, candidates: automatic ? availableChatModels.length : 1,
+        reason: !automatic ? "固定选择" : route.reason || ranked?.reason || "按候选顺序",
+        attempts: [],
+      };
+      const lastAttempt = () => routing.attempts.at(-1);
+      const usedModel = () => lastAttempt()?.model || route.targetModel;
+      const executionMeta = () => {
+        const id = usedModel();
+        const provider = policy?.rows.find(r => r.id === id)?.provider;
+        return { retryChoice: { id, provider }, onceToken: token, provider, model: routing.reported || id,
+          requestId: lastAttempt()?.requestId };
+      };
       let latestText = "";
-      let requestId: string | undefined;
       let promptTokens: number | undefined;
       const reader = streams.open(options.unstable_assistantMessageId, abortSignal);
-      const frames = textFrames(publish => streamChatCompletion({
-        source: customRun.overrideChoice ? "override" : cfg.source || "global",
-        mode: automatic ? "auto" : "fixed",
-        onModel: (id) => { reportedModel = id; },
-        onPromptTokens: (value) => { promptTokens = value; },
-        onRequestId: (id) => { requestId = id; },
-        messages: requestMessages,
-        model: activeChatModel,
-        openuiMode: useHeaderFallback,
-        apiKey: cfg.apiKey,
-        signal: reader.signal,
+      const frames = textFrames(publish => sendRoutedChat({
+        record: routing, models, apiKey: cfg.apiKey, messages: requestMessages, signal: reader.signal,
+        allowNext: id => {
+          // 退避期间可能切换了身份、Agent 或目录。新权限只允许缩小本次候选范围。
+          const live = getConfig();
+          if (!live.policy || live.apiKey !== cfg.apiKey || live.routingScope !== cfg.routingScope) return false;
+          const next = checkSelection(live.policy, choice);
+          return !live.policy.needs.tools && !live.policy.needs.images && !next.conflict && next.candidates.includes(id) &&
+            live.policy.rows.find(row => row.id === id)?.provider === policy?.rows.find(row => row.id === id)?.provider;
+        },
+        onPromptTokens: value => { promptTokens = value; },
         onDelta: (_, fullText) => publish(fullText),
       }), messages.length > 2000 ? 160 : 48);
       try {
@@ -1162,8 +1078,7 @@ export function createChatModelAdapter(
             status: { type: "running" },
             metadata: {
               custom: {
-                ...retryMeta, model: reportedModel,
-                requestId,
+                ...executionMeta(),
                 openuiMode: sendOpenUIHeader || containsOpenUIDSL(latestText),
                 skill: effectiveSkill,
               },
@@ -1171,26 +1086,30 @@ export function createChatModelAdapter(
           };
         }
         latestText = sanitizeOpenUIHtmlText(latestText, "markdown");
-      } catch (streamError) {
+      } catch {
         if (reader.signal.aborted) {
           yield {
             content: [{ type: "text", text: latestText }],
             status: { type: "incomplete", reason: "cancelled" },
-            metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
+            metadata: { custom: { ...executionMeta(), routing } },
           };
           return;
         }
         if (latestText || !automatic || (effectiveSkill !== "diagnose" && effectiveSkill !== "fix")) {
-          const error = streamError instanceof Error ? streamError.message : "对话未完成";
+          const outcome = lastAttempt()?.outcome || "failed";
+          const action = outcome === "context" ? "请缩短历史或选择更大上下文的模型" :
+            outcome === "permission" ? "请检查当前授权" : outcome === "capability" ? "请核对模型与附件要求" :
+            latestText ? "已保留部分内容，请检查后再重试" : "请稍后重试或更换模型";
+          const error = outcomes[outcome] + "，" + action + "。";
           yield {
             content: [{ type: "text", text: latestText || error }],
             status: { type: "incomplete", reason: "error", error },
-            metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
+            metadata: { custom: { ...executionMeta(), routing } },
           };
           return;
         }
         // 号池耗尽或运维提问时，自动切入本地离线诊断兜底
-        const errMsg = streamError instanceof Error ? streamError.message : String(streamError);
+        const errMsg = outcomes[lastAttempt()?.outcome || "failed"];
         if (effectiveSkill === "diagnose" || effectiveSkill === "fix" || OPS_INTENT_RE.test(trimmed)) {
           try {
             const report = liveDiag || (await fetchDiagnostics());
@@ -1201,8 +1120,7 @@ export function createChatModelAdapter(
               status: { type: "incomplete", reason: "error", error: errMsg },
               metadata: {
                 custom: {
-                  requestId,
-                  ...retryMeta,
+                  ...executionMeta(), routing,
                   model: "offline-diagnostics",
                   openuiMode: true,
                   skill: effectiveSkill,
@@ -1213,17 +1131,23 @@ export function createChatModelAdapter(
             };
             return;
           } catch {
-            // fallback failed, rethrow original
+            // 即使离线诊断失败也保留本次请求的诊断 ID。
           }
         }
-        throw streamError;
+        yield {
+          content: [{ type: "text", text: errMsg }],
+          status: { type: "incomplete", reason: "error", error: errMsg },
+          metadata: { custom: { ...executionMeta(), routing } },
+        };
+        return;
       } finally {
         reader.close();
         await frames.return("");
+        samples.save(options.unstable_assistantMessageId, scope, routing);
       }
 
       const elapsedMs = Date.now() - startTime;
-      complete(activeChatModel);
+      complete(usedModel());
       const detectedOpenUI = sendOpenUIHeader || containsOpenUIDSL(latestText);
 
       yield {
@@ -1231,8 +1155,7 @@ export function createChatModelAdapter(
         status: { type: "complete", reason: "stop" },
         metadata: {
           custom: {
-            ...retryMeta, model: reportedModel,
-            requestId, promptTokens,
+            ...executionMeta(), routing, promptTokens,
             openuiMode: detectedOpenUI,
             skill: effectiveSkill,
             latencyMs: elapsedMs,

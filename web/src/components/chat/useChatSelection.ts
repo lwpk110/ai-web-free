@@ -61,10 +61,10 @@ export function useChatSelection(base: ChatRuntimeConfig, runtime: RefObject<Cha
     change(prev => withRecent(prev, modelKey(used)));
   }, [change, pendingKey]);
   const config = useMemo<ChatRuntimeConfig>(() => ({
-    ...base, ...selection, policy, onceToken: once?.token, onSuccess,
+    ...base, ...selection, policy, routingScope: pendingKey, onceToken: once?.token, onSuccess,
     systemPrompt: activePreset?.system_prompt || base.systemPrompt,
   }), [base, selection.model, selection.provider, selection.source, selection.autoSwitchModel,
-    policy, once, onSuccess, activePreset]);
+    policy, pendingKey, once, onSuccess, activePreset]);
 
   useLayoutEffect(() => { runtime.current = config; }, [runtime, config]);
 

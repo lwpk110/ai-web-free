@@ -2267,11 +2267,29 @@ export async function fetchChatCatalog(apiKey?: string, signal?: AbortSignal): P
   return data;
 }
 
+// 只有网关能确认尚未写流且上游允许恢复。网络异常不能作为重放依据。
+export class ChatRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number;
+
+  constructor(res: Response, detail?: { code?: string; retryable?: boolean }) {
+    super(`对话请求失败（HTTP ${res.status}）`);
+    this.status = res.status;
+    this.code = typeof detail?.code === "string" ? detail.code : "";
+    this.retryable = detail?.retryable === true;
+    const wait = res.headers.get("Retry-After")?.trim();
+    this.retryAfterMs = !wait ? 0 : /^\d+$/.test(wait) ? Number(wait) * 1000 : Math.max(0, Date.parse(wait) - Date.now());
+  }
+}
+
 export async function streamChatCompletion(params: {
   messages: Array<{ role: string; content: string | OpenAIChatContentPart[] }>;
   model: string;
   source?: ChatSource;
   mode?: "auto" | "fixed";
+  singleAttempt?: boolean;
   onRequestId?: (id: string) => void;
   onModel?: (model: string) => void;
   onPromptTokens?: (tokens: number) => void;
@@ -2285,6 +2303,7 @@ export async function streamChatCompletion(params: {
   };
   if (params.source) headers["X-Chat-Source"] = params.source;
   if (params.mode) headers["X-Chat-Mode"] = params.mode;
+  if (params.mode === "auto" && params.singleAttempt) headers["X-Chat-Recovery"] = "single";
   if (params.apiKey) {
     headers["Authorization"] = `Bearer ${params.apiKey}`;
   }
@@ -2311,7 +2330,8 @@ export async function streamChatCompletion(params: {
   if (id) params.onRequestId?.(id);
   if (!res.ok) {
     const data = await res.json().catch(() => null);
-    throw new Error(data?.error?.message || `对话请求失败（HTTP ${res.status}）`);
+    if (!params.mode) throw new Error(data?.error?.message || `对话请求失败（HTTP ${res.status}）`);
+    throw new ChatRequestError(res, data?.error);
   }
   if (res.headers.get("content-type")?.includes("application/json")) {
     const data = await res.json();
@@ -2341,7 +2361,7 @@ export async function streamChatCompletion(params: {
     } catch {
       throw new Error("对话响应格式异常，请检查已收到的内容。");
     }
-    if (parsed.error || parsed.type === "error") throw new Error(parsed.error?.message || "对话流返回错误。");
+    if (parsed.error || parsed.type === "error") throw new Error(!params.mode && parsed.error?.message || "对话流返回错误。");
     if (typeof parsed.model === "string" && parsed.model.trim()) params.onModel?.(parsed.model);
     readUsage(parsed.usage?.prompt_tokens);
     const choice = parsed.choices?.[0];

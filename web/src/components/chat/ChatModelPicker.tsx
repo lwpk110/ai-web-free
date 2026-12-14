@@ -3,7 +3,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Eye, EyeOff, Refresh
 import { ChannelMark } from "../branding/ChannelMark";
 import { chatModelReason } from "../../lib/chat/selection";
 import {
-  automatic, checkSelection, modelChoice, modelConflict, modelGroups, modelKey, modelName, orderedModels,
+  automatic, checkSelection, modelChoice, modelConflict, modelGroups, modelKey, modelName, orderedModels, strategies, type Strategy,
   type ModelChoice, type ModelPolicy, type ModelRow,
 } from "../../lib/chat/modelPreferences";
 import type { ChangePreferences } from "../../lib/chat/useModelPreferences";
@@ -72,6 +72,7 @@ export function ChatModelPicker(props: PickerProps) {
   const order = orderedModels(rows, prefs.order).map(modelKey);
   const positions = new Map(order.map((key, i) => [key, i]));
   const autoConflict = checkSelection(policy, automatic).conflict;
+  const preferred = prefs.strategy === "quality" ? "qualityModel" : prefs.strategy === "quota" ? "quotaModel" : undefined;
   function reset(managing = manage) {
     setManage(managing);
     setQuery("");
@@ -271,15 +272,44 @@ export function ChatModelPicker(props: PickerProps) {
               <button className={control} disabled={!custom.trim()}>添加或查看</button>
             </form>
           </div>}
-          {showAuto && <button type="button" data-pick="" aria-pressed={current.automatic} disabled={!!autoConflict}
-            className="mb-1 flex w-full items-center gap-2.5 rounded-xl bg-emerald-500/[.07] px-2.5 py-3 text-left"
-            onClick={() => choose(automatic, once)}>
-            <Sparkles size={20} className={`shrink-0 ${accent}`} />
-            <span className="flex-1"><b className="font-semibold">智能路由</b>
-              <span className={`mt-0.5 block text-[11px] ${autoConflict ? warning : "z-text-sec"}`}>{autoConflict || `由系统按意图选择 · ${current.candidates.length} 个对话候选`}</span>
-            </span>
-            {current.automatic && <Check size={16} className={accent} />}
-          </button>}
+          {showAuto && <div className="mb-1 rounded-xl bg-emerald-500/[.07] p-1">
+            <button type="button" data-pick="" aria-pressed={current.automatic} disabled={!!autoConflict}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-emerald-500/10"
+              onClick={() => choose(automatic, once)}>
+              <Sparkles size={20} className={`shrink-0 ${accent}`} />
+              <span className="flex-1"><b className="font-semibold">智能路由</b>
+                <span className={`mt-0.5 block text-[11px] ${autoConflict ? warning : "z-text-sec"}`}>{autoConflict || `由系统按意图选择 · ${current.candidates.length} 个对话候选`}</span>
+              </span>
+              {current.automatic && <Check size={16} className={accent} />}
+            </button>
+            <div className="mx-2 mb-2 mt-1 space-y-2">
+              <div className="grid grid-cols-4 gap-0.5 rounded-lg border z-border p-0.5" role="group" aria-label="自动路由策略">
+                {Object.entries(strategies).map(([key, title]) =>
+                  <button key={key} type="button" aria-pressed={prefs.strategy === key}
+                    className={`min-h-8 rounded-md text-[12px] ${prefs.strategy === key ? "bg-[var(--bg-surface)] font-medium shadow-sm " + accent : "z-text-sec hover:bg-emerald-500/10"}`}
+                    onClick={() => change(p => ({ ...p, strategy: key as Strategy }))}>{title}</button>)}
+              </div>
+              {preferred && <label className="flex items-center gap-2">
+                <span className="shrink-0">{preferred === "qualityModel" ? "质量首选" : "额度首选"}</span>
+                <select value={prefs[preferred]} className={control + " min-w-0 flex-1"}
+                  onChange={e => {
+                    const value = e.target.value;
+                    change(p => ({ ...p, [preferred]: value }));
+                  }}>
+                  <option value="">按候选顺序</option>
+                  {rows.filter(r => current.candidates.includes(r.id)).map(r =>
+                    <option key={modelKey(r)} value={modelKey(r)}>{modelName(r, prefs)} · {r.provider}</option>)}
+                </select>
+              </label>}
+              <p className="text-[11px] leading-relaxed z-text-sec">
+                {prefs.strategy === "balanced" ? "同类问题优先沿用当前分支的模型，编程与创作参考质量首选。" :
+                  prefs.strategy === "speed" ? "按本页当前分支的首字耗时选择，样本不足时沿用原顺序。" :
+                  prefs.strategy === "quality" ? "优先使用你指定的模型，长文会同时考虑上下文容量。" :
+                  "目录未提供实时额度。可指定希望优先消耗额度的模型。"}
+                {" "}自动恢复仅限同一渠道的纯文本请求。
+              </p>
+            </div>
+          </div>}
           {groups.map(group => group.rows.length > 0 && <section key={group.label}>
             <h3 className="px-2.5 pt-2 pb-1 text-[11px] font-medium z-text-muted">{group.label} · {group.rows.length}</h3>
             {group.rows.map(renderRow)}

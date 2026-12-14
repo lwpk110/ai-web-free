@@ -5,7 +5,12 @@ import { chatModelReason, eligibleChatModels, resolveSelection, type ChatCatalog
 export type ModelChoice = { id: string; provider?: string };
 export type Requirements = { images: boolean; tools: boolean };
 export type ModelRow = ChatCatalogItem & { ambiguous?: boolean; kind?: "custom" | "image" | "audio" | "legacy" };
+export const strategies = { balanced: "均衡", speed: "极速", quality: "质量优先", quota: "额度优先" } as const;
+export type Strategy = keyof typeof strategies;
 export type ModelPreferences = {
+  strategy: Strategy;
+  qualityModel: string;
+  quotaModel: string;
   organization: Organization;
   favorites: string[];
   recent: string[];
@@ -41,6 +46,9 @@ export function parsePreferences(raw: string | null): ModelPreferences {
   try { data = JSON.parse(raw || "{}") || {}; } catch { /* 损坏的偏好不影响输入和发送 */ }
   const choice = data.defaultChoice;
   return {
+    strategy: data.strategy && Object.hasOwn(strategies, data.strategy) ? data.strategy : "balanced",
+    qualityModel: typeof data.qualityModel === "string" ? data.qualityModel : "",
+    quotaModel: typeof data.quotaModel === "string" ? data.quotaModel : "",
     organization: readOrganization(data.organization),
     favorites: stringList(data.favorites), recent: stringList(data.recent).slice(0, 6),
     hidden: stringList(data.hidden), order: stringList(data.order), excluded: stringList(data.excluded),

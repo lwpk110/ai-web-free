@@ -19,6 +19,11 @@ export class TextStreams {
     };
   }
 
+  stopAll() {
+    for (const reader of this.readers.values()) reader.abort();
+    this.readers.clear();
+  }
+
   stop(id: string | undefined) {
     const reader = id && this.readers.get(id);
     if (!reader) return false;

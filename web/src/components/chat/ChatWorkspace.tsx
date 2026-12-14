@@ -68,7 +68,8 @@ import { HistoryWindow } from "./HistoryWindow";
 import type { HistoryAnchor } from "../../lib/chat/historyLayout";
 import { ThreadSearch } from "./ThreadSearch";
 import { textReference } from "../../lib/chat/conversation";
-import { checkSelection } from "../../lib/chat/modelPreferences";
+import { checkSelection, strategies } from "../../lib/chat/modelPreferences";
+import { ChatRouteDetails } from "./ChatRouteDetails";
 import "./chat.css";
 
 function formatDuration(ms?: number): string {
@@ -293,6 +294,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
               <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS_COMPONENTS} />
             </AssistantMessagePartsContext.Provider>
           )}
+          {!isRunning && customMeta.routing && <ChatRouteDetails record={customMeta.routing} />}
           {copyFailed && (
             <p role="alert" className="text-xs z-text-sec">
               无法写入剪贴板，请选中文本复制。
@@ -1024,7 +1026,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                         ? "Agent 默认"
                         : "全局默认"}
                   {" · "}
-                  {model.automatic ? "智能路由" : choice.id === "auto" ? "供应商 auto" : "固定模型"}
+                  {model.automatic ? "智能路由 · " + strategies[policy.prefs.strategy] : choice.id === "auto" ? "供应商 auto" : "固定模型"}
                 </span>
                 {(once || config.source === "session") && <button onClick={() => choose()}>恢复 Agent 默认</button>}
                 {temporary && <span>偏好仅在本页生效</span>}
@@ -1310,6 +1312,7 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
 function ChatSession(props: Omit<ChatWorkspaceInnerProps, "runtimeConfig" | "historyErrors" | "streams">) {
   const configRef = useRef(props.config);
   const [streams] = useState(() => new TextStreams());
+  useEffect(() => () => streams.stopAll(), [streams]);
   const chatModelAdapter = useMemo(() => createChatModelAdapter(() => configRef.current, streams), [streams]);
   const attachmentAdapter = useMemo(() => createChatAttachmentAdapter(() => configRef.current.apiKey), []);
   const [historyErrors, setHistoryErrors] = useState(new Set<string>());
