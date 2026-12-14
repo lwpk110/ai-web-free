@@ -4,6 +4,11 @@ import { eligibleChatModels, resolveSelection } from "../src/lib/chat/selection.
 import { fetchChatCatalog, streamChatCompletion } from "../src/api/client.ts";
 import { resolveSemanticModelRoute } from "../src/lib/model-router.ts";
 
+import {
+  automatic, automaticCandidates, buildRows, checkSelection, consumeChoice, effectiveChoice,
+  loadPreferences, modelGroups, modelKey, parsePreferences, preferenceKey, withRecent,
+} from "../src/lib/chat/modelPreferences.ts";
+
 test("本次覆盖、会话、预设和全局顺序明确，显式 auto 不被下层覆盖", () => {
   assert.deepEqual(resolveSelection("once", "session", "agent"), { model: "once", source: "override", autoSwitchModel: false });
   assert.equal(resolveSelection(undefined, "auto", "agent").autoSwitchModel, true);
@@ -105,4 +110,104 @@ test("只有结束标记或空正文不能报告成功", async (t) => {
 test("旧版模型接口缺少权限字段时仍可识别", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: "gpt-4o" }] }));
   assert.equal(await fetchChatCatalog(), undefined);
+});
+
+const needs = { images: false, tools: false };
+function entry(id, props = {}) {
+  return {
+    id, display_name: id, provider: "chatgpt", availability: "available", reason: "",
+    capabilities: { images: true, tools: true }, ...props,
+  };
+}
+
+test("系统智能路由与供应商 auto 在每个选择层都区分，旧会话仍继承原语义", () => {
+  const upstream = { id: "auto", provider: "chatgpt" };
+  assert.equal(effectiveChoice(upstream, automatic, "agent", automatic).autoSwitchModel, false);
+  assert.equal(effectiveChoice(undefined, upstream, "agent", automatic).autoSwitchModel, false);
+  assert.equal(effectiveChoice(undefined, undefined, undefined, upstream).autoSwitchModel, false);
+  assert.equal(effectiveChoice(automatic, upstream, "agent", upstream).autoSwitchModel, true);
+  assert.equal(effectiveChoice(undefined, undefined, "agent", upstream).model, "agent");
+  assert.equal(effectiveChoice(undefined, undefined, "auto", upstream).autoSwitchModel, true);
+  assert.equal(effectiveChoice(undefined, undefined, "auto", automatic, "chatgpt").autoSwitchModel, false);
+});
+
+test("候选为空须中止，隐藏和排除不覆盖固定模型，未知仅能手动使用", () => {
+  const rows = [entry("auto"), entry("other"), entry("custom", { availability: "unknown" })];
+  const prefs = parsePreferences(null);
+  prefs.hidden = [modelKey(rows[0])];
+  prefs.excluded = [modelKey(rows[1])];
+  const policy = { rows, prefs, needs };
+  assert.deepEqual(automaticCandidates(rows, prefs, needs), []);
+  assert.match(checkSelection(policy, automatic).conflict, /没有.*候选/);
+  assert.equal(checkSelection(policy, rows[0]).conflict, "");
+  assert.equal(checkSelection(policy, rows[2]).conflict, "");
+  assert.match(checkSelection({ ...policy, rows: [] }, rows[1]).conflict, /找不到/);
+  assert.match(checkSelection({ ...policy, rows: [entry("other", { availability: "unavailable", reason: "cooldown" })] }, rows[1]).conflict, /冷却/);
+});
+
+test("手动和自动使用相同图像、工具约束，歧义渠道不得执行", () => {
+  const rows = buildRows([entry("a"), entry("a", { provider: "other" }), entry("b", {
+    capabilities: { tools: false, images: true },
+  }), entry("c", { capabilities: { tools: true, images: false } }), entry("d")], [], [], []);
+  const policy = { rows, prefs: parsePreferences(null), needs: { images: true, tools: true } };
+  assert.deepEqual(checkSelection(policy, automatic).candidates, ["d"]);
+  assert.notEqual(modelKey(rows[0]), modelKey(rows[1]));
+  for (const row of rows.slice(0, 2)) assert.match(checkSelection(policy, row).conflict, /渠道冲突/);
+  assert.match(checkSelection(policy, rows[2]).conflict, /工具/);
+  assert.match(checkSelection(policy, rows[3]).conflict, /图像/);
+});
+
+test("收藏、最近使用及剩余结果去重，按名称、ID、别名、渠道及本地显示名搜索", () => {
+  const rows = [entry("original", { display_name: "公开名", alias: true }), entry("b"), entry("c"), entry("d")];
+  const [a, b, c, d] = rows.map(modelKey);
+  const prefs = withRecent(withRecent(withRecent(parsePreferences(null), a), b), b);
+  prefs.names[a] = "常用";
+  prefs.favorites = [a];
+  prefs.order = [d, c];
+  assert.deepEqual(prefs.recent, [b, a]);
+  assert.deepEqual(modelGroups(rows, prefs, "", "", "推荐", false).map(g => g.rows.map(modelKey)), [[a], [b], [d, c]]);
+  for (const query of ["公开名", "ORIGINAL", "别名", "ChatGPT", "常用"]) {
+    assert.ok(modelGroups(rows, prefs, query, "", "推荐", false)[0].rows.includes(rows[0]));
+  }
+  assert.equal(rows[0].id, "original");
+  assert.equal(modelGroups(rows, prefs, "", "other", "全部", false)[0].rows.length, 0);
+});
+
+test("一次性选择仅在对应成功回调消费，旧请求和独立重试不影响新选择", () => {
+  const pending = { choice: entry("a"), token: "second" };
+  assert.equal(consumeChoice(pending), pending);
+  assert.equal(consumeChoice(pending, "first"), pending);
+  assert.equal(consumeChoice(pending, "second"), undefined);
+});
+
+test("管理员、部署路径和团队授权隔离，旧自定义与默认值只迁移一次，损坏数据可恢复", async () => {
+  const store = new Map();
+  const storage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  const key = await preferenceKey("/", "admin-a", "gateway,team-a");
+  for (const args of [["/", "admin-b", "gateway,team-a"], ["/sub", "admin-a", "gateway,team-a"], ["/", "admin-a", "gateway,team-b"]]) {
+    assert.notEqual(key, await preferenceKey(...args));
+  }
+  assert.doesNotMatch(key, /admin-a|gateway|team-a/);
+  const legacy = { custom: ["my-model", "my-model"], model: "my-model" };
+  const prefs = loadPreferences(storage, "first", legacy);
+  assert.deepEqual(prefs.custom, ["my-model"]);
+  assert.equal(prefs.defaultChoice.id, "my-model");
+  assert.deepEqual(loadPreferences(storage, "second", legacy).custom, []);
+  prefs.favorites.push("saved");
+  storage.setItem("first", JSON.stringify(prefs));
+  assert.deepEqual(loadPreferences(storage, "first").favorites, ["saved"]);
+  assert.deepEqual(parsePreferences("{"), parsePreferences(null));
+  assert.deepEqual(parsePreferences('{"recent":[1,false],"agents":{"broken":true}}').agents, {});
+  const rows = buildRows(undefined, ["old"], prefs.custom, []);
+  assert.deepEqual(rows.map(r => r.id), ["old", "my-model"]);
+  assert.deepEqual(automaticCandidates(rows, prefs, needs), []);
+});
+
+test("历史记录采用响应回报的执行模型，缺省时由适配器使用实际请求 ID", async t => {
+  let model;
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    'data: {"model":"reported","choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+  ));
+  await streamChatCompletion({ ...request, onModel: id => model = id });
+  assert.equal(model, "reported");
 });

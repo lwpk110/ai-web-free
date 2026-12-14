@@ -2265,6 +2265,7 @@ export async function streamChatCompletion(params: {
   source?: ChatSource;
   mode?: "auto" | "fixed";
   onRequestId?: (id: string) => void;
+  onModel?: (model: string) => void;
   openuiMode: boolean;
   apiKey?: string;
   signal?: AbortSignal;
@@ -2305,6 +2306,7 @@ export async function streamChatCompletion(params: {
     const text = data.choices?.[0]?.message?.content;
     params.signal?.throwIfAborted();
     if (data.error || typeof text !== "string" || !text) throw new Error("对话未返回有效内容。");
+    if (typeof data.model === "string" && data.model.trim()) params.onModel?.(data.model);
     params.onDelta(text, text);
     return text;
   }
@@ -2327,6 +2329,7 @@ export async function streamChatCompletion(params: {
       throw new Error("对话响应格式异常，请检查已收到的内容。");
     }
     if (parsed.error || parsed.type === "error") throw new Error(parsed.error?.message || "对话流返回错误。");
+    if (typeof parsed.model === "string" && parsed.model.trim()) params.onModel?.(parsed.model);
     const choice = parsed.choices?.[0];
     if (choice?.finish_reason === "error") throw new Error("对话流异常结束。");
     if (choice?.finish_reason) finished = true;

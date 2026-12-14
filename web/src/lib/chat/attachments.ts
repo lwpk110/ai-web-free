@@ -4,6 +4,7 @@ import {
   type AttachmentAdapter,
   type CompleteAttachment,
   type PendingAttachment,
+  type ThreadMessage,
 } from "@assistant-ui/react";
 import { uploadOpenAIFile } from "../../api/client";
 
@@ -42,7 +43,7 @@ function getFileExt(name: string): string {
   return name.slice(idx + 1).toLowerCase();
 }
 
-function isReadableTextFile(file: File): boolean {
+export function isReadableTextFile(file: File): boolean {
   if (
     file.type.startsWith("text/") ||
     file.type === "application/json" ||
@@ -183,4 +184,12 @@ export function createChatAttachmentAdapter(
     new SimpleImageAttachmentAdapter(),
     new HybridDocumentAttachmentAdapter(getApiKey),
   ]);
+}
+
+// 与实际发出的 image_url / file_id 一致，内联 CSV 等文本不需要图片能力。
+export function hasChatFiles(messages: readonly ThreadMessage[]) {
+  return messages.some(m => m.role === "user" && (
+    m.content.some(part => part.type === "image" || part.type === "file") ||
+    m.attachments?.some(att => att.content?.some(part => part.type === "image" || part.type === "file"))
+  ));
 }

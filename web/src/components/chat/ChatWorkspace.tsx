@@ -49,7 +49,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Wand2,
   Wrench,
   X,
 } from "lucide-react";
@@ -78,8 +77,10 @@ import {
   consumePendingChatRemix,
   type PendingChatRemix,
 } from "../../lib/chatRemixBridge";
-import { chatModelLabel, resolveSelection } from "../../lib/chat/selection";
-import { createChatAttachmentAdapter } from "../../lib/chat/attachments";
+import { resolveSelection } from "../../lib/chat/selection";
+import { ChatModelPicker, ModelTrigger } from "./ChatModelPicker";
+import { useChatSelection, type PickerTarget } from "./useChatSelection";
+import { createChatAttachmentAdapter, hasChatFiles } from "../../lib/chat/attachments";
 import {
   createChatModelAdapter,
   type ChatMessageCustomMeta,
@@ -91,20 +92,11 @@ import {
   getGlobalAudioModels,
   getGlobalImageModels,
   useModelsCatalog,
+  type CatalogModel,
 } from "../../lib/models";
-import { DEFAULT_CHAT_MODELS } from "../../lib/model-router";
+import { DEFAULT_CHAT_MODELS, isImageCommand } from "../../lib/model-router";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
-
-const CHAT_MODEL_STORAGE_KEY = "ai_web_free_chat_model";
-
-function getStoredChatModel(): string {
-  try {
-    return window.sessionStorage.getItem(CHAT_MODEL_STORAGE_KEY) || "auto";
-  } catch {
-    return "auto";
-  }
-}
 
 function formatDuration(ms?: number): string {
   if (!ms || ms <= 0) return "";
@@ -341,12 +333,12 @@ const EditUserComposer: React.FC = React.memo(() => {
 
 interface ChatMessageViewContextValue {
   themeMode: "light" | "dark";
-  availableModels: string[];
+  openPicker: (target: PickerTarget) => void;
 }
 
 const ChatMessageViewContext = createContext<ChatMessageViewContextValue>({
   themeMode: "dark",
-  availableModels: [],
+  openPicker: () => {},
 });
 
 interface AssistantMessagePartsContextValue {
@@ -413,12 +405,11 @@ const ASSISTANT_MESSAGE_PARTS_COMPONENTS = {
 };
 
 const AssistantMessageRow: React.FC = React.memo(() => {
-  const { themeMode, availableModels } = useContext(ChatMessageViewContext);
+  const { themeMode, openPicker } = useContext(ChatMessageViewContext);
   const aui = useAui();
   const msg = useAuiState((s) => s.message);
   const isLast = useAuiState((s) => s.message.isLast);
   const [showSource, setShowSource] = useState(false);
-  const [showModelPicker, setShowModelPicker] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const isRunning = msg.status?.type === "running";
@@ -460,8 +451,8 @@ const AssistantMessageRow: React.FC = React.memo(() => {
             <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border z-border bg-[var(--bg-surface)] z-text shadow-2xs">
               <Bot size={12} className={isRunning ? "animate-pulse" : ""} />
             </span>
-            <span className="font-mono font-medium z-text-sec">
-              {customMeta.model || "Copilot"}
+            <span className="break-all font-mono font-medium z-text-sec">
+              {customMeta.model || "Copilot"}{customMeta.provider && " · " + customMeta.provider}
             </span>
             {customMeta.isOfflineFallback && (
               <span className="rounded-md border z-pill-warn px-1.5 py-0.5 text-[10px] font-medium">
@@ -499,7 +490,7 @@ const AssistantMessageRow: React.FC = React.memo(() => {
           {/* 末条消息常驻操作栏，历史消息悬停静默显现 */}
           <div
             className={`flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] z-text-muted transition-opacity ${
-              isLast || showModelPicker
+              isLast
                 ? "opacity-100"
                 : "opacity-0 group-hover:opacity-100"
             }`}
@@ -542,43 +533,24 @@ const AssistantMessageRow: React.FC = React.memo(() => {
               </button>
 
               {!isRunning && (
-                <ActionBarPrimitive.Reload className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer">
-                  <RefreshCw size={12} />
-                  <span>重试</span>
-                </ActionBarPrimitive.Reload>
-              )}
-
-              {!isRunning && (
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setShowModelPicker((v) => !v)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] hover:z-text transition cursor-pointer"
-                    title="切换其他模型生成新分支"
-                  >
-                    <span>换模型</span>
-                    <ChevronDown size={11} />
+                <>
+                  <button type="button" className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
+                    onClick={() => aui.message().reload({ runConfig: { custom: {
+                      overrideChoice: customMeta.retryChoice || (customMeta.model && !customMeta.isOfflineFallback
+                        ? { id: customMeta.model, provider: customMeta.provider } : undefined),
+                      retryToken: customMeta.onceToken,
+                    } } })}>
+                    <RefreshCw size={12} />重试
                   </button>
-                  {showModelPicker && (
-                    <div className="absolute left-0 bottom-full mb-1 z-30 w-52 max-h-60 overflow-y-auto rounded-xl border z-border bg-[var(--bg-surface)] shadow-xl p-1">
-                      {availableModels.map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => {
-                            setShowModelPicker(false);
-                            aui.message().reload({
-                              runConfig: { custom: { overrideModel: m } },
-                            });
-                          }}
-                          className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs hover:bg-[var(--bg-muted)] z-text truncate cursor-pointer"
-                        >
-                          {m}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                  <button type="button" className="inline-flex items-center gap-1 px-2 py-1 rounded-md hover:bg-[var(--bg-muted)] cursor-pointer"
+                    onClick={e => openPicker({
+                      anchor: e.currentTarget,
+                      retryImages: hasChatFiles(aui.thread().getState().messages.slice(0, msg.index)),
+                      retry: choice => aui.message().reload({ runConfig: { custom: { overrideChoice: choice } } }),
+                    })}>
+                    换模型<ChevronDown size={11} />
+                  </button>
+                </>
               )}
 
               {!isRunning && plainText.trim().length > 0 && (
@@ -650,6 +622,12 @@ const selectSlashQuery = (s: { composer: { text: string } }): string => {
   return trimmed.toLowerCase();
 };
 
+// 点击发送与 Enter 都经过表单校验，输入就绪状态仅由按钮订阅。
+function ChatSendButton(props: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const canSend = useAuiState(s => s.composer.canSend);
+  return <button type="submit" disabled={!canSend} {...props} />;
+}
+
 const selectThreadNotRunning = (s: { thread: { isRunning: boolean } }): boolean =>
   !s.thread.isRunning;
 
@@ -702,66 +680,34 @@ const SlashCommandPopover: React.FC = React.memo(() => {
   );
 });
 
-const SUGGESTED_MODELS = [
-  "gpt-4o",
-  "gpt-4o-mini",
-  "gpt-5-6",
-  "gpt-5-mini",
-  "o3-mini",
-  "o1",
-  "deepseek-chat",
-  "deepseek-reasoner",
-  "claude-3-7-sonnet",
-  "gemini-2.5-flash",
-  "gemini-2.5-pro",
-  "gemini-3-flash",
-  "gemini-3-pro",
-  "grok-3",
-  "auto",
-];
-
 interface ChatWorkspaceInnerProps {
   themeMode: "light" | "dark";
   config: ChatRuntimeConfig;
   onUpdateConfig: (updater: (prev: ChatRuntimeConfig) => ChatRuntimeConfig) => void;
   customModels: string[];
-  onAddCustomModel: (model: string) => void;
-  onRemoveCustomModel: (model: string) => void;
+  media: CatalogModel[];
+  runtimeConfig: React.RefObject<ChatRuntimeConfig>;
+  catalogState: { loading: boolean; error?: string; checkedAt?: string };
+  refresh: () => void;
 }
 
 const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   themeMode,
-  config,
+  config: base,
   onUpdateConfig,
-  customModels,
-  onAddCustomModel,
-  onRemoveCustomModel,
+  customModels, media, runtimeConfig, catalogState, refresh,
 }) => {
   const aui = useAui();
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [presets, setPresets] = useState<ServerChatPreset[]>([]);
-  const threadId = useAuiState((s) => s.threadListItem.id);
-  const sessionModel = useAuiState((s) => s.threadListItem.custom?.model);
-  const presetId = useAuiState((s) => s.threadListItem.custom?.presetId);
-  const activePresetId = typeof presetId === "string" ? presetId : "";
-  const activePreset = presets.find((p) => p.id === activePresetId);
-  const selectModel = (model: string) => {
-    const item = aui.threadListItem();
-    item.updateCustom({ ...item.getState().custom, model });
-  };
-  useEffect(() => {
-    const selection = resolveSelection(undefined, typeof sessionModel === "string" ? sessionModel : undefined,
-      activePreset?.default_model, getStoredChatModel());
-    onUpdateConfig((prev) => ({ ...prev, ...selection, systemPrompt: activePreset?.system_prompt }));
-  }, [threadId, sessionModel, activePresetId, activePreset, onUpdateConfig]);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [presets, setPresets] = useState<ServerChatPreset[]>();
+  const { config, choice, conflict, policy, activePresetId, activePreset, picker, setPicker, change,
+    selectPreset: handleSelectPreset, choose, temporary, once, saveError } =
+    useChatSelection(base, runtimeConfig, presets, customModels, media);
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetPrompt, setNewPresetPrompt] = useState("");
   const [showApiKeyBar, setShowApiKeyBar] = useState(false);
-
-  const [showCustomModelModal, setShowCustomModelModal] = useState(false);
-  const [customModelInput, setCustomModelInput] = useState("");
 
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -820,7 +766,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
   useEffect(() => {
     fetchServerChatPresets()
       .then((list) => setPresets(list))
-      .catch(() => {});
+      .catch(() => setPresets([]));
   }, []);
 
   useEffect(() => {
@@ -851,13 +797,11 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     aui.composer().setRunConfig({
-      custom: pendingRemix
-        ? { remixImageUrl: pendingRemix.imageUrl, remixMode }
-        : undefined,
+      custom: { snapshot: () => config, remixImageUrl: pendingRemix?.imageUrl, remixMode },
     });
-  }, [aui, pendingRemix, remixMode]);
+  }, [aui, config, pendingRemix, remixMode]);
 
   useEffect(() => {
     if (!showSearchModal) return;
@@ -886,11 +830,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
     };
   }, [searchQuery, showSearchModal]);
 
-  const handleSelectPreset = (presetId: string) => {
-    const item = aui.threadListItem();
-    item.updateCustom({ ...item.getState().custom, presetId });
-  };
-
   const handleSaveCustomPreset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPresetName.trim() || !newPresetPrompt.trim()) return;
@@ -900,7 +839,13 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         system_prompt: newPresetPrompt.trim(),
         default_model: config.model,
       });
-      setPresets((prev) => [...prev, saved]);
+      // 旧预设接口只保存模型 ID，供应商 auto 的固定语义随工作空间偏好保留。
+      if (config.model === "auto" && config.provider) {
+        change(p => ({ ...p, agents: { ...p.agents, [saved.id]: {
+          images: false, tools: false, autoProvider: config.provider,
+        } } }));
+      }
+      setPresets((prev) => [...(prev || []), saved]);
       handleSelectPreset(saved.id);
       setNewPresetName("");
       setNewPresetPrompt("");
@@ -952,67 +897,18 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       aui.composer().setText(prompt);
       return;
     }
+    if (conflict && !isImageCommand(prompt)) {
+      if (!aui.composer().getState().text) aui.composer().setText(prompt);
+      return;
+    }
     aui.thread().append({
       role: "user",
       content: [{ type: "text", text: prompt }],
     });
   };
 
-  const handleSaveCustomModel = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const trimmed = customModelInput.trim();
-    if (!trimmed) return;
-    onAddCustomModel(trimmed);
-    selectModel(trimmed);
-    setCustomModelInput("");
-    setShowCustomModelModal(false);
-  };
-
-  const chatModelsList = config.availableChatModels;
-  const extraModels = customModels.filter((id) => !chatModelsList.includes(id));
-
-  const isOrphanModel = useMemo(() => {
-    const cur = config.model;
-    if (!cur) return false;
-    return (
-      !chatModelsList.includes(cur) &&
-      !customModels.includes(cur) &&
-      !config.availableImageModels.includes(cur) &&
-      !config.availableAudioModels.includes(cur)
-    );
-  }, [
-    config.model,
-    chatModelsList,
-    customModels,
-    config.availableImageModels,
-    config.availableAudioModels,
-  ]);
-
-  const allRetryModels = useMemo(() => {
-    const set = new Set([
-      ...config.availableChatModels,
-      ...customModels,
-      ...config.availableImageModels,
-      ...config.availableAudioModels,
-    ]);
-    return Array.from(set).filter((id) =>
-      !config.catalog?.some((m) => m.id === id && m.availability === "unavailable")
-    );
-  }, [
-    config.catalog,
-    config.availableChatModels,
-    customModels,
-    config.availableImageModels,
-    config.availableAudioModels,
-  ]);
-
-  const messageViewContextValue = useMemo<ChatMessageViewContextValue>(
-    () => ({
-      themeMode,
-      availableModels: allRetryModels,
-    }),
-    [themeMode, allRetryModels]
-  );
+  // 目录刷新、收藏和临时选模不改变消息上下文，避免逐条渲染历史记录。
+  const messageViewContextValue = useMemo(() => ({ themeMode, openPicker: setPicker }), [themeMode, setPicker]);
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
@@ -1036,77 +932,17 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               <PanelLeftOpen size={13} />
             </button>
 
-            <div className="flex items-center gap-1">
-              <select
-                value={config.model}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  if (next === "__custom__") {
-                    setShowCustomModelModal(true);
-                    return;
-                  }
-                  selectModel(next);
-                }}
-                className="h-7.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 text-xs font-medium z-text outline-none max-w-[175px] cursor-pointer"
-                title="选择主推理模型"
-              >
-                {isOrphanModel && (
-                  <optgroup label="📍 当前模型">
-                    <option value={config.model}>{config.model}</option>
-                  </optgroup>
-                )}
-                <optgroup label="💬 对话模型 (Chat)">
-                  {chatModelsList.map((m) => {
-                    const item = config.catalog?.find((entry) => entry.id === m);
-                    return <option key={m} value={m} disabled={item?.availability === "unavailable"}>
-                      {item ? chatModelLabel(item) : m}
-                    </option>;
-                  })}
-                </optgroup>
-                {extraModels.length > 0 && (
-                  <optgroup label="✨ 自定义模型 (Custom)">
-                    {extraModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                <optgroup label="🎨 生图模型 (Image)">
-                  {config.availableImageModels.map((m) => (
-                    <option key={m} value={m}>
-                      🎨 {m}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="🔊 语音模型 (Audio)">
-                  {config.availableAudioModels.map((m) => (
-                    <option key={m} value={m}>
-                      🔊 {m}
-                    </option>
-                  ))}
-                </optgroup>
-                <option value="__custom__">➕ 添加自定义模型...</option>
-              </select>
-
-              <button
-                type="button"
-                onClick={() => setShowCustomModelModal(true)}
-                className="h-7.5 w-7.5 inline-flex items-center justify-center rounded-lg border z-border z-surface z-ghost-btn z-text-sec cursor-pointer"
-                title="添加/管理自定义对话模型"
-              >
-                <Plus size={12} />
-              </button>
-            </div>
+            <ModelTrigger choice={choice} policy={policy} once={once} open={anchor => setPicker({ anchor })} />
 
             <select
               value={activePresetId}
               onChange={(e) => handleSelectPreset(e.target.value)}
-              className="h-7.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 text-xs z-text-sec outline-none max-w-[165px] cursor-pointer"
+              className="h-7.5 rounded-lg border z-border bg-[var(--bg-surface)] px-2.5 text-xs z-text-sec outline-none min-w-12 max-w-[70px] sm:max-w-[165px] cursor-pointer"
               title="选择角色预设"
             >
               <option value="">默认 OpenUI Copilot</option>
-              {presets.map((p) => (
+              {activePresetId && !activePreset && <option value={activePresetId}>预设不可用</option>}
+              {presets?.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
                 </option>
@@ -1125,28 +961,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                if (!config.autoSwitchModel) selectModel("auto");
-                else {
-                  const fixed = config.availableChatModels.find((id) => id !== "auto" &&
-                    (!config.catalog || config.catalog.some((m) => m.id === id && m.availability === "available")));
-                  if (fixed) selectModel(fixed);
-                }
-              }}
-              aria-pressed={config.autoSwitchModel}
-              className={`h-7.5 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition cursor-pointer ${
-                config.autoSwitchModel
-                  ? "z-pill-info"
-                  : "z-border z-surface z-text-muted hover:bg-[var(--bg-muted)]"
-              }`}
-              title={config.autoSwitchModel ? "自动识别意图，选择具体模型可固定" : "已固定模型，点击恢复自动路由"}
-            >
-              <Wand2 size={12} />
-              <span className="hidden sm:inline">{config.autoSwitchModel ? "智能路由" : "已固定"}</span>
-            </button>
-
             <button
               type="button"
               onClick={() =>
@@ -1178,6 +992,18 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
           </div>
         </header>
 
+        {picker && <ChatModelPicker choice={choice} policy={policy} change={change} temporary={temporary}
+          {...catalogState} refresh={refresh} anchor={picker.anchor} once={once} retry={!!picker.retry}
+          agent={activePreset && !activePreset.is_builtin ? activePreset.id : undefined}
+          close={() => setPicker(undefined)} choose={choose} />}
+
+        {(saveError || conflict || catalogState.error) && (
+          <div role="status" className="flex flex-wrap items-center gap-2 border-b z-border px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+            {saveError || catalogState.error || conflict}
+            <button className="underline" onClick={e => setPicker({ anchor: e.currentTarget })}>选择模型</button>
+            {catalogState.error && <button className="underline" onClick={refresh}>重试</button>}
+          </div>
+        )}
         {showApiKeyBar && (
           <div className="flex items-center gap-2 border-b z-border bg-[var(--bg-surface)] px-4 py-1.5 text-xs">
             <span className="z-text-sec shrink-0">Gateway Bearer Key (可选):</span>
@@ -1289,7 +1115,13 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
               <ComposerPrimitive.AttachmentDropzone className="rounded-2xl">
                 <ComposerPrimitive.Root
-                  onSubmit={() => {
+                  onSubmit={e => {
+                    const text = aui.composer().getState().text.trim();
+                    if (conflict && !(pendingRemix && remixMode === "edit" && !text.startsWith("/")) &&
+                        !isImageCommand(text) && !/^\/(crawl|voice|crawl-voice)\b/i.test(text)) {
+                      e.preventDefault();
+                      return;
+                    }
                     if (pendingRemix) {
                       window.setTimeout(() => setPendingRemix(null), 150);
                     }
@@ -1341,12 +1173,12 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
 
                     <div className="flex items-center gap-1.5">
                       <AuiIf condition={selectThreadNotRunning}>
-                        <ComposerPrimitive.Send
+                        <ChatSendButton
                           className="h-7.5 inline-flex items-center gap-1.5 rounded-lg z-primary-btn px-3 text-xs font-medium transition cursor-pointer"
                         >
                           <SendHorizontal size={13} />
                           <span>发送</span>
-                        </ComposerPrimitive.Send>
+                        </ChatSendButton>
                       </AuiIf>
                       <AuiIf condition={selectThreadRunning}>
                         <ComposerPrimitive.Cancel className="h-7.5 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white px-3 text-xs font-medium transition cursor-pointer">
@@ -1474,7 +1306,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
               </div>
             </form>
 
-            {presets.some((p) => !p.is_builtin) && (
+            {presets?.some((p) => !p.is_builtin) && (
               <div className="border-t z-border pt-3 space-y-1.5">
                 <div className="text-[11px] font-medium z-text-muted">已保存的自定义预设</div>
                 {presets
@@ -1489,7 +1321,7 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
                         type="button"
                         onClick={() => {
                           void deleteServerChatPreset(p.id).then(() =>
-                            setPresets((prev) => prev.filter((item) => item.id !== p.id))
+                            setPresets((prev) => prev?.filter((item) => item.id !== p.id))
                           );
                         }}
                         className="text-rose-500 hover:bg-rose-500/10 p-1 rounded cursor-pointer"
@@ -1504,115 +1336,6 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         </div>
       )}
 
-      {/* 自定义模型管理模态框 */}
-      {showCustomModelModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
-          onClick={() => setShowCustomModelModal(false)}
-        >
-          <div
-            className="w-full max-w-md rounded-2xl p-surface shadow-2xl p-4 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold z-text">添加 / 切换自定义模型</h3>
-                <p className="text-[11px] z-text-muted mt-0.5">
-                  输入任何上游支持或反代映射的模型名称
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCustomModelModal(false)}
-                className="p-1 rounded hover:bg-[var(--bg-muted)] z-text-muted cursor-pointer"
-              >
-                <X size={14} />
-              </button>
-            </div>
-
-            {/* 快速推荐标签 */}
-            <div>
-              <div className="text-[11px] font-medium z-text-sec mb-1.5">常用模型快捷填入:</div>
-              <div className="flex flex-wrap gap-1.5">
-                {SUGGESTED_MODELS.map((sm) => (
-                  <button
-                    key={sm}
-                    type="button"
-                    onClick={() => setCustomModelInput(sm)}
-                    className="px-2 py-0.5 rounded-md border z-border bg-[var(--bg-muted)]/50 hover:bg-[var(--bg-muted)] text-[11px] font-mono z-text-sec hover:z-text transition cursor-pointer"
-                  >
-                    {sm}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <form onSubmit={handleSaveCustomModel} className="space-y-3">
-              <div>
-                <input
-                  value={customModelInput}
-                  onChange={(e) => setCustomModelInput(e.target.value)}
-                  placeholder="输入模型 ID，如 gpt-4o, claude-3-7-sonnet..."
-                  className="w-full rounded-xl border z-border bg-[var(--bg-input)] px-3 py-2 text-xs font-mono z-text outline-none focus:border-blue-500"
-                  autoFocus
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCustomModelModal(false)}
-                  className="rounded-xl border z-border px-3 py-1.5 text-xs z-text-sec hover:bg-[var(--bg-muted)] cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={!customModelInput.trim()}
-                  className="rounded-xl z-primary-btn px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  确定并使用
-                </button>
-              </div>
-            </form>
-
-            {customModels.length > 0 && (
-              <div className="border-t z-border pt-3 space-y-1.5">
-                <div className="text-[11px] font-medium z-text-muted">已保存的自定义模型</div>
-                <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
-                  {customModels.map((cm) => (
-                    <div
-                      key={cm}
-                      className="flex items-center justify-between text-xs rounded-lg px-2.5 py-1.5 bg-[var(--bg-muted)]/60 hover:bg-[var(--bg-muted)] transition"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          selectModel(cm);
-                          setShowCustomModelModal(false);
-                        }}
-                        className={`truncate font-mono text-left flex-1 cursor-pointer ${
-                          config.model === cm ? "font-semibold text-blue-500" : "z-text"
-                        }`}
-                        title="点击选用此模型"
-                      >
-                        {cm} {config.model === cm && "✓ (当前)"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveCustomModel(cm)}
-                        className="text-rose-500 hover:bg-rose-500/10 p-1 rounded cursor-pointer ml-2"
-                        title="删除此模型"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
       <AssetVaultPickerModal
         open={vaultPickerOpen}
         onClose={() => setVaultPickerOpen(false)}
@@ -1632,9 +1355,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
     imageModels,
     audioModels,
     customModels,
-    addCustomModel,
-    removeCustomModel,
   } = useModelsCatalog({ autoLoad: false });
+  const media = useMemo(() => [...imageModels, ...audioModels].filter(m => m.source !== "custom"), [imageModels, audioModels]);
+  const [catalogState, setCatalogState] = useState<ChatWorkspaceInnerProps["catalogState"]>({ loading: true });
+  const [refreshId, setRefreshId] = useState(0);
 
   const availableImageModels = useMemo(() => {
     return imageModels.map((m) => m.id);
@@ -1645,7 +1369,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
   }, [audioModels]);
 
   const [config, setConfig] = useState<ChatRuntimeConfig>(() => ({
-    ...resolveSelection(undefined, undefined, undefined, getStoredChatModel()),
+    ...resolveSelection(),
     openuiMode: true,
     catalog: [],
     availableChatModels: [],
@@ -1665,6 +1389,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
   ]);
 
   useEffect(() => {
+    setCatalogState({ loading: true });
     const controller = new AbortController();
     let generation = 0;
     const refresh = async () => {
@@ -1672,9 +1397,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
       try {
         const catalog = await fetchChatCatalog(config.apiKey, controller.signal);
         if (controller.signal.aborted || generation !== current) return;
+        setCatalogState({ loading: false, checkedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) });
         setConfig((prev) => ({ ...prev, catalog, availableChatModels: catalog?.map((m) => m.id) ?? DEFAULT_CHAT_MODELS }));
       } catch {
-        if (!controller.signal.aborted && generation === current) setConfig((prev) => ({ ...prev, catalog: [], availableChatModels: [] }));
+        if (!controller.signal.aborted && generation === current) {
+          setCatalogState({ loading: false, error: "读取模型目录失败，请检查授权或网络" });
+        }
       }
     };
     const timer = window.setTimeout(refresh, config.apiKey ? 350 : 0);
@@ -1688,10 +1416,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
       window.removeEventListener("focus", refresh);
       window.clearInterval(interval);
     };
-  }, [config.apiKey]);
+  }, [config.apiKey, refreshId]);
 
   const configRef = useRef(config);
-  configRef.current = config;
 
   const chatModelAdapter = useMemo(
     () => createChatModelAdapter(() => configRef.current),
@@ -1704,7 +1431,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
   const threadListAdapter = useMemo(
     () =>
       createBackendThreadListAdapter({
-        getDefaultModel: () => configRef.current.model,
+        getDefaultModel: () => configRef.current.policy?.prefs.defaultChoice.id || "auto",
       }),
     []
   );
@@ -1731,8 +1458,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({ themeMode = "dark"
         config={config}
         onUpdateConfig={setConfig}
         customModels={customModels}
-        onAddCustomModel={addCustomModel}
-        onRemoveCustomModel={removeCustomModel}
+        runtimeConfig={configRef}
+        media={media}
+        refresh={() => setRefreshId(v => v + 1)}
+        catalogState={catalogState}
       />
     </AssistantRuntimeProvider>
   );

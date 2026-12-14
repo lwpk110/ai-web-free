@@ -28,15 +28,22 @@ import {
   extractSpeechFallback,
   isImageModelId,
   isTtsModelId,
+  isImageCommand,
   resolveSemanticModelRoute,
   type SemanticRouteLLMResult,
 } from "../model-router";
 import { base64ToBlob, saveUnifiedImage, type CopilotSkill } from "../storage";
-import { eligibleChatModels, type ChatCatalogItem, type ChatSource } from "./selection";
+import type { ChatCatalogItem, ChatSource } from "./selection";
+import { checkSelection, modelChoice, type ModelChoice, type ModelPolicy } from "./modelPreferences";
+import { hasChatFiles } from "./attachments";
 import { sanitizeMessagesForLLM } from "./sanitizer";
 
 export interface ChatRuntimeConfig {
   source?: ChatSource;
+  provider?: string;
+  policy?: ModelPolicy;
+  onceToken?: string;
+  onSuccess?: (choice: ModelChoice, token?: string) => void;
   catalog?: ChatCatalogItem[];
   model: string;
   openuiMode: boolean;
@@ -50,6 +57,9 @@ export interface ChatRuntimeConfig {
 
 export interface ChatMessageCustomMeta {
   requestId?: string;
+  retryChoice?: ModelChoice;
+  onceToken?: string;
+  provider?: string;
   model?: string;
   openuiMode?: boolean;
   skill?: CopilotSkill;
@@ -495,16 +505,21 @@ export function createChatModelAdapter(
 ): ChatModelAdapter {
   return {
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
-      const cfg = getConfig();
       const { messages, runConfig, abortSignal } = options;
       const customRun = (runConfig?.custom || {}) as {
-        overrideModel?: string;
+        snapshot?: () => ChatRuntimeConfig;
+        overrideChoice?: ModelChoice;
+        retryToken?: string;
         skillHint?: CopilotSkill;
         remixImageUrl?: string;
         remixMode?: "edit" | "chat";
       };
 
-      const targetModel = customRun.overrideModel || cfg.model || "gpt-5-6";
+      // 附件异步处理可能跨越切换会话，使用发送时捕获的配置，不把授权写入消息元数据。
+      const cfg = customRun.snapshot?.() ?? getConfig();
+      const choice = customRun.overrideChoice ?? { id: cfg.model, provider: cfg.provider };
+      const token = customRun.overrideChoice ? customRun.retryToken : cfg.onceToken;
+      const targetModel = choice.id;
       const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUserMsg) {
         yield {
@@ -524,11 +539,17 @@ export function createChatModelAdapter(
         cfg.availableImageModels.length > 0 ? cfg.availableImageModels : DEFAULT_IMAGE_MODELS;
       const availableAudioModels =
         cfg.availableAudioModels.length > 0 ? cfg.availableAudioModels : DEFAULT_TTS_MODELS;
-      const hasFiles = messages.some((m) => m.role === "user" &&
-        (m.attachments?.length || m.content.some((part) => part.type === "image" || part.type === "file")));
-      const availableChatModels = cfg.catalog
-        ? eligibleChatModels(cfg.catalog, hasFiles)
-        : cfg.availableChatModels;
+      const hasFiles = hasChatFiles(messages);
+      const policy = cfg.policy;
+      const checked = policy && checkSelection({
+        ...policy, needs: { ...policy.needs, images: policy.needs.images || hasFiles },
+      }, choice);
+      const availableChatModels = checked?.candidates ?? cfg.availableChatModels;
+      const automatic = checked?.automatic ?? cfg.autoSwitchModel;
+      const complete = (id: string) => {
+        const row = policy?.rows.find(r => r.id === id);
+        if (row) cfg.onSuccess?.(modelChoice(row), token);
+      };
 
       const startTime = Date.now();
 
@@ -596,6 +617,7 @@ export function createChatModelAdapter(
           `- [在新标签页查看高清原图](${finalPersistentUrl.trim()}) · [前往生图工坊/创作画廊管理](#/image)`,
         ].join("\n");
 
+        complete(chosenImageModel);
         yield {
           content: [{ type: "text", text: successMarkdown }],
           status: { type: "complete", reason: "stop" },
@@ -832,14 +854,22 @@ export function createChatModelAdapter(
       }
 
       // 3. 语义多模态路由（图像生成 / 语音合成 / 对话）
-      const automatic = targetModel === "auto" && (Boolean(customRun.overrideModel) || cfg.autoSwitchModel);
+      const imageCommand = isImageCommand(rawUserText);
+      if (checked?.conflict && !imageCommand) {
+        yield {
+          content: [{ type: "text", text: checked.conflict }],
+          status: { type: "incomplete", reason: "error", error: checked.conflict },
+          metadata: { custom: { retryChoice: choice, onceToken: token } },
+        };
+        return;
+      }
       const hasExplicitModelOverride = !automatic;
       // 只在发送前选一次候选，流开始后不做跨模型恢复。
-      const initialModel = automatic && cfg.catalog && !availableChatModels.includes(targetModel)
-        ? availableChatModels[0] || targetModel
+      const initialModel = automatic && !imageCommand && !availableChatModels.includes(targetModel)
+        ? availableChatModels[0]
         : targetModel;
       const needsSemanticCheck =
-        automatic && !hasFiles && availableChatModels.includes(initialModel) &&
+        automatic && !hasFiles && !policy?.needs.images && !policy?.needs.tools && availableChatModels.includes(initialModel) &&
         !rawUserText.trim().startsWith("/") &&
         !hasExplicitModelOverride &&
         userImageUrls.length === 0 &&
@@ -853,17 +883,14 @@ export function createChatModelAdapter(
         };
       }
 
-      const routerChatModel =
-        isImageModelId(targetModel, availableImageModels) ||
-        isTtsModelId(targetModel, availableAudioModels)
-          ? availableChatModels[0] || "gpt-5-6"
-          : initialModel;
+      // 专用模态抽取上下文也只使用获准的对话候选。没有候选时使用本地文本。
+      const routerChatModel = availableChatModels.includes(initialModel) ? initialModel : availableChatModels[0];
 
       const route = await resolveSemanticModelRoute({
         promptText: rawUserText,
         selectedModel: initialModel,
         hasExplicitModelOverride,
-        autoSwitchEnabled: automatic && !hasFiles,
+        autoSwitchEnabled: automatic && !hasFiles && !policy?.needs.images && !policy?.needs.tools,
         history: historyPlain,
         availableChatModels,
         availableImageModels,
@@ -900,7 +927,7 @@ export function createChatModelAdapter(
         };
 
         let finalImagePrompt = route.extractedPrompt || route.cleanedPrompt;
-        if (!route.extractedPrompt && route.needsContextExtraction) {
+        if (!route.extractedPrompt && route.needsContextExtraction && routerChatModel) {
           finalImagePrompt = await extractImagePromptFromContext({
             userRequest: rawUserText,
             history: historyPlain,
@@ -956,6 +983,7 @@ export function createChatModelAdapter(
           `- [在新标签页查看高清原图](${safeUrl}) · [前往生图工坊/创作画廊管理](#/image)`,
         ].join("\n");
 
+        complete(chosenImageModel);
         yield {
           content: [{ type: "text", text: successMarkdown }],
           status: { type: "complete", reason: "stop" },
@@ -984,7 +1012,7 @@ export function createChatModelAdapter(
           status: { type: "running" },
         };
         let speechText = route.cleanedPrompt;
-        if (route.needsContextExtraction) {
+        if (route.needsContextExtraction && routerChatModel) {
           speechText = await extractSpeechTextFromContext({
             userRequest: rawUserText,
             history: historyPlain,
@@ -1010,6 +1038,7 @@ export function createChatModelAdapter(
           `- **朗读正文**：${speechText.length > 180 ? `${speechText.slice(0, 180)}...` : speechText}`,
         ].join("\n");
 
+        complete(chosenAudioModel);
         yield {
           content: [{ type: "text", text: successMarkdown }],
           status: { type: "complete", reason: "stop" },
@@ -1027,6 +1056,9 @@ export function createChatModelAdapter(
 
       // 4. 文本 / 平台诊断 / OpenUI 混合流式对话
       const activeChatModel = route.targetModel;
+      const provider = policy?.rows.find(r => r.id === activeChatModel)?.provider;
+      const retryMeta = { retryChoice: { id: activeChatModel, provider }, onceToken: token, provider };
+      let reportedModel = activeChatModel;
       let effectiveSkill: CopilotSkill = customRun.skillHint || "auto";
       const trimmed = rawUserText.trim();
       if (/^\/diagnose\b/i.test(trimmed)) effectiveSkill = "diagnose";
@@ -1116,8 +1148,9 @@ export function createChatModelAdapter(
 
       let requestId: string | undefined;
       const runPromise = streamChatCompletion({
-        source: customRun.overrideModel ? "override" : cfg.source || "global",
+        source: customRun.overrideChoice ? "override" : cfg.source || "global",
         mode: automatic ? "auto" : "fixed",
+        onModel: (id) => { reportedModel = id; },
         onRequestId: (id) => { requestId = id; },
         messages: requestMessages,
         model: activeChatModel,
@@ -1149,7 +1182,7 @@ export function createChatModelAdapter(
             status: { type: "running" },
             metadata: {
               custom: {
-                model: activeChatModel,
+                ...retryMeta, model: reportedModel,
                 requestId,
                 openuiMode: sendOpenUIHeader || containsOpenUIDSL(latestText),
                 skill: effectiveSkill,
@@ -1171,7 +1204,7 @@ export function createChatModelAdapter(
           yield {
             content: [{ type: "text", text: latestText || "" }],
             status: { type: "incomplete", reason: "cancelled" },
-            metadata: { custom: { model: activeChatModel, requestId } },
+            metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
           };
           return;
         }
@@ -1180,7 +1213,7 @@ export function createChatModelAdapter(
           yield {
             content: [{ type: "text", text: [latestText, error].filter(Boolean).join("\n\n") }],
             status: { type: "incomplete", reason: "error", error },
-            metadata: { custom: { model: activeChatModel, requestId } },
+            metadata: { custom: { ...retryMeta, model: reportedModel, requestId } },
           };
           return;
         }
@@ -1197,6 +1230,7 @@ export function createChatModelAdapter(
               metadata: {
                 custom: {
                   requestId,
+                  ...retryMeta,
                   model: "offline-diagnostics",
                   openuiMode: true,
                   skill: effectiveSkill,
@@ -1214,6 +1248,7 @@ export function createChatModelAdapter(
       }
 
       const elapsedMs = Date.now() - startTime;
+      complete(activeChatModel);
       const detectedOpenUI = sendOpenUIHeader || containsOpenUIDSL(latestText);
 
       yield {
@@ -1221,7 +1256,7 @@ export function createChatModelAdapter(
         status: { type: "complete", reason: "stop" },
         metadata: {
           custom: {
-            model: activeChatModel,
+            ...retryMeta, model: reportedModel,
             requestId,
             openuiMode: detectedOpenUI,
             skill: effectiveSkill,
