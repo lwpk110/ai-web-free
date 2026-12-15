@@ -307,3 +307,9 @@
 2. 用 `drama_get_project` 获取角色和当前 `revision`，通过 `drama_patch_project` 修改角色的 `voice`。需要锁定预设音色时，保存 `engine`、`id` 和 `strict: true`。定制音色的 `studio_voice_…` ID 自动使用录音工坊保存的渠道和模型绑定。指定渠道不匹配、权限不足或合成失败时，节点报错并保留原素材。
 3. 用 `drama_run` 的 `targets` 指定 `tts.line:<shot_id>`，用 `drama_get_run` 查询状态。合成后，向 `drama_get_project` 传 `tts_shot_ids` 获取音频资产 ID、候选、时长和脱敏错误。省略该参数可查看完整工程。
 4. 用 `drama_retry_node` 补跑单镜。无生效资产时，成功后自动绑定。有生效资产时，使用 `drama_select_asset` 选用新候选。候选保留生成时的输入指纹。角色音色、实际使用的工程默认值或对白变化后，过期结果不会替换生效素材。
+
+### 逐句字幕
+
+- 统一 MCP 的 `drama_get_project` 支持 `subtitles_only: true`，返回当前工程的逐句字幕与 SRT。此查询不需要先运行整条流水线，也不返回媒体数据。
+- 字幕按句末标点或换行切分，并附带分镜、说话人和整集时间轴上的毫秒区间。独立配音优先取生效音频时长。尚无独立配音或使用画面直出对白时，按分镜时长估算。
+- 句间时间按文本长度分配。MCP 返回 `timing: "estimated"`。SRT 与剪映文本轨共用时间区间，替换配音后重新计算。

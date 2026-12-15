@@ -461,45 +461,53 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 
 	case nodeKey == "timeline.assemble":
 		type shotSnap struct {
-			ID         string  `json:"id"`
-			Index      int     `json:"index"`
-			Keyframe   string  `json:"keyframe"`
-			Audio      string  `json:"audio"`
-			AudioRoute string  `json:"audio_route"`
-			Video      string  `json:"video"`
-			Dur        float64 `json:"dur"`
-			Dialogue   string  `json:"dialogue"`
-			Trans      string  `json:"trans"`
+			ID                  string   `json:"id"`
+			Index               int      `json:"index"`
+			Keyframe            string   `json:"keyframe"`
+			Audio               string   `json:"audio"`
+			Speaker             string   `json:"speaker"`
+			ActualAudioDuration float64  `json:"actual_audio_duration"`
+			AssetAudioDuration  *float64 `json:"asset_audio_duration,omitempty"`
+			AudioRoute          string   `json:"audio_route"`
+			Video               string   `json:"video"`
+			Dur                 float64  `json:"dur"`
+			Dialogue            string   `json:"dialogue"`
+			Trans               string   `json:"trans"`
 		}
 		snaps := make([]shotSnap, 0, len(proj.Shots))
 		for _, sh := range proj.Shots {
 			snaps = append(snaps, shotSnap{
-				ID:         sh.ID,
-				Index:      sh.Index,
-				Keyframe:   sh.Keyframe,
-				Audio:      sh.Audio,
-				AudioRoute: effectiveShotAudioRoute(proj, sh),
-				Video:      sh.Video,
-				Dur:        sh.DurationSec,
-				Dialogue:   sh.Dialogue,
-				Trans:      sh.Transition,
+				ID:                  sh.ID,
+				Index:               sh.Index,
+				Keyframe:            sh.Keyframe,
+				Audio:               sh.Audio,
+				Speaker:             sh.SpeakerID,
+				ActualAudioDuration: sh.ActualAudioDuration,
+				AssetAudioDuration:  proj.Assets[sh.Audio].AudioDurationSec,
+				AudioRoute:          effectiveShotAudioRoute(proj, sh),
+				Video:               sh.Video,
+				Dur:                 sh.DurationSec,
+				Dialogue:            sh.Dialogue,
+				Trans:               sh.Transition,
 			})
 		}
 		sort.Slice(snaps, func(i, j int) bool { return snaps[i].Index < snaps[j].Index })
 		return hashPayload(struct {
-			Title       string     `json:"title"`
-			AspectRatio string     `json:"aspect_ratio"`
-			Shots       []shotSnap `json:"shots"`
-			BGM         string     `json:"bgm"`
-			BGMVol      float64    `json:"bgm_vol"`
-			Subtitles   *bool      `json:"subtitles"`
+			SubtitleTimingVersion int        `json:"subtitle_timing_version"`
+			Title                 string     `json:"title"`
+			AspectRatio           string     `json:"aspect_ratio"`
+			Shots                 []shotSnap `json:"shots"`
+			BGM                   string     `json:"bgm"`
+			BGMVol                float64    `json:"bgm_vol"`
+			Subtitles             *bool      `json:"subtitles"`
 		}{
-			Title:       proj.Script.Title,
-			AspectRatio: proj.Script.AspectRatio,
-			Shots:       snaps,
-			BGM:         proj.Script.BGMURL,
-			BGMVol:      proj.Script.BGMVolume,
-			Subtitles:   proj.Script.ShowSubtitles,
+			SubtitleTimingVersion: subtitleTimingVersion,
+			Title:                 proj.Script.Title,
+			AspectRatio:           proj.Script.AspectRatio,
+			Shots:                 snaps,
+			BGM:                   proj.Script.BGMURL,
+			BGMVol:                proj.Script.BGMVolume,
+			Subtitles:             proj.Script.ShowSubtitles,
 		})
 
 	case nodeKey == "render.mp4":

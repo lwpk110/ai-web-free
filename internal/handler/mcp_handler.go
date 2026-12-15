@@ -693,7 +693,7 @@ func (h *MCPHandler) registerDramaTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "drama_get_project",
-		Description: "获取指定短剧工程的结构化 DramaProject JSON。提供 tts_shot_ids 时，仅返回指定分镜的配音状态与音频资产引用",
+		Description: "获取指定短剧工程的结构化 DramaProject JSON。提供 tts_shot_ids 时，仅返回指定分镜的配音状态与音频资产引用。subtitles_only=true 返回当前逐句字幕与 SRT",
 		Scope:       mcp.ScopeDrama,
 		ReadOnly:    true,
 		Annotations: &mcp.ToolAnnotations{Title: "Get Drama Project", ReadOnlyHint: mcp.BoolPtr(true), DestructiveHint: mcp.BoolPtr(false), IdempotentHint: mcp.BoolPtr(true)},
@@ -701,8 +701,9 @@ func (h *MCPHandler) registerDramaTools() {
 			"type":     "object",
 			"required": []string{"project_id"},
 			"properties": map[string]interface{}{
-				"project_id":   map[string]interface{}{"type": "string"},
-				"tts_shot_ids": map[string]interface{}{"type": "array", "minItems": 1, "items": map[string]interface{}{"type": "string"}},
+				"project_id":     map[string]interface{}{"type": "string"},
+				"subtitles_only": map[string]interface{}{"type": "boolean"},
+				"tts_shot_ids":   map[string]interface{}{"type": "array", "minItems": 1, "items": map[string]interface{}{"type": "string"}},
 			},
 		},
 		Handler: func(_ context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -710,11 +711,15 @@ func (h *MCPHandler) registerDramaTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
 			}
 			var p struct {
-				ProjectID string   `json:"project_id"`
-				ShotIDs   []string `json:"tts_shot_ids"`
+				ProjectID     string   `json:"project_id"`
+				ShotIDs       []string `json:"tts_shot_ids"`
+				SubtitlesOnly bool     `json:"subtitles_only"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
+			}
+			if p.SubtitlesOnly && p.ShotIDs != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "subtitles_only 与 tts_shot_ids 请分别查询")
 			}
 			if p.ShotIDs != nil && len(p.ShotIDs) == 0 {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "tts_shot_ids 至少需要一个分镜 ID")
@@ -725,6 +730,14 @@ func (h *MCPHandler) registerDramaTools() {
 			}
 			if p.ShotIDs != nil {
 				return dramaShotAudioView(proj, p.ShotIDs)
+			}
+			if p.SubtitlesOnly {
+				tl := drama.AssembleTimeline(proj)
+				cues := tl.Subtitles
+				if cues == nil {
+					cues = []drama.SubtitleCue{}
+				}
+				return map[string]any{"project_id": proj.ID, "revision": proj.Revision, "timing": "estimated", "subtitles": cues, "srt": tl.SRT}, nil
 			}
 			if proj != nil && proj.Timeline.RenderedMP4 != "" {
 				if localPath, ok := dh.ResolveRenderedMP4LocalPath(proj.Timeline.RenderedMP4); ok {

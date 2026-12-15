@@ -11,11 +11,8 @@ import (
 	"time"
 )
 
-func formatSRTTime(sec float64) string {
-	if sec < 0 {
-		sec = 0
-	}
-	totalMs := int(sec*1000 + 0.5)
+func formatSRTTime(totalMs int64) string {
+	totalMs = max(0, totalMs)
 	ms := totalMs % 1000
 	totalSec := totalMs / 1000
 	s := totalSec % 60
@@ -42,10 +39,10 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 	}
 	shots := make([]ShotSpec, len(proj.Shots))
 	copy(shots, proj.Shots)
-	sort.Slice(shots, func(i, j int) bool { return shots[i].Index < shots[j].Index })
+	sort.SliceStable(shots, func(i, j int) bool { return shots[i].Index < shots[j].Index })
 
 	tracks := make([]TimelineTrackItem, 0, len(shots))
-	var srtLines []string
+	var subtitles []SubtitleCue
 	cursor := 0.0
 	canvasW, canvasH := aspectRatioCanvasSize(proj.Script.AspectRatio)
 
@@ -107,7 +104,7 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 	var metaMaterials []jyMetaMaterial
 	nowUnix := time.Now().Unix()
 
-	for idx, sh := range shots {
+	for _, sh := range shots {
 		dur := sh.DurationSec
 		if sh.ActualAudioDuration > 0 {
 			dur = sh.ActualAudioDuration
@@ -136,9 +133,16 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 			}
 		}
 		audioURL := ""
+		var spokenSec float64
 		if sh.Audio != "" {
 			if a, ok := proj.Assets[sh.Audio]; ok && a.URL != "" {
 				audioURL = a.URL
+				if effectiveShotAudioRoute(proj, sh) == "separate" {
+					spokenSec = sh.ActualAudioDuration
+					if a.AudioDurationSec != nil && *a.AudioDurationSec > 0 {
+						spokenSec = *a.AudioDurationSec
+					}
+				}
 			}
 		}
 		audioRoute := effectiveShotAudioRoute(proj, sh)
@@ -165,18 +169,18 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 		usStart := int64(startSec * 1_000_000)
 		usDur := int64(dur * 1_000_000)
 
-		dialogue := strings.TrimSpace(sh.Dialogue)
-		if dialogue != "" {
-			srtLines = append(srtLines, fmt.Sprintf("%d\n%s --> %s\n%s\n",
-				idx+1, formatSRTTime(startSec), formatSRTTime(endSec), dialogue))
-
-			tmatID := "tmat_" + sh.ID
+		for i, cue := range shotSubtitleCues(sh, startSec, endSec, spokenSec) {
+			subtitles = append(subtitles, cue)
+			dialogue := cue.Text
+			textID := fmt.Sprintf("%s_%d", sh.ID, i+1)
+			tmatID := "tmat_" + textID
+			textDur := (cue.EndMS - cue.StartMS) * 1000
 			textPayload, _ := json.Marshal(map[string]interface{}{
 				"text": dialogue,
 				"styles": []map[string]interface{}{
 					{
-						"fill": map[string]interface{}{"content": map[string]interface{}{"solid": map[string]interface{}{"color": []float64{1, 1, 1}}}},
-						"size": 8.0,
+						"fill":  map[string]interface{}{"content": map[string]interface{}{"solid": map[string]interface{}{"color": []float64{1, 1, 1}}}},
+						"size":  8.0,
 						"range": []int{0, len([]rune(dialogue))},
 					},
 				},
@@ -191,10 +195,10 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 				Alignment:   1,
 			})
 			jyTextSegs = append(jyTextSegs, jySegment{
-				ID:          "tseg_" + sh.ID,
+				ID:          "tseg_" + textID,
 				MaterialID:  tmatID,
-				TargetTimer: jyTimerange{Start: usStart, Duration: usDur},
-				SourceTimer: jyTimerange{Start: 0, Duration: usDur},
+				TargetTimer: jyTimerange{Start: cue.StartMS * 1000, Duration: textDur},
+				SourceTimer: jyTimerange{Start: 0, Duration: textDur},
 			})
 		}
 
@@ -320,11 +324,13 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 	draftMetaBytes, _ := json.Marshal(draftMeta)
 
 	return TimelineSpec{
-		DurationSec:       cursor,
-		Tracks:            tracks,
-		SRT:               strings.Join(srtLines, "\n"),
-		JianyingDraft:     draftBytes,
-		JianyingDraftMeta: draftMetaBytes,
+		DurationSec:           cursor,
+		Tracks:                tracks,
+		SRT:                   subtitlesSRT(subtitles),
+		Subtitles:             subtitles,
+		SubtitleTimingVersion: subtitleTimingVersion,
+		JianyingDraft:         draftBytes,
+		JianyingDraftMeta:     draftMetaBytes,
 	}
 }
 
@@ -370,7 +376,7 @@ func ExportJianyingDraftDir(proj *DramaProject, outputDir string) (*JianyingExpo
 	}
 
 	tl := proj.Timeline
-	if len(tl.JianyingDraft) == 0 || len(tl.JianyingDraftMeta) == 0 {
+	if len(proj.Shots) > 0 || len(tl.JianyingDraft) == 0 || len(tl.JianyingDraftMeta) == 0 {
 		tl = AssembleTimeline(proj)
 	}
 

@@ -118,7 +118,7 @@ func TestUnifiedMCPDramaDubbing(t *testing.T) {
 		Characters: []drama.CharacterSpec{{ID: "a"}, {ID: "b"}},
 		Shots: []drama.ShotSpec{
 			{ID: "s1", Index: 1, SpeakerID: "a", Dialogue: "第一镜"},
-			{ID: "s2", Index: 2, SpeakerID: "b", Dialogue: "第二镜"},
+			{ID: "s2", Index: 2, SpeakerID: "b", Dialogue: "第二镜。请进！"},
 			{ID: "s3", Index: 3, SpeakerID: "a", Dialogue: "第三镜"},
 		},
 	}
@@ -213,6 +213,16 @@ func TestUnifiedMCPDramaDubbing(t *testing.T) {
 		before[2].ErrorCode != "voice_binding_unavailable" || localCalls.Load() != 1 {
 		t.Fatalf("严格音色失败或首次资产登记错误: %+v，免费调用 %d", before, localCalls.Load())
 	}
+	subtitles := call("drama_get_project", map[string]any{"project_id": projectID, "subtitles_only": true})
+	srt := subtitles["srt"].(string)
+	if subtitles["timing"] != "estimated" || len(subtitles["subtitles"].([]any)) != 4 ||
+		!strings.Contains(srt, "第二镜。") || !strings.Contains(srt, "请进！") {
+		t.Fatalf("逐句字幕查询错误: %+v", subtitles)
+	}
+	if _, ok := subtitles["assets"]; ok {
+		t.Fatal("简版字幕查询不应返回媒体资产")
+	}
+
 	fixture.mu.Lock()
 	fixture.broken = false
 	initialCalls := append([]string(nil), fixture.calls...)
