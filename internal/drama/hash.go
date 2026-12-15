@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"slices"
 	"sort"
 	"strings"
 
@@ -67,6 +66,9 @@ func findPrevShot(proj *DramaProject, cur ShotSpec) *ShotSpec {
 }
 
 func effectiveShotAudioRoute(proj *DramaProject, sh ShotSpec) string {
+	if len(sh.DialogueLines) > 0 {
+		return "separate"
+	}
 	route := strings.ToLower(strings.TrimSpace(sh.AudioRoute))
 	if route == "same_pass" || route == "separate" {
 		return route
@@ -329,17 +331,17 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		if sh == nil {
 			return ""
 		}
+		if len(sh.DialogueLines) > 0 {
+			return hashPayload(struct {
+				Lines   []DialogueTTSInput
+				Allowed []string
+			}{ResolveDialogueTTSInputs(proj, *sh), normalizedTTSProviders(proj.Script.AllowedTTSProviders)})
+		}
 		in := ResolveTTSInput(proj, *sh, findChar(proj, sh.SpeakerID))
 		// 定制渠道从音色记录解析，白名单由执行器验证，因此这里只纳入该配置的规范化内容。
 		var allowed []string
 		if strings.HasPrefix(in.VoiceID, provider.StudioVoiceIDPrefix) {
-			for _, id := range proj.Script.AllowedTTSProviders {
-				if id = NormalizeTTSEngine(id); id != "" {
-					allowed = append(allowed, id)
-				}
-			}
-			slices.Sort(allowed)
-			allowed = slices.Compact(allowed)
+			allowed = normalizedTTSProviders(proj.Script.AllowedTTSProviders)
 		}
 		return hashPayload(struct {
 			Input   TTSInput
@@ -461,18 +463,20 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 
 	case nodeKey == "timeline.assemble":
 		type shotSnap struct {
-			ID                  string   `json:"id"`
-			Index               int      `json:"index"`
-			Keyframe            string   `json:"keyframe"`
-			Audio               string   `json:"audio"`
-			Speaker             string   `json:"speaker"`
-			ActualAudioDuration float64  `json:"actual_audio_duration"`
-			AssetAudioDuration  *float64 `json:"asset_audio_duration,omitempty"`
-			AudioRoute          string   `json:"audio_route"`
-			Video               string   `json:"video"`
-			Dur                 float64  `json:"dur"`
-			Dialogue            string   `json:"dialogue"`
-			Trans               string   `json:"trans"`
+			ID                  string            `json:"id"`
+			Index               int               `json:"index"`
+			Keyframe            string            `json:"keyframe"`
+			Audio               string            `json:"audio"`
+			Speaker             string            `json:"speaker"`
+			ActualAudioDuration float64           `json:"actual_audio_duration"`
+			AssetAudioDuration  *float64          `json:"asset_audio_duration,omitempty"`
+			DialogueLines       []DialogueLine    `json:"dialogue_lines,omitempty"`
+			DialogueSegments    []DialogueSegment `json:"dialogue_segments,omitempty"`
+			AudioRoute          string            `json:"audio_route"`
+			Video               string            `json:"video"`
+			Dur                 float64           `json:"dur"`
+			Dialogue            string            `json:"dialogue"`
+			Trans               string            `json:"trans"`
 		}
 		snaps := make([]shotSnap, 0, len(proj.Shots))
 		for _, sh := range proj.Shots {
@@ -484,6 +488,8 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 				Speaker:             sh.SpeakerID,
 				ActualAudioDuration: sh.ActualAudioDuration,
 				AssetAudioDuration:  proj.Assets[sh.Audio].AudioDurationSec,
+				DialogueLines:       sh.DialogueLines,
+				DialogueSegments:    proj.Assets[sh.Audio].DialogueSegments,
 				AudioRoute:          effectiveShotAudioRoute(proj, sh),
 				Video:               sh.Video,
 				Dur:                 sh.DurationSec,
@@ -557,7 +563,7 @@ func ExpectedNodeKeys(proj *DramaProject) []string {
 	sort.Slice(shots, func(i, j int) bool { return shots[i].Index < shots[j].Index })
 	for _, sh := range shots {
 		keys = append(keys, KeyframeNodeKey(sh.ID))
-		if effectiveShotAudioRoute(proj, sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
+		if effectiveShotAudioRoute(proj, sh) != "same_pass" && sh.hasTTSContent() {
 			keys = append(keys, TTSNodeKey(sh.ID))
 		}
 		keys = append(keys, VideoNodeKey(sh.ID))

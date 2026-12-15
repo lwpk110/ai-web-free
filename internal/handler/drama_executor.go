@@ -923,15 +923,47 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 	if e.audioHandler == nil {
 		return drama.AssetSpec{}, 0, fmt.Errorf("audio handler not initialized")
 	}
-	in := drama.ResolveTTSInput(proj, shot, speaker)
-	audio, usedProv, usedVoice, err := e.audioHandler.synthesizeDramaTTS(ctx, in, proj.Script.AllowedTTSProviders)
-	if err != nil {
-		return drama.AssetSpec{}, 0, err
+	var audio provider.StudioVoiceAudio
+	var usedProv, usedVoice, text string
+	var actualDur float64
+	var segments []drama.DialogueSegment
+	speed := 1.0
+	if len(shot.DialogueLines) > 0 {
+		if err := drama.ValidateDialogueLines(proj, shot); err != nil {
+			return drama.AssetSpec{}, 0, dramaVoiceFailure(400, "voice_input_invalid", err.Error())
+		}
+		var combined drama.DialogueAudioBuilder
+		var lines []string
+		for i, line := range drama.ResolveDialogueTTSInputs(proj, shot) {
+			part, _, _, err := e.audioHandler.synthesizeDramaTTS(ctx, line.Input, proj.Script.AllowedTTSProviders)
+			if err != nil {
+				return drama.AssetSpec{}, 0, fmt.Errorf("%w（第 %d 段对白）", err, i+1)
+			}
+			if err := combined.Append(drama.DialogueLine{SpeakerID: line.SpeakerID, Text: line.Input.Text}, part.Data); err != nil {
+				return drama.AssetSpec{}, 0, dramaVoiceFailure(422, "voice_audio_format_unsupported", fmt.Sprintf("第 %d 段对白无法拼接：%v", i+1, err))
+			}
+			lines = append(lines, line.Input.Text)
+		}
+		audio.Data, actualDur, segments = combined.WAV()
+		audio.MIME = "audio/wav"
+		text, usedProv = strings.Join(lines, "\n"), "drama_dialogue"
+	} else {
+		in := drama.ResolveTTSInput(proj, shot, speaker)
+		var err error
+		audio, usedProv, usedVoice, err = e.audioHandler.synthesizeDramaTTS(ctx, in, proj.Script.AllowedTTSProviders)
+		if err != nil {
+			return drama.AssetSpec{}, 0, err
+		}
+		if usedVoice == "" {
+			usedVoice = in.VoiceID
+		}
+		text, speed = in.Text, in.Speed
+		actualDur, _ = drama.ProbeAudioDuration(audio.Data)
+		if actualDur <= 0 {
+			actualDur = max(1.8, float64(utf8.RuneCountInString(text))/(4.2*speed))
+		}
 	}
-	if usedVoice == "" {
-		usedVoice = in.VoiceID
-	}
-	audioBytes, text, speed := audio.Data, in.Text, in.Speed
+	audioBytes := audio.Data
 	idHint := fmt.Sprintf("shot_aud_%s_%s", shot.ID, uuid.NewString())
 	localURL := ""
 	if me, ok := e.storageEngine.(storage.MediaStorageEngine); ok {
@@ -947,16 +979,6 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 	}
 
 	sum := sha256.Sum256(audioBytes)
-	// 优先使用纯 Go 音频物理时长探测（MP3/WAV/OGG），仅在格式无法识别时回退字数估算
-	actualDur, _ := drama.ProbeAudioDuration(audioBytes)
-	if actualDur <= 0 {
-		runeLen := utf8.RuneCountInString(text)
-		actualDur = float64(runeLen) / (4.2 * speed)
-		if actualDur < 1.8 {
-			actualDur = 1.8
-		}
-	}
-
 	// 将短剧分镜配音持久化至 audio_generation_records，补齐跨媒体血缘
 	roleName := ""
 	if speaker != nil {
@@ -1000,13 +1022,14 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 	}
 
 	return drama.AssetSpec{
-		ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
-		Kind:      "audio",
-		URL:       localURL,
-		SHA256:    hex.EncodeToString(sum[:]),
-		Model:     usedProv,
-		Prompt:    text,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		DialogueSegments: segments,
+		ID:               "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		Kind:             "audio",
+		URL:              localURL,
+		SHA256:           hex.EncodeToString(sum[:]),
+		Model:            usedProv,
+		Prompt:           text,
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 	}, actualDur, nil
 }
 

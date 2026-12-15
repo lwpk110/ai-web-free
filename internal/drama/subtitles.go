@@ -53,7 +53,41 @@ func splitSubtitleSentences(text string) []string {
 }
 
 func shotSubtitleCues(shot ShotSpec, startSec, endSec, spokenSec float64) []SubtitleCue {
-	lines := splitSubtitleSentences(shot.Dialogue)
+	return dialogueSubtitleCues(shot.ID, shot.SpeakerID, shot.Dialogue, startSec, endSec, spokenSec)
+}
+
+// structuredSubtitleCues 优先展示生效音轨的文本和角色，避免重做失败后字幕与旧配音不一致。
+func structuredSubtitleCues(shot ShotSpec, startSec, endSec, spokenSec float64, segments []DialogueSegment) []SubtitleCue {
+	var cues []SubtitleCue
+	if len(segments) > 0 {
+		for _, segment := range segments {
+			start := startSec + float64(segment.StartMS)/1000
+			end := math.Min(endSec, startSec+float64(segment.EndMS)/1000)
+			cues = append(cues, dialogueSubtitleCues(shot.ID, segment.SpeakerID, segment.Text, start, end, 0)...)
+		}
+		return cues
+	}
+	if spokenSec > 0 {
+		endSec = math.Min(endSec, startSec+spokenSec)
+	}
+	weights := make([]int, len(shot.DialogueLines))
+	var total int
+	for i, line := range shot.DialogueLines {
+		weights[i] = max(len([]rune(strings.TrimSpace(line.Text))), 1)
+		total += weights[i]
+	}
+	cursor, elapsed := startSec, 0
+	for i, line := range shot.DialogueLines {
+		elapsed += weights[i]
+		boundary := startSec + (endSec-startSec)*float64(elapsed)/float64(total)
+		cues = append(cues, dialogueSubtitleCues(shot.ID, strings.TrimSpace(line.SpeakerID), line.Text, cursor, boundary, 0)...)
+		cursor = boundary
+	}
+	return cues
+}
+
+func dialogueSubtitleCues(shotID, speakerID, text string, startSec, endSec, spokenSec float64) []SubtitleCue {
+	lines := splitSubtitleSentences(text)
 	if len(lines) == 0 {
 		return nil
 	}
@@ -90,7 +124,7 @@ func shotSubtitleCues(shot ShotSpec, startSec, endSec, spokenSec float64) []Subt
 	for i, line := range lines {
 		cumulative += weights[i]
 		boundary := start + int64(i+1) + int64(math.Round(float64(budget)*float64(cumulative)/float64(total)))
-		cues = append(cues, SubtitleCue{ShotID: shot.ID, SpeakerID: shot.SpeakerID, StartMS: cursor, EndMS: boundary, Text: line})
+		cues = append(cues, SubtitleCue{ShotID: shotID, SpeakerID: speakerID, StartMS: cursor, EndMS: boundary, Text: line})
 		cursor = boundary
 	}
 	return cues

@@ -131,6 +131,8 @@ func mcpDramaVoiceError(message string) (string, string) {
 		return code, "音色渠道暂时不可用"
 	case "voice_asset_save_failed", "voice_history_save_failed", "voice_storage_unavailable":
 		return code, "分镜音频保存或读取失败"
+	case "voice_audio_format_unsupported":
+		return code, "对白音频无法拼接，请检查渠道的音频格式"
 	case "voice_audio_missing":
 		return code, "渠道未返回有效音频"
 	case "voice_invalid", "voice_input_invalid":

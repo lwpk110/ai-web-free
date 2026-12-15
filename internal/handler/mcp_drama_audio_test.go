@@ -323,4 +323,77 @@ func TestUnifiedMCPDramaDubbing(t *testing.T) {
 	if unknownPreset[0].ErrorCode != "voice_not_found" || localCalls.Load() != 2 {
 		t.Fatalf("未知预设触发了合成: %+v", unknownPreset[0])
 	}
+
+	// 同镜两名角色使用不同绑定，字幕切换点取自每段生效音频。
+	patch("/script/allowed_tts_providers", []string{"local_tts", "clone-only"})
+	patch("/characters/0/voice", map[string]any{"id": secondVoice, "strict": true})
+	patch("/characters/1/voice", map[string]any{"id": firstVoice, "strict": true})
+	lines := []drama.DialogueLine{{SpeakerID: "a", Text: "回答我。"}, {SpeakerID: "b", Text: "第二句！好。"}}
+	revision, prior := view()
+	setLines := func(op string, revision float64, lines []drama.DialogueLine) {
+		t.Helper()
+		call("drama_patch_project", map[string]any{"project_id": projectID, "revision": revision, "ops": []map[string]any{
+			{"op": op, "path": "/shots/1/dialogue_lines", "value": lines},
+		}})
+	}
+	setLines("add", revision, lines)
+	waitRun(startRun("s2"), "completed")
+	_, multi := view()
+	if multi[1].Status != drama.StatusReady || multi[1].DurationSec != 2 || multi[1].ActiveAssetID == prior[1].ActiveAssetID ||
+		multi[0].ActiveAssetID != prior[0].ActiveAssetID || multi[2].ActiveAssetID != prior[2].ActiveAssetID {
+		t.Fatalf("多人配音的时长或重算范围错误: %+v", multi)
+	}
+	fixture.mu.Lock()
+	tail = append([]string(nil), fixture.calls[len(fixture.calls)-2:]...)
+	fixture.mu.Unlock()
+	if !reflect.DeepEqual(tail, []string{"upstream-fixture-second/回答我。", "upstream-fixture-first/第二句！好。"}) {
+		t.Fatalf("没有按顺序调用对应的角色音色: %v", tail)
+	}
+	getSecondShotCues := func() []drama.SubtitleCue {
+		t.Helper()
+		out := call("drama_get_project", map[string]any{"project_id": projectID, "subtitles_only": true})
+		raw, _ := json.Marshal(out["subtitles"])
+		var all []drama.SubtitleCue
+		if err := json.Unmarshal(raw, &all); err != nil {
+			t.Fatal(err)
+		}
+		var cues []drama.SubtitleCue
+		for _, cue := range all {
+			if cue.ShotID == "s2" {
+				cues = append(cues, cue)
+			}
+		}
+		return cues
+	}
+	cues := getSecondShotCues()
+	if len(cues) != 3 || cues[0].SpeakerID != "a" || cues[1].SpeakerID != "b" || cues[2].SpeakerID != "b" ||
+		cues[0].EndMS != cues[0].StartMS+1000 || cues[1].StartMS != cues[0].EndMS || cues[2].EndMS != cues[0].StartMS+2000 {
+		t.Fatalf("同镜字幕顺序、归属或区间错误: %+v", cues)
+	}
+
+	revision, _ = view()
+	lines[1].Text = "第三镜"
+	setLines("replace", revision, lines)
+	fixture.mu.Lock()
+	fixture.broken = true
+	fixture.mu.Unlock()
+	waitRun(startRun("s2"), "failed")
+	_, multiFailed := view()
+	if multiFailed[1].ActiveAssetID != multi[1].ActiveAssetID || multiFailed[1].ErrorCode != "voice_binding_unavailable" ||
+		!reflect.DeepEqual(cues, getSecondShotCues()) {
+		t.Fatalf("后半段失败不应替换配音或字幕: %+v", multiFailed[1])
+	}
+	fixture.mu.Lock()
+	fixture.broken = false
+	fixture.mu.Unlock()
+	retry("s2")
+	_, multiCandidates := view()
+	if len(multiCandidates[1].CandidateAssetIDs) != 1 || multiCandidates[1].ActiveAssetID != multi[1].ActiveAssetID {
+		t.Fatalf("单镜重跑应只生成候选: %+v", multiCandidates[1])
+	}
+	call("drama_select_asset", map[string]any{"project_id": projectID, "node_key": drama.TTSNodeKey("s2"), "asset_id": multiCandidates[1].CandidateAssetIDs[0]})
+	if newCues := getSecondShotCues(); len(newCues) != 2 || newCues[1].Text != "第三镜" || newCues[1].SpeakerID != "b" {
+		t.Fatalf("切换候选后字幕未同步: %+v", newCues)
+	}
+
 }

@@ -701,7 +701,7 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 			return nil
 		}
 		deps := []string{KeyframeNodeKey(shid)}
-		if effectiveShotAudioRoute(proj, *sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
+		if effectiveShotAudioRoute(proj, *sh) != "same_pass" && sh.hasTTSContent() {
 			deps = append(deps, TTSNodeKey(shid))
 		}
 		return deps
@@ -709,7 +709,7 @@ func nodeDependencies(proj *DramaProject, key string, includeBreakdown bool) []s
 		var deps []string
 		for _, sh := range proj.Shots {
 			deps = append(deps, VideoNodeKey(sh.ID))
-			if effectiveShotAudioRoute(proj, sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
+			if effectiveShotAudioRoute(proj, sh) != "same_pass" && sh.hasTTSContent() {
 				deps = append(deps, TTSNodeKey(sh.ID))
 			}
 		}

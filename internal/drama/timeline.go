@@ -109,7 +109,7 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 		if sh.ActualAudioDuration > 0 {
 			dur = sh.ActualAudioDuration
 		}
-		if dur < 1.5 {
+		if dur < 1.5 && (dur <= 0 || len(proj.Assets[sh.Audio].DialogueSegments) == 0) {
 			dur = 4.0
 		}
 
@@ -161,7 +161,7 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 			VisualURL:   visualURL,
 			AudioURL:    audioURL,
 			AudioRoute:  audioRoute,
-			Dialogue:    sh.Dialogue,
+			Dialogue:    sh.dialogueText(),
 			Transition:  sh.Transition,
 			CameraMove:  sh.CameraMove,
 		})
@@ -169,7 +169,12 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 		usStart := int64(startSec * 1_000_000)
 		usDur := int64(dur * 1_000_000)
 
-		for i, cue := range shotSubtitleCues(sh, startSec, endSec, spokenSec) {
+		segments := proj.Assets[sh.Audio].DialogueSegments
+		cues := shotSubtitleCues(sh, startSec, endSec, spokenSec)
+		if len(sh.DialogueLines) > 0 || (audioRoute == "separate" && len(segments) > 0) {
+			cues = structuredSubtitleCues(sh, startSec, endSec, spokenSec, segments)
+		}
+		for i, cue := range cues {
 			subtitles = append(subtitles, cue)
 			dialogue := cue.Text
 			textID := fmt.Sprintf("%s_%d", sh.ID, i+1)
@@ -236,10 +241,14 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 			})
 		}
 		if audioURL != "" {
+			ext := "mp3"
+			if len(segments) > 0 {
+				ext = "wav"
+			}
 			matID := "amat_" + sh.ID
 			jyAudios = append(jyAudios, jyMaterialAudio{
 				ID:       matID,
-				Name:     fmt.Sprintf("shot_%02d_tts.mp3", sh.Index),
+				Name:     fmt.Sprintf("shot_%02d_tts.%s", sh.Index, ext),
 				Path:     audioURL,
 				Type:     "extract_music",
 				Duration: usDur,
@@ -253,7 +262,7 @@ func AssembleTimeline(proj *DramaProject) TimelineSpec {
 			metaMaterials = append(metaMaterials, jyMetaMaterial{
 				CreateTime: nowUnix,
 				Duration:   usDur,
-				ExtraInfo:  fmt.Sprintf("shot_%02d_tts.mp3", sh.Index),
+				ExtraInfo:  fmt.Sprintf("shot_%02d_tts.%s", sh.Index, ext),
 				FilePath:   audioURL,
 				ID:         matID,
 				Metetype:   "music",

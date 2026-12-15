@@ -750,7 +750,7 @@ func (h *MCPHandler) registerDramaTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "drama_patch_project",
-		Description: "使用 RFC 6902 JSON Patch 修改短剧工程并触发下游 stale 传播（需提供 revision 乐观锁）",
+		Description: "使用 RFC 6902 JSON Patch 修改短剧工程并触发下游 stale 传播（需提供 revision 乐观锁）。同镜多人对白使用 shots[].dialogue_lines，按数组顺序独立配音",
 		Scope:       mcp.ScopeDrama,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Patch Drama Project", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},

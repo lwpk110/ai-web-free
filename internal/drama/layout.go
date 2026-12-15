@@ -264,6 +264,7 @@ func BuildGraphJSON(proj *DramaProject, layout *LayoutData) string {
 				"shotType":             sh.ShotType,
 				"cameraMove":           sh.CameraMove,
 				"dialogue":             sh.Dialogue,
+				"dialogueLines":        sh.DialogueLines,
 				"sceneAction":          sh.Action,
 				"continuityNotes":      sh.ContinuityNotes,
 				"transition":           trans,

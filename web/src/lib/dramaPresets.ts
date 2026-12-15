@@ -4,6 +4,7 @@ import type {
   DramaNodeStateSchema,
   DramaOutlineSpec,
   DramaProjectSchema,
+  DramaDialogueLine,
   DramaRoutingPolicy,
 } from "../api/client";
 
@@ -141,6 +142,7 @@ export interface ShotNodeData extends Record<string, unknown> {
   shotType: "全景" | "中景" | "特写" | "过肩" | string;
   cameraMove: string;
   dialogue: string;
+  dialogueLines?: DramaDialogueLine[];
   audioRoute?: "same_pass" | "separate" | string;
   blockingNote?: string;
   sceneAction: string;
@@ -961,6 +963,7 @@ export function flowGraphToSchemaProject(
         camera_move: d.cameraMove,
         action: d.sceneAction,
         dialogue: d.dialogue,
+        dialogue_lines: d.dialogueLines ?? prevShot?.dialogue_lines,
         audio_route: d.audioRoute,
         blocking_note: d.blockingNote,
         continuity_notes: d.continuityNotes,
@@ -1243,7 +1246,8 @@ export function applyBackendProjectToFlow(
           propIds: sh?.prop_ids ?? node.data.propIds,
           hookNote: sh?.hook_note ?? node.data.hookNote,
           continuous: sh?.continuous,
-          audioRoute: sh?.audio_route,
+          dialogueLines: sh?.dialogue_lines,
+          audioRoute: sh?.dialogue_lines?.length ? "separate" : sh?.audio_route,
           blockingNote: sh?.blocking_note,
           endFrame: sh?.end_frame,
           referenceAssetIds: sh?.reference_asset_ids,

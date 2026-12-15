@@ -371,7 +371,10 @@ func ValidateProject(proj *DramaProject) ValidationReport {
 				})
 			}
 		}
-		if strings.TrimSpace(sh.SpeakerID) != "" {
+		if err := ValidateDialogueLines(proj, sh); err != nil {
+			addErr(ValidationIssue{Code: "INVALID_DIALOGUE_LINES", ShotID: sh.ID, NodeKey: TTSNodeKey(sh.ID), Message: err.Error()})
+		}
+		if len(sh.DialogueLines) == 0 && strings.TrimSpace(sh.SpeakerID) != "" {
 			if _, ok := charMap[sh.SpeakerID]; !ok {
 				addErr(ValidationIssue{
 					Code:    "MISSING_SPEAKER_REF",
@@ -403,7 +406,7 @@ func ValidateProject(proj *DramaProject) ValidationReport {
 		}
 
 		// 4. 台词密度与哑角硬红线
-		dialogueTrim := strings.TrimSpace(sh.Dialogue)
+		dialogueTrim := strings.TrimSpace(sh.dialogueText())
 		if dialogueTrim != "" {
 			totalRunes := countDialogueRunes(dialogueTrim)
 			maxSent := maxSentenceDialogueRunes(dialogueTrim)
@@ -434,7 +437,7 @@ func ValidateProject(proj *DramaProject) ValidationReport {
 		}
 
 		// 检查 silent_only 哑角红线
-		if sp, ok := charMap[sh.SpeakerID]; ok && sp.SilentOnly {
+		if sp, ok := charMap[sh.SpeakerID]; len(sh.DialogueLines) == 0 && ok && sp.SilentOnly {
 			if dialogueTrim != "" && !isInnerMonologueOrOS(dialogueTrim) {
 				addErr(ValidationIssue{
 					Code:    "SILENT_CHARACTER_SPEAKING",
@@ -448,7 +451,7 @@ func ValidateProject(proj *DramaProject) ValidationReport {
 		// 检查 silent_only 角色参与的分镜中是否误含开口说话/口型词
 		silentInvolved := false
 		var silentChar CharacterSpec
-		if sp, ok := charMap[sh.SpeakerID]; ok && sp.SilentOnly {
+		if sp, ok := charMap[sh.SpeakerID]; len(sh.DialogueLines) == 0 && ok && sp.SilentOnly {
 			silentInvolved = true
 			silentChar = sp
 		} else {

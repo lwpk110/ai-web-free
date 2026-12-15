@@ -4056,6 +4056,11 @@ export interface DramaNodeStateSchema {
   updated_at?: string;
 }
 
+export interface DramaDialogueLine {
+  speaker_id: string;
+  text: string;
+}
+
 export interface DramaAssetSchema {
   id: string;
   kind: "image" | "audio" | "video";
@@ -4208,6 +4213,7 @@ export interface DramaProjectSchema {
     beat_id?: string;
     scene_id?: string;
     speaker_id?: string;
+    dialogue_lines?: DramaDialogueLine[];
     character_ids?: string[];
     prop_ids?: string[];
     hook_note?: string;
