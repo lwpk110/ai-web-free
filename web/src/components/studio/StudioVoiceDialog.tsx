@@ -52,6 +52,11 @@ export function StudioVoiceDialog({ channels, audioURL, onClose, onCreated, onCo
     try {
       const result = await createStudioVoice(body, key);
       onCreated(result);
+      if (result.status === "failed") {
+        setError(result.status_reason || "渠道未能创建音色，请检查配置或调整输入");
+        request.current = null;
+        return;
+      }
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建请求失败，请使用同一表单重试");
