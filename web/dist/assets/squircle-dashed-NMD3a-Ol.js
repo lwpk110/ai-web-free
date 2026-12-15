@@ -1,0 +1,6 @@
+import{c as t}from"./OpenUICard-DydkpNr0.js";import"./react-vendor-BPyEI7Lh.js";import"./index-6mFmk_vp.js";import"./icons-DarQBCJx.js";import"./index-DH_2mE6h.js";import"./index-0TPzbK0l.js";import"./index-DLtlvcN4.js";import"./GenerativeWorkbench-DFzGC5Jb.js";import"./assetBridge-BUiZ9v3z.js";import"./mediaUrl-BdB9HA1J.js";import"./storage-CWF59uz6.js";import"./ChannelMark-Cikgq7Tw.js";import"./MarkdownContent-XQQInjI2.js";import"./models-KyTzsRuU.js";import"./CloudKeyConfigModal-DKJb55Tl.js";import"./DashscopeApiKeyGuide-DcQ8bMl9.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const p=[["path",{d:"M13.77 3.043a34 34 0 0 0-3.54 0",key:"1oaobr"}],["path",{d:"M13.771 20.956a33 33 0 0 1-3.541.001",key:"95iq0j"}],["path",{d:"M20.18 17.74c-.51 1.15-1.29 1.93-2.439 2.44",key:"1u6qty"}],["path",{d:"M20.18 6.259c-.51-1.148-1.291-1.929-2.44-2.438",key:"1ew6g6"}],["path",{d:"M20.957 10.23a33 33 0 0 1 0 3.54",key:"1l9npr"}],["path",{d:"M3.043 10.23a34 34 0 0 0 .001 3.541",key:"1it6jm"}],["path",{d:"M6.26 20.179c-1.15-.508-1.93-1.29-2.44-2.438",key:"14uchd"}],["path",{d:"M6.26 3.82c-1.149.51-1.93 1.291-2.44 2.44",key:"8k4agb"}]],q=t("squircle-dashed",p);export{p as __iconNode,q as default};

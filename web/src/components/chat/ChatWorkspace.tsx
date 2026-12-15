@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, createContext, lazy, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionBarPrimitive,
   AssistantRuntimeProvider,
@@ -54,15 +54,26 @@ import { useChatSelection, type PickerTarget } from "./useChatSelection";
 import { createChatAttachmentAdapter, hasChatFiles } from "../../lib/chat/attachments";
 import { createChatModelAdapter, type ChatMessageCustomMeta, type ChatRuntimeConfig } from "../../lib/chat/chatModelAdapter";
 import { createBackendThreadListAdapter } from "../../lib/chat/threadAdapters";
-import { CompareAnswers } from "./CompareAnswers";
-import { StudioPanel, TemplatePanel } from "./CreationPanel";
-import { ContextPanel } from "./ContextPanel";
+const CompareAnswers = lazy(() =>
+  import("./CompareAnswers").then((m) => ({ default: m.CompareAnswers }))
+);
+const StudioPanel = lazy(() =>
+  import("./CreationPanel").then((m) => ({ default: m.StudioPanel }))
+);
+const TemplatePanel = lazy(() =>
+  import("./CreationPanel").then((m) => ({ default: m.TemplatePanel }))
+);
+const ContextPanel = lazy(() =>
+  import("./ContextPanel").then((m) => ({ default: m.ContextPanel }))
+);
 import { getGlobalAudioModels, getGlobalImageModels, useModelsCatalog, type CatalogModel } from "../../lib/models";
 import { containsOpenUIDSL } from "../MarkdownContent";
 import { OpenUITextPart } from "./OpenUITextPart";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { AgentPicker } from "./AgentPicker";
-import { AgentStudio } from "./AgentStudio";
+const AgentStudio = lazy(() =>
+  import("./AgentStudio").then((m) => ({ default: m.AgentStudio }))
+);
 import { messageText, planContext, type ContextRules } from "../../lib/chat/contextPlan";
 import { ChatDialog } from "./ChatDialog";
 import { ChatComposer } from "./ChatComposer";
@@ -1068,23 +1079,39 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
         </ThreadPrimitive.Root>
       </main>
 
-      {panel?.kind === "context" && <ContextPanel config={config} close={() => setPanel(undefined)}
-        apply={next => {
-          setContexts(prev => {
-            const copy = new Map(prev);
-            if (next.summary || next.turns || next.pinned.length || next.excluded.length) copy.set(threadId, next);
-            else copy.delete(threadId);
-            return copy;
-          });
-          setPanel(undefined);
-        }} />}
-      {panel?.kind === "compare" && config.policy && <CompareAnswers id={panel.id} question={panel.question}
-        policy={config.policy} apiKey={config.apiKey} refresh={refresh} close={() => setPanel(undefined)} />}
-      {panel?.kind === "studio" && <StudioPanel initial={panel.text} close={() => setPanel(undefined)} />}
-      {panel?.kind === "template" && <TemplatePanel asset={panel.asset} openVault={() => {
-        setPanel(undefined);
-        setTemplateVault(true);
-      }} close={() => setPanel(undefined)} />}
+      {panel?.kind === "context" && (
+        <Suspense fallback={null}>
+          <ContextPanel config={config} close={() => setPanel(undefined)}
+            apply={next => {
+              setContexts(prev => {
+                const copy = new Map(prev);
+                if (next.summary || next.turns || next.pinned.length || next.excluded.length) copy.set(threadId, next);
+                else copy.delete(threadId);
+                return copy;
+              });
+              setPanel(undefined);
+            }} />
+        </Suspense>
+      )}
+      {panel?.kind === "compare" && config.policy && (
+        <Suspense fallback={null}>
+          <CompareAnswers id={panel.id} question={panel.question}
+            policy={config.policy} apiKey={config.apiKey} refresh={refresh} close={() => setPanel(undefined)} />
+        </Suspense>
+      )}
+      {panel?.kind === "studio" && (
+        <Suspense fallback={null}>
+          <StudioPanel initial={panel.text} close={() => setPanel(undefined)} />
+        </Suspense>
+      )}
+      {panel?.kind === "template" && (
+        <Suspense fallback={null}>
+          <TemplatePanel asset={panel.asset} openVault={() => {
+            setPanel(undefined);
+            setTemplateVault(true);
+          }} close={() => setPanel(undefined)} />
+        </Suspense>
+      )}
       {templateVault && <AssetVaultPickerModal allowedTypes={promptTypes} defaultType="prompt" open
         title="选择提示词模板" onClose={() => setTemplateVault(false)}
         onSelect={asset => setPanel({ kind: "template", asset })} />}
@@ -1182,20 +1209,22 @@ const ChatWorkspaceInner: React.FC<ChatWorkspaceInnerProps> = ({
       )}
 
       {showPresetModal && (
-        <AgentStudio
-          key={threadId}
-          presets={presets || []}
-          active={activePreset}
-          policy={{ ...policy, unavailable: catalogState.error }}
-          apiKey={config.apiKey}
-          refresh={refresh}
-          close={() => setShowPresetModal(false)}
-          onChange={setPresets}
-          onUse={(id) => {
-            if (threadId === aui.threadListItem().getState().id) selectAgent(id);
-            setShowPresetModal(false);
-          }}
-        />
+        <Suspense fallback={null}>
+          <AgentStudio
+            key={threadId}
+            presets={presets || []}
+            active={activePreset}
+            policy={{ ...policy, unavailable: catalogState.error }}
+            apiKey={config.apiKey}
+            refresh={refresh}
+            close={() => setShowPresetModal(false)}
+            onChange={setPresets}
+            onUse={(id) => {
+              if (threadId === aui.threadListItem().getState().id) selectAgent(id);
+              setShowPresetModal(false);
+            }}
+          />
+        </Suspense>
       )}
       <AssetVaultPickerModal
         allowedTypes={assetTypes}
@@ -1297,7 +1326,8 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
         }
       }
     };
-    const timer = window.setTimeout(refresh, config.apiKey ? 350 : 0);
+    const timer = config.apiKey ? window.setTimeout(refresh, 350) : undefined;
+    if (!config.apiKey) void refresh();
     window.addEventListener("focus", refresh);
     window.addEventListener("pool-updated", refresh);
     const interval = window.setInterval(() => {
@@ -1305,7 +1335,7 @@ function ChatAccount({ themeMode }: Required<ChatWorkspaceProps>) {
     }, 60_000);
     return () => {
       controller.abort();
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener("focus", refresh);
       window.removeEventListener("pool-updated", refresh);
       window.clearInterval(interval);

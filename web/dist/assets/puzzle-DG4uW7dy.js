@@ -1,0 +1,6 @@
+import{c as o}from"./OpenUICard-DydkpNr0.js";import"./react-vendor-BPyEI7Lh.js";import"./index-6mFmk_vp.js";import"./icons-DarQBCJx.js";import"./index-DH_2mE6h.js";import"./index-0TPzbK0l.js";import"./index-DLtlvcN4.js";import"./GenerativeWorkbench-DFzGC5Jb.js";import"./assetBridge-BUiZ9v3z.js";import"./mediaUrl-BdB9HA1J.js";import"./storage-CWF59uz6.js";import"./ChannelMark-Cikgq7Tw.js";import"./MarkdownContent-XQQInjI2.js";import"./models-KyTzsRuU.js";import"./CloudKeyConfigModal-DKJb55Tl.js";import"./DashscopeApiKeyGuide-DcQ8bMl9.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const t=[["path",{d:"M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z",key:"w46dr5"}]],h=o("puzzle",t);export{t as __iconNode,h as default};

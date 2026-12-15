@@ -32,3 +32,10 @@
 
 - **扩展组件库（`web/src/lib/openui-library.tsx`）**：在 `@openuidev/react-ui` 的 `openuiChatLibrary` 基础上通过 `zod/v4` 注册 `PoolOverviewCard`、`AccountDiagnosticTable`、`ImageStudioCard`、`PlatformDiagnosisCard` 与 `MediaCrawlerCard`（跨工坊网页媒体检索/缓存入库/云端音色复刻工作卡），并在 Chat 中提供 `/voice`、`/crawl` 与自然语言爬虫快捷触发。
 - **对外 `/v1/chat/completions` 兼容**：默认保持标准 OpenAI Chat Completions 行为；携带请求头 `X-OpenUI-Lang: true` 时由 Go 网关自动前置注入内嵌的 `web/system-prompt.txt`。
+- **卡片按需加载**。Chat 在构建时通过 `web/scripts/openuiPrompts.ts` 生成按意图组合的提示词，和 `export-prompt.mjs` 共用 `openuiWidgets.mjs` 的组件签名。更新自定义组件时需同步签名。首次发送与普通 Markdown 消息无需加载渲染器，仅在消息出现 OpenUI 片段时加载 `OpenUICard` 及其样式，保留分支锁、主题和解析失败回退。
+
+## 4. 页面加载与回归
+
+- 当前路由挂载时加载对应模块，模块就绪后立即启动页面请求。仅复用成功加载的组件，保留 Chat 草稿和已打开的提示词助手会话。助手随图像、语音或视频工坊首次加载。
+- 总览页负责同步侧栏健康数据，其他页面沿用全局轮询。图像渠道与模型目录仅合并同一轮、同一管理身份的供应商请求。短剧按深链或本地选中的工程 ID 并行读取详情与列表，保留本地副本和列表首项回退。
+- 使用独立空目录和 `AI_WEB_FREE_ISOLATED=true` 启动内嵌生产资源的本地 Go 服务。执行 `python3 web/scripts/pageLoad.browser.py --port <端口> --runs 5`，对照旧版本时附加 `--baseline`。脚本使用 Chromium 新上下文，模拟 60 ms 延迟、10 Mbps 下行和 5 Mbps 上行，记录直达与侧栏点击到可操作内容的中位数、JS 请求数及压缩前后体积。测量依赖空库默认渠道及无可用对话模型的状态，勿连接日常使用的数据目录。

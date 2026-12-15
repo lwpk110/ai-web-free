@@ -74,8 +74,10 @@ func (h *ChatWorkbenchHandler) ListConversations(c *gin.Context) {
 	query := h.db.Model(&db.Conversation{})
 
 	if archivedStr := c.Query("archived"); archivedStr != "" {
-		isArchived := archivedStr == "1" || strings.ToLower(archivedStr) == "true"
-		query = query.Where("is_archived = ?", isArchived)
+		if !strings.EqualFold(archivedStr, "all") {
+			isArchived := archivedStr == "1" || strings.ToLower(archivedStr) == "true"
+			query = query.Where("is_archived = ?", isArchived)
+		}
 	} else {
 		// 默认只返回未归档会话
 		query = query.Where("is_archived = ?", false)

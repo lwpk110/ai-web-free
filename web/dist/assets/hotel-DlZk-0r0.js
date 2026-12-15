@@ -1,0 +1,6 @@
+import{c as t}from"./OpenUICard-DydkpNr0.js";import"./react-vendor-BPyEI7Lh.js";import"./index-6mFmk_vp.js";import"./icons-DarQBCJx.js";import"./index-DH_2mE6h.js";import"./index-0TPzbK0l.js";import"./index-DLtlvcN4.js";import"./GenerativeWorkbench-DFzGC5Jb.js";import"./assetBridge-BUiZ9v3z.js";import"./mediaUrl-BdB9HA1J.js";import"./storage-CWF59uz6.js";import"./ChannelMark-Cikgq7Tw.js";import"./MarkdownContent-XQQInjI2.js";import"./models-KyTzsRuU.js";import"./CloudKeyConfigModal-DKJb55Tl.js";import"./DashscopeApiKeyGuide-DcQ8bMl9.js";/**
+ * @license lucide-react v0.562.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const o=[["path",{d:"M10 22v-6.57",key:"1wmca3"}],["path",{d:"M12 11h.01",key:"z322tv"}],["path",{d:"M12 7h.01",key:"1ivr5q"}],["path",{d:"M14 15.43V22",key:"1q2vjd"}],["path",{d:"M15 16a5 5 0 0 0-6 0",key:"o9wqvi"}],["path",{d:"M16 11h.01",key:"xkw8gn"}],["path",{d:"M16 7h.01",key:"1kdx03"}],["path",{d:"M8 11h.01",key:"1dfujw"}],["path",{d:"M8 7h.01",key:"1vti4s"}],["rect",{x:"4",y:"2",width:"16",height:"20",rx:"2",key:"1uxh74"}]],w=t("hotel",o);export{o as __iconNode,w as default};

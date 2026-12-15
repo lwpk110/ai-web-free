@@ -45,7 +45,7 @@ import {
   UserPlus,
   Workflow,
 } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   exportDramaJianyingDraft,
   fetchAccounts,
@@ -61,13 +61,19 @@ import {
   type VideoTask,
   type VoiceDescriptor,
 } from "../api/client";
-import { MuseChatModal } from "../components/MuseChatModal";
+const MuseChatModal = lazy(() =>
+  import("../components/MuseChatModal").then((m) => ({ default: m.MuseChatModal }))
+);
 import { resolveMuseScopeContext, type MuseScopeContext } from "../lib/museWorkspace";
-import { DramaAssetDrawerModal } from "../components/drama/DramaAssetDrawerModal";
+const DramaAssetDrawerModal = lazy(() =>
+  import("../components/drama/DramaAssetDrawerModal").then((m) => ({ default: m.DramaAssetDrawerModal }))
+);
 import {
-  AssetVaultPickerModal,
   QuickSaveAssetButton,
 } from "../components/AssetVaultPickerModal";
+const AssetVaultPickerModal = lazy(() =>
+  import("../components/AssetVaultPickerModal").then((m) => ({ default: m.AssetVaultPickerModal }))
+);
 import {
   ASSET_DISPATCH_EVENT,
   consumePendingAssetDispatch,
@@ -75,15 +81,25 @@ import {
   type AssetDispatchPayload,
 } from "../lib/assetBridge";
 import { DramaNodeInspector } from "../components/drama/DramaNodeInspector";
-import { DramaSettingsModal } from "../components/drama/DramaSettingsModal";
+const DramaSettingsModal = lazy(() =>
+  import("../components/drama/DramaSettingsModal").then((m) => ({ default: m.DramaSettingsModal }))
+);
 import { DRAMA_NODE_TYPES, DramaNodeActionsProvider } from "../components/drama/DramaNodes";
 import { FlowingPulseEdge } from "../components/drama/FlowingPulseEdge";
 import { CinematicTimeline, type TimelineShotItem } from "../components/drama/CinematicTimeline";
 import { analyzeChronoBottlenecks, ChronoEventTracker } from "../components/drama/ChronoEventTracker";
-import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
-import { DramaTimelinePlayerModal } from "../components/drama/DramaTimelinePlayerModal";
-import { DramaProjectHubView } from "../components/drama/DramaProjectHubView";
-import { DramaWizardView } from "../components/drama/DramaWizardView";
+const CloudKeyConfigModal = lazy(() =>
+  import("../components/CloudKeyConfigModal").then((m) => ({ default: m.CloudKeyConfigModal }))
+);
+const DramaTimelinePlayerModal = lazy(() =>
+  import("../components/drama/DramaTimelinePlayerModal").then((m) => ({ default: m.DramaTimelinePlayerModal }))
+);
+const DramaProjectHubView = lazy(() =>
+  import("../components/drama/DramaProjectHubView").then((m) => ({ default: m.DramaProjectHubView }))
+);
+const DramaWizardView = lazy(() =>
+  import("../components/drama/DramaWizardView").then((m) => ({ default: m.DramaWizardView }))
+);
 import { consumePendingDramaImports, DRAMA_IMPORT_EVENT, type DramaCanvasImportPayload } from "../lib/dramaCanvasBridge";
 import {
   transcribeAudioImportToScript,
@@ -1525,7 +1541,8 @@ export const ShortDramaStudio: React.FC = () => {
         {hydrating ? (
           <div role="status" className="p-4 text-sm text-[var(--text-muted)]">正在加载短剧工程…</div>
         ) : viewMode === "project" ? (
-          <DramaProjectHubView
+          <Suspense fallback={<div role="status" className="p-4 text-sm text-[var(--text-muted)]">正在加载工程视图…</div>}>
+            <DramaProjectHubView
             key={`${projectId}:${shotAssetsTarget || ""}:${hubOverviewVersion}`}
             projectId={projectId}
             initialShotId={shotAssetsTarget}
@@ -1557,8 +1574,10 @@ export const ShortDramaStudio: React.FC = () => {
             onOpenPlayer={() => setPlayerOpen(true)}
             onExportZip={() => handleExportZip()}
           />
+          </Suspense>
         ) : viewMode === "wizard" ? (
-          <DramaWizardView
+          <Suspense fallback={<div role="status" className="p-4 text-sm text-[var(--text-muted)]">正在加载分镜向导…</div>}>
+            <DramaWizardView
             nodes={nodes}
             hasShots={hasShots}
             updateNodeData={updateNodeData}
@@ -1580,6 +1599,7 @@ export const ShortDramaStudio: React.FC = () => {
             onExportVideo={() => void handleExportSingleVideo()}
             onExportZip={() => void handleExportZip()}
           />
+          </Suspense>
         ) : (
           <div className="flex flex-1 overflow-hidden">
             {/* 左侧节点箱与全平台素材引入面板 (最大化时收缩) */}
@@ -1930,59 +1950,80 @@ export const ShortDramaStudio: React.FC = () => {
           </div>
         )}
 
-        <DramaAssetDrawerModal openTab={assetDrawer} onClose={() => setAssetDrawer(null)} />
+        {assetDrawer && (
+          <Suspense fallback={null}>
+            <DramaAssetDrawerModal openTab={assetDrawer} onClose={() => setAssetDrawer(null)} />
+          </Suspense>
+        )}
 
-        <DramaTimelinePlayerModal
-          open={playerOpen}
-          onClose={() => setPlayerOpen(false)}
-          title={scriptNode?.data.title || "短剧成片"}
-          aspectRatio={scriptNode?.data.aspectRatio || "9:16"}
-          shots={composerShots}
-          bgmUrl={composerNode?.data.bgmUrl}
-          bgmVolume={composerNode?.data.bgmVolume}
-          showSubtitles={composerNode?.data.showSubtitles}
-          exportedVideoUrl={composerNode?.data.exportedVideoUrl}
-          exportedFilename={composerNode?.data.exportedFilename}
-          exportProgress={composerNode?.data.exportProgress || 0}
-          exportStageText={composerNode?.data.exportStageText}
-          onExportVideo={handleExportSingleVideo}
-          onExportZip={handleExportZip}
-        />
+        {playerOpen && (
+          <Suspense fallback={null}>
+            <DramaTimelinePlayerModal
+              open={playerOpen}
+              onClose={() => setPlayerOpen(false)}
+              title={scriptNode?.data.title || "短剧成片"}
+              aspectRatio={scriptNode?.data.aspectRatio || "9:16"}
+              shots={composerShots}
+              bgmUrl={composerNode?.data.bgmUrl}
+              bgmVolume={composerNode?.data.bgmVolume}
+              showSubtitles={composerNode?.data.showSubtitles}
+              exportedVideoUrl={composerNode?.data.exportedVideoUrl}
+              exportedFilename={composerNode?.data.exportedFilename}
+              exportProgress={composerNode?.data.exportProgress || 0}
+              exportStageText={composerNode?.data.exportStageText}
+              onExportVideo={handleExportSingleVideo}
+              onExportZip={handleExportZip}
+            />
+          </Suspense>
+        )}
 
-        <CloudKeyConfigModal
-          open={cloudKeyModalOpen}
-          onClose={() => setCloudKeyModalOpen(false)}
-          initialProvider="siliconflow"
-          allowedProviders={["siliconflow", "dashscope", "jimeng", "meta_muse"]}
-          title="配置短剧云端创作 API Key（纯云端推理）"
-          onSaved={() => {
-            void refreshCapabilities();
-          }}
-        />
+        {cloudKeyModalOpen && (
+          <Suspense fallback={null}>
+            <CloudKeyConfigModal
+              open={cloudKeyModalOpen}
+              onClose={() => setCloudKeyModalOpen(false)}
+              initialProvider="siliconflow"
+              allowedProviders={["siliconflow", "dashscope", "jimeng", "meta_muse"]}
+              title="配置短剧云端创作 API Key（纯云端推理）"
+              onSaved={() => {
+                void refreshCapabilities();
+              }}
+            />
+          </Suspense>
+        )}
 
-        <DramaSettingsModal
-          open={settingsModalOpen}
-          onClose={() => setSettingsModalOpen(false)}
-          capabilities={capabilities}
-          scriptData={scriptNode?.data}
-          voices={voices}
-          onSave={(patch) => {
-            updateScriptNode(patch);
-            void useDramaCanvasStore.getState().persistNow();
-          }}
-          onOpenCloudKeyModal={() => setCloudKeyModalOpen(true)}
-        />
+        {settingsModalOpen && (
+          <Suspense fallback={null}>
+            <DramaSettingsModal
+              open={settingsModalOpen}
+              onClose={() => setSettingsModalOpen(false)}
+              capabilities={capabilities}
+              scriptData={scriptNode?.data}
+              voices={voices}
+              onSave={(patch) => {
+                updateScriptNode(patch);
+                void useDramaCanvasStore.getState().persistNow();
+              }}
+              onOpenCloudKeyModal={() => setCloudKeyModalOpen(true)}
+            />
+          </Suspense>
+        )}
 
-        <AssetVaultPickerModal
-          open={vaultPickerOpen}
-          onClose={() => setVaultPickerOpen(false)}
-          onSelect={(asset) => void applyUserAssetToDrama(asset)}
-          allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
-          title="从资产库引用角色、场景、道具、剧本或素材到画布"
-        />
+        {vaultPickerOpen && (
+          <Suspense fallback={null}>
+            <AssetVaultPickerModal
+              open={vaultPickerOpen}
+              onClose={() => setVaultPickerOpen(false)}
+              onSelect={(asset) => void applyUserAssetToDrama(asset)}
+              allowedTypes={["character", "scene", "prop", "image", "audio", "video", "text", "prompt"]}
+              title="从资产库引用角色、场景、道具、剧本或素材到画布"
+            />
+          </Suspense>
+        )}
 
         {museRefineTarget && (
-          <MuseChatModal
+          <Suspense fallback={null}>
+            <MuseChatModal
             anchorTask={museRefineTarget.anchorTask}
             accounts={museAccounts}
             scopeContext={museRefineTarget.scopeContext}
@@ -2023,6 +2064,7 @@ export const ShortDramaStudio: React.FC = () => {
               }
             }}
           />
+          </Suspense>
         )}
 
         {validationOpen && (

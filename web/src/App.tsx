@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -49,57 +49,101 @@ import {
   buildPoolsHash,
 } from "./components/pool/poolChannelConfig";
 
-const GenerativeWorkbench = lazy(() =>
-  import("./views/GenerativeWorkbench").then((m) => ({ default: m.GenerativeWorkbench }))
-);
-const PromptChatAssistantHost = lazy(() =>
-  import("./components/PromptChatAssistant").then((m) => ({ default: m.PromptChatAssistantHost }))
-);
-const ImageStudio = lazy(() =>
-  import("./views/ImageStudio").then((m) => ({ default: m.ImageStudio }))
-);
-const LogsView = lazy(() =>
-  import("./views/LogsView").then((m) => ({ default: m.LogsView }))
-);
-const NetworkView = lazy(() =>
-  import("./views/NetworkView").then((m) => ({ default: m.NetworkView }))
-);
-const GatewayView = lazy(() =>
-  import("./views/GatewayView").then((m) => ({ default: m.GatewayView }))
-);
-const OpsLogsView = lazy(() =>
-  import("./views/OpsLogsView").then((m) => ({ default: m.OpsLogsView }))
-);
-const SettingsView = lazy(() =>
-  import("./views/SettingsView").then((m) => ({ default: m.SettingsView }))
-);
-const OverviewView = lazy(() =>
-  import("./views/OverviewView").then((m) => ({ default: m.OverviewView }))
-);
-const PoolConsole = lazy(() =>
-  import("./views/PoolConsole").then((m) => ({ default: m.PoolConsole }))
-);
-const ShortDramaStudio = lazy(() =>
-  import("./views/ShortDramaStudio").then((m) => ({ default: m.ShortDramaStudio }))
-);
-const TTSStudio = lazy(() =>
-  import("./views/TTSStudio").then((m) => ({ default: m.TTSStudio }))
-);
-const VideoStudio = lazy(() =>
-  import("./views/VideoStudio").then((m) => ({ default: m.VideoStudio }))
-);
-const DealsView = lazy(() =>
-  import("./views/DealsView").then((m) => ({ default: m.DealsView }))
-);
-const AssetsVaultView = lazy(() =>
-  import("./views/AssetsVaultView").then((m) => ({ default: m.AssetsVaultView }))
-);
-
 const ViewLoadingFallback: React.FC = () => (
   <div className="flex-1 h-full min-h-[280px] flex items-center justify-center gap-2 text-xs z-text-muted">
     <Loader2 size={16} className="animate-spin text-primary" />
     <span>正在加载工作台模块...</span>
   </div>
+);
+
+// 路由模块就绪后立即挂载，让页面请求不必等待 Suspense 的再次展示间隔。
+// 只保留已加载的组件，不缓存页面数据或失败结果。
+function routeView<P extends object>(
+  load: () => Promise<React.ComponentType<P>>,
+  fallback: React.ReactNode = <ViewLoadingFallback />,
+) {
+  let cached: React.ComponentType<P> | undefined;
+  let pending: Promise<React.ComponentType<P>> | undefined;
+  const ensure = () => {
+    if (cached) return Promise.resolve(cached);
+    if (!pending) {
+      pending = load().then(
+        (component) => {
+          cached = component;
+          return component;
+        },
+        (err) => {
+          pending = undefined;
+          throw err;
+        },
+      );
+    }
+    return pending;
+  };
+  const RouteView = function RouteView(props: P) {
+    const [View, setView] = useState(() => cached);
+    const [error, setError] = useState<Error>();
+    useLayoutEffect(() => {
+      if (View) return;
+      let active = true;
+      ensure().then(component => {
+        if (active) setView(() => component);
+      }).catch(reason => {
+        if (active) setError(reason instanceof Error ? reason : new Error(String(reason)));
+      });
+      return () => { active = false; };
+    }, [View]);
+    if (error) throw error;
+    return View ? <View {...props} /> : fallback;
+  };
+  RouteView.preload = ensure;
+  return RouteView;
+}
+
+const GenerativeWorkbench = routeView(() =>
+  import("./views/GenerativeWorkbench").then((m) => m.GenerativeWorkbench)
+);
+const PromptChatAssistantHost = routeView(() =>
+  import("./components/PromptChatAssistant").then((m) => m.PromptChatAssistantHost), null
+);
+const ImageStudio = routeView(() =>
+  import("./views/ImageStudio").then((m) => m.ImageStudio)
+);
+const LogsView = routeView(() =>
+  import("./views/LogsView").then((m) => m.LogsView)
+);
+const NetworkView = routeView(() =>
+  import("./views/NetworkView").then((m) => m.NetworkView)
+);
+const GatewayView = routeView(() =>
+  import("./views/GatewayView").then((m) => m.GatewayView)
+);
+const OpsLogsView = routeView(() =>
+  import("./views/OpsLogsView").then((m) => m.OpsLogsView)
+);
+const SettingsView = routeView(() =>
+  import("./views/SettingsView").then((m) => m.SettingsView)
+);
+const OverviewView = routeView(() =>
+  import("./views/OverviewView").then((m) => m.OverviewView)
+);
+const PoolConsole = routeView(() =>
+  import("./views/PoolConsole").then((m) => m.PoolConsole)
+);
+const ShortDramaStudio = routeView(() =>
+  import("./views/ShortDramaStudio").then((m) => m.ShortDramaStudio)
+);
+const TTSStudio = routeView(() =>
+  import("./views/TTSStudio").then((m) => m.TTSStudio)
+);
+const VideoStudio = routeView(() =>
+  import("./views/VideoStudio").then((m) => m.VideoStudio)
+);
+const DealsView = routeView(() =>
+  import("./views/DealsView").then((m) => m.DealsView)
+);
+const AssetsVaultView = routeView(() =>
+  import("./views/AssetsVaultView").then((m) => m.AssetsVaultView)
 );
 
 const THEME_STORAGE_KEY = "ai_web_free_theme_mode";
@@ -130,6 +174,31 @@ function resolveRouteFromHash(): RouteKey {
   if (h.startsWith("drama") || h.startsWith("prototype")) return "drama";
   if (h.startsWith("assets")) return "assets";
   return "overview";
+}
+
+// 冷启动时仅提前拉取当前 URL 命中的单个路由模块与鉴权状态，不预加载其他模块。
+let initialAuthCheck: ReturnType<typeof fetchAuthStatus> | null = null;
+if (typeof window !== "undefined") {
+  initialAuthCheck = fetchAuthStatus();
+  initialAuthCheck.catch(() => {});
+  const initialRoute = resolveRouteFromHash();
+  const preloaders: Partial<Record<RouteKey, () => Promise<unknown>>> = {
+    overview: OverviewView.preload,
+    chat: GenerativeWorkbench.preload,
+    drama: ShortDramaStudio.preload,
+    image: ImageStudio.preload,
+    pools: PoolConsole.preload,
+    gateway: GatewayView.preload,
+    network: NetworkView.preload,
+    deals: DealsView.preload,
+    logs: LogsView.preload,
+    "ops-logs": OpsLogsView.preload,
+    settings: SettingsView.preload,
+    tts: TTSStudio.preload,
+    video: VideoStudio.preload,
+    assets: AssetsVaultView.preload,
+  };
+  void preloaders[initialRoute]?.().catch(() => {});
 }
 
 function renderNavIcon(id: RouteKey) {
@@ -217,17 +286,24 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const healthRequest = useRef(0);
   const refreshHealth = async () => {
+    const request = ++healthRequest.current;
     try {
-      const auth = await fetchAuthStatus();
+      const pendingInitial = initialAuthCheck;
+      initialAuthCheck = null;
+      const auth = await (pendingInitial || fetchAuthStatus());
+      if (request !== healthRequest.current) return;
       setAuthRequired(auth.auth_required);
       if (auth.auth_required && !auth.unlocked) {
         setAdminLocked(true);
         return;
       }
       setAdminLocked(false);
+      // 总览页自行刷新并同步侧栏，避免启动、轮询和更新事件各拉取两次。
+      if (resolveRouteFromHash() === "overview") return;
       const ov = await fetchOverview();
-      setOverview(ov);
+      if (request === healthRequest.current && resolveRouteFromHash() !== "overview") setOverview(ov);
     } catch (err) {
       if (err instanceof AdminUnauthorizedError) {
         setAdminLocked(true);
@@ -236,9 +312,9 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    refreshHealth();
     const onPoolUpdated = () => refreshHealth();
     const onUnauth = () => {
+      healthRequest.current++;
       setAuthRequired(true);
       setAdminLocked(true);
     };
@@ -249,6 +325,12 @@ export const App: React.FC = () => {
       window.removeEventListener("admin-unauthorized", onUnauth);
     };
   }, []);
+
+  // 首次总览尚未返回就离开时，接手侧栏刷新，避免空等下一轮定时器。
+  const onOverviewPage = route === "overview";
+  useEffect(() => {
+    if (!overview) void refreshHealth();
+  }, [onOverviewPage]);
 
   const activeLoginTask =
     overview?.login_task &&
@@ -314,6 +396,13 @@ export const App: React.FC = () => {
       setChatKeepAlive(true);
     }
   }, [route, chatKeepAlive]);
+
+  // 润色弹窗只在三个创作工坊有入口，首次进入后保持挂载以保存对话。
+  const usesPromptChat = route === "image" || route === "video" || route === "tts";
+  const [promptChatMounted, setPromptChatMounted] = useState(usesPromptChat);
+  useEffect(() => {
+    if (usesPromptChat) setPromptChatMounted(true);
+  }, [usesPromptChat]);
 
   const currentNav =
     NAV_ITEMS.find((n) => n.id === route) || NAV_ITEMS[0];
@@ -482,7 +571,6 @@ export const App: React.FC = () => {
         open={adminLocked}
         onUnlocked={() => {
           setAdminLocked(false);
-          refreshHealth();
           window.dispatchEvent(new Event("pool-updated"));
         }}
       />
@@ -581,6 +669,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  healthRequest.current++;
                   setStoredAdminToken("");
                   setAdminLocked(true);
                 }}
@@ -637,7 +726,9 @@ export const App: React.FC = () => {
                       : "hidden"
                   }
                 >
-                  <GenerativeWorkbench themeMode={themeMode} />
+                  <ErrorBoundary>
+                    <GenerativeWorkbench themeMode={themeMode} />
+                  </ErrorBoundary>
                 </div>
               )}
               {route !== "chat" &&
@@ -663,6 +754,7 @@ export const App: React.FC = () => {
                 >
                   {route === "overview" && (
                     <OverviewView
+                      onOverview={setOverview}
                       onNavigate={navigate}
                       onNavigatePools={navigateToPools}
                       onOpenExport={() => setExportProvider("chatgpt")}
@@ -710,9 +802,11 @@ export const App: React.FC = () => {
         onClose={() => setExportProvider(null)}
       />
 
-      <Suspense fallback={null}>
-        <PromptChatAssistantHost />
-      </Suspense>
+      {(usesPromptChat || promptChatMounted) && (
+        <ErrorBoundary>
+          <PromptChatAssistantHost />
+        </ErrorBoundary>
+      )}
     </div>
   );
 };
