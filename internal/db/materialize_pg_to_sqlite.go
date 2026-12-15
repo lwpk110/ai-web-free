@@ -50,6 +50,7 @@ func MaterializePostgresToSQLite(pgDB *gorm.DB, localSQLitePath string) error {
 		&AccountProfileProxyRecord{},
 		&AccountRestrictionRecord{},
 		&CustomVoiceModelRecord{},
+		&StudioVoiceRecord{},
 		&ProviderChannelRecord{},
 		&CredentialFormatPatternRecord{},
 		&AudioGenerationRecord{},
@@ -147,6 +148,12 @@ func MaterializePostgresToSQLite(pgDB *gorm.DB, localSQLitePath string) error {
 	if err := pgDB.Find(&audios).Error; err == nil && len(audios) > 0 {
 		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(audios, 100).Error
 		summary["音频记录 (AudioGenerationRecord)"] = len(audios)
+	}
+
+	var studioVoices []StudioVoiceRecord
+	if err := pgDB.Find(&studioVoices).Error; err == nil && len(studioVoices) > 0 {
+		_ = sqliteDB.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(studioVoices, 10).Error
+		summary["定制音色 (StudioVoiceRecord)"] = len(studioVoices)
 	}
 
 	// 10. ProviderAccountRecord

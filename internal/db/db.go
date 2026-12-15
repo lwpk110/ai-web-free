@@ -146,6 +146,7 @@ func CoreModels() []any {
 		&AccountProfileProxyRecord{},
 		&AccountRestrictionRecord{},
 		&CustomVoiceModelRecord{},
+		&StudioVoiceRecord{},
 		&ProviderChannelRecord{},
 		&CredentialFormatPatternRecord{},
 		&AudioGenerationRecord{},

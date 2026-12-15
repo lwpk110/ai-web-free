@@ -163,7 +163,7 @@ export interface VoiceDescriptor {
   name: string;
   provider: string;
   category: string;
-  gender: "female" | "male";
+  gender: "female" | "male" | "unknown";
   locale?: string;
   sample_text: string;
   tags: string[];
@@ -6494,4 +6494,54 @@ export async function executeMCPTool<T = unknown>(
     throw new Error(data?.error || `MCP 工具 ${name} 执行失败: HTTP ${res.status}`);
   }
   return data.result as T;
+}
+
+export type StudioVoiceKind = "clone" | "design";
+export interface StudioVoiceChannel {
+  provider: string;
+  label: string;
+  available: boolean;
+  clone_models: string[];
+  design_models: string[];
+}
+export interface StudioVoice {
+  voice_id: string;
+  provider: string;
+  model: string;
+  kind: StudioVoiceKind;
+  name: string;
+  status: "creating" | "ready" | "failed" | "unknown";
+  status_reason?: string;
+  request_id?: string;
+  has_preview: boolean;
+}
+const studioVoicesPath = "/admin/api/v1/audio/custom-voices";
+async function studioVoiceResponse(res: Response) {
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    const error = data?.error;
+    const message = typeof error === "string" ? error : error?.message;
+    throw new Error(message || `音色操作失败（HTTP ${res.status}）`);
+  }
+  return res;
+}
+export async function fetchStudioVoiceChannels(): Promise<StudioVoiceChannel[]> {
+  return (await (await studioVoiceResponse(await adminFetch(studioVoicesPath + "/capabilities"))).json()).channels;
+}
+export async function fetchStudioVoices(): Promise<StudioVoice[]> {
+  return (await (await studioVoiceResponse(await adminFetch(studioVoicesPath))).json()).voices;
+}
+export async function createStudioVoice(data: FormData | Record<string, string>, key: string): Promise<StudioVoice> {
+  const headers = new Headers({ "Idempotency-Key": key });
+  if (!(data instanceof FormData)) headers.set("Content-Type", "application/json");
+  return (await studioVoiceResponse(await adminFetch(studioVoicesPath, {
+    method: "POST", headers, body: data instanceof FormData ? data : JSON.stringify(data),
+  }))).json();
+}
+export async function refreshStudioVoice(id: string): Promise<StudioVoice> {
+  return (await studioVoiceResponse(await adminFetch(studioVoicesPath + "/" + encodeURIComponent(id) + "/refresh", { method: "POST" }))).json();
+}
+export async function fetchStudioVoicePreview(id: string, signal?: AbortSignal) {
+  const res = await studioVoiceResponse(await adminFetch(studioVoicesPath + "/" + encodeURIComponent(id) + "/preview", { method: "POST", signal }));
+  return { blob: await res.blob(), cacheStatus: "hit", provider: "", voice: id };
 }

@@ -487,13 +487,15 @@ func writeTTSErrorJSON(c *gin.Context, status int, errType, codeVal, prov, messa
 
 // AudioLineageMeta 描述语音合成产物的工程与血缘元数据（ADR-0027）。
 type AudioLineageMeta struct {
-	ProjectID    string
-	ProjectTitle string
-	RoleName     string
-	ShotIndex    int
-	Source       string
-	BatchID      string
-	DerivedFrom  []string
+	Model             string
+	UpstreamRequestID string
+	ProjectID         string
+	ProjectTitle      string
+	RoleName          string
+	ShotIndex         int
+	Source            string
+	BatchID           string
+	DerivedFrom       []string
 }
 
 func audioLineageMetaFromRequest(req officialtypes.TTSAPIRequest) AudioLineageMeta {
@@ -556,6 +558,21 @@ func (h *AudioHandler) TTS(c *gin.Context) {
 		ttsModel = "tts-1"
 	}
 	requestedVoice := strings.TrimSpace(original_request.Voice)
+	if strings.HasPrefix(requestedVoice, provider.StudioVoiceIDPrefix) {
+		r, a, err := h.studioVoices().synthesize(c.Request.Context(), studioVoiceScope(c), requestedVoice, original_request.Input, original_request.Speed)
+		if err != nil {
+			writeStudioVoiceError(c, err)
+			return
+		}
+		c.Header("X-TTS-Model", r.Model)
+		if a.RequestID != "" {
+			c.Header("X-Upstream-Request-Id", a.RequestID)
+		}
+		meta := audioLineageMetaFromRequest(original_request)
+		meta.Model, meta.UpstreamRequestID = r.Model, a.RequestID
+		h.writeTTSAudioResponse(c, a.MIME, r.Provider, r.ID, r.ID, original_request.Input, original_request.Speed, false, "", a.Data, meta)
+		return
+	}
 	preferProvider := c.GetHeader("X-Prefer-Provider")
 	allowFallback := parseBoolHeader(c.GetHeader("X-Allow-Fallback"))
 	engine := h.resolveTTSEngine(requestedVoice, ttsModel, preferProvider)
@@ -1400,6 +1417,10 @@ func (h *AudioHandler) VoiceDesign(c *gin.Context) {
 		return
 	}
 
+	if studioVoiceScope(c) != "" {
+		h.createStudioVoiceResponse(c, studioVoiceInput{Provider: "dashscope", Kind: "design", Name: req.PreferredName, Prompt: req.VoicePrompt, PreviewText: req.PreviewText}, true)
+		return
+	}
 	ds := h.getDashScopeProvider()
 	if ds == nil {
 		c.JSON(503, gin.H{"error": "dashscope provider is not configured or unavailable"})
@@ -1430,6 +1451,11 @@ func (h *AudioHandler) VoiceClone(c *gin.Context) {
 	var req VoiceCloneRequest
 	if err := c.BindJSON(&req); err != nil || strings.TrimSpace(req.AudioURL) == "" {
 		c.JSON(400, gin.H{"error": "audio_url is required"})
+		return
+	}
+
+	if studioVoiceScope(c) != "" {
+		h.createStudioVoiceResponse(c, studioVoiceInput{Provider: "dashscope", Kind: "clone", Name: req.Prefix, AudioURL: req.AudioURL}, true)
 		return
 	}
 
@@ -1489,24 +1515,26 @@ func (h *AudioHandler) RecordAudioHistoryWithMeta(recordID, voiceID, voiceName, 
 		source = "tts_studio"
 	}
 	rec := db.AudioGenerationRecord{
-		ID:           cleanID,
-		VoiceID:      voiceID,
-		VoiceName:    voiceName,
-		Provider:     prov,
-		InputText:    input,
-		Speed:        speed,
-		Format:       "mp3",
-		AudioURL:     cleanURL,
-		BlobData:     audioBytes,
-		Duration:     duration,
-		ProjectID:    projectID,
-		ProjectTitle: projectTitle,
-		RoleName:     strings.TrimSpace(meta.RoleName),
-		ShotIndex:    shotIndex,
-		Source:       source,
-		BatchID:      strings.TrimSpace(meta.BatchID),
-		DerivedFrom:  db.NormalizeDerivedFrom(meta.DerivedFrom),
-		CreatedAt:    time.Now().UTC(),
+		ID:                cleanID,
+		VoiceID:           voiceID,
+		VoiceName:         voiceName,
+		Provider:          prov,
+		Model:             meta.Model,
+		UpstreamRequestID: meta.UpstreamRequestID,
+		InputText:         input,
+		Speed:             speed,
+		Format:            "mp3",
+		AudioURL:          cleanURL,
+		BlobData:          audioBytes,
+		Duration:          duration,
+		ProjectID:         projectID,
+		ProjectTitle:      projectTitle,
+		RoleName:          strings.TrimSpace(meta.RoleName),
+		ShotIndex:         shotIndex,
+		Source:            source,
+		BatchID:           strings.TrimSpace(meta.BatchID),
+		DerivedFrom:       db.NormalizeDerivedFrom(meta.DerivedFrom),
+		CreatedAt:         time.Now().UTC(),
 	}
 	if err := gormDB.Save(&rec).Error; err != nil {
 		return ""
@@ -1603,6 +1631,11 @@ func (h *AudioHandler) SynthesizeSpeechDataWithPreferredProvider(ctx context.Con
 	if strings.TrimSpace(input) == "" {
 		return nil, "", "", errors.New("input text is empty")
 	}
+	if strings.HasPrefix(voice, provider.StudioVoiceIDPrefix) {
+		r, a, err := h.studioVoices().synthesize(ctx, studioAdminScope, voice, input, speed)
+		return a.Data, r.Provider, voice, err
+	}
+
 	if speed <= 0 {
 		speed = 1.0
 	}
