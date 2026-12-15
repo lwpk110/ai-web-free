@@ -178,3 +178,23 @@ func TestDashScopeSynthesizeSpeechHTTPRESTJSONAudioURL(t *testing.T) {
 		t.Fatalf("unexpected downloaded audio: %q", string(audio))
 	}
 }
+
+func TestStudioVoiceAddsWorkspaceToExistingKey(t *testing.T) {
+	for _, mode := range []string{"import", "config"} {
+		t.Run(mode, func(t *testing.T) {
+			p := NewDashScopeProvider([]string{"existing-test-key"}, "")
+			if p.StudioVoiceCapability().Available {
+				t.Fatal("无业务空间的凭据不应提供定制能力")
+			}
+			if mode == "import" {
+				p.AddKeys([]string{"existing-test-key#workspace-a"})
+			} else {
+				p.SyncConfigKeys([]string{"existing-test-key#workspace-a"})
+			}
+			binding, err := p.BindStudioVoice("design", "")
+			if err != nil || binding.Workspace != "workspace-a" || binding.Endpoint != "https://workspace-a.cn-beijing.maas.aliyuncs.com/api/v1" {
+				t.Fatalf("补充业务空间后未启用定制音色: %+v %v", binding, err)
+			}
+		})
+	}
+}

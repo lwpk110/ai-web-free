@@ -300,3 +300,24 @@
 4. **全链路统一 MCP 工具（`internal/handler/mcp_extended_tools.go`）**：
    - 默认入口收敛为 `?scope=all&mode=full`；新增并注册 `drama_create_project`、`drama_validate_project`、`drama_select_asset`、`drama_retry_node`、`drama_export_jianying`，升级 `drama_lock_node` 支持 `locked: true|false`；彻底替代外部脚本调用。
    - 单镜首帧、配音及视频沿用 `drama_retry_node` 与 HTTP 单节点重试接口。首次生成绑定生效素材。已有产物时仅执行目标节点，产物登记至 `assets`，候选引用分别保存在 `candidate_keyframes`、`candidate_audio`、`candidate_videos`。重做过程中继续使用原有节点及下游产物，失败时保留工程状态。通过 `drama_select_asset` 或工程素材面板选用候选，先前的生效版本可再次选回。
+
+## 11. MCP 短剧配音
+
+1. 用 `studio_audio` 的 `list_voices` 查询目录，设置 `purpose` 为 `drama` 获取可用于短剧的预设和已就绪定制音色。旧版调用仍返回普通音色目录。
+2. 用 `drama_get_project` 获取角色和当前 `revision`，通过 `drama_patch_project` 修改角色的 `voice`。需要锁定预设音色时，保存 `engine`、`id` 和 `strict: true`。定制音色的 `studio_voice_…` ID 自动使用录音工坊保存的渠道和模型绑定。指定渠道不匹配、权限不足或合成失败时，节点报错并保留原素材。
+3. 用 `drama_run` 的 `targets` 指定 `tts.line:<shot_id>`，用 `drama_get_run` 查询状态。合成后，向 `drama_get_project` 传 `tts_shot_ids` 获取音频资产 ID、候选、时长和脱敏错误。省略该参数可查看完整工程。
+4. 用 `drama_retry_node` 补跑单镜。无生效资产时，成功后自动绑定。有生效资产时，使用 `drama_select_asset` 选用新候选。候选保留生成时的输入指纹。角色音色、实际使用的工程默认值或对白变化后，过期结果不会替换生效素材。
+
+### 逐句字幕
+
+- 统一 MCP 的 `drama_get_project` 支持 `subtitles_only: true`，返回当前工程的逐句字幕与 SRT。此查询不需要先运行整条流水线，也不返回媒体数据。
+- 字幕按句末标点或换行切分，并附带分镜、说话人和整集时间轴上的毫秒区间。独立配音优先取生效音频时长。尚无独立配音或使用画面直出对白时，按分镜时长估算。
+- 句间时间按文本长度分配。MCP 返回 `timing: "estimated"`。SRT 与剪映文本轨共用时间区间，替换配音后重新计算。
+
+### 同镜多人对白
+
+- 通过带 `revision` 的 `drama_patch_project` 写入 `shots[].dialogue_lines`。例如将 `/shots/0/dialogue_lines` 添加为 `[{"speaker_id":"a","text":"你来了。"},{"speaker_id":"b","text":"出发吧。"}]`。数组顺序就是配音顺序，角色 ID 必须存在。同一分镜最多 12 段，每段最多 300 字。
+- 非空的 `dialogue_lines` 优先于旧的 `speaker_id` 和 `dialogue`。该镜使用独立配音，显式指定 `same_pass` 时补丁会被拒绝。镜头中的角色通过原有入镜字段指定，画外音不改变入镜名单。工作台分镜面板按顺序展示对白。
+- `tts.line:<shot_id>` 按角色音色逐段合成，再把 PCM 16 位 WAV 或 MP3 拼为单条 WAV。任何一段失败都会终止本次生成，已有生效音轨继续使用。重做与选用候选沿用单镜接口。
+- 拼接后的换人时间取自音频样本。每段内含多句台词时，仍按文本长度分配句间时间。若生效音轨包含对白区间，字幕和剪映草稿使用该音轨保存的台词与区间。尚无区间时，按分镜或生效音频时长估算。
+- 独立音轨供播放与导出使用。同镜多人对白目前没有自动口型对齐。

@@ -4,6 +4,7 @@ import type {
   DramaNodeStateSchema,
   DramaOutlineSpec,
   DramaProjectSchema,
+  DramaDialogueLine,
   DramaRoutingPolicy,
 } from "../api/client";
 
@@ -70,6 +71,7 @@ export interface CharacterNodeData extends Record<string, unknown> {
   voiceEngine: "edge-tts" | "local_tts" | "jianying" | "dashscope" | "siliconflow" | "chatgpt";
   voiceId: string;
   voiceName: string;
+  voiceStrict?: boolean;
   speed: number;
   pitch: number;
   status: NodeTaskStatus;
@@ -140,6 +142,7 @@ export interface ShotNodeData extends Record<string, unknown> {
   shotType: "全景" | "中景" | "特写" | "过肩" | string;
   cameraMove: string;
   dialogue: string;
+  dialogueLines?: DramaDialogueLine[];
   audioRoute?: "same_pass" | "separate" | string;
   blockingNote?: string;
   sceneAction: string;
@@ -252,6 +255,7 @@ export interface DramaTemplatePreset {
     voiceEngine: CharacterNodeData["voiceEngine"];
     voiceId: string;
     voiceName: string;
+    voiceStrict?: boolean;
   }>;
   scenes: Array<{
     id: string;
@@ -535,6 +539,7 @@ export function buildDramaGraphFromTemplate(
         voiceEngine: ch.voiceEngine,
         voiceId: ch.voiceId,
         voiceName: ch.voiceName,
+        voiceStrict: ch.voiceStrict,
         speed: 1.0,
         pitch: 0,
         status: "idle",
@@ -822,6 +827,7 @@ export function flowGraphToSchemaProject(
           name: d.voiceName,
           speed: d.speed,
           pitch: d.pitch,
+          strict: d.voiceStrict,
         },
         portrait: portraitId || undefined,
         silent_only: d.silentOnly,
@@ -957,6 +963,7 @@ export function flowGraphToSchemaProject(
         camera_move: d.cameraMove,
         action: d.sceneAction,
         dialogue: d.dialogue,
+        dialogue_lines: d.dialogueLines ?? prevShot?.dialogue_lines,
         audio_route: d.audioRoute,
         blocking_note: d.blockingNote,
         continuity_notes: d.continuityNotes,
@@ -1043,9 +1050,10 @@ export function applyBackendProjectToFlow(
         avatarColor: c.avatar_color || "#2563eb",
         appearanceBible: c.appearance_bible,
         silentOnly: c.silent_only,
-        voiceEngine: (c.voice.engine as CharacterNodeData["voiceEngine"]) || "edge-tts",
+        voiceEngine: c.voice.engine as CharacterNodeData["voiceEngine"],
         voiceId: c.voice.id,
         voiceName: c.voice.name || c.voice.id,
+        voiceStrict: c.voice.strict,
       })),
       scenes: proj.scenes.map((sc) => ({
         id: sc.id,
@@ -1238,7 +1246,8 @@ export function applyBackendProjectToFlow(
           propIds: sh?.prop_ids ?? node.data.propIds,
           hookNote: sh?.hook_note ?? node.data.hookNote,
           continuous: sh?.continuous,
-          audioRoute: sh?.audio_route,
+          dialogueLines: sh?.dialogue_lines,
+          audioRoute: sh?.dialogue_lines?.length ? "separate" : sh?.audio_route,
           blockingNote: sh?.blocking_note,
           endFrame: sh?.end_frame,
           referenceAssetIds: sh?.reference_asset_ids,

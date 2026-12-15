@@ -25,7 +25,7 @@ type GalleryWork struct {
 	StorageType   string    `gorm:"size:32;default:'local'" json:"storage_type"` // local, s3, blob, remote
 	FilePath      string    `gorm:"size:255" json:"file_path,omitempty"`
 	URL           string    `gorm:"type:text;not null" json:"url"`
-	BlobData      []byte    `json:"-"`                          // 仅在无磁盘模式下兜底
+	BlobData      []byte    `json:"-"` // 仅在无磁盘模式下兜底
 	FileSize      int64     `json:"file_size"`
 	MimeType      string    `gorm:"size:64;default:'image/png'" json:"mime_type"`
 	LatencyMs     int       `json:"latency_ms"`
@@ -59,7 +59,7 @@ type ChatMessageRecord struct {
 	ConversationID  string    `gorm:"size:64;index" json:"conversation_id"` // 对应 Conversation.ID
 	ParentID        string    `gorm:"size:64;index" json:"parent_id,omitempty"`
 	SessionKey      string    `gorm:"size:64;index;default:'default'" json:"session_key,omitempty"` // 兼容旧版单一会话
-	Role            string    `gorm:"size:32" json:"role"`                                         // user, assistant, system
+	Role            string    `gorm:"size:32" json:"role"`                                          // user, assistant, system
 	Content         string    `gorm:"type:text" json:"content"`
 	PartsJSON       string    `gorm:"type:text" json:"parts_json,omitempty"`
 	AttachmentsJSON string    `gorm:"type:text" json:"attachments_json,omitempty"`
@@ -186,7 +186,7 @@ type AccountRuntimeState struct {
 type PoolAccountRecord struct {
 	ID                 string     `gorm:"primaryKey;size:128" json:"id"`
 	Provider           string     `gorm:"size:64;default:'chatgpt';index" json:"provider"` // chatgpt, etc.
-	Type               string     `gorm:"size:32;index" json:"type"`                     // free, puid, noauth
+	Type               string     `gorm:"size:32;index" json:"type"`                       // free, puid, noauth
 	Email              string     `gorm:"size:128;index" json:"email"`
 	Password           string     `gorm:"type:text" json:"password,omitempty"`
 	TOTPSecret         string     `gorm:"column:totp_secret;size:128" json:"totp_secret,omitempty"`
@@ -330,24 +330,26 @@ type CredentialFormatPatternRecord struct {
 
 // AudioGenerationRecord 语音工坊配音作品历史记录持久化模型
 type AudioGenerationRecord struct {
-	ID        string    `gorm:"primaryKey;size:64" json:"id"`
-	VoiceID   string    `gorm:"size:64;index" json:"voice_id"`
-	VoiceName string    `gorm:"size:128" json:"voice_name"`
-	Provider  string    `gorm:"size:64;index" json:"provider"`
-	InputText string    `gorm:"type:text;not null" json:"input_text"`
-	Speed     float64   `gorm:"default:1.0" json:"speed"`
-	Format    string    `gorm:"size:16;default:'mp3'" json:"format"`
-	AudioURL     string    `gorm:"type:text" json:"audio_url"`
-	BlobData     []byte    `json:"-"`
-	Duration     float64   `json:"duration"`
-	ProjectID    string    `gorm:"size:64;index" json:"project_id,omitempty"`
-	ProjectTitle string    `gorm:"size:255" json:"project_title,omitempty"`
-	RoleName     string    `gorm:"size:128;index" json:"role_name,omitempty"`
-	ShotIndex    int       `gorm:"default:0;index" json:"shot_index,omitempty"`
-	Source       string    `gorm:"size:48;default:'tts_studio';index" json:"source,omitempty"`
-	BatchID      string    `gorm:"size:64;index" json:"batch_id,omitempty"`
-	DerivedFrom  []string  `gorm:"serializer:json;type:text" json:"derived_from,omitempty"`
-	CreatedAt    time.Time `gorm:"index" json:"created_at"`
+	ID                string    `gorm:"primaryKey;size:64" json:"id"`
+	VoiceID           string    `gorm:"size:64;index" json:"voice_id"`
+	VoiceName         string    `gorm:"size:128" json:"voice_name"`
+	Model             string    `gorm:"size:96" json:"model,omitempty"`
+	UpstreamRequestID string    `gorm:"size:128" json:"upstream_request_id,omitempty"`
+	Provider          string    `gorm:"size:64;index" json:"provider"`
+	InputText         string    `gorm:"type:text;not null" json:"input_text"`
+	Speed             float64   `gorm:"default:1.0" json:"speed"`
+	Format            string    `gorm:"size:16;default:'mp3'" json:"format"`
+	AudioURL          string    `gorm:"type:text" json:"audio_url"`
+	BlobData          []byte    `json:"-"`
+	Duration          float64   `json:"duration"`
+	ProjectID         string    `gorm:"size:64;index" json:"project_id,omitempty"`
+	ProjectTitle      string    `gorm:"size:255" json:"project_title,omitempty"`
+	RoleName          string    `gorm:"size:128;index" json:"role_name,omitempty"`
+	ShotIndex         int       `gorm:"default:0;index" json:"shot_index,omitempty"`
+	Source            string    `gorm:"size:48;default:'tts_studio';index" json:"source,omitempty"`
+	BatchID           string    `gorm:"size:64;index" json:"batch_id,omitempty"`
+	DerivedFrom       []string  `gorm:"serializer:json;type:text" json:"derived_from,omitempty"`
+	CreatedAt         time.Time `gorm:"index" json:"created_at"`
 }
 
 // ProviderAccountRecord 记录各外部供应商（如 Meta Muse / 即梦等）账号、密码、代理、身份资料、备注与会话 Cookie 持久化
@@ -415,7 +417,7 @@ type FreebieDeal struct {
 	Title       string    `gorm:"size:512;not null;index" json:"title"`
 	Summary     string    `gorm:"type:text" json:"summary"`
 	URL         string    `gorm:"size:512;uniqueIndex" json:"url"`
-	Source      string    `gorm:"size:64;index" json:"source"`       // linuxdo, nodeseek, v2ex, openrouter, official
+	Source      string    `gorm:"size:64;index" json:"source"`                     // linuxdo, nodeseek, v2ex, openrouter, official
 	Category    string    `gorm:"size:64;default:'welfare';index" json:"category"` // ai, api, vps, card, general
 	Author      string    `gorm:"size:128" json:"author,omitempty"`
 	Likes       int       `gorm:"default:0" json:"likes"`
@@ -447,7 +449,7 @@ type BatchActionTaskRecord struct {
 	CurrentPhaseLabel string    `gorm:"size:128" json:"current_phase_label,omitempty"`
 	CurrentStartedAt  string    `gorm:"size:64" json:"current_started_at,omitempty"`
 	QueuedAccountIDs  string    `gorm:"type:text" json:"queued_account_ids,omitempty"` // JSON string
-	Results           string    `gorm:"type:text" json:"results"`                     // JSON string
+	Results           string    `gorm:"type:text" json:"results"`                      // JSON string
 	Dismissed         bool      `gorm:"default:false;index" json:"dismissed"`
 	CreatedAt         time.Time `gorm:"index" json:"created_at"`
 	UpdatedAt         time.Time `gorm:"index" json:"updated_at"`
@@ -462,7 +464,7 @@ type SystemSettingRecord struct {
 	ID          string    `gorm:"primaryKey;size:128" json:"id"`               // "<scope>:<key>"
 	Scope       string    `gorm:"size:32;default:'global';index" json:"scope"` // "global" | "home" | "office" | "vps" | 自定义
 	Key         string    `gorm:"size:96;index" json:"key"`
-	Category    string    `gorm:"size:32;index" json:"category"`               // gateway | multimodal | pool | proxy | storage
+	Category    string    `gorm:"size:32;index" json:"category"` // gateway | multimodal | pool | proxy | storage
 	Value       string    `gorm:"type:text" json:"value,omitempty"`
 	ValueCipher string    `gorm:"type:text" json:"-"`
 	IsSecret    bool      `gorm:"default:false" json:"is_secret"`
@@ -494,33 +496,33 @@ func (AssetCollection) TableName() string {
 // UserAsset 统一用户收藏与创意资产库模型（支持 prompt/image/video/audio/character/scene/prop/text/file）
 type UserAsset struct {
 	ID             string     `gorm:"primaryKey;size:64" json:"id"`
-	Type           string     `gorm:"size:32;not null;index" json:"type"`                  // prompt | image | video | audio | character | scene | prop | text | file
-	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"`           // image | video | chat_system | general | reference | portrait | voice_sample | etc.
+	Type           string     `gorm:"size:32;not null;index" json:"type"`      // prompt | image | video | audio | character | scene | prop | text | file
+	SubType        string     `gorm:"size:48;index" json:"sub_type,omitempty"` // image | video | chat_system | general | reference | portrait | voice_sample | etc.
 	Title          string     `gorm:"size:255;not null;index" json:"title"`
 	Description    string     `gorm:"type:text" json:"description,omitempty"`
-	Content        string     `gorm:"type:text" json:"content,omitempty"`                // 提示词正文（英文/主正文）、角色设定、脚本文本等
-	ContentZH      string     `gorm:"type:text" json:"content_zh,omitempty"`             // 中文提示词/双语对照正文
-	NegativePrompt string     `gorm:"type:text" json:"negative_prompt,omitempty"`        // 负向提示词
-	VariablesJSON  string     `gorm:"type:text" json:"variables_json,omitempty"`         // JSON 数组，兼容 PromptPlaza Variable 槽位
-	MetaJSON       string     `gorm:"type:text" json:"meta_json,omitempty"`              // JSON 对象（推荐模型/尺寸/模式/运镜/音色/角色属性等）
+	Content        string     `gorm:"type:text" json:"content,omitempty"`         // 提示词正文（英文/主正文）、角色设定、脚本文本等
+	ContentZH      string     `gorm:"type:text" json:"content_zh,omitempty"`      // 中文提示词/双语对照正文
+	NegativePrompt string     `gorm:"type:text" json:"negative_prompt,omitempty"` // 负向提示词
+	VariablesJSON  string     `gorm:"type:text" json:"variables_json,omitempty"`  // JSON 数组，兼容 PromptPlaza Variable 槽位
+	MetaJSON       string     `gorm:"type:text" json:"meta_json,omitempty"`       // JSON 对象（推荐模型/尺寸/模式/运镜/音色/角色属性等）
 	CollectionID   string     `gorm:"size:64;index" json:"collection_id,omitempty"`
-	ParentAssetID  string     `gorm:"size:64;index" json:"parent_asset_id,omitempty"`    // 所属父资产 ID（如效果图关联的 prompt/character）
-	GroupID        string     `gorm:"size:64;index" json:"group_id,omitempty"`           // 复合资产分组 ID
-	CoverURL       string     `gorm:"type:text" json:"cover_url,omitempty"`              // 主资产封面图 URL（用于 prompt/character 卡片预览）
+	ParentAssetID  string     `gorm:"size:64;index" json:"parent_asset_id,omitempty"` // 所属父资产 ID（如效果图关联的 prompt/character）
+	GroupID        string     `gorm:"size:64;index" json:"group_id,omitempty"`        // 复合资产分组 ID
+	CoverURL       string     `gorm:"type:text" json:"cover_url,omitempty"`           // 主资产封面图 URL（用于 prompt/character 卡片预览）
 	Tags           []string   `gorm:"serializer:json;type:text" json:"tags,omitempty"`
 	IsPinned       bool       `gorm:"default:false;index" json:"is_pinned"`
 	IsFavorite     bool       `gorm:"default:false;index" json:"is_favorite"`
-	Source         string     `gorm:"size:64;default:'manual';index" json:"source"`      // manual | upload | clipboard | url_fetch | image_studio | video_studio | tts_studio | drama_studio | chat | prompt_plaza | gallery | copilot | import
-	SourceRefID    string     `gorm:"size:128;index" json:"source_ref_id,omitempty"`     // 源对象 ID（用于幂等同步转存）
+	Source         string     `gorm:"size:64;default:'manual';index" json:"source"`  // manual | upload | clipboard | url_fetch | image_studio | video_studio | tts_studio | drama_studio | chat | prompt_plaza | gallery | copilot | import
+	SourceRefID    string     `gorm:"size:128;index" json:"source_ref_id,omitempty"` // 源对象 ID（用于幂等同步转存）
 	SourceURL      string     `gorm:"type:text" json:"source_url,omitempty"`
-	StorageType    string     `gorm:"size:32" json:"storage_type,omitempty"`             // local | tiered_qiniu | memory | blob | remote | inline
+	StorageType    string     `gorm:"size:32" json:"storage_type,omitempty"` // local | tiered_qiniu | memory | blob | remote | inline
 	FilePath       string     `gorm:"size:255" json:"file_path,omitempty"`
 	URL            string     `gorm:"type:text" json:"url,omitempty"`
 	ThumbURL       string     `gorm:"type:text" json:"thumb_url,omitempty"`
-	BlobData       []byte     `json:"-"`                                                 // 无磁盘或内存模式下二进制兜底
+	BlobData       []byte     `json:"-"` // 无磁盘或内存模式下二进制兜底
 	FileSize       int64      `gorm:"default:0" json:"file_size"`
 	MimeType       string     `gorm:"size:128" json:"mime_type,omitempty"`
-	ContentHash    string     `gorm:"size:64;index" json:"content_hash,omitempty"`       // SHA-256 十六进制摘要（用于内容去重）
+	ContentHash    string     `gorm:"size:64;index" json:"content_hash,omitempty"` // SHA-256 十六进制摘要（用于内容去重）
 	UseCount       int64      `gorm:"default:0" json:"use_count"`
 	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
 	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
@@ -533,35 +535,35 @@ func (UserAsset) TableName() string {
 
 // MuseSessionBindingRecord 记录 Meta Muse 双场景（短剧按集 / 视频工坊按批次或任务）主聊/旁聊绑定与 Rollover 链（ADR-0028）。
 type MuseSessionBindingRecord struct {
-	ID                string     `gorm:"primaryKey;size:64" json:"id"`                                      // "msb_" + uuid[:12]
-	ScopeType         string     `gorm:"size:32;not null;index:idx_msb_scope" json:"scope_type"`            // drama_episode | studio_batch | studio_task
-	ScopeKey          string     `gorm:"size:192;not null;index:idx_msb_scope" json:"scope_key"`            // drama:{series}:{ep} | studio:batch:{batch} | studio:task:{task}
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`                           // "msb_" + uuid[:12]
+	ScopeType         string     `gorm:"size:32;not null;index:idx_msb_scope" json:"scope_type"` // drama_episode | studio_batch | studio_task
+	ScopeKey          string     `gorm:"size:192;not null;index:idx_msb_scope" json:"scope_key"` // drama:{series}:{ep} | studio:batch:{batch} | studio:task:{task}
 	SeriesID          string     `gorm:"size:64;index" json:"series_id,omitempty"`
 	ProjectID         string     `gorm:"size:64;index" json:"project_id,omitempty"`
 	EpisodeID         string     `gorm:"size:64;index" json:"episode_id,omitempty"`
-	ShotID            string     `gorm:"size:64;index" json:"shot_id,omitempty"`                            // 旁聊专属：短剧分镜 ID
+	ShotID            string     `gorm:"size:64;index" json:"shot_id,omitempty"` // 旁聊专属：短剧分镜 ID
 	BatchID           string     `gorm:"size:64;index" json:"batch_id,omitempty"`
-	RootTaskID        string     `gorm:"size:64;index" json:"root_task_id,omitempty"`                       // 视频工坊版本链根任务 ID
-	Role              string     `gorm:"size:24;not null;index" json:"role"`                                // master | sidechat
-	ProtocolMode      string     `gorm:"size:32;not null;default:'native_sidechat'" json:"protocol_mode"`   // native_sidechat | degraded_thread | legacy_primary
-	Status            string     `gorm:"size:24;not null;default:'active';index" json:"status"`             // active | archiving | archived | rolled_over | failed
+	RootTaskID        string     `gorm:"size:64;index" json:"root_task_id,omitempty"`                     // 视频工坊版本链根任务 ID
+	Role              string     `gorm:"size:24;not null;index" json:"role"`                              // master | sidechat
+	ProtocolMode      string     `gorm:"size:32;not null;default:'native_sidechat'" json:"protocol_mode"` // native_sidechat | degraded_thread | legacy_primary
+	Status            string     `gorm:"size:24;not null;default:'active';index" json:"status"`           // active | archiving | archived | rolled_over | failed
 	AccountID         string     `gorm:"size:128;not null;index:idx_msb_acct_sess" json:"account_id"`
 	AccountEmail      string     `gorm:"size:128;index" json:"account_email,omitempty"`
 	UpstreamSessionID string     `gorm:"size:128;index:idx_msb_acct_sess" json:"upstream_session_id"`
 	Title             string     `gorm:"size:255" json:"title,omitempty"`
-	WorkspaceDir      string     `gorm:"size:255;not null" json:"workspace_dir"`                            // /workspace/drama/{series}/{ep} 或 /workspace/studio/{batch}
-	ManifestVersion   int        `gorm:"default:0" json:"manifest_version"`                                 // 创建/最近同步时注入的 manifest 版本号
-	MasterBindingID   string     `gorm:"size:64;index" json:"master_binding_id,omitempty"`                  // 旁聊指向所属主聊 binding ID
-	RootBindingID     string     `gorm:"size:64;index" json:"root_binding_id,omitempty"`                    // Rollover 链首节点 ID
-	PrevBindingID     string     `gorm:"size:64;index" json:"prev_binding_id,omitempty"`                    // 上一代主聊 / 上一轮定稿旁聊
-	NextBindingID     string     `gorm:"size:64;index" json:"next_binding_id,omitempty"`                    // 滚动后的新一代主聊
-	Generation        int        `gorm:"default:1" json:"generation"`                                       // 主聊滚动代数（1, 2, 3...）或同镜头旁聊轮次
+	WorkspaceDir      string     `gorm:"size:255;not null" json:"workspace_dir"`           // /workspace/drama/{series}/{ep} 或 /workspace/studio/{batch}
+	ManifestVersion   int        `gorm:"default:0" json:"manifest_version"`                // 创建/最近同步时注入的 manifest 版本号
+	MasterBindingID   string     `gorm:"size:64;index" json:"master_binding_id,omitempty"` // 旁聊指向所属主聊 binding ID
+	RootBindingID     string     `gorm:"size:64;index" json:"root_binding_id,omitempty"`   // Rollover 链首节点 ID
+	PrevBindingID     string     `gorm:"size:64;index" json:"prev_binding_id,omitempty"`   // 上一代主聊 / 上一轮定稿旁聊
+	NextBindingID     string     `gorm:"size:64;index" json:"next_binding_id,omitempty"`   // 滚动后的新一代主聊
+	Generation        int        `gorm:"default:1" json:"generation"`                      // 主聊滚动代数（1, 2, 3...）或同镜头旁聊轮次
 	MessageCount      int        `gorm:"default:0" json:"message_count"`
-	ShotCount         int        `gorm:"default:0" json:"shot_count"`                                       // 本代主聊承载/定稿的镜头数
-	LastSeq           int64      `gorm:"default:0" json:"last_seq"`                                         // 上游最新 seq
-	ConfirmedTaskID   string     `gorm:"size:64;index" json:"confirmed_task_id,omitempty"`                  // 旁聊定稿关联的视频任务 ID
-	ConfirmedPath     string     `gorm:"size:255" json:"confirmed_path,omitempty"`                          // 旁聊定稿写入 finals/ 的 workspace 路径
-	ArchiveReason     string     `gorm:"size:128" json:"archive_reason,omitempty"`                          // confirmed | rollover_seq | rollover_msgs | rollover_shots | rollover_age | manual | account_switch
+	ShotCount         int        `gorm:"default:0" json:"shot_count"`                      // 本代主聊承载/定稿的镜头数
+	LastSeq           int64      `gorm:"default:0" json:"last_seq"`                        // 上游最新 seq
+	ConfirmedTaskID   string     `gorm:"size:64;index" json:"confirmed_task_id,omitempty"` // 旁聊定稿关联的视频任务 ID
+	ConfirmedPath     string     `gorm:"size:255" json:"confirmed_path,omitempty"`         // 旁聊定稿写入 finals/ 的 workspace 路径
+	ArchiveReason     string     `gorm:"size:128" json:"archive_reason,omitempty"`         // confirmed | rollover_seq | rollover_msgs | rollover_shots | rollover_age | manual | account_switch
 	MetaJSON          string     `gorm:"type:text" json:"meta_json,omitempty"`
 	LastActivityAt    *time.Time `gorm:"index" json:"last_activity_at,omitempty"`
 	ArchivedAt        *time.Time `json:"archived_at,omitempty"`
@@ -575,18 +577,18 @@ func (MuseSessionBindingRecord) TableName() string {
 
 // MuseWorkspaceSyncCacheRecord 记录各 Muse 账号沙箱 Workspace 文件与统一资产库 v2 的同步状态缓存（ADR-0028）。
 type MuseWorkspaceSyncCacheRecord struct {
-	ID             string     `gorm:"primaryKey;size:64" json:"id"`                                      // "mws_" + uuid[:12]
+	ID             string     `gorm:"primaryKey;size:64" json:"id"` // "mws_" + uuid[:12]
 	AccountID      string     `gorm:"size:128;not null;uniqueIndex:idx_mws_acct_path" json:"account_id"`
 	WorkspacePath  string     `gorm:"size:255;not null;uniqueIndex:idx_mws_acct_path" json:"workspace_path"` // 归一化 /workspace/...
 	ScopeKey       string     `gorm:"size:192;index" json:"scope_key,omitempty"`
 	VaultAssetID   string     `gorm:"size:64;index" json:"vault_asset_id,omitempty"`
-	SourceRefType  string     `gorm:"size:32;default:'vault_asset'" json:"source_ref_type"`              // vault_asset | video_task | gallery_work | manifest | inline
+	SourceRefType  string     `gorm:"size:32;default:'vault_asset'" json:"source_ref_type"` // vault_asset | video_task | gallery_work | manifest | inline
 	SourceRefID    string     `gorm:"size:128;index" json:"source_ref_id,omitempty"`
-	ContentHash    string     `gorm:"size:64;not null;index" json:"content_hash"`                        // SHA-256 hex
+	ContentHash    string     `gorm:"size:64;not null;index" json:"content_hash"` // SHA-256 hex
 	FileSize       int64      `gorm:"default:0" json:"file_size"`
 	MimeType       string     `gorm:"size:128" json:"mime_type,omitempty"`
-	SyncMethod     string     `gorm:"size:32;default:'noise_fs_write'" json:"sync_method"`               // noise_fs_write | dom_upload | upstream_native
-	Status         string     `gorm:"size:24;default:'synced';index" json:"status"`                      // pending | synced | stale | failed
+	SyncMethod     string     `gorm:"size:32;default:'noise_fs_write'" json:"sync_method"` // noise_fs_write | dom_upload | upstream_native
+	Status         string     `gorm:"size:24;default:'synced';index" json:"status"`        // pending | synced | stale | failed
 	LastError      string     `gorm:"type:text" json:"last_error,omitempty"`
 	LastVerifiedAt *time.Time `json:"last_verified_at,omitempty"`
 	SyncedAt       *time.Time `json:"synced_at,omitempty"`
@@ -615,5 +617,3 @@ type MuseWorkspaceManifestRecord struct {
 func (MuseWorkspaceManifestRecord) TableName() string {
 	return "muse_workspace_manifests"
 }
-
-

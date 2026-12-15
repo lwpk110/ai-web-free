@@ -1014,15 +1014,34 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           </select>
         </label>
 
-        <label className="block space-y-1">
-          <span className="text-[11px] text-[var(--text-muted)]">台词 / 旁白（决定真实时长与字幕）</span>
-          <textarea
-            rows={2}
-            value={d.dialogue}
-            onChange={(e) => updateNodeData<ShotNodeData>(selectedNode.id, { dialogue: e.target.value })}
-            className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2"
-          />
-        </label>
+        {d.dialogueLines?.length ? (
+          <section className="space-y-1.5" aria-label="分镜对白">
+            <h4 className="text-[11px] text-[var(--text-muted)]">分镜对白 · 通过 MCP 编辑</h4>
+            <ol className="divide-y divide-[var(--border-default)] rounded-lg border border-[var(--border-default)] px-2">
+              {d.dialogueLines.map((line, index) => {
+                const speaker = nodes.find((node) => node.type === "character" && node.data.charId === line.speaker_id);
+                return (
+                  <li key={index} className="space-y-1 py-2">
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {speaker?.type === "character" ? speaker.data.name : line.speaker_id}
+                    </p>
+                    <p className="whitespace-pre-wrap break-words">{line.text}</p>
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
+        ) : (
+          <label className="block space-y-1">
+            <span className="text-[11px] text-[var(--text-muted)]">台词 / 旁白（决定真实时长与字幕）</span>
+            <textarea
+              rows={2}
+              value={d.dialogue}
+              onChange={(e) => updateNodeData<ShotNodeData>(selectedNode.id, { dialogue: e.target.value })}
+              className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2"
+            />
+          </label>
+        )}
 
         <label className="block space-y-1">
           <span className="text-[11px] text-[var(--text-muted)]">画面动作与构图提示词</span>
@@ -1038,7 +1057,8 @@ export const DramaNodeInspector: React.FC<DramaNodeInspectorProps> = ({
           <label className="block space-y-1">
             <span className="text-[11px] text-[var(--text-muted)]">镜头声轨路由</span>
             <select
-              value={d.audioRoute || ""}
+              value={d.dialogueLines?.length ? "separate" : d.audioRoute || ""}
+              disabled={Boolean(d.dialogueLines?.length)}
               onChange={(e) => updateNodeData<ShotNodeData>(selectedNode.id, { audioRoute: e.target.value || undefined })}
               className="w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1.5"
             >

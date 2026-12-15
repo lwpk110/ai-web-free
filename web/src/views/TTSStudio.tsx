@@ -6,8 +6,12 @@ import {
   cloneCustomVoice,
   deleteCustomVoice,
   synthesizeSpeechWithMeta,
-  voiceDesign,
-  voiceClone,
+  fetchStudioVoiceChannels,
+  fetchStudioVoices,
+  fetchStudioVoicePreview,
+  refreshStudioVoice,
+  type StudioVoice,
+  type StudioVoiceChannel,
   fetchAudioHistory,
   VoiceDescriptor,
   AudioHistoryItem,
@@ -55,6 +59,7 @@ import {
   DownloadCloud,
 } from "lucide-react";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
+import { StudioVoiceDialog } from "../components/studio/StudioVoiceDialog";
 import { dispatchDramaCanvas } from "../lib/dramaCanvasBridge";
 
 export function TTSStudio(): React.JSX.Element {
@@ -96,19 +101,13 @@ export function TTSStudio(): React.JSX.Element {
   const auditionUrlRef = useRef<string | null>(null);
   const [visibleVoiceLimit, setVisibleVoiceLimit] = useState(30);
 
-  // 声音设计弹窗状态
-  const [showDesignModal, setShowDesignModal] = useState<boolean>(false);
-  const [designPrompt, setDesignPrompt] = useState<string>(
-    "沉稳磁性的中年男性纪录片旁白，语速平缓，声线浑厚富有深度",
-  );
-  const [designing, setDesigning] = useState<boolean>(false);
-  const [designResult, setDesignResult] = useState<{ voice_id: string; preview_url: string } | null>(null);
-
-  // 声音克隆弹窗状态
-  const [showCloneModal, setShowCloneModal] = useState<boolean>(false);
-  const [cloneAudioUrl, setCloneAudioUrl] = useState<string>("");
-  const [cloning, setCloning] = useState<boolean>(false);
-  const [cloneVoiceId, setCloneVoiceId] = useState<string | null>(null);
+  const [showVoiceDialog, setShowVoiceDialog] = useState(false);
+  const [cloneAudioUrl, setCloneAudioUrl] = useState("");
+  const [voiceChannels, setVoiceChannels] = useState<StudioVoiceChannel[]>([]);
+  const [studioVoices, setStudioVoices] = useState<StudioVoice[]>([]);
+  const [studioVoiceError, setStudioVoiceError] = useState("");
+  const [studioVoiceLoading, setStudioVoiceLoading] = useState<string | null>(null);
+  const isStudioVoice = selectedVoice.startsWith("studio_voice_");
 
   // 云端 API Key 配置弹窗状态
   const [showKeyModal, setShowKeyModal] = useState<boolean>(false);
@@ -124,6 +123,7 @@ export function TTSStudio(): React.JSX.Element {
   useEffect(() => {
     loadVoices();
     loadHistory();
+    void loadStudioVoices();
   }, []);
 
   const applyUserAssetToTTSStudio = React.useCallback((asset: UserAsset) => {
@@ -137,7 +137,7 @@ export function TTSStudio(): React.JSX.Element {
       }
       if (asset.url && !meta.voice_id) {
         setCloneAudioUrl(asset.url);
-        setShowCloneModal(true);
+        setShowVoiceDialog(true);
       }
       setPullStatusMsg(`已从资产库引用音频「${asset.title}」`);
       return;
@@ -181,9 +181,9 @@ export function TTSStudio(): React.JSX.Element {
       setVoices(list);
       setProvidersSummary(res.providers || {});
       setCachedLocalTotal(res.cached_local_total ?? list.filter((v) => v.cached_local).length);
-      if (list.length > 0 && !list.some((v) => v.id === selectedVoice)) {
-        const preferred = list.find((v) => v.available !== false) || list[0];
-        setSelectedVoice(preferred.id);
+      if (list.length > 0) {
+        setSelectedVoice((current) => current.startsWith("studio_voice_") || list.some((v) => v.id === current)
+          ? current : (list.find((v) => v.available !== false) ?? list[0]).id);
       }
     } catch (err: any) {
       setVoiceLoadError(err.message || "音色列表加载失败，请检查网关连接后重试。");
@@ -251,7 +251,7 @@ export function TTSStudio(): React.JSX.Element {
         speed,
         "tts-1",
         controller.signal,
-        { allowFallback },
+        { allowFallback: !isStudioVoice && allowFallback },
       );
       if (controller.signal.aborted) return;
       const url = URL.createObjectURL(result.blob);
@@ -327,7 +327,9 @@ export function TTSStudio(): React.JSX.Element {
     setAuditioningVoice(v.id);
     setErrorMsg(null);
     try {
-      const preview = await fetchVoicePreview(v.id, v.preview_url, controller.signal);
+      const preview = v.id.startsWith("studio_voice_")
+        ? await fetchStudioVoicePreview(v.id, controller.signal)
+        : await fetchVoicePreview(v.id, v.preview_url, controller.signal);
       if (controller.signal.aborted) return;
       if (preview.cacheStatus === "stored" && !v.cached_local) {
         setVoices((prev) =>
@@ -347,58 +349,41 @@ export function TTSStudio(): React.JSX.Element {
     }
   };
 
-  const handleVoiceDesignSubmit = async () => {
-    if (!designPrompt.trim()) return;
-    setDesigning(true);
-    setErrorMsg(null);
-    try {
-      const res = await voiceDesign(designPrompt);
-      setDesignResult(res);
-      const newVoice: VoiceDescriptor = {
-        id: res.voice_id,
-        name: `定制音色: ${designPrompt.slice(0, 8)}...`,
-        provider: "dashscope",
-        category: "百炼精品",
-        gender: "male",
-        sample_text: designPrompt,
-        tags: ["自然语言捏声音", "定制"],
-        preview_url: res.preview_url,
-        available: true,
-      };
-      setVoices((prev) => [newVoice, ...prev]);
-      setSelectedVoice(res.voice_id);
-    } catch (err: any) {
-      setErrorMsg(err.message || "声音设计失败");
-    } finally {
-      setDesigning(false);
-    }
-  };
+  async function loadStudioVoices() {
+    const [channels, records] = await Promise.allSettled([fetchStudioVoiceChannels(), fetchStudioVoices()]);
+    if (channels.status === "fulfilled") setVoiceChannels(channels.value);
+    if (records.status === "fulfilled") setStudioVoices(records.value);
+    const failure = channels.status === "rejected" ? channels.reason : records.status === "rejected" ? records.reason : null;
+    setStudioVoiceError(failure ? (failure instanceof Error ? failure.message : "定制音色加载失败") : "");
+  }
 
-  const handleVoiceCloneSubmit = async () => {
-    if (!cloneAudioUrl.trim()) return;
-    setCloning(true);
-    setErrorMsg(null);
+  function updateStudioVoice(record: StudioVoice) {
+    setStudioVoices((prev) => [record, ...prev.filter((item) => item.voice_id !== record.voice_id)]);
+  }
+
+  async function refreshCustomVoice(voiceId: string) {
+    setStudioVoiceLoading(voiceId);
+    setStudioVoiceError("");
     try {
-      const res = await voiceClone(cloneAudioUrl);
-      setCloneVoiceId(res.voice_id);
-      const newVoice: VoiceDescriptor = {
-        id: res.voice_id,
-        name: `克隆音色: ${res.voice_id.slice(-6)}`,
-        provider: "dashscope",
-        category: "百炼精品",
-        gender: "female",
-        sample_text: "这是使用声音复刻合成的自定义人声音频。",
-        tags: ["音频声音复刻", "克隆"],
-        available: true,
-      };
-      setVoices((prev) => [newVoice, ...prev]);
-      setSelectedVoice(res.voice_id);
-    } catch (err: any) {
-      setErrorMsg(err.message || "声音克隆失败");
+      updateStudioVoice(await refreshStudioVoice(voiceId));
+    } catch (err) {
+      setStudioVoiceError(err instanceof Error ? err.message : "查询音色状态失败");
     } finally {
-      setCloning(false);
+      setStudioVoiceLoading(null);
     }
-  };
+  }
+
+  useEffect(() => {
+    if (studioVoiceLoading) return;
+    const pending = studioVoices.find((record) => record.status === "creating");
+    const timer = pending ? window.setTimeout(() => void refreshCustomVoice(pending.voice_id), 5000) : undefined;
+    return () => window.clearTimeout(timer);
+  }, [studioVoices, studioVoiceLoading]);
+
+  function studioVoiceDescriptor(record: StudioVoice): VoiceDescriptor {
+    return { id: record.voice_id, name: record.name, provider: record.provider, category: "定制音色",
+      gender: "unknown", sample_text: "", tags: ["定制"], available: record.status === "ready", status_reason: record.status_reason };
+  }
 
   const openCloudKeyModal = (prov: CloudKeyProviderId) => {
     setKeyProvider(prov);
@@ -501,7 +486,8 @@ export function TTSStudio(): React.JSX.Element {
     },
   ];
 
-  const selectedVoiceInfo = voices.find((v) => v.id === selectedVoice);
+  const selectedStudioRecord = studioVoices.find((v) => v.voice_id === selectedVoice);
+  const selectedVoiceInfo = voices.find((v) => v.id === selectedVoice) ?? (selectedStudioRecord && studioVoiceDescriptor(selectedStudioRecord));
   const providerBadgeOf = (provider: string): { label: string; dot: string; pill: string } => {
     switch (provider) {
       case "local_tts":
@@ -760,17 +746,18 @@ export function TTSStudio(): React.JSX.Element {
               step="0.1"
               value={speed}
               onChange={(e) => setSpeed(parseFloat(e.target.value))}
-              className="w-full accent-indigo-500 cursor-pointer"
+              className="w-full accent-[var(--brand-primary)] cursor-pointer"
             />
 
             <label className="flex items-start gap-2 pt-2 border-t z-border text-[11px] z-text-muted cursor-pointer select-none leading-relaxed">
               <input
                 type="checkbox"
-                checked={allowFallback}
+                checked={!isStudioVoice && allowFallback}
+                disabled={isStudioVoice}
                 onChange={(e) => setAllowFallback(e.target.checked)}
-                className="mt-0.5 rounded accent-indigo-500 cursor-pointer"
+                className="mt-0.5 rounded accent-[var(--brand-primary)] cursor-pointer"
               />
-              <span>主引擎失败时允许跨引擎音色映射兜底（默认关闭，防止音色被静默替换）</span>
+              <span>{isStudioVoice ? "定制音色始终使用创建时绑定的渠道" : "合成失败时允许尝试其他引擎（默认关闭）"}</span>
             </label>
           </div>
         </div>
@@ -874,23 +861,9 @@ export function TTSStudio(): React.JSX.Element {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setShowDesignModal(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
-              title="自然语言文字设计音色"
-            >
-              <Wand2 className="w-3.5 h-3.5 text-purple-500" />
-              <span>声音设计</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowCloneModal(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border z-border z-surface z-ghost-btn font-medium cursor-pointer"
-              title="上传参考音频复刻声音"
-            >
-              <AudioWaveform className="w-3.5 h-3.5 text-sky-500" />
-              <span>声音克隆</span>
+            <button type="button" onClick={() => { setCloneAudioUrl(""); setShowVoiceDialog(true); }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl z-primary-btn font-medium">
+              <AudioWaveform className="w-3.5 h-3.5" /> 新建音色
             </button>
             <button
               type="button"
@@ -1040,6 +1013,39 @@ export function TTSStudio(): React.JSX.Element {
           </div>
         )}
 
+        {sideTab === "library" && (studioVoices.length > 0 || studioVoiceError) && (
+          <section className="p-card rounded-xl border z-border p-3 my-3 space-y-2" aria-label="定制音色">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold z-text">定制音色</h3>
+              <button type="button" className="z-ghost-btn rounded-md px-2 py-1 text-xs" onClick={() => void loadStudioVoices()}>刷新列表</button>
+            </div>
+            {studioVoiceError && <p role="alert" className="text-xs z-text-muted">{studioVoiceError}</p>}
+            {studioVoices.filter((voice) => !searchTerm || `${voice.name} ${voice.model} ${voice.provider}`.toLowerCase().includes(searchTerm.toLowerCase())).map((voice) => (
+              <div key={voice.voice_id} className="flex flex-wrap items-center gap-2 rounded-lg border z-border p-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium break-words">{voice.name}</div>
+                  <div className="z-text-muted break-words">{voiceChannels.find((c) => c.provider === voice.provider)?.label ?? voice.provider} · {voice.model}</div>
+                  {voice.status_reason && <p className="z-text-muted mt-1">{voice.status_reason}</p>}
+                  {voice.request_id && voice.status !== "ready" && <p className="z-text-muted break-all">请求 ID {voice.request_id}</p>}
+                </div>
+                <span className={`rounded-full border px-2 py-0.5 ${voice.status === "ready" ? "z-pill-success" : voice.status === "failed" ? "z-pill-danger" : "z-pill-warn"}`}>
+                  {{ creating: "准备中", ready: "可使用", failed: "失败", unknown: "待确认" }[voice.status]}
+                </span>
+                {voice.status === "creating" || voice.status === "unknown" ? (
+                  <button type="button" className="z-ghost-btn rounded-md px-2 py-1" disabled={studioVoiceLoading !== null} onClick={() => void refreshCustomVoice(voice.voice_id)}>
+                    {studioVoiceLoading === voice.voice_id ? "查询中…" : "查询状态"}
+                  </button>
+                ) : null}
+                {voice.status === "ready" && <>
+                  <button type="button" className="z-ghost-btn rounded-md px-2 py-1" title="首次生成试听可能产生费用"
+                    onClick={() => void handleAudition(studioVoiceDescriptor(voice))}>{auditioningVoice === voice.voice_id ? "停止" : "试听"}</button>
+                  <button type="button" aria-pressed={selectedVoice === voice.voice_id} className="z-ghost-btn rounded-md px-2 py-1"
+                    onClick={() => setSelectedVoice(voice.voice_id)}>{selectedVoice === voice.voice_id ? "已选中" : "用于合成"}</button>
+                </>}
+              </div>
+            ))}
+          </section>
+        )}
         {sideTab === "library" ? (
           <>
             {/* 搜索与分类过滤工具栏 */}
@@ -1318,7 +1324,7 @@ export function TTSStudio(): React.JSX.Element {
                         >
                           {copiedId === h.id ? (
                             <>
-                              <Check size={12} className="text-emerald-500" />
+                              <Check size={12} />
                               <span>已填入</span>
                             </>
                           ) : (
@@ -1350,120 +1356,9 @@ export function TTSStudio(): React.JSX.Element {
         )}
       </div>
 
-      {/* 声音设计弹窗 */}
-      {showDesignModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="p-card rounded-2xl border z-border max-w-lg w-full p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between pb-2.5 border-b z-border">
-              <h3 className="text-sm font-semibold flex items-center gap-2 z-text">
-                <Wand2 className="w-4 h-4 text-purple-500" />
-                自然语言文字捏声音 (Voice Design)
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowDesignModal(false)}
-                className="p-1 rounded-lg hover:bg-muted z-text-muted hover:z-text cursor-pointer"
-                aria-label="关闭"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs z-text-muted leading-relaxed">
-              基于 CosyVoice 音色大模型，通过自然语言描述凭空生成全新的独有人声音色。
-            </p>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium z-text">音色特征 Prompt 描述</label>
-                <PromptChatAssistant
-                  studio="声音设计"
-                  targetLabel="音色描述"
-                  targetKey="tts:voice-design"
-                  value={designPrompt}
-                  onApply={setDesignPrompt}
-                  context="请润色对音色的自然语言描述，突出性别、年龄感、音域、音色质感、语速和情绪。"
-                />
-              </div>
-              <textarea
-                value={designPrompt}
-                onChange={(e) => setDesignPrompt(e.target.value)}
-                rows={4}
-                className="w-full text-xs rounded-xl border z-border p-input p-3 z-text leading-relaxed"
-              />
-            </div>
-
-            {designResult && (
-              <div className="p-3 rounded-xl border z-pill-success text-xs space-y-1">
-                <p className="font-medium">已生成并自动选中定制音色：{designResult.voice_id}</p>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={handleVoiceDesignSubmit}
-              disabled={designing || !designPrompt.trim()}
-              className="w-full py-2.5 rounded-xl z-primary-btn text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {designing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-              {designing ? "正在设计生成..." : "开始生成并绑定到当前音色"}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* 声音克隆弹窗 */}
-      {showCloneModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="p-card rounded-2xl border z-border max-w-lg w-full p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between pb-2.5 border-b z-border">
-              <h3 className="text-sm font-semibold flex items-center gap-2 z-text">
-                <AudioWaveform className="w-4 h-4 text-sky-500" />
-                音频声音复刻 (Voice Clone)
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowCloneModal(false)}
-                className="p-1 rounded-lg hover:bg-muted z-text-muted hover:z-text cursor-pointer"
-                aria-label="关闭"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs z-text-muted leading-relaxed">
-              提供 10~20 秒干净人声音频直链，即可一键克隆该声音并纳入当前音色库。
-            </p>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium z-text">参考音频直链 URL (mp3/wav)</label>
-              <input
-                type="text"
-                value={cloneAudioUrl}
-                onChange={(e) => setCloneAudioUrl(e.target.value)}
-                placeholder="https://.../my_voice_sample.mp3"
-                className="w-full text-xs rounded-xl border z-border p-input p-2.5 z-text"
-              />
-            </div>
-
-            {cloneVoiceId && (
-              <div className="p-3 rounded-xl border z-pill-success text-xs">
-                已完成声音克隆并自动选中：{cloneVoiceId}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={handleVoiceCloneSubmit}
-              disabled={cloning || !cloneAudioUrl.trim()}
-              className="w-full py-2.5 rounded-xl z-primary-btn text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              {cloning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <AudioWaveform className="w-3.5 h-3.5" />}
-              {cloning ? "正在复刻声音..." : "开始音频复刻"}
-            </button>
-          </div>
-        </div>
-      )}
+      {showVoiceDialog && <StudioVoiceDialog channels={voiceChannels} audioURL={cloneAudioUrl}
+        onClose={() => setShowVoiceDialog(false)} onCreated={(record) => { updateStudioVoice(record); setSideTab("library"); }}
+        onReload={() => void loadStudioVoices()} onConfigure={() => { setShowVoiceDialog(false); openCloudKeyModal("dashscope"); }} />}
 
       <CloudKeyConfigModal
         open={showKeyModal}
@@ -1473,6 +1368,7 @@ export function TTSStudio(): React.JSX.Element {
         title="配置云端 TTS API Key（无需本地算力）"
         onSaved={(_prov, msg) => {
           setPullStatusMsg(msg);
+          void loadStudioVoices();
           void loadVoices();
         }}
       />

@@ -243,6 +243,11 @@ func ApplyJSONPatch(proj *DramaProject, ops []PatchOperation) (*DramaProject, er
 	updated.SchemaVersion = CurrentSchemaVersion
 	updated.Revision = proj.Revision + 1
 	updated.EnsureMaps()
+	for _, shot := range updated.Shots {
+		if err := ValidateDialogueLines(&updated, shot); err != nil {
+			return nil, err
+		}
+	}
 	SyncNodeHashesAndStates(&updated, false)
 	return &updated, nil
 }

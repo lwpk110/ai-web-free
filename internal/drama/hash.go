@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+
+	"ai-web-free/internal/provider"
 )
 
 func hashPayload(v interface{}) string {
@@ -64,6 +66,9 @@ func findPrevShot(proj *DramaProject, cur ShotSpec) *ShotSpec {
 }
 
 func effectiveShotAudioRoute(proj *DramaProject, sh ShotSpec) string {
+	if len(sh.DialogueLines) > 0 {
+		return "separate"
+	}
 	route := strings.ToLower(strings.TrimSpace(sh.AudioRoute))
 	if route == "same_pass" || route == "separate" {
 		return route
@@ -326,23 +331,22 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		if sh == nil {
 			return ""
 		}
-		text := strings.TrimSpace(sh.Dialogue)
-		if text == "" {
-			text = strings.TrimSpace(sh.Action)
+		if len(sh.DialogueLines) > 0 {
+			return hashPayload(struct {
+				Lines   []DialogueTTSInput
+				Allowed []string
+			}{ResolveDialogueTTSInputs(proj, *sh), normalizedTTSProviders(proj.Script.AllowedTTSProviders)})
 		}
-		var voice VoiceSpec
-		if ch := findChar(proj, sh.SpeakerID); ch != nil {
-			voice = ch.Voice
+		in := ResolveTTSInput(proj, *sh, findChar(proj, sh.SpeakerID))
+		// 定制渠道从音色记录解析，白名单由执行器验证，因此这里只纳入该配置的规范化内容。
+		var allowed []string
+		if strings.HasPrefix(in.VoiceID, provider.StudioVoiceIDPrefix) {
+			allowed = normalizedTTSProviders(proj.Script.AllowedTTSProviders)
 		}
 		return hashPayload(struct {
-			Text       string    `json:"text"`
-			Voice      VoiceSpec `json:"voice"`
-			AudioRoute string    `json:"audio_route"`
-		}{
-			Text:       text,
-			Voice:      voice,
-			AudioRoute: effectiveShotAudioRoute(proj, *sh),
-		})
+			Input   TTSInput
+			Allowed []string
+		}{in, allowed})
 
 	case nodeKey == "script.analyze":
 		return hashPayload(struct {
@@ -459,45 +463,57 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 
 	case nodeKey == "timeline.assemble":
 		type shotSnap struct {
-			ID         string  `json:"id"`
-			Index      int     `json:"index"`
-			Keyframe   string  `json:"keyframe"`
-			Audio      string  `json:"audio"`
-			AudioRoute string  `json:"audio_route"`
-			Video      string  `json:"video"`
-			Dur        float64 `json:"dur"`
-			Dialogue   string  `json:"dialogue"`
-			Trans      string  `json:"trans"`
+			ID                  string            `json:"id"`
+			Index               int               `json:"index"`
+			Keyframe            string            `json:"keyframe"`
+			Audio               string            `json:"audio"`
+			Speaker             string            `json:"speaker"`
+			ActualAudioDuration float64           `json:"actual_audio_duration"`
+			AssetAudioDuration  *float64          `json:"asset_audio_duration,omitempty"`
+			DialogueLines       []DialogueLine    `json:"dialogue_lines,omitempty"`
+			DialogueSegments    []DialogueSegment `json:"dialogue_segments,omitempty"`
+			AudioRoute          string            `json:"audio_route"`
+			Video               string            `json:"video"`
+			Dur                 float64           `json:"dur"`
+			Dialogue            string            `json:"dialogue"`
+			Trans               string            `json:"trans"`
 		}
 		snaps := make([]shotSnap, 0, len(proj.Shots))
 		for _, sh := range proj.Shots {
 			snaps = append(snaps, shotSnap{
-				ID:         sh.ID,
-				Index:      sh.Index,
-				Keyframe:   sh.Keyframe,
-				Audio:      sh.Audio,
-				AudioRoute: effectiveShotAudioRoute(proj, sh),
-				Video:      sh.Video,
-				Dur:        sh.DurationSec,
-				Dialogue:   sh.Dialogue,
-				Trans:      sh.Transition,
+				ID:                  sh.ID,
+				Index:               sh.Index,
+				Keyframe:            sh.Keyframe,
+				Audio:               sh.Audio,
+				Speaker:             sh.SpeakerID,
+				ActualAudioDuration: sh.ActualAudioDuration,
+				AssetAudioDuration:  proj.Assets[sh.Audio].AudioDurationSec,
+				DialogueLines:       sh.DialogueLines,
+				DialogueSegments:    proj.Assets[sh.Audio].DialogueSegments,
+				AudioRoute:          effectiveShotAudioRoute(proj, sh),
+				Video:               sh.Video,
+				Dur:                 sh.DurationSec,
+				Dialogue:            sh.Dialogue,
+				Trans:               sh.Transition,
 			})
 		}
 		sort.Slice(snaps, func(i, j int) bool { return snaps[i].Index < snaps[j].Index })
 		return hashPayload(struct {
-			Title       string     `json:"title"`
-			AspectRatio string     `json:"aspect_ratio"`
-			Shots       []shotSnap `json:"shots"`
-			BGM         string     `json:"bgm"`
-			BGMVol      float64    `json:"bgm_vol"`
-			Subtitles   *bool      `json:"subtitles"`
+			SubtitleTimingVersion int        `json:"subtitle_timing_version"`
+			Title                 string     `json:"title"`
+			AspectRatio           string     `json:"aspect_ratio"`
+			Shots                 []shotSnap `json:"shots"`
+			BGM                   string     `json:"bgm"`
+			BGMVol                float64    `json:"bgm_vol"`
+			Subtitles             *bool      `json:"subtitles"`
 		}{
-			Title:       proj.Script.Title,
-			AspectRatio: proj.Script.AspectRatio,
-			Shots:       snaps,
-			BGM:         proj.Script.BGMURL,
-			BGMVol:      proj.Script.BGMVolume,
-			Subtitles:   proj.Script.ShowSubtitles,
+			SubtitleTimingVersion: subtitleTimingVersion,
+			Title:                 proj.Script.Title,
+			AspectRatio:           proj.Script.AspectRatio,
+			Shots:                 snaps,
+			BGM:                   proj.Script.BGMURL,
+			BGMVol:                proj.Script.BGMVolume,
+			Subtitles:             proj.Script.ShowSubtitles,
 		})
 
 	case nodeKey == "render.mp4":
@@ -547,7 +563,7 @@ func ExpectedNodeKeys(proj *DramaProject) []string {
 	sort.Slice(shots, func(i, j int) bool { return shots[i].Index < shots[j].Index })
 	for _, sh := range shots {
 		keys = append(keys, KeyframeNodeKey(sh.ID))
-		if effectiveShotAudioRoute(proj, sh) != "same_pass" && (strings.TrimSpace(sh.Dialogue) != "" || strings.TrimSpace(sh.Action) != "") {
+		if effectiveShotAudioRoute(proj, sh) != "same_pass" && sh.hasTTSContent() {
 			keys = append(keys, TTSNodeKey(sh.ID))
 		}
 		keys = append(keys, VideoNodeKey(sh.ID))
@@ -565,7 +581,8 @@ func SyncNodeHashesAndStates(proj *DramaProject, initEmptyHashes bool) {
 		return
 	}
 	proj.EnsureMaps()
-	for _, key := range ExpectedNodeKeys(proj) {
+	keys := ExpectedNodeKeys(proj)
+	for _, key := range keys {
 		curHash := ComputeNodeInputHash(proj, key)
 		st, ok := proj.Nodes[key]
 		if !ok || st == nil {
@@ -584,6 +601,19 @@ func SyncNodeHashesAndStates(proj *DramaProject, initEmptyHashes bool) {
 		}
 		if (st.Status == StatusReady || st.Status == StatusDegraded) && st.InputHash != curHash {
 			st.Status = StatusStale
+		}
+	}
+	// 配音尚未重算时，下游持有的资产 ID 未变，也需要等待新的配音产物。
+	for _, shot := range proj.Shots {
+		key := TTSNodeKey(shot.ID)
+		tts := proj.Nodes[key]
+		if tts == nil || tts.Locked || tts.Status != StatusStale || effectiveShotAudioRoute(proj, shot) == "same_pass" {
+			continue
+		}
+		for _, downstream := range []string{VideoNodeKey(shot.ID), TimelineNodeKey(), RenderMP4NodeKey()} {
+			if st := proj.Nodes[downstream]; st != nil && !st.Locked && (st.Status == StatusReady || st.Status == StatusDegraded) {
+				st.Status = StatusStale
+			}
 		}
 	}
 }

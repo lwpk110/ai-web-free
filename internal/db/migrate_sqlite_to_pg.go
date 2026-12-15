@@ -73,6 +73,12 @@ func AutoMigrateSQLiteToPostgres(localSQLitePath string, targetPG *gorm.DB) erro
 		migratedSummary["封禁/限制名单 (AccountRestrictionRecord)"] = len(restrictions)
 	}
 
+	var studioVoices []StudioVoiceRecord
+	if err := srcDB.Find(&studioVoices).Error; err == nil && len(studioVoices) > 0 {
+		_ = targetPG.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(studioVoices, 10).Error
+		migratedSummary["定制音色 (StudioVoiceRecord)"] = len(studioVoices)
+	}
+
 	// 4. 迁移自定义音色 (CustomVoiceModelRecord)
 	var customVoices []CustomVoiceModelRecord
 	if err := srcDB.Find(&customVoices).Error; err == nil && len(customVoices) > 0 {

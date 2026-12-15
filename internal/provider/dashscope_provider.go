@@ -64,9 +64,9 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	existing := make(map[string]bool, len(p.keys))
-	for _, k := range p.keys {
-		existing[k.Key] = true
+	existing := make(map[string]int, len(p.keys))
+	for i, k := range p.keys {
+		existing[k.Key] = i
 	}
 
 	added := 0
@@ -86,18 +86,29 @@ func (p *DashScopeProvider) AddKeys(keys []string) int {
 			wsID = strings.TrimSpace(parts[1])
 		}
 
-		if !existing[keyVal] && keyVal != "" {
-			item := &dashScopeKey{
-				Key:         keyVal,
-				WorkspaceID: wsID,
-			}
-			if remarksMap != nil {
-				item.Remark = remarksMap[stableProviderCredID("dashscope", keyVal)]
-			}
-			p.keys = append(p.keys, item)
-			existing[keyVal] = true
-			added++
+		if keyVal == "" {
+			continue
 		}
+		if i, ok := existing[keyVal]; ok {
+			// 允许已导入的普通 TTS Key 补上业务空间，保留其统计和已绑定的音色范围。
+			if wsID != "" && p.keys[i].WorkspaceID == "" {
+				updated := *p.keys[i]
+				updated.WorkspaceID = wsID
+				p.keys[i] = &updated
+				added++
+			}
+			continue
+		}
+		item := &dashScopeKey{
+			Key:         keyVal,
+			WorkspaceID: wsID,
+		}
+		if remarksMap != nil {
+			item.Remark = remarksMap[stableProviderCredID("dashscope", keyVal)]
+		}
+		p.keys = append(p.keys, item)
+		existing[keyVal] = len(p.keys) - 1
+		added++
 	}
 	return added
 }
@@ -135,6 +146,10 @@ func (p *DashScopeProvider) SyncConfigKeys(keys []string) {
 		}
 	}
 
+	workspaces := make(map[string]string, len(ordered))
+	for _, entry := range ordered {
+		workspaces[entry.key] = entry.wsID
+	}
 	next := make([]*dashScopeKey, 0, len(p.keys)+len(ordered))
 	existing := make(map[string]bool, len(p.keys))
 	nextConfigKeys := make(map[string]bool, len(ordered))
@@ -144,6 +159,11 @@ func (p *DashScopeProvider) SyncConfigKeys(keys []string) {
 		}
 		if p.configKeys[k.Key] && !desired[k.Key] {
 			continue
+		}
+		if ws := workspaces[k.Key]; ws != "" && k.WorkspaceID == "" {
+			updated := *k
+			updated.WorkspaceID = ws
+			k = &updated
 		}
 		next = append(next, k)
 		existing[k.Key] = true

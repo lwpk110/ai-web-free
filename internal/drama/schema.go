@@ -137,6 +137,7 @@ type VoiceSpec struct {
 	Name   string  `json:"name,omitempty"`
 	Speed  float64 `json:"speed,omitempty"`
 	Pitch  float64 `json:"pitch,omitempty"`
+	Strict bool    `json:"strict,omitempty"`
 }
 
 type SceneSpec struct {
@@ -148,6 +149,18 @@ type SceneSpec struct {
 	LightingVariant string   `json:"lighting_variant,omitempty"`
 	VisualAnchors   []string `json:"visual_anchors,omitempty"`
 	Anchor          string   `json:"anchor,omitempty"` // asset_id
+}
+
+type DialogueLine struct {
+	SpeakerID string `json:"speaker_id"`
+	Text      string `json:"text"`
+}
+
+// DialogueSegment 保存生效音轨中每段对白的区间，供字幕和后续口型对齐使用。
+type DialogueSegment struct {
+	DialogueLine
+	StartMS int64 `json:"start_ms"`
+	EndMS   int64 `json:"end_ms"`
 }
 
 type ShotSpec struct {
@@ -181,6 +194,8 @@ type ShotSpec struct {
 	CandidateAudio       []string `json:"candidate_audio,omitempty"`
 	Video                string   `json:"video,omitempty"` // asset_id
 	CandidateVideos      []string `json:"candidate_videos,omitempty"`
+
+	DialogueLines []DialogueLine `json:"dialogue_lines,omitempty"`
 }
 
 // ShotMediaSlot returns the active reference and candidate history for a shot output node.
@@ -212,10 +227,13 @@ type AssetSpec struct {
 	Prompt           string   `json:"prompt,omitempty"`
 	VaultAssetID     string   `json:"vault_asset_id,omitempty"`
 	CreatedAt        string   `json:"created_at,omitempty"`
+	TTSInputHash     string   `json:"tts_input_hash,omitempty"`
 	ShotNodeKey      string   `json:"shot_node_key,omitempty"`
 	TaskID           string   `json:"task_id,omitempty"`
 	AudioDurationSec *float64 `json:"audio_duration_sec,omitempty"`
 	ShotDurationSec  *float64 `json:"shot_duration_sec,omitempty"`
+
+	DialogueSegments []DialogueSegment `json:"dialogue_segments,omitempty"`
 }
 
 type NodeState struct {
@@ -247,13 +265,15 @@ type TimelineTrackItem struct {
 }
 
 type TimelineSpec struct {
-	DurationSec          float64             `json:"duration_sec,omitempty"`
-	Tracks               []TimelineTrackItem `json:"tracks,omitempty"`
-	SRT                  string              `json:"srt,omitempty"`
-	JianyingDraft        json.RawMessage     `json:"jianying_draft,omitempty"`
-	JianyingDraftMeta    json.RawMessage     `json:"jianying_draft_meta,omitempty"`
-	RenderedMP4          string              `json:"rendered_mp4,omitempty"`
-	RenderedMP4LocalPath string              `json:"rendered_mp4_local_path,omitempty"`
+	Subtitles             []SubtitleCue       `json:"subtitles,omitempty"`
+	SubtitleTimingVersion int                 `json:"subtitle_timing_version,omitempty"`
+	DurationSec           float64             `json:"duration_sec,omitempty"`
+	Tracks                []TimelineTrackItem `json:"tracks,omitempty"`
+	SRT                   string              `json:"srt,omitempty"`
+	JianyingDraft         json.RawMessage     `json:"jianying_draft,omitempty"`
+	JianyingDraftMeta     json.RawMessage     `json:"jianying_draft_meta,omitempty"`
+	RenderedMP4           string              `json:"rendered_mp4,omitempty"`
+	RenderedMP4LocalPath  string              `json:"rendered_mp4_local_path,omitempty"`
 }
 
 type NodePosition struct {
@@ -462,9 +482,10 @@ func MigrateGraphJSON(
 					Name:   strVal(n.Data, "voiceName"),
 					Speed:  numVal(n.Data, "speed", 1.0),
 					Pitch:  numVal(n.Data, "pitch", 0),
+					Strict: boolVal(n.Data, "voiceStrict"),
 				},
 			}
-			if charSpec.Voice.Engine == "" {
+			if charSpec.Voice.Engine == "" && !charSpec.Voice.Strict {
 				charSpec.Voice.Engine = "edge-tts"
 			}
 			if pURL := strVal(n.Data, "portraitUrl"); pURL != "" {
@@ -626,6 +647,9 @@ func MigrateGraphJSON(
 					}
 				}
 			}
+			if raw, err := json.Marshal(n.Data["dialogueLines"]); err == nil {
+				_ = json.Unmarshal(raw, &shotSpec.DialogueLines)
+			}
 			proj.Shots = append(proj.Shots, shotSpec)
 
 		case "composer":
@@ -727,13 +751,16 @@ func EffectiveOnScreenCharacterIDs(proj *DramaProject, sh ShotSpec) []string {
 	for _, cid := range sh.CharacterIDs {
 		add(cid)
 	}
-	add(sh.SpeakerID)
+	if len(sh.DialogueLines) == 0 {
+		add(sh.SpeakerID)
+	}
+	// 结构化对白可以包含画外音，入镜信息由分镜单独指定。
 	return out
 }
 
 // IsTalkingShot 判断该分镜是否属于角色开口说话镜头（silent_only、旁白或无台词镜头返回 false，不触发口型驱动）。
 func IsTalkingShot(proj *DramaProject, sh ShotSpec) bool {
-	if sh.SilentOnly {
+	if sh.SilentOnly || len(sh.DialogueLines) > 0 {
 		return false
 	}
 	if strings.TrimSpace(sh.Dialogue) == "" || strings.TrimSpace(sh.SpeakerID) == "" {

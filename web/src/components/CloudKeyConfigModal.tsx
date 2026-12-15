@@ -36,7 +36,7 @@ const PROVIDER_META: Record<CloudKeyProviderId, ProviderMeta> = {
     label: "阿里云百炼",
     envHint: "DASHSCOPE_API_KEY",
     credentialType: "api_key",
-    desc: "配置 DASHSCOPE_API_KEY（支持 sk-... 或 sk-...#workspaceId），解锁云端 CosyVoice v1/v2/v3 配音/捏声音/复刻，以及通义万相 Wanx 生图与万相视频。",
+    desc: "配置 DASHSCOPE_API_KEY。普通合成可直接使用 Key，新建定制音色需使用 sk-...#workspaceId 格式指定百炼业务空间。",
     inputLabel: "API Key（支持多行轮询）",
     placeholder: "sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   },
