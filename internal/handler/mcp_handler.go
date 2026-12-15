@@ -693,26 +693,38 @@ func (h *MCPHandler) registerDramaTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "drama_get_project",
-		Description: "获取指定短剧工程的结构化 DramaProject JSON（含 revision、characters、scenes、shots、nodes、timeline）",
+		Description: "获取指定短剧工程的结构化 DramaProject JSON。提供 tts_shot_ids 时，仅返回指定分镜的配音状态与音频资产引用",
 		Scope:       mcp.ScopeDrama,
 		ReadOnly:    true,
 		Annotations: &mcp.ToolAnnotations{Title: "Get Drama Project", ReadOnlyHint: mcp.BoolPtr(true), DestructiveHint: mcp.BoolPtr(false), IdempotentHint: mcp.BoolPtr(true)},
 		InputSchema: map[string]interface{}{
-			"type":       "object",
-			"required":   []string{"project_id"},
-			"properties": map[string]interface{}{"project_id": map[string]interface{}{"type": "string"}},
+			"type":     "object",
+			"required": []string{"project_id"},
+			"properties": map[string]interface{}{
+				"project_id":   map[string]interface{}{"type": "string"},
+				"tts_shot_ids": map[string]interface{}{"type": "array", "minItems": 1, "items": map[string]interface{}{"type": "string"}},
+			},
 		},
 		Handler: func(_ context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
 			if dh == nil || dh.engine == nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "drama engine not initialized")
 			}
 			var p struct {
-				ProjectID string `json:"project_id"`
+				ProjectID string   `json:"project_id"`
+				ShotIDs   []string `json:"tts_shot_ids"`
 			}
-			_ = json.Unmarshal(args, &p)
+			if err := json.Unmarshal(args, &p); err != nil {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
+			}
+			if p.ShotIDs != nil && len(p.ShotIDs) == 0 {
+				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "tts_shot_ids 至少需要一个分镜 ID")
+			}
 			proj, _, _, err := dh.engine.LoadOrMigrateProject(strings.TrimSpace(p.ProjectID))
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
+			}
+			if p.ShotIDs != nil {
+				return dramaShotAudioView(proj, p.ShotIDs)
 			}
 			if proj != nil && proj.Timeline.RenderedMP4 != "" {
 				if localPath, ok := dh.ResolveRenderedMP4LocalPath(proj.Timeline.RenderedMP4); ok {
@@ -754,7 +766,7 @@ func (h *MCPHandler) registerDramaTools() {
 			if err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeToolError, "%v", err)
 			}
-			if p.Revision > 0 && p.Revision != proj.Revision {
+			if p.Revision != proj.Revision {
 				return nil, mcp.ErrorWithCode(mcp.CodeGuardrail, "revision conflict")
 			}
 			updated, err := drama.ApplyJSONPatch(proj, p.Ops)
@@ -762,6 +774,9 @@ func (h *MCPHandler) registerDramaTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
 			if err := dh.engine.SaveProjectState(p.ProjectID, proj.Revision, updated, layout); err != nil {
+				if errors.Is(err, drama.ErrRevisionConflict) {
+					return nil, mcp.ErrorWithCode(mcp.CodeGuardrail, "revision conflict")
+				}
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "%v", err)
 			}
 			return updated, nil
@@ -1445,7 +1460,7 @@ func (h *MCPHandler) registerStudioTools() {
 
 	r.RegisterTool(mcp.ToolDef{
 		Name:        "studio_audio",
-		Description: "音频与 TTS 工坊：list_voices（音色列表）/ history（历史记录）/ tts（语音合成，返回 base64 音频摘要）",
+		Description: "音频与 TTS 工坊：list_voices（音色列表，purpose=drama 时含可用定制音色）/ history（历史记录）/ tts（语音合成，返回 base64 音频摘要）",
 		Scope:       mcp.ScopeStudio,
 		ReadOnly:    false,
 		Annotations: &mcp.ToolAnnotations{Title: "Audio & TTS Studio", ReadOnlyHint: mcp.BoolPtr(false), DestructiveHint: mcp.BoolPtr(false)},
@@ -1453,11 +1468,12 @@ func (h *MCPHandler) registerStudioTools() {
 			"type":     "object",
 			"required": []string{"action"},
 			"properties": map[string]interface{}{
-				"action": map[string]interface{}{"type": "string", "enum": []string{"list_voices", "history", "tts"}},
-				"input":  map[string]interface{}{"type": "string"},
-				"voice":  map[string]interface{}{"type": "string"},
-				"model":  map[string]interface{}{"type": "string"},
-				"speed":  map[string]interface{}{"type": "number"},
+				"action":  map[string]interface{}{"type": "string", "enum": []string{"list_voices", "history", "tts"}},
+				"purpose": map[string]interface{}{"type": "string", "enum": []string{"drama"}},
+				"input":   map[string]interface{}{"type": "string"},
+				"voice":   map[string]interface{}{"type": "string"},
+				"model":   map[string]interface{}{"type": "string"},
+				"speed":   map[string]interface{}{"type": "number"},
 			},
 		},
 		Handler: func(ctx context.Context, _ mcp.CallContext, args json.RawMessage) (interface{}, error) {
@@ -1465,17 +1481,24 @@ func (h *MCPHandler) registerStudioTools() {
 				return nil, mcp.ErrorWithCode(mcp.CodeInternalError, "audio handler not initialized")
 			}
 			var p struct {
-				Action string  `json:"action"`
-				Input  string  `json:"input"`
-				Voice  string  `json:"voice"`
-				Model  string  `json:"model"`
-				Speed  float64 `json:"speed"`
+				Action  string  `json:"action"`
+				Purpose string  `json:"purpose"`
+				Input   string  `json:"input"`
+				Voice   string  `json:"voice"`
+				Model   string  `json:"model"`
+				Speed   float64 `json:"speed"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "%v", err)
 			}
 			switch p.Action {
 			case "list_voices":
+				if p.Purpose == "drama" {
+					return audio.listDramaVoices(ctx)
+				}
+				if p.Purpose != "" {
+					return nil, mcp.ErrorWithCode(mcp.CodeInvalidParams, "unknown voice purpose")
+				}
 				return invokeGinJSON(ctx, audio.ListVoices, http.MethodGet, "/v1/audio/voices", nil, nil, nil)
 			case "history":
 				return invokeGinJSON(ctx, audio.ListAudioHistory, http.MethodGet, "/admin/api/v1/multimodal/audio-history", nil, nil, nil)

@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
+
+	"ai-web-free/internal/provider"
 )
 
 func hashPayload(v interface{}) string {
@@ -326,23 +329,22 @@ func ComputeNodeInputHash(proj *DramaProject, nodeKey string) string {
 		if sh == nil {
 			return ""
 		}
-		text := strings.TrimSpace(sh.Dialogue)
-		if text == "" {
-			text = strings.TrimSpace(sh.Action)
-		}
-		var voice VoiceSpec
-		if ch := findChar(proj, sh.SpeakerID); ch != nil {
-			voice = ch.Voice
+		in := ResolveTTSInput(proj, *sh, findChar(proj, sh.SpeakerID))
+		// 定制渠道从音色记录解析，白名单由执行器验证，因此这里只纳入该配置的规范化内容。
+		var allowed []string
+		if strings.HasPrefix(in.VoiceID, provider.StudioVoiceIDPrefix) {
+			for _, id := range proj.Script.AllowedTTSProviders {
+				if id = NormalizeTTSEngine(id); id != "" {
+					allowed = append(allowed, id)
+				}
+			}
+			slices.Sort(allowed)
+			allowed = slices.Compact(allowed)
 		}
 		return hashPayload(struct {
-			Text       string    `json:"text"`
-			Voice      VoiceSpec `json:"voice"`
-			AudioRoute string    `json:"audio_route"`
-		}{
-			Text:       text,
-			Voice:      voice,
-			AudioRoute: effectiveShotAudioRoute(proj, *sh),
-		})
+			Input   TTSInput
+			Allowed []string
+		}{in, allowed})
 
 	case nodeKey == "script.analyze":
 		return hashPayload(struct {
@@ -565,7 +567,8 @@ func SyncNodeHashesAndStates(proj *DramaProject, initEmptyHashes bool) {
 		return
 	}
 	proj.EnsureMaps()
-	for _, key := range ExpectedNodeKeys(proj) {
+	keys := ExpectedNodeKeys(proj)
+	for _, key := range keys {
 		curHash := ComputeNodeInputHash(proj, key)
 		st, ok := proj.Nodes[key]
 		if !ok || st == nil {
@@ -584,6 +587,19 @@ func SyncNodeHashesAndStates(proj *DramaProject, initEmptyHashes bool) {
 		}
 		if (st.Status == StatusReady || st.Status == StatusDegraded) && st.InputHash != curHash {
 			st.Status = StatusStale
+		}
+	}
+	// 配音尚未重算时，下游持有的资产 ID 未变，也需要等待新的配音产物。
+	for _, shot := range proj.Shots {
+		key := TTSNodeKey(shot.ID)
+		tts := proj.Nodes[key]
+		if tts == nil || tts.Locked || tts.Status != StatusStale || effectiveShotAudioRoute(proj, shot) == "same_pass" {
+			continue
+		}
+		for _, downstream := range []string{VideoNodeKey(shot.ID), TimelineNodeKey(), RenderMP4NodeKey()} {
+			if st := proj.Nodes[downstream]; st != nil && !st.Locked && (st.Status == StatusReady || st.Status == StatusDegraded) {
+				st.Status = StatusStale
+			}
 		}
 	}
 }

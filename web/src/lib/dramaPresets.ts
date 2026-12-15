@@ -70,6 +70,7 @@ export interface CharacterNodeData extends Record<string, unknown> {
   voiceEngine: "edge-tts" | "local_tts" | "jianying" | "dashscope" | "siliconflow" | "chatgpt";
   voiceId: string;
   voiceName: string;
+  voiceStrict?: boolean;
   speed: number;
   pitch: number;
   status: NodeTaskStatus;
@@ -252,6 +253,7 @@ export interface DramaTemplatePreset {
     voiceEngine: CharacterNodeData["voiceEngine"];
     voiceId: string;
     voiceName: string;
+    voiceStrict?: boolean;
   }>;
   scenes: Array<{
     id: string;
@@ -535,6 +537,7 @@ export function buildDramaGraphFromTemplate(
         voiceEngine: ch.voiceEngine,
         voiceId: ch.voiceId,
         voiceName: ch.voiceName,
+        voiceStrict: ch.voiceStrict,
         speed: 1.0,
         pitch: 0,
         status: "idle",
@@ -822,6 +825,7 @@ export function flowGraphToSchemaProject(
           name: d.voiceName,
           speed: d.speed,
           pitch: d.pitch,
+          strict: d.voiceStrict,
         },
         portrait: portraitId || undefined,
         silent_only: d.silentOnly,
@@ -1043,9 +1047,10 @@ export function applyBackendProjectToFlow(
         avatarColor: c.avatar_color || "#2563eb",
         appearanceBible: c.appearance_bible,
         silentOnly: c.silent_only,
-        voiceEngine: (c.voice.engine as CharacterNodeData["voiceEngine"]) || "edge-tts",
+        voiceEngine: c.voice.engine as CharacterNodeData["voiceEngine"],
         voiceId: c.voice.id,
         voiceName: c.voice.name || c.voice.id,
+        voiceStrict: c.voice.strict,
       })),
       scenes: proj.scenes.map((sc) => ({
         id: sc.id,

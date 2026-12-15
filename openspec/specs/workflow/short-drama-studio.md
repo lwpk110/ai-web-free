@@ -300,3 +300,10 @@
 4. **全链路统一 MCP 工具（`internal/handler/mcp_extended_tools.go`）**：
    - 默认入口收敛为 `?scope=all&mode=full`；新增并注册 `drama_create_project`、`drama_validate_project`、`drama_select_asset`、`drama_retry_node`、`drama_export_jianying`，升级 `drama_lock_node` 支持 `locked: true|false`；彻底替代外部脚本调用。
    - 单镜首帧、配音及视频沿用 `drama_retry_node` 与 HTTP 单节点重试接口。首次生成绑定生效素材。已有产物时仅执行目标节点，产物登记至 `assets`，候选引用分别保存在 `candidate_keyframes`、`candidate_audio`、`candidate_videos`。重做过程中继续使用原有节点及下游产物，失败时保留工程状态。通过 `drama_select_asset` 或工程素材面板选用候选，先前的生效版本可再次选回。
+
+## 11. MCP 短剧配音
+
+1. 用 `studio_audio` 的 `list_voices` 查询目录，设置 `purpose` 为 `drama` 获取可用于短剧的预设和已就绪定制音色。旧版调用仍返回普通音色目录。
+2. 用 `drama_get_project` 获取角色和当前 `revision`，通过 `drama_patch_project` 修改角色的 `voice`。需要锁定预设音色时，保存 `engine`、`id` 和 `strict: true`。定制音色的 `studio_voice_…` ID 自动使用录音工坊保存的渠道和模型绑定。指定渠道不匹配、权限不足或合成失败时，节点报错并保留原素材。
+3. 用 `drama_run` 的 `targets` 指定 `tts.line:<shot_id>`，用 `drama_get_run` 查询状态。合成后，向 `drama_get_project` 传 `tts_shot_ids` 获取音频资产 ID、候选、时长和脱敏错误。省略该参数可查看完整工程。
+4. 用 `drama_retry_node` 补跑单镜。无生效资产时，成功后自动绑定。有生效资产时，使用 `drama_select_asset` 选用新候选。候选保留生成时的输入指纹。角色音色、实际使用的工程默认值或对白变化后，过期结果不会替换生效素材。

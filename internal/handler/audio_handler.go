@@ -377,12 +377,20 @@ func (h *AudioHandler) resolveTTSEngine(voice, model, preferProvider string) str
 }
 
 func (h *AudioHandler) synthesizeDirectEngine(ctx context.Context, engine, input, voice, model string, speed float64) (audio []byte, usedProvider, usedVoice string, status int, err error) {
-	if resolvedEngine, resolvedVoice, pendingErr := h.resolveCustomVoiceBeforeSynth(ctx, voice); pendingErr != nil {
-		return nil, "custom", voice, http.StatusBadRequest, pendingErr
-	} else if resolvedEngine != "" && resolvedVoice != "" {
-		engine = resolvedEngine
-		voice = resolvedVoice
+	return h.synthesizeDirectEngineWithVoicePolicy(ctx, engine, input, voice, model, speed, false)
+}
+
+func (h *AudioHandler) synthesizeDirectEngineWithVoicePolicy(ctx context.Context, engine, input, voice, model string, speed float64, strict bool) (audio []byte, usedProvider, usedVoice string, status int, err error) {
+	if !strict {
+		if resolvedEngine, resolvedVoice, pendingErr := h.resolveCustomVoiceBeforeSynth(ctx, voice); pendingErr != nil {
+			return nil, "custom", voice, http.StatusBadRequest, pendingErr
+		} else if resolvedEngine != "" && resolvedVoice != "" {
+			engine = resolvedEngine
+			voice = resolvedVoice
+		}
 	}
+	checkVoice := func(target string) bool { return !strict || strings.EqualFold(voice, target) }
+	voiceMismatch := errors.New("voice_channel_mismatch")
 	switch engine {
 	case "local_tts":
 		localP := h.getLocalTTSProvider()
@@ -392,6 +400,9 @@ func (h *AudioHandler) synthesizeDirectEngine(ctx context.Context, engine, input
 		targetVoice := provider.NormalizeLocalVoiceID(voice)
 		if targetVoice == "" || ttsVoiceMap[strings.ToLower(targetVoice)] != "" || isEdgeVoiceID(targetVoice) || isLegacyJianyingVoiceID(targetVoice) {
 			targetVoice = mapVoiceToDistinctLocal(voice)
+		}
+		if !checkVoice(targetVoice) {
+			return nil, engine, targetVoice, http.StatusUnprocessableEntity, voiceMismatch
 		}
 		audioBytes, synErr := localP.Synthesize(ctx, input, targetVoice, model, speed)
 		if synErr != nil {
@@ -405,6 +416,9 @@ func (h *AudioHandler) synthesizeDirectEngine(ctx context.Context, engine, input
 			return nil, "edge_tts", voice, http.StatusServiceUnavailable, errors.New("微软 Edge-TTS 插件未注册")
 		}
 		targetVoice := mapVoiceToDistinctEdge(voice)
+		if !checkVoice(targetVoice) {
+			return nil, engine, targetVoice, http.StatusUnprocessableEntity, voiceMismatch
+		}
 		audioBytes, synErr := edge.Synthesize(ctx, input, targetVoice, speed)
 		if synErr != nil {
 			return nil, "edge_tts", targetVoice, http.StatusBadGateway, fmt.Errorf("Edge-TTS 合成失败: %w", synErr)
@@ -421,6 +435,9 @@ func (h *AudioHandler) synthesizeDirectEngine(ctx context.Context, engine, input
 			sfVoices := provider.GetSiliconFlowVoices(true, "")
 			targetVoice = sfVoices[hashVoiceIndex(voice, len(sfVoices))].ID
 		}
+		if !checkVoice(targetVoice) {
+			return nil, engine, targetVoice, http.StatusUnprocessableEntity, voiceMismatch
+		}
 		audioBytes, synErr := sf.SynthesizeSpeechWithSpeed(ctx, input, targetVoice, speed)
 		if synErr != nil {
 			return nil, "siliconflow", targetVoice, http.StatusBadGateway, synErr
@@ -436,6 +453,9 @@ func (h *AudioHandler) synthesizeDirectEngine(ctx context.Context, engine, input
 		if targetVoice == "" || ttsVoiceMap[strings.ToLower(targetVoice)] != "" {
 			dsVoices := provider.GetDashScopeVoices(true, "")
 			targetVoice = dsVoices[hashVoiceIndex(voice, len(dsVoices))].ID
+		}
+		if !checkVoice(targetVoice) {
+			return nil, engine, targetVoice, http.StatusUnprocessableEntity, voiceMismatch
 		}
 		audioBytes, synErr := ds.SynthesizeSpeechWithRate(ctx, input, targetVoice, speed)
 		if synErr != nil {
@@ -487,6 +507,7 @@ func writeTTSErrorJSON(c *gin.Context, status int, errType, codeVal, prov, messa
 
 // AudioLineageMeta 描述语音合成产物的工程与血缘元数据（ADR-0027）。
 type AudioLineageMeta struct {
+	MIME              string
 	Model             string
 	UpstreamRequestID string
 	ProjectID         string
@@ -1483,7 +1504,7 @@ func (h *AudioHandler) recordAudioHistory(voiceID, voiceName, prov, input string
 
 // RecordAudioHistoryWithMeta 供 TTS 接口与短剧配音管线持久化带血缘元数据的音频历史记录。
 func (h *AudioHandler) RecordAudioHistoryWithMeta(recordID, voiceID, voiceName, prov, input, audioURL string, speed, duration float64, audioBytes []byte, meta AudioLineageMeta) string {
-	gormDB := db.GetDB()
+	gormDB := h.studioVoices().db
 	if gormDB == nil {
 		return ""
 	}
@@ -1523,7 +1544,7 @@ func (h *AudioHandler) RecordAudioHistoryWithMeta(recordID, voiceID, voiceName, 
 		UpstreamRequestID: meta.UpstreamRequestID,
 		InputText:         input,
 		Speed:             speed,
-		Format:            "mp3",
+		Format:            audioRecordFormat(meta.MIME),
 		AudioURL:          cleanURL,
 		BlobData:          audioBytes,
 		Duration:          duration,

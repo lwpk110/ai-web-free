@@ -4180,7 +4180,7 @@ export interface DramaProjectSchema {
     appearance_bible: string;
     continuity_locks?: Array<{ lock_id: string; scope?: string; phrase: string }>;
     portrait_prompt?: string;
-    voice: { engine: string; id: string; name?: string; speed?: number; pitch?: number };
+    voice: { engine: string; id: string; name?: string; speed?: number; pitch?: number; strict?: boolean };
     portrait?: string;
     silent_only?: boolean;
     ref_asset_paths?: string[];

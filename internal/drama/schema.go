@@ -137,6 +137,7 @@ type VoiceSpec struct {
 	Name   string  `json:"name,omitempty"`
 	Speed  float64 `json:"speed,omitempty"`
 	Pitch  float64 `json:"pitch,omitempty"`
+	Strict bool    `json:"strict,omitempty"`
 }
 
 type SceneSpec struct {
@@ -212,6 +213,7 @@ type AssetSpec struct {
 	Prompt           string   `json:"prompt,omitempty"`
 	VaultAssetID     string   `json:"vault_asset_id,omitempty"`
 	CreatedAt        string   `json:"created_at,omitempty"`
+	TTSInputHash     string   `json:"tts_input_hash,omitempty"`
 	ShotNodeKey      string   `json:"shot_node_key,omitempty"`
 	TaskID           string   `json:"task_id,omitempty"`
 	AudioDurationSec *float64 `json:"audio_duration_sec,omitempty"`
@@ -462,9 +464,10 @@ func MigrateGraphJSON(
 					Name:   strVal(n.Data, "voiceName"),
 					Speed:  numVal(n.Data, "speed", 1.0),
 					Pitch:  numVal(n.Data, "pitch", 0),
+					Strict: boolVal(n.Data, "voiceStrict"),
 				},
 			}
-			if charSpec.Voice.Engine == "" {
+			if charSpec.Voice.Engine == "" && !charSpec.Voice.Strict {
 				charSpec.Voice.Engine = "edge-tts"
 			}
 			if pURL := strVal(n.Data, "portraitUrl"); pURL != "" {

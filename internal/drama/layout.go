@@ -143,6 +143,7 @@ func BuildGraphJSON(proj *DramaProject, layout *LayoutData) string {
 				"voiceEngine":     ch.Voice.Engine,
 				"voiceId":         ch.Voice.ID,
 				"voiceName":       ch.Voice.Name,
+				"voiceStrict":     ch.Voice.Strict,
 				"speed":           ch.Voice.Speed,
 				"pitch":           ch.Voice.Pitch,
 				"status":          "idle",

@@ -919,109 +919,31 @@ func (e *GatewayDramaExecutor) generateKeyframeWithBatch(ctx context.Context, pr
 	return asset, usedModel, degraded, statusNote, err
 }
 
-func normalizeDramaTTSEngine(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "edge", "edge_tts", "edge-tts":
-		return "edge_tts"
-	case "local", "local_tts", "kokoro":
-		return "local_tts"
-	case "dashscope", "aliyun", "bailian":
-		return "dashscope"
-	case "siliconflow", "sf":
-		return "siliconflow"
-	case "chatgpt", "openai":
-		return "chatgpt"
-	default:
-		return ""
-	}
-}
-
-func isTTSProviderAllowed(allowed []string, engine string) bool {
-	if len(allowed) == 0 {
-		return true
-	}
-	target := normalizeDramaTTSEngine(engine)
-	for _, item := range allowed {
-		if normalizeDramaTTSEngine(item) == target {
-			return true
-		}
-	}
-	return false
-}
-
 func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.DramaProject, shot drama.ShotSpec, speaker *drama.CharacterSpec) (drama.AssetSpec, float64, error) {
 	if e.audioHandler == nil {
 		return drama.AssetSpec{}, 0, fmt.Errorf("audio handler not initialized")
 	}
-	text := strings.TrimSpace(shot.Dialogue)
-	if text == "" {
-		text = strings.TrimSpace(shot.Action)
-	}
-	if text == "" {
-		return drama.AssetSpec{}, 0, fmt.Errorf("shot dialogue and action are empty")
-	}
-
-	engine := ""
-	voiceID := ""
-	speed := 1.0
-	if speaker != nil {
-		engine = normalizeDramaTTSEngine(speaker.Voice.Engine)
-		voiceID = strings.TrimSpace(speaker.Voice.ID)
-		if speaker.Voice.Speed > 0 {
-			speed = speaker.Voice.Speed
-		}
-	}
-	defaultEngine := normalizeDramaTTSEngine(proj.Script.DefaultTTSEngine)
-	defaultVoice := strings.TrimSpace(proj.Script.DefaultTTSVoiceID)
-	if engine == "" {
-		engine = defaultEngine
-		voiceID = defaultVoice
-	}
-	if voiceID == "" && defaultVoice != "" && (engine == "" || engine == defaultEngine) {
-		voiceID = defaultVoice
-	}
-	if engine == "" {
-		engine = "edge_tts"
-	}
-	if !isTTSProviderAllowed(proj.Script.AllowedTTSProviders, engine) {
-		if defaultEngine != "" && isTTSProviderAllowed(proj.Script.AllowedTTSProviders, defaultEngine) {
-			engine = defaultEngine
-			voiceID = defaultVoice
-		} else {
-			engine = ""
-			for _, candidate := range proj.Script.AllowedTTSProviders {
-				if normalized := normalizeDramaTTSEngine(candidate); normalized != "" && normalized != "chatgpt" {
-					engine = normalized
-					break
-				}
-			}
-			if engine == "" {
-				return drama.AssetSpec{}, 0, fmt.Errorf("TTS 白名单中没有画布可用的直连引擎")
-			}
-			voiceID = ""
-		}
-	}
-	if voiceID == "" {
-		voiceID = "zh-CN-YunxiNeural"
-	}
-
-	audioBytes, usedProv, usedVoice, err := e.audioHandler.SynthesizeSpeechDataWithPreferredProvider(ctx, text, voiceID, "tts-1", engine, speed)
+	in := drama.ResolveTTSInput(proj, shot, speaker)
+	audio, usedProv, usedVoice, err := e.audioHandler.synthesizeDramaTTS(ctx, in, proj.Script.AllowedTTSProviders)
 	if err != nil {
 		return drama.AssetSpec{}, 0, err
 	}
 	if usedVoice == "" {
-		usedVoice = voiceID
+		usedVoice = in.VoiceID
 	}
-
-	idHint := fmt.Sprintf("shot_aud_%s_%d", shot.ID, time.Now().UnixMilli())
+	audioBytes, text, speed := audio.Data, in.Text, in.Speed
+	idHint := fmt.Sprintf("shot_aud_%s_%s", shot.ID, uuid.NewString())
 	localURL := ""
 	if me, ok := e.storageEngine.(storage.MediaStorageEngine); ok {
-		if savedURL, _, saveErr := me.SaveInCategory(ctx, "audio", idHint, audioBytes, "audio/mpeg"); saveErr == nil && savedURL != "" {
+		if savedURL, _, saveErr := me.SaveInCategory(ctx, "audio", idHint, audioBytes, audio.MIME); saveErr == nil && savedURL != "" {
 			localURL = savedURL
+		}
+		if localURL == "" {
+			return drama.AssetSpec{}, 0, dramaVoiceFailure(500, "voice_asset_save_failed", "无法保存分镜音频")
 		}
 	}
 	if localURL == "" {
-		localURL = "data:audio/mpeg;base64," + base64.StdEncoding.EncodeToString(audioBytes)
+		localURL = "data:" + audio.MIME + ";base64," + base64.StdEncoding.EncodeToString(audioBytes)
 	}
 
 	sum := sha256.Sum256(audioBytes)
@@ -1059,17 +981,23 @@ func (e *GatewayDramaExecutor) GenerateTTS(ctx context.Context, proj *drama.Dram
 		projID = proj.ID
 		projTitle = proj.Script.Title
 	}
-	e.audioHandler.RecordAudioHistoryWithMeta(
+	historyID := e.audioHandler.RecordAudioHistoryWithMeta(
 		idHint, usedVoice, usedProv, usedProv, text, localURL, speed, actualDur, persistBlob,
 		AudioLineageMeta{
-			ProjectID:    projID,
-			ProjectTitle: projTitle,
-			RoleName:     roleName,
-			ShotIndex:    shot.Index,
-			Source:       "drama_canvas",
-			DerivedFrom:  audDerived,
+			ProjectID:         projID,
+			ProjectTitle:      projTitle,
+			RoleName:          roleName,
+			ShotIndex:         shot.Index,
+			Source:            "drama_canvas",
+			MIME:              audio.MIME,
+			UpstreamRequestID: audio.RequestID,
+			DerivedFrom:       audDerived,
 		},
 	)
+
+	if historyID == "" && e.audioHandler.studioVoices().db != nil {
+		return drama.AssetSpec{}, 0, dramaVoiceFailure(500, "voice_history_save_failed", "无法保存分镜配音历史")
+	}
 
 	return drama.AssetSpec{
 		ID:        "asset_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],

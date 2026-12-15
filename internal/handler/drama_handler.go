@@ -1640,6 +1640,9 @@ func (h *DramaHandler) SelectProjectAssetInternal(
 				return nil, nil, fmt.Errorf("node %q is locked", nodeKey)
 			}
 		}
+		if kind == "audio" && asset.TTSInputHash != "" && asset.TTSInputHash != drama.ComputeNodeInputHash(proj, nodeKey) {
+			return nil, nil, fmt.Errorf("配音素材与当前分镜输入不一致，请重新生成")
+		}
 		*active = assetID
 		if kind == "audio" && asset.AudioDurationSec != nil && asset.ShotDurationSec != nil {
 			shot.ActualAudioDuration = *asset.AudioDurationSec

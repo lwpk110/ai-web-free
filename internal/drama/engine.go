@@ -298,6 +298,8 @@ func (e *Engine) LockProject(projectID string) func() {
 	return lk.Unlock
 }
 
+var errPersistNodeOutput = errors.New("无法保存节点产物")
+
 var ErrRevisionConflict = errors.New("drama project revision conflict")
 
 // SaveProjectState saves a change derived from the given revision.
@@ -747,20 +749,6 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 			proj.Revision++
 		}
 	}
-	SyncNodeHashesAndStates(proj, false)
-	// 上次遗留的 failed 节点在本次 Run 启动时重置为 pending，以便补跑
-	for _, st := range proj.Nodes {
-		if st != nil && st.Status == StatusFailed && !st.Locked {
-			st.Status = StatusPending
-			st.Error = ""
-		}
-	}
-	_ = e.saveProjectLocked(rec, proj, layout)
-	lk.Unlock()
-	for _, msg := range initialChannelLogs {
-		e.appendRunLog(state, "info", "", msg)
-	}
-
 	hasBreakdown := includesBreakdownTargets(opts.Targets)
 	maxStage := 99
 	if strings.TrimSpace(opts.Until) != "" {
@@ -808,6 +796,20 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	}
 
 	workKeys := computeWorkKeys(proj)
+	SyncNodeHashesAndStates(proj, false)
+	// 仅重置本次运行涉及的失败节点，保留其他分镜的状态与错误。
+	for _, key := range workKeys {
+		st := proj.Nodes[key]
+		if st != nil && st.Status == StatusFailed && !st.Locked {
+			st.Status = StatusPending
+			st.Error = ""
+		}
+	}
+	_ = e.saveProjectLocked(rec, proj, layout)
+	lk.Unlock()
+	for _, msg := range initialChannelLogs {
+		e.appendRunLog(state, "info", "", msg)
+	}
 
 	imgCapOverride := opts.ImageConcurrency
 	if imgCapOverride <= 0 && proj.Script.ImageConcurrency > 0 {
@@ -838,6 +840,7 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 	// 循环调度：直到 workKeys 中所有节点都进入终态（ready / degraded / failed）
 	var schedMu sync.Mutex
 	inFlight := make(map[string]bool)
+	outputSaveFailed := make(map[string]bool)
 	loggedSkipped := make(map[string]bool)
 	// Force 只表示本轮需要重算一次；不能让 ready 节点在每个调度周期都被重新满足。
 	forceExecuted := make(map[string]bool)
@@ -901,6 +904,11 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 				st = &NodeState{Status: StatusPending}
 				curProj.Nodes[key] = st
 			}
+			if outputSaveFailed[key] {
+				failedCount++
+				sum.Failed++
+				continue
+			}
 			if shouldSkip(curProj, key, st) {
 				successCount++
 				if st.Status == StatusDegraded {
@@ -940,6 +948,10 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 			depsReady := true
 			var failedDep string
 			for _, dep := range deps {
+				if outputSaveFailed[dep] {
+					failedDep = dep
+					break
+				}
 				depSt := curProj.Nodes[dep]
 				if depSt == nil || (!isTerminal(depSt) && !shouldSkip(curProj, dep, depSt)) {
 					depsReady = false
@@ -1011,9 +1023,12 @@ func (e *Engine) executeRun(ctx context.Context, state *activeRunState, opts Run
 				defer func() { <-sem }()
 
 				isForced := len(opts.Force) > 0 && matchesPattern(opts.Force, nodeKey)
-				e.runSingleNode(ctx, state, nodeKey, isForced)
+				runErr := e.runSingleNode(ctx, state, nodeKey, isForced)
 
 				schedMu.Lock()
+				if errors.Is(runErr, errPersistNodeOutput) {
+					outputSaveFailed[nodeKey] = true
+				}
 				delete(inFlight, nodeKey)
 				if isForced {
 					forceExecuted[nodeKey] = true
@@ -1361,7 +1376,8 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 			lastErr = fmt.Errorf("unsupported node key: %s", nodeKey)
 		}
 
-		if lastErr == nil {
+		var permanent interface{ Permanent() bool }
+		if lastErr == nil || (errors.As(lastErr, &permanent) && permanent.Permanent()) {
 			break
 		}
 		if attempt < e.maxRetries {
@@ -1371,7 +1387,7 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 
 	if lastErr != nil {
 		if !isCandidate {
-			e.commitNodeFailure(state, nodeKey, attempts, lastErr.Error())
+			e.commitNodeFailure(state, nodeKey, attempts, lastErr.Error(), execHash)
 		}
 		return lastErr
 	}
@@ -1381,6 +1397,31 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 	latestProj, layout, rec, loadErr := e.LoadOrMigrateProject(state.projectID)
 	if loadErr != nil {
 		return loadErr
+	}
+	latestHash := ComputeNodeInputHash(latestProj, nodeKey)
+	isTTS := strings.HasPrefix(nodeKey, "tts.line:")
+	if isTTS {
+		activeNode := latestProj.Nodes[nodeKey]
+		if activeNode != nil && activeNode.Locked && activeNode.Output != "" && !isCandidate {
+			return nil
+		}
+		if latestHash != execHash {
+			if isCandidate {
+				return fmt.Errorf("配音输入已变更，请重新生成候选")
+			}
+			if activeNode != nil {
+				activeNode.Status = StatusStale
+				activeNode.StatusNote = "配音输入已变更，等待重算"
+				latestProj.Revision++
+				if err := e.saveProjectLocked(rec, latestProj, layout); err != nil {
+					e.appendRunLog(state, "error", nodeKey, errPersistNodeOutput.Error())
+					return errPersistNodeOutput
+				}
+			}
+			return nil
+		}
+		asset.TTSInputHash = execHash
+		asset.ShotNodeKey = nodeKey
 	}
 	if isCandidate {
 		if err := ctx.Err(); err != nil {
@@ -1397,7 +1438,6 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 		}
 		return e.saveProjectLocked(rec, latestProj, layout)
 	}
-	latestHash := ComputeNodeInputHash(latestProj, nodeKey)
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	// 写入资产（如果有产出 URL）
@@ -1535,7 +1575,13 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 	st.ModelUsed = modelUsed
 	st.UpdatedAt = now
 	latestProj.Revision++
-	_ = e.saveProjectLocked(rec, latestProj, layout)
+	if isTTS {
+		SyncNodeHashesAndStates(latestProj, false)
+	}
+	if err := e.saveProjectLocked(rec, latestProj, layout); err != nil {
+		e.appendRunLog(state, "error", nodeKey, errPersistNodeOutput.Error())
+		return errPersistNodeOutput
+	}
 
 	state.broadcast(RunEvent{
 		Type:      "node.update",
@@ -1564,7 +1610,7 @@ func (e *Engine) runSingleNode(ctx context.Context, state *activeRunState, nodeK
 	return nil
 }
 
-func (e *Engine) commitNodeFailure(state *activeRunState, nodeKey string, attempts int, errMsg string) {
+func (e *Engine) commitNodeFailure(state *activeRunState, nodeKey string, attempts int, errMsg string, inputHash ...string) {
 	lk := e.getProjectLock(state.projectID)
 	lk.Lock()
 	defer lk.Unlock()
@@ -1576,6 +1622,18 @@ func (e *Engine) commitNodeFailure(state *activeRunState, nodeKey string, attemp
 	if st == nil {
 		st = &NodeState{}
 		proj.Nodes[nodeKey] = st
+	}
+	if strings.HasPrefix(nodeKey, "tts.line:") {
+		if st.Locked && st.Output != "" {
+			return
+		}
+		if len(inputHash) > 0 && inputHash[0] != ComputeNodeInputHash(proj, nodeKey) {
+			st.Status = StatusStale
+			st.StatusNote = "配音输入已变更，等待重算"
+			proj.Revision++
+			_ = e.saveProjectLocked(rec, proj, layout)
+			return
+		}
 	}
 	st.Status = StatusFailed
 	st.Attempts = attempts
