@@ -36,6 +36,68 @@ export function setStoredAdminToken(token: string): void {
     return;
   }
   adminListeners.forEach(notify => notify());
+  invalidateAllAdminReadCaches();
+}
+
+interface CachedReadEntry<T> {
+  value?: T;
+  expiresAt: number;
+  inFlight?: Promise<T>;
+}
+
+const allReadCaches = new Set<{ clear: () => void }>();
+
+export function invalidateAllAdminReadCaches(): void {
+  allReadCaches.forEach((c) => c.clear());
+}
+
+function createIdentityReadCache<T>(ttlMs: number, loader: () => Promise<T>) {
+  const byToken = new Map<string, CachedReadEntry<T>>();
+  const handle = {
+    clear: () => byToken.clear(),
+    get: (): Promise<T> => {
+      const token = getStoredAdminToken();
+      const now = Date.now();
+      const entry = byToken.get(token);
+      if (entry) {
+        if (entry.value !== undefined && now < entry.expiresAt) {
+          return Promise.resolve(entry.value);
+        }
+        if (entry.inFlight) {
+          return entry.inFlight;
+        }
+      }
+      const next: CachedReadEntry<T> = { expiresAt: 0 };
+      const promise = loader().then(
+        (val) => {
+          if (byToken.get(token) === next) {
+            next.value = val;
+            next.expiresAt = Date.now() + ttlMs;
+            next.inFlight = undefined;
+          }
+          return val;
+        },
+        (err) => {
+          if (byToken.get(token) === next) {
+            byToken.delete(token);
+          }
+          throw err;
+        },
+      );
+      next.inFlight = promise;
+      byToken.set(token, next);
+      return promise;
+    },
+    invalidate: () => byToken.clear(),
+  };
+  allReadCaches.add(handle);
+  return handle;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("admin-unauthorized", invalidateAllAdminReadCaches);
+  window.addEventListener("pool-updated", invalidateAllAdminReadCaches);
+  window.addEventListener("proxy-updated", invalidateAllAdminReadCaches);
 }
 
 function buildAdminHeaders(extra?: HeadersInit): Headers {
@@ -53,6 +115,7 @@ async function adminFetch(input: RequestInfo | URL, init?: RequestInit): Promise
     headers: buildAdminHeaders(init?.headers),
   });
   if (res.status === 401) {
+    invalidateAllAdminReadCaches();
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("admin-unauthorized"));
     }
@@ -725,29 +788,45 @@ export async function fetchAuthStatus(
   return res.json();
 }
 
-export async function fetchOverview(): Promise<OverviewResponse> {
+const overviewReadCache = createIdentityReadCache(4000, async (): Promise<OverviewResponse> => {
   const res = await adminFetch("/admin/api/v1/overview");
   if (!res.ok) throw new Error(`Overview failed: HTTP ${res.status}`);
   return res.json();
+});
+
+export function fetchOverview(): Promise<OverviewResponse> {
+  return overviewReadCache.get();
 }
 
-export async function fetchProviderDescriptors(): Promise<ProviderDescriptor[]> {
+const providerReadCache = createIdentityReadCache(10000, async (): Promise<ProviderDescriptor[]> => {
   const res = await adminFetch("/admin/api/v1/providers");
   if (!res.ok) throw new Error(`Providers failed: HTTP ${res.status}`);
   const data = await res.json();
   return Array.isArray(data?.providers) ? data.providers : [];
+});
+
+export function fetchProviderDescriptors(): Promise<ProviderDescriptor[]> {
+  return providerReadCache.get();
 }
 
-export async function fetchServerStatus(): Promise<ServerStatusReport> {
+const serverStatusReadCache = createIdentityReadCache(5000, async (): Promise<ServerStatusReport> => {
   const res = await adminFetch("/admin/api/v1/system/status");
   if (!res.ok) throw new Error(`Server status failed: HTTP ${res.status}`);
   return res.json();
+});
+
+export function fetchServerStatus(): Promise<ServerStatusReport> {
+  return serverStatusReadCache.get();
 }
 
-export async function fetchDBSyncStatus(): Promise<DBSyncStatus> {
+const dbSyncStatusReadCache = createIdentityReadCache(5000, async (): Promise<DBSyncStatus> => {
   const res = await adminFetch("/admin/api/v1/db/sync/status");
   if (!res.ok) throw new Error(`DB sync status failed: HTTP ${res.status}`);
   return res.json();
+});
+
+export function fetchDBSyncStatus(): Promise<DBSyncStatus> {
+  return dbSyncStatusReadCache.get();
 }
 
 export async function triggerDBSync(
@@ -1689,10 +1768,19 @@ export interface ProxiesResponse {
   nodes: ProxyNodeStatus[];
 }
 
+const defaultProxiesReadCache = createIdentityReadCache(4000, async (): Promise<ProxiesResponse> => {
+  const res = await adminFetch("/admin/api/v1/proxies");
+  if (!res.ok) throw new Error(`Fetch proxies failed: HTTP ${res.status}`);
+  return res.json();
+});
+
 export async function fetchProxies(
   profile?: string,
   options?: { includeAll?: boolean }
 ): Promise<ProxiesResponse> {
+  if (!profile && !options?.includeAll) {
+    return defaultProxiesReadCache.get();
+  }
   const qs = new URLSearchParams();
   if (profile) qs.set("profile", profile);
   if (options?.includeAll) qs.set("include_all", "true");
@@ -2048,6 +2136,12 @@ export async function syncClashProxies(params: {
   return data;
 }
 
+const defaultLogsReadCache = createIdentityReadCache(4000, async () => {
+  const res = await adminFetch("/admin/api/v1/logs?filter=all&limit=60");
+  if (!res.ok) throw new Error(`Fetch logs failed: HTTP ${res.status}`);
+  return res.json();
+});
+
 export async function fetchLogs(params?: {
   filter?: string;
   path?: string;
@@ -2056,6 +2150,9 @@ export async function fetchLogs(params?: {
   summary: AuditSummary;
   entries: AuditEntry[];
 }> {
+  if (params?.filter === "all" && !params?.path && params?.limit === 60) {
+    return defaultLogsReadCache.get();
+  }
   const qs = new URLSearchParams();
   if (params?.filter) qs.set("filter", params.filter);
   if (params?.path) qs.set("path", params.path);
@@ -2617,6 +2714,8 @@ export interface PromptExpandResponse {
   source: string;
 }
 
+const promptPlazaCaches = new Map<string, ReturnType<typeof createIdentityReadCache<PromptListResponse>>>();
+
 export async function fetchPromptPlaza(params?: {
   category?: string;
   mode?: string;
@@ -2631,6 +2730,23 @@ export async function fetchPromptPlaza(params?: {
   if (params?.q?.trim()) sp.set("q", params.q.trim());
   if (params?.sort) sp.set("sort", params.sort);
   const qs = sp.toString();
+  if (!params?.q?.trim()) {
+    let cache = promptPlazaCaches.get(qs);
+    if (!cache) {
+      cache = createIdentityReadCache(30000, async () => {
+        const res = await adminFetch(`/admin/api/v1/prompts${qs ? `?${qs}` : ""}`);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error?.message || `Fetch prompts failed: HTTP ${res.status}`);
+        }
+        return data;
+      });
+      promptPlazaCaches.set(qs, cache);
+    }
+    const res = await cache.get();
+    if (res.sync_status?.running) cache.invalidate();
+    return res;
+  }
   const res = await adminFetch(`/admin/api/v1/prompts${qs ? `?${qs}` : ""}`);
   const data = await res.json();
   if (!res.ok) {
@@ -2643,6 +2759,7 @@ export async function triggerPromptPlazaSync(): Promise<{
   ok: boolean;
   sync_status: PromptSyncStatus;
 }> {
+  promptPlazaCaches.forEach((c) => c.invalidate());
   const res = await adminFetch("/admin/api/v1/prompts/sync", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2748,6 +2865,12 @@ export interface FetchGalleryOptions {
   batchId?: string;
 }
 
+const galleryReadCaches = new Map<string, ReturnType<typeof createIdentityReadCache<{ items: ServerGalleryWork[]; total: number; page: number; page_size: number }>>>();
+
+function invalidateGalleryReadCaches(): void {
+  galleryReadCaches.forEach((c) => c.invalidate());
+}
+
 export async function fetchServerGallery(
   options?: FetchGalleryOptions
 ): Promise<{ items: ServerGalleryWork[]; total: number; page: number; page_size: number }> {
@@ -2763,6 +2886,21 @@ export async function fetchServerGallery(
   if (options?.batchId) params.set("batch_id", options.batchId);
 
   const query = params.toString();
+  if (!options?.q?.trim()) {
+    let cache = galleryReadCaches.get(query);
+    if (!cache) {
+      cache = createIdentityReadCache(5000, async () => {
+        const res = await adminFetch(`/admin/api/v1/gallery${query ? `?${query}` : ""}`);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || `Fetch gallery failed: HTTP ${res.status}`);
+        }
+        return data;
+      });
+      galleryReadCaches.set(query, cache);
+    }
+    return cache.get();
+  }
   const res = await adminFetch(`/admin/api/v1/gallery${query ? `?${query}` : ""}`);
   const data = await res.json();
   if (!res.ok) {
@@ -2845,6 +2983,7 @@ export async function updateServerGalleryMetadata(
   id: string,
   metadata: { category?: string; tags?: string[] },
 ): Promise<ServerGalleryWork> {
+  invalidateGalleryReadCaches();
   const res = await adminFetch(`/admin/api/v1/gallery/${encodeURIComponent(id)}/metadata`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -2859,6 +2998,7 @@ export async function toggleServerGalleryFavorite(
   id: string,
   isFavorite?: boolean
 ): Promise<ServerGalleryWork> {
+  invalidateGalleryReadCaches();
   const res = await adminFetch(`/admin/api/v1/gallery/${encodeURIComponent(id)}/favorite`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -2872,6 +3012,7 @@ export async function toggleServerGalleryFavorite(
 }
 
 export async function deleteServerGalleryWork(id: string): Promise<void> {
+  invalidateGalleryReadCaches();
   const res = await adminFetch(`/admin/api/v1/gallery/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
@@ -2882,6 +3023,7 @@ export async function deleteServerGalleryWork(id: string): Promise<void> {
 }
 
 export async function clearServerGallery(): Promise<number> {
+  invalidateGalleryReadCaches();
   const res = await adminFetch("/admin/api/v1/gallery", {
     method: "DELETE",
   });
@@ -2969,14 +3111,15 @@ export async function fetchServerConversations(
   page = 1,
   limit = 30,
   q = "",
-  archived = false
+  archived: boolean | "all" = false
 ): Promise<{ conversations: ServerConversation[]; total: number; page: number; limit: number }> {
   const params = new URLSearchParams({
     page: String(page),
     limit: String(limit),
   });
   if (q.trim()) params.set("q", q.trim());
-  if (archived) params.set("archived", "1");
+  if (archived === "all") params.set("archived", "all");
+  else if (archived) params.set("archived", "1");
 
   const res = await adminFetch(`/admin/api/v1/chat/conversations?${params.toString()}`);
   const data = await res.json();
@@ -3243,16 +3386,21 @@ export async function clearServerChatMessages(sessionKey = "default"): Promise<v
 
 // ─── 持久化提示词广场收藏 API (Server-side Prompt Favorites) ─────────
 
-export async function fetchServerPromptFavorites(): Promise<string[]> {
+const promptFavoritesReadCache = createIdentityReadCache(15000, async (): Promise<string[]> => {
   const res = await adminFetch("/admin/api/v1/prompts/favorites");
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `Fetch prompt favorites failed: HTTP ${res.status}`);
   }
   return data?.favorite_ids || [];
+});
+
+export function fetchServerPromptFavorites(): Promise<string[]> {
+  return promptFavoritesReadCache.get();
 }
 
 export async function toggleServerPromptFavorite(id: string): Promise<string[]> {
+  promptFavoritesReadCache.invalidate();
   const res = await adminFetch("/admin/api/v1/prompts/favorites/toggle", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3266,6 +3414,7 @@ export async function toggleServerPromptFavorite(id: string): Promise<string[]> 
 }
 
 export async function syncServerPromptFavorites(ids: string[]): Promise<string[]> {
+  promptFavoritesReadCache.invalidate();
   const res = await adminFetch("/admin/api/v1/prompts/favorites/sync", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -3280,13 +3429,17 @@ export async function syncServerPromptFavorites(ids: string[]): Promise<string[]
 
 // ─── 免费多模态 API (TTS / 声音克隆 / 声音设计 / AI 视频生成) ─────────────
 
-export async function fetchVoices(): Promise<VoicesCatalogResponse> {
+const voicesReadCache = createIdentityReadCache(30000, async (): Promise<VoicesCatalogResponse> => {
   const res = await adminFetch("/admin/api/v1/audio/voices");
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || `Fetch voices failed: HTTP ${res.status}`);
   }
   return data;
+});
+
+export function fetchVoices(): Promise<VoicesCatalogResponse> {
+  return voicesReadCache.get();
 }
 
 export async function synthesizeSpeechWithMeta(
@@ -4168,22 +4321,30 @@ export interface DramaProjectRecord {
   updated_at?: string;
 }
 
-export async function fetchDramaCapabilities(): Promise<DramaCapabilities> {
+const dramaCapabilitiesReadCache = createIdentityReadCache(15000, async (): Promise<DramaCapabilities> => {
   const res = await adminFetch("/admin/api/v1/drama/capabilities");
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `Fetch drama capabilities failed: HTTP ${res.status}`);
   }
   return data;
+});
+
+export function fetchDramaCapabilities(): Promise<DramaCapabilities> {
+  return dramaCapabilitiesReadCache.get();
 }
 
-export async function fetchDramaProjects(): Promise<DramaProjectRecord[]> {
+const dramaProjectsReadCache = createIdentityReadCache(5000, async (): Promise<DramaProjectRecord[]> => {
   const res = await adminFetch("/admin/api/v1/drama/projects");
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error || `Fetch drama projects failed: HTTP ${res.status}`);
   }
   return data.data || [];
+});
+
+export function fetchDramaProjects(): Promise<DramaProjectRecord[]> {
+  return dramaProjectsReadCache.get();
 }
 
 export async function fetchDramaProject(id: string): Promise<DramaProjectRecord> {
@@ -4199,6 +4360,7 @@ export async function saveDramaProject(
   payload: Partial<DramaProjectRecord> & { id: string; title: string },
   expectedRevision?: number,
 ): Promise<DramaProjectRecord> {
+  dramaProjectsReadCache.invalidate();
   const res = await adminFetch(`/admin/api/v1/drama/projects/${encodeURIComponent(payload.id)}`, {
     method: "PUT",
     headers: {
@@ -4215,6 +4377,7 @@ export async function saveDramaProject(
 }
 
 export async function deleteDramaProject(id: string): Promise<void> {
+  dramaProjectsReadCache.invalidate();
   const res = await adminFetch(`/admin/api/v1/drama/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });

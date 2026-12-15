@@ -1,11 +1,10 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { replyChunks, type ReplyChunks } from "../../lib/chat/replyChunks";
-import { Renderer } from "@openuidev/react-lang";
-import { ThemeProvider } from "@openuidev/react-ui";
 import { useAui, type TextMessagePartProps } from "@assistant-ui/react";
-import { aiWebFreeLibrary, aiWebFreeToolProvider } from "../../lib/openui-library";
 import { MarkdownContent, splitHybridSegments } from "../MarkdownContent";
 import { BranchCardStateContext, useDeriveBranchCardState } from "./useBranchCardState";
+
+const OpenUICard = React.lazy(() => import("./OpenUICard"));
 
 class StreamSyntaxBoundary extends React.Component<
   { rawText: string; children: React.ReactNode },
@@ -122,17 +121,9 @@ const ReplyBlock = React.memo(function ReplyBlock({
             )}
             <div hidden={showSource}>
               <StreamSyntaxBoundary rawText={`\`\`\`openui\n${seg.code}\n\`\`\``}>
-                <ThemeProvider mode={themeMode}>
-                  <div className="openui-scope w-full overflow-x-auto">
-                    <Renderer
-                      library={aiWebFreeLibrary}
-                      response={seg.code}
-                      isStreaming={running}
-                      toolProvider={aiWebFreeToolProvider}
-                      onAction={onAction}
-                    />
-                  </div>
-                </ThemeProvider>
+                <React.Suspense fallback={<span role="status">正在加载交互卡片…</span>}>
+                  <OpenUICard themeMode={themeMode} code={seg.code} running={running} onAction={onAction} />
+                </React.Suspense>
               </StreamSyntaxBoundary>
             </div>
           </div>

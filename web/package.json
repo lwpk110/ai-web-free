@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build && node scripts/export-prompt.mjs",
     "preview": "vite preview",
-    "test": "node --test scripts/filmstripScroll.test.mjs scripts/proxyDisplay.test.mjs scripts/mihomoStartup.test.mjs scripts/guidedSignup.test.mjs scripts/poolChannelNav.test.mjs scripts/poolConsoleUx.test.mjs scripts/chatRouting.test.mjs scripts/chatHistory.test.mjs scripts/chatAgents.test.mjs scripts/chatWorkbench.test.mjs scripts/imageChannelModels.test.mjs scripts/modelsCatalog.test.mjs scripts/videoChannelModels.test.mjs"
+    "test": "node --test scripts/pageLoad.test.mjs scripts/filmstripScroll.test.mjs scripts/proxyDisplay.test.mjs scripts/mihomoStartup.test.mjs scripts/guidedSignup.test.mjs scripts/poolChannelNav.test.mjs scripts/poolConsoleUx.test.mjs scripts/chatRouting.test.mjs scripts/chatHistory.test.mjs scripts/chatAgents.test.mjs scripts/chatWorkbench.test.mjs scripts/imageChannelModels.test.mjs scripts/modelsCatalog.test.mjs scripts/videoChannelModels.test.mjs"
   },
   "dependencies": {
     "@assistant-ui/react": "^0.15.36",

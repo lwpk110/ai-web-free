@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -140,10 +140,11 @@ function formatUptime(seconds?: number): string {
 }
 
 export const OverviewView: React.FC<{
+  onOverview: (overview: OverviewResponse) => void;
   onNavigate: (route: RouteKey) => void;
   onNavigatePools?: (providerId?: string) => void;
   onOpenExport: () => void;
-}> = ({ onNavigate, onNavigatePools, onOpenExport }) => {
+}> = ({ onOverview, onNavigate, onNavigatePools, onOpenExport }) => {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [capFilter, setCapFilter] = useState<"all" | CapabilityCategory>("all");
   const [serverStatus, setServerStatus] = useState<ServerStatusReport | null>(
@@ -183,18 +184,25 @@ export const OverviewView: React.FC<{
     source: modelsSource,
   } = useModelsCatalog();
 
+  const revision = useRef(0);
   const load = async () => {
+    const request = ++revision.current;
     setLoading(true);
     setError(null);
     try {
-      const [ov, logsRes, proxiesRes, sysRes, syncRes] = await Promise.all([
-        fetchOverview(),
+      // 慢日志或代理接口不应阻塞首屏指标与全局侧栏，也不能让旧请求覆盖新快照。
+      const [, logsRes, proxiesRes, sysRes, syncRes] = await Promise.all([
+        fetchOverview().then(ov => {
+          if (request !== revision.current) return;
+          setOverview(ov);
+          onOverview(ov);
+        }),
         fetchLogs({ filter: "all", limit: 60 }),
         fetchProxies(),
         fetchServerStatus().catch(() => null),
         fetchDBSyncStatus().catch(() => null),
       ]);
-      setOverview(ov);
+      if (request !== revision.current) return;
       if (sysRes) setServerStatus(sysRes);
       if (syncRes) setDbSync(syncRes);
       const entries = logsRes.entries || [];
@@ -208,9 +216,9 @@ export const OverviewView: React.FC<{
         failThreshold: proxiesRes.breaker_policy?.fail_threshold ?? 3,
       });
     } catch (err: any) {
-      setError(err?.message || "加载网关总览失败");
+      if (request === revision.current) setError(err?.message || "加载网关总览失败");
     } finally {
-      setLoading(false);
+      if (request === revision.current) setLoading(false);
     }
   };
 
@@ -220,6 +228,7 @@ export const OverviewView: React.FC<{
     window.addEventListener("pool-updated", onPoolUpdated);
     window.addEventListener("proxy-updated", onPoolUpdated);
     return () => {
+      revision.current++;
       window.removeEventListener("pool-updated", onPoolUpdated);
       window.removeEventListener("proxy-updated", onPoolUpdated);
     };

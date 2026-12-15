@@ -804,23 +804,21 @@ export const useDramaCanvasStore = create<DramaCanvasState>((set, get) => {
           /* noop */
         }
 
-        const [localRec, serverList] = await Promise.all([
+        // 深链或本地记录已经确定目标，无需等待列表返回再读取工程详情。
+        const [localRec, serverList, target] = await Promise.all([
           idbGetProject(targetId),
           fetchDramaProjects().catch(() => [] as DramaProjectRecord[]),
+          fetchDramaProject(targetId).catch(() => null),
         ]);
 
         if (serverList.length > 0) {
           set({ projects: serverList });
         }
 
-        let serverRec: DramaProjectRecord | null = null;
-        try {
-          serverRec = await fetchDramaProject(targetId);
-        } catch {
-          if (!localRec && serverList.length > 0) {
-            targetId = serverList[0].id;
-            serverRec = await fetchDramaProject(targetId).catch(() => serverList[0]);
-          }
+        let serverRec = target;
+        if (!serverRec && !localRec && serverList.length > 0) {
+          targetId = serverList[0].id;
+          serverRec = await fetchDramaProject(targetId).catch(() => serverList[0]);
         }
 
         const localTime = localRec?.updatedAt ? new Date(localRec.updatedAt).getTime() : 0;

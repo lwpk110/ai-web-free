@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookmarkPlus,
   Check,
@@ -45,7 +45,6 @@ import {
   editImageWithReferences,
   expandImagePrompt,
   fetchDramaProjects,
-  fetchOverview,
   fetchPromptPlaza,
   fetchProviderDescriptors,
   generateImage,
@@ -60,12 +59,16 @@ import {
 } from "../api/client";
 import { NoticeBanner } from "../components/ui";
 import { PromptChatAssistant } from "../components/PromptChatAssistant";
-import { CloudKeyConfigModal } from "../components/CloudKeyConfigModal";
+const CloudKeyConfigModal = lazy(() =>
+  import("../components/CloudKeyConfigModal").then((m) => ({ default: m.CloudKeyConfigModal }))
+);
 import { ChannelMark } from "../components/branding/ChannelMark";
 import {
-  AssetVaultPickerModal,
   QuickSaveAssetButton,
 } from "../components/AssetVaultPickerModal";
+const AssetVaultPickerModal = lazy(() =>
+  import("../components/AssetVaultPickerModal").then((m) => ({ default: m.AssetVaultPickerModal }))
+);
 import {
   buildFilmstripEntries,
   formatRelativeTime,
@@ -75,7 +78,6 @@ import {
   parseStudioHashParams,
   resolveAspectRatioCss,
   resolveImageAspectRatioCss,
-  StudioAllWorksDrawer,
   StudioDetailsLineage,
   StudioFilmstrip,
   StudioImageStageGrid,
@@ -88,6 +90,9 @@ import {
   type StudioMetadataEntry,
   type StudioStageAction,
 } from "../components/studio";
+const StudioAllWorksDrawer = lazy(() =>
+  import("../components/studio/StudioAllWorksDrawer").then((m) => ({ default: m.StudioAllWorksDrawer }))
+);
 import {
   ASSET_DISPATCH_EVENT,
   consumePendingAssetDispatch,
@@ -820,7 +825,6 @@ export const ImageStudio: React.FC = () => {
   const [galleryFavoriteOnly, setGalleryFavoriteOnly] = useState(false);
   const [galleryVisibleLimit, setGalleryVisibleLimit] = useState(24);
   const [hydratedIdb, setHydratedIdb] = useState(false);
-  const [imageCapableCount, setImageCapableCount] = useState<number | null>(null);
 
   // Stage & Filmstrip selection state (ADR-0027 决策 1、3、4、9)
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
@@ -1065,18 +1069,6 @@ export const ImageStudio: React.FC = () => {
       .then((projects) => {
         if (!alive) return;
         setDramaProjects(projects);
-      })
-      .catch(() => {});
-
-    fetchOverview()
-      .then((ov) => {
-        if (!alive) return;
-        const cgptStats = ov.providers?.find((p) => p.descriptor.id === "chatgpt")?.stats;
-        if (cgptStats) {
-          const active = cgptStats.active ?? 0;
-          const limited = cgptStats.image_limited ?? 0;
-          setImageCapableCount(Math.max(0, active - limited));
-        }
       })
       .catch(() => {});
 
@@ -3448,14 +3440,14 @@ export const ImageStudio: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
-                (activeChannelCapableCount ?? imageCapableCount ?? 0) > 0
+                (activeChannelCapableCount ?? 0) > 0
                   ? "z-pill-success"
                   : "z-pill-warn"
               }`}
             >
               <span
                 className={
-                  (activeChannelCapableCount ?? imageCapableCount ?? 0) > 0
+                  (activeChannelCapableCount ?? 0) > 0
                     ? "status-dot-green"
                     : "status-dot-amber"
                 }
@@ -3940,31 +3932,35 @@ export const ImageStudio: React.FC = () => {
       )}
 
       {/* Right Slide-Over All Works & Project Lineage Drawer */}
-      <StudioAllWorksDrawer
-        open={allWorksDrawerOpen}
-        onClose={() => setAllWorksDrawerOpen(false)}
-        title="全部作品"
-        viewMode={allWorksView}
-        onViewModeChange={setAllWorksView}
-        selectedProjectId={allWorksProjectId}
-        onSelectedProjectIdChange={setAllWorksProjectId}
-        headerActions={
-          allWorksView === "time" && results.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => void handleClearGallery()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] cursor-pointer"
-              style={{ color: "var(--pill-danger-text)" }}
-              title="清空全部持久化画廊作品"
-            >
-              <Trash2 size={11} />
-              <span>清空画廊</span>
-            </button>
-          ) : undefined
-        }
-        renderTimeView={renderAllWorksTimeView}
-        onOpenWorkInStudio={handleOpenLineageOrDrawerNode}
-      />
+      {allWorksDrawerOpen && (
+        <Suspense fallback={null}>
+          <StudioAllWorksDrawer
+            open={allWorksDrawerOpen}
+            onClose={() => setAllWorksDrawerOpen(false)}
+            title="全部作品"
+            viewMode={allWorksView}
+            onViewModeChange={setAllWorksView}
+            selectedProjectId={allWorksProjectId}
+            onSelectedProjectIdChange={setAllWorksProjectId}
+            headerActions={
+              allWorksView === "time" && results.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleClearGallery()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border z-border z-canvas z-ghost-btn text-[11px] cursor-pointer"
+                  style={{ color: "var(--pill-danger-text)" }}
+                  title="清空全部持久化画廊作品"
+                >
+                  <Trash2 size={11} />
+                  <span>清空画廊</span>
+                </button>
+              ) : undefined
+            }
+            renderTimeView={renderAllWorksTimeView}
+            onOpenWorkInStudio={handleOpenLineageOrDrawerNode}
+          />
+        </Suspense>
+      )}
 
       {/* Split Metadata Lightbox Modal */}
       {lightboxItem && (
@@ -4376,24 +4372,32 @@ export const ImageStudio: React.FC = () => {
         </div>
       )}
 
-      <CloudKeyConfigModal
-        open={cloudKeyModalOpen}
-        onClose={() => setCloudKeyModalOpen(false)}
-        initialProvider="siliconflow"
-        allowedProviders={["siliconflow", "dashscope", "jimeng"]}
-        title="配置云端生图模型 API Key（纯云端无显卡部署）"
-        onSaved={(_prov, msg) => {
-          setNotice({ type: "success", text: msg });
-        }}
-      />
+      {cloudKeyModalOpen && (
+        <Suspense fallback={null}>
+          <CloudKeyConfigModal
+            open={cloudKeyModalOpen}
+            onClose={() => setCloudKeyModalOpen(false)}
+            initialProvider="siliconflow"
+            allowedProviders={["siliconflow", "dashscope", "jimeng"]}
+            title="配置云端生图模型 API Key（纯云端无显卡部署）"
+            onSaved={(_prov, msg) => {
+              setNotice({ type: "success", text: msg });
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AssetVaultPickerModal
-        open={vaultPickerOpen}
-        onClose={() => setVaultPickerOpen(false)}
-        onSelect={(asset) => void applyUserAssetToImageStudio(asset)}
-        allowedTypes={["prompt", "image", "character", "text"]}
-        title="从资产库引用提示词或参考图"
-      />
+      {vaultPickerOpen && (
+        <Suspense fallback={null}>
+          <AssetVaultPickerModal
+            open={vaultPickerOpen}
+            onClose={() => setVaultPickerOpen(false)}
+            onSelect={(asset) => void applyUserAssetToImageStudio(asset)}
+            allowedTypes={["prompt", "image", "character", "text"]}
+            title="从资产库引用提示词或参考图"
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

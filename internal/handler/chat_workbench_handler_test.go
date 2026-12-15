@@ -541,3 +541,59 @@ func TestChatPresetUpgradeFromLegacyTable(t *testing.T) {
 		t.Fatalf("unexpected migrated role %+v", p)
 	}
 }
+
+func TestListConversationsArchivedAll(t *testing.T) {
+	_, _, r := setupTestChatDB(t)
+
+	for _, item := range []struct {
+		id       string
+		title    string
+		archived bool
+	}{
+		{id: "conv-reg", title: "常规会话", archived: false},
+		{id: "conv-arch", title: "归档会话", archived: true},
+	} {
+		body, _ := json.Marshal(map[string]interface{}{"id": item.id, "title": item.title})
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/v1/chat/conversations", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create %s: expected 201, got %d", item.id, w.Code)
+		}
+		if item.archived {
+			patchBody, _ := json.Marshal(map[string]interface{}{"is_archived": true})
+			pReq := httptest.NewRequest(http.MethodPatch, "/admin/api/v1/chat/conversations/"+item.id, bytes.NewReader(patchBody))
+			pReq.Header.Set("Content-Type", "application/json")
+			pW := httptest.NewRecorder()
+			r.ServeHTTP(pW, pReq)
+			if pW.Code != http.StatusOK {
+				t.Fatalf("archive %s: expected 200, got %d", item.id, pW.Code)
+			}
+		}
+	}
+
+	assertCount := func(query string, expected int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/v1/chat/conversations"+query, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("list %s: expected 200, got %d", query, w.Code)
+		}
+		var resp struct {
+			Conversations []db.Conversation `json:"conversations"`
+			Total         int               `json:"total"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode %s: %v", query, err)
+		}
+		if resp.Total != expected || len(resp.Conversations) != expected {
+			t.Fatalf("list %s: expected %d, got total=%d len=%d", query, expected, resp.Total, len(resp.Conversations))
+		}
+	}
+
+	assertCount("", 1)
+	assertCount("?archived=1", 1)
+	assertCount("?archived=all", 2)
+}

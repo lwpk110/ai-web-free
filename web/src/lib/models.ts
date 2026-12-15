@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import {
   fetchAdminModelsCatalog,
   fetchProviderDescriptors,
+  getStoredAdminToken,
+  subscribeAdminIdentity,
 } from "../api/client";
 import {
   belongsToProviderCatalog,
@@ -144,7 +146,23 @@ let currentState: ModelsCatalogState =
   makeEmptyInitialState();
 
 let hasFetchedThisSession = false;
+let lastFetchedToken = "";
+let lastFetchedAt = 0;
 let inFlightPromise: Promise<ModelsCatalogState> | null = null;
+const SESSION_FRESH_MS = 10_000;
+
+if (typeof window !== "undefined") {
+  subscribeAdminIdentity(() => {
+    hasFetchedThisSession = false;
+    lastFetchedAt = 0;
+  });
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("admin-unauthorized", () => {
+      hasFetchedThisSession = false;
+      lastFetchedAt = 0;
+    });
+  }
+}
 
 function notifyCatalogUpdated() {
   if (typeof window !== "undefined") {
@@ -236,12 +254,16 @@ export async function ensureModelsCatalog(options?: {
 }): Promise<ModelsCatalogState> {
   const forceRefresh = Boolean(options?.forceRefresh);
   const apiKey = options?.apiKey?.trim() || "";
+  const token = getStoredAdminToken();
 
   if (
     !forceRefresh &&
     !apiKey &&
     hasFetchedThisSession &&
-    (currentState.source === "live" || currentState.source === "cache")
+    lastFetchedToken === token &&
+    (currentState.source === "live" ||
+      currentState.source === "cache" ||
+      Date.now() - lastFetchedAt < SESSION_FRESH_MS)
   ) {
     return currentState;
   }
@@ -282,6 +304,8 @@ export async function ensureModelsCatalog(options?: {
         };
       } else {
         hasFetchedThisSession = true;
+        lastFetchedToken = token;
+        lastFetchedAt = Date.now();
         currentState = buildModelsCatalogFromResponses({
           providers,
           modelsResponse,

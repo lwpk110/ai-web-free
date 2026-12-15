@@ -20,7 +20,7 @@ import {
   type UserAssetListResponse,
 } from "../../api/client";
 import { containsOpenUIDSL } from "../../components/MarkdownContent";
-import { getProgressiveOpenUISystemPrompt } from "../openui-library";
+import { getProgressiveOpenUISystemPrompt } from "../openui-prompt";
 import { sanitizeOpenUIHtmlText } from "../openui-html-sanitizer";
 import {
   DEFAULT_IMAGE_MODELS,

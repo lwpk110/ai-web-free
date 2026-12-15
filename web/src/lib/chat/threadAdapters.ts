@@ -278,11 +278,10 @@ export function createBackendThreadListAdapter(
     async list({ after } = {}) {
       const page = Number(after || 1);
       const limit = 100;
-      const pages = await Promise.all([false, true].map(archived =>
-        fetchServerConversations(page, limit, "", archived)));
+      const result = await fetchServerConversations(page, limit, "", "all");
       return {
-        threads: pages.flatMap(result => (result.conversations || []).map(toRemoteThreadMetadata)),
-        nextCursor: pages.some(result => result.total > page * limit) ? String(page + 1) : undefined,
+        threads: (result.conversations || []).map(toRemoteThreadMetadata),
+        nextCursor: result.total > page * limit ? String(page + 1) : undefined,
       };
     },
 
