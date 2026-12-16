@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/db"
 )
 
 var (
@@ -23,6 +24,7 @@ type jimengAccount struct {
 	SessionID     string
 	Credits       int
 	CooldownUntil time.Time
+	Disabled      bool
 	TotalCalls    int64
 	FailedCalls   int64
 	Remark        string
@@ -45,8 +47,98 @@ func NewJimengProvider(sessionIDs []string) *JimengProvider {
 			Timeout: 60 * time.Second,
 		},
 	}
+	p.loadFromDatabase()
 	p.AddAccounts(sessionIDs)
 	return p
+}
+
+func parseJimengSessionToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.Contains(trimmed, "sessionid=") {
+		parts := strings.Split(trimmed, ";")
+		for _, part := range parts {
+			pTrim := strings.TrimSpace(part)
+			if strings.HasPrefix(pTrim, "sessionid=") {
+				return strings.TrimPrefix(pTrim, "sessionid=")
+			}
+		}
+	}
+	return trimmed
+}
+
+func jimengStatusString(a *jimengAccount, now time.Time) string {
+	if a == nil {
+		return "active"
+	}
+	if a.Disabled {
+		return "disabled"
+	}
+	if now.Before(a.CooldownUntil) {
+		return "daily_cooldown"
+	}
+	return "active"
+}
+
+func (p *JimengProvider) loadFromDatabase() {
+	records := loadProviderAccountRecords("jimeng")
+	if len(records) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	existing := make(map[string]bool, len(p.accounts))
+	for _, a := range p.accounts {
+		existing[a.SessionID] = true
+	}
+
+	for _, r := range records {
+		sessID := parseJimengSessionToken(r.Cookie)
+		if sessID == "" || existing[sessID] {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(r.Status))
+		p.accounts = append(p.accounts, &jimengAccount{
+			SessionID:   sessID,
+			Credits:     66,
+			Disabled:    status == "disabled",
+			TotalCalls:  r.TotalCalls,
+			FailedCalls: r.FailedCalls,
+			Remark:      r.Remark,
+		})
+		existing[sessID] = true
+	}
+}
+
+func (p *JimengProvider) saveAccountToDB(a *jimengAccount, index int) bool {
+	if a == nil || strings.TrimSpace(a.SessionID) == "" {
+		return false
+	}
+	email := fmt.Sprintf("jimeng-%d@bytedance.local", index+1)
+	return upsertProviderAccountRecord(db.ProviderAccountRecord{
+		ID:          stableProviderCredID("jimeng", a.SessionID),
+		Provider:    "jimeng",
+		Email:       email,
+		Remark:      a.Remark,
+		Cookie:      a.SessionID,
+		Status:      jimengStatusString(a, time.Now()),
+		TotalCalls:  a.TotalCalls,
+		FailedCalls: a.FailedCalls,
+	})
+}
+
+func (p *JimengProvider) syncAccountStateToDB(a *jimengAccount) {
+	if a == nil || strings.TrimSpace(a.SessionID) == "" {
+		return
+	}
+	updateProviderAccountStateInDB(
+		"jimeng",
+		stableProviderCredID("jimeng", a.SessionID),
+		jimengStatusString(a, time.Now()),
+		a.TotalCalls,
+		a.FailedCalls,
+	)
 }
 
 // AddAccounts 导入即梦 Cookie 或 sessionid
@@ -102,7 +194,7 @@ func (p *JimengProvider) nextAccount() (*jimengAccount, int, error) {
 	for i := 0; i < n; i++ {
 		candidateIdx := (p.idx + i) % n
 		a := p.accounts[candidateIdx]
-		if now.After(a.CooldownUntil) {
+		if !a.Disabled && now.After(a.CooldownUntil) {
 			p.idx = (candidateIdx + 1) % n
 			return a, candidateIdx, nil
 		}
@@ -113,9 +205,8 @@ func (p *JimengProvider) nextAccount() (*jimengAccount, int, error) {
 
 func (p *JimengProvider) reportStatus(idx int, success bool, isCreditExhausted bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if idx < 0 || idx >= len(p.accounts) {
+		p.mu.Unlock()
 		return
 	}
 	a := p.accounts[idx]
@@ -134,6 +225,10 @@ func (p *JimengProvider) reportStatus(idx int, success bool, isCreditExhausted b
 			a.Credits = 0
 		}
 	}
+	snapshot := *a
+	p.mu.Unlock()
+
+	p.syncAccountStateToDB(&snapshot)
 }
 
 // ImageCapableCount 返回当前可用于生图的即梦活跃账号数。
@@ -189,11 +284,15 @@ func (p *JimengProvider) Stats() accounts.PoolStats {
 
 	active := 0
 	rateLimited := 0
+	disabled := 0
 	now := time.Now()
 	for _, a := range p.accounts {
-		if now.After(a.CooldownUntil) {
+		switch {
+		case a.Disabled:
+			disabled++
+		case now.After(a.CooldownUntil):
 			active++
-		} else {
+		default:
 			rateLimited++
 		}
 	}
@@ -202,6 +301,7 @@ func (p *JimengProvider) Stats() accounts.PoolStats {
 		Total:       len(p.accounts),
 		Active:      active,
 		RateLimited: rateLimited,
+		Disabled:    disabled,
 	}
 }
 
@@ -221,10 +321,9 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 			preview = preview[:4] + "..." + preview[len(preview)-4:]
 		}
 
-		st := "active"
+		st := jimengStatusString(a, now)
 		cooldown := ""
-		if now.Before(a.CooldownUntil) {
-			st = "daily_cooldown"
+		if st == "daily_cooldown" {
 			cooldown = a.CooldownUntil.Format(time.RFC3339)
 		}
 
@@ -257,7 +356,7 @@ func (p *JimengProvider) ListAccounts(typeFilter, statusFilter, search string) [
 }
 
 func (p *JimengProvider) ImportCredentials(req ImportRequest) (ImportResult, error) {
-	tokens := req.Tokens
+	tokens := append([]string(nil), req.Tokens...)
 	if req.RawText != "" {
 		lines := strings.Split(req.RawText, "\n")
 		for _, l := range lines {
@@ -269,20 +368,53 @@ func (p *JimengProvider) ImportCredentials(req ImportRequest) (ImportResult, err
 	}
 
 	added := p.AddAccounts(tokens)
+	persisted := false
+	if req.Persist {
+		wanted := make(map[string]bool, len(tokens))
+		for _, raw := range tokens {
+			if sessID := parseJimengSessionToken(raw); sessID != "" {
+				wanted[sessID] = true
+			}
+		}
+		type persistItem struct {
+			idx  int
+			acct jimengAccount
+		}
+		var toSave []persistItem
+		p.mu.RLock()
+		for i, a := range p.accounts {
+			if a != nil && wanted[a.SessionID] {
+				toSave = append(toSave, persistItem{idx: i, acct: *a})
+			}
+		}
+		p.mu.RUnlock()
+		for _, item := range toSave {
+			if p.saveAccountToDB(&item.acct, item.idx) {
+				persisted = true
+			}
+		}
+	}
+
 	p.mu.RLock()
 	total := len(p.accounts)
 	p.mu.RUnlock()
 
+	skipped := len(tokens) - added
+	if skipped < 0 {
+		skipped = 0
+	}
 	return ImportResult{
 		Added:     added,
-		Skipped:   len(tokens) - added,
+		Skipped:   skipped,
 		TotalPool: total,
+		Persisted: persisted,
 		Messages:  []string{fmt.Sprintf("成功导入 %d 个即梦账号 SessionID", added)},
 	}, nil
 }
 
 func (p *JimengProvider) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
-	if action == "probe" || action == "test" {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "probe" || act == "test" {
 		acct, _, err := p.nextAccount()
 		if err != nil {
 			return nil, err
@@ -294,7 +426,70 @@ func (p *JimengProvider) ExecuteAccountAction(id, action string) (map[string]int
 			"timestamp":    time.Now().Unix(),
 		}, nil
 	}
-	return nil, fmt.Errorf("unsupported action: %s", action)
+
+	p.mu.Lock()
+	matchIdx := -1
+	var matched *jimengAccount
+	var rowID string
+	for i, a := range p.accounts {
+		rid := fmt.Sprintf("jimeng-acct-%d", i+1)
+		remail := fmt.Sprintf("jimeng-%d@bytedance.local", i+1)
+		if rid == id || remail == id || stableProviderCredID("jimeng", a.SessionID) == id {
+			matchIdx = i
+			matched = a
+			rowID = rid
+			break
+		}
+	}
+	if matched == nil {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action or account not found: %s", action)
+	}
+
+	switch act {
+	case "delete":
+		deletedSess := matched.SessionID
+		p.accounts = append(p.accounts[:matchIdx], p.accounts[matchIdx+1:]...)
+		if len(p.accounts) == 0 {
+			p.idx = 0
+		} else {
+			p.idx = p.idx % len(p.accounts)
+		}
+		p.mu.Unlock()
+		deleteProviderAccountFromDB("jimeng", stableProviderCredID("jimeng", deletedSess))
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"deleted": true,
+			"message": "账号已删除",
+		}, nil
+	case "disable":
+		matched.Disabled = true
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncAccountStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "disabled",
+			"message": "账号已禁用",
+		}, nil
+	case "enable":
+		matched.Disabled = false
+		matched.CooldownUntil = time.Time{}
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncAccountStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "active",
+			"message": "账号已启用",
+		}, nil
+	default:
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action: %s", action)
+	}
 }
 
 // UpdateAccountRemark 更新即梦账号备注并持久化至数据库。
