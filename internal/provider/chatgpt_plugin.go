@@ -1131,7 +1131,7 @@ func ApplyConfig(reg *Registry, cfg *config.Config) {
 	}
 	if p, ok := reg.Get("local_tts"); ok {
 		if localTTS, ok := p.(*LocalTTSProvider); ok {
-			localTTS.Configure(cfg.LocalTTSBaseURL, cfg.LocalTTSAPIKey, cfg.LocalTTSModel)
+			localTTS.SyncConfig(cfg.LocalTTSBaseURL, cfg.LocalTTSAPIKey, cfg.LocalTTSModel)
 		}
 	}
 	var siliconFlow *SiliconFlowProvider

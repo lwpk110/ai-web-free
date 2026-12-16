@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/db"
 )
 
 var (
@@ -22,6 +23,7 @@ var (
 type siliconFlowKey struct {
 	Key           string
 	CooldownUntil time.Time
+	Disabled      bool
 	TotalCalls    int64
 	FailedCalls   int64
 	Remark        string
@@ -50,8 +52,88 @@ func NewSiliconFlowProvider(keys []string, customBaseURL string) *SiliconFlowPro
 			Timeout: 45 * time.Second,
 		},
 	}
+	p.loadFromDatabase()
 	p.AddKeys(keys)
 	return p
+}
+
+func parseSiliconFlowKeyToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	return strings.TrimPrefix(trimmed, "Bearer ")
+}
+
+func siliconFlowStatusString(k *siliconFlowKey, now time.Time) string {
+	if k == nil {
+		return "active"
+	}
+	if k.Disabled {
+		return "disabled"
+	}
+	if now.Before(k.CooldownUntil) {
+		return "rate_limited"
+	}
+	return "active"
+}
+
+func (p *SiliconFlowProvider) loadFromDatabase() {
+	records := loadProviderAccountRecords("siliconflow")
+	if len(records) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	existing := make(map[string]bool, len(p.keys))
+	for _, k := range p.keys {
+		existing[k.Key] = true
+	}
+
+	for _, r := range records {
+		keyVal := parseSiliconFlowKeyToken(r.Cookie)
+		if keyVal == "" || existing[keyVal] {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(r.Status))
+		p.keys = append(p.keys, &siliconFlowKey{
+			Key:         keyVal,
+			Disabled:    status == "disabled",
+			TotalCalls:  r.TotalCalls,
+			FailedCalls: r.FailedCalls,
+			Remark:      r.Remark,
+		})
+		existing[keyVal] = true
+	}
+}
+
+func (p *SiliconFlowProvider) saveKeyToDB(k *siliconFlowKey, index int) bool {
+	if k == nil || strings.TrimSpace(k.Key) == "" {
+		return false
+	}
+	email := fmt.Sprintf("siliconflow-%d@apikey.local", index+1)
+	return upsertProviderAccountRecord(db.ProviderAccountRecord{
+		ID:          stableProviderCredID("siliconflow", k.Key),
+		Provider:    "siliconflow",
+		Email:       email,
+		Remark:      k.Remark,
+		Cookie:      k.Key,
+		Status:      siliconFlowStatusString(k, time.Now()),
+		TotalCalls:  k.TotalCalls,
+		FailedCalls: k.FailedCalls,
+	})
+}
+
+func (p *SiliconFlowProvider) syncKeyStateToDB(k *siliconFlowKey) {
+	if k == nil || strings.TrimSpace(k.Key) == "" {
+		return
+	}
+	updateProviderAccountStateInDB(
+		"siliconflow",
+		stableProviderCredID("siliconflow", k.Key),
+		siliconFlowStatusString(k, time.Now()),
+		k.TotalCalls,
+		k.FailedCalls,
+	)
 }
 
 // AddKeys 批量导入 API Key
@@ -156,7 +238,7 @@ func (p *SiliconFlowProvider) nextKey() (string, int, error) {
 	for i := 0; i < n; i++ {
 		candidateIdx := (p.idx + i) % n
 		k := p.keys[candidateIdx]
-		if now.After(k.CooldownUntil) {
+		if !k.Disabled && now.After(k.CooldownUntil) {
 			p.idx = (candidateIdx + 1) % n
 			return k.Key, candidateIdx, nil
 		}
@@ -167,9 +249,8 @@ func (p *SiliconFlowProvider) nextKey() (string, int, error) {
 
 func (p *SiliconFlowProvider) reportStatus(idx int, success bool, isRateLimit bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if idx < 0 || idx >= len(p.keys) {
+		p.mu.Unlock()
 		return
 	}
 	k := p.keys[idx]
@@ -181,6 +262,10 @@ func (p *SiliconFlowProvider) reportStatus(idx int, success bool, isRateLimit bo
 			k.CooldownUntil = time.Now().Add(45 * time.Second)
 		}
 	}
+	snapshot := *k
+	p.mu.Unlock()
+
+	p.syncKeyStateToDB(&snapshot)
 }
 
 // ImageCapableCount 返回当前可用于生图的硅基流动活跃 API Key 数。
@@ -241,11 +326,15 @@ func (p *SiliconFlowProvider) Stats() accounts.PoolStats {
 
 	active := 0
 	rateLimited := 0
+	disabled := 0
 	now := time.Now()
 	for _, k := range p.keys {
-		if now.After(k.CooldownUntil) {
+		switch {
+		case k.Disabled:
+			disabled++
+		case now.After(k.CooldownUntil):
 			active++
-		} else {
+		default:
 			rateLimited++
 		}
 	}
@@ -254,6 +343,7 @@ func (p *SiliconFlowProvider) Stats() accounts.PoolStats {
 		Total:       len(p.keys),
 		Active:      active,
 		RateLimited: rateLimited,
+		Disabled:    disabled,
 	}
 }
 
@@ -273,10 +363,9 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 			preview = preview[:4] + "..." + preview[len(preview)-4:]
 		}
 
-		st := "active"
+		st := siliconFlowStatusString(k, now)
 		cooldown := ""
-		if now.Before(k.CooldownUntil) {
-			st = "rate_limited"
+		if st == "rate_limited" {
 			cooldown = k.CooldownUntil.Format(time.RFC3339)
 		}
 
@@ -309,7 +398,7 @@ func (p *SiliconFlowProvider) ListAccounts(typeFilter, statusFilter, search stri
 }
 
 func (p *SiliconFlowProvider) ImportCredentials(req ImportRequest) (ImportResult, error) {
-	tokens := req.Tokens
+	tokens := append([]string(nil), req.Tokens...)
 	if req.RawText != "" {
 		lines := strings.Split(req.RawText, "\n")
 		for _, l := range lines {
@@ -321,20 +410,53 @@ func (p *SiliconFlowProvider) ImportCredentials(req ImportRequest) (ImportResult
 	}
 
 	added := p.AddKeys(tokens)
+	persisted := false
+	if req.Persist {
+		wanted := make(map[string]bool, len(tokens))
+		for _, raw := range tokens {
+			if keyVal := parseSiliconFlowKeyToken(raw); keyVal != "" {
+				wanted[keyVal] = true
+			}
+		}
+		type persistItem struct {
+			idx int
+			key siliconFlowKey
+		}
+		var toSave []persistItem
+		p.mu.RLock()
+		for i, k := range p.keys {
+			if k != nil && wanted[k.Key] {
+				toSave = append(toSave, persistItem{idx: i, key: *k})
+			}
+		}
+		p.mu.RUnlock()
+		for _, item := range toSave {
+			if p.saveKeyToDB(&item.key, item.idx) {
+				persisted = true
+			}
+		}
+	}
+
 	p.mu.RLock()
 	total := len(p.keys)
 	p.mu.RUnlock()
 
+	skipped := len(tokens) - added
+	if skipped < 0 {
+		skipped = 0
+	}
 	return ImportResult{
 		Added:     added,
-		Skipped:   len(tokens) - added,
+		Skipped:   skipped,
 		TotalPool: total,
+		Persisted: persisted,
 		Messages:  []string{fmt.Sprintf("成功导入 %d 个硅基流动 API Key", added)},
 	}, nil
 }
 
 func (p *SiliconFlowProvider) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
-	if action == "probe" || action == "test" {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "probe" || act == "test" {
 		key, _, err := p.nextKey()
 		if err != nil {
 			return nil, err
@@ -345,7 +467,71 @@ func (p *SiliconFlowProvider) ExecuteAccountAction(id, action string) (map[strin
 			"timestamp": time.Now().Unix(),
 		}, nil
 	}
-	return nil, fmt.Errorf("unsupported action: %s", action)
+
+	p.mu.Lock()
+	matchIdx := -1
+	var matched *siliconFlowKey
+	var rowID string
+	for i, k := range p.keys {
+		rid := fmt.Sprintf("siliconflow-key-%d", i+1)
+		remail := fmt.Sprintf("siliconflow-%d@apikey.local", i+1)
+		if rid == id || remail == id || stableProviderCredID("siliconflow", k.Key) == id {
+			matchIdx = i
+			matched = k
+			rowID = rid
+			break
+		}
+	}
+	if matched == nil {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action or account not found: %s", action)
+	}
+
+	switch act {
+	case "delete":
+		deletedKey := matched.Key
+		p.keys = append(p.keys[:matchIdx], p.keys[matchIdx+1:]...)
+		delete(p.configKeys, deletedKey)
+		if len(p.keys) == 0 {
+			p.idx = 0
+		} else {
+			p.idx = p.idx % len(p.keys)
+		}
+		p.mu.Unlock()
+		deleteProviderAccountFromDB("siliconflow", stableProviderCredID("siliconflow", deletedKey))
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"deleted": true,
+			"message": "账号已删除",
+		}, nil
+	case "disable":
+		matched.Disabled = true
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncKeyStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "disabled",
+			"message": "账号已禁用",
+		}, nil
+	case "enable":
+		matched.Disabled = false
+		matched.CooldownUntil = time.Time{}
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncKeyStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "active",
+			"message": "账号已启用",
+		}, nil
+	default:
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action: %s", action)
+	}
 }
 
 // UpdateAccountRemark 更新硅基流动 API Key 备注并持久化至数据库。

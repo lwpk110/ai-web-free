@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/db"
 )
 
 const (
@@ -132,12 +133,18 @@ var BuiltinLocalKokoroVoices = []LocalTTSVoice{
 	},
 }
 
+type localTTSProfileMeta struct {
+	BaseURL string `json:"base_url,omitempty"`
+	Model   string `json:"model,omitempty"`
+}
+
 // LocalTTSProvider 对接自托管 OpenAI 兼容本地 TTS 服务（例如 Kokoro-FastAPI / OpenedAI-Speech）。
 type LocalTTSProvider struct {
 	mu            sync.RWMutex
 	baseURL       string
 	apiKey        string
 	defaultModel  string
+	configFromEnv bool
 	httpClient    *http.Client
 	healthy       bool
 	lastErr       string
@@ -150,8 +157,95 @@ func NewLocalTTSProvider(baseURL, apiKey, defaultModel string) *LocalTTSProvider
 	p := &LocalTTSProvider{
 		httpClient: &http.Client{Timeout: localTTSRequestTimeout},
 	}
-	p.Configure(baseURL, apiKey, defaultModel)
+	p.loadFromDatabase()
+	if strings.TrimSpace(baseURL) != "" {
+		p.Configure(baseURL, apiKey, defaultModel)
+	} else {
+		p.mu.RLock()
+		hasDB := p.baseURL != ""
+		p.mu.RUnlock()
+		if !hasDB {
+			p.Configure("", apiKey, defaultModel)
+		}
+	}
 	return p
+}
+
+func (p *LocalTTSProvider) loadFromDatabase() {
+	records := loadProviderAccountRecords("local_tts")
+	if len(records) == 0 {
+		return
+	}
+	r := records[len(records)-1]
+	baseURL := strings.TrimSpace(r.Email)
+	model := ""
+	if strings.TrimSpace(r.ProfileMeta) != "" {
+		var meta localTTSProfileMeta
+		if json.Unmarshal([]byte(r.ProfileMeta), &meta) == nil {
+			if strings.TrimSpace(meta.BaseURL) != "" {
+				baseURL = strings.TrimSpace(meta.BaseURL)
+			}
+			model = strings.TrimSpace(meta.Model)
+		}
+	}
+	if baseURL == "" {
+		return
+	}
+	p.Configure(baseURL, strings.TrimSpace(r.Cookie), model)
+	p.mu.Lock()
+	p.configFromEnv = false
+	p.mu.Unlock()
+}
+
+func (p *LocalTTSProvider) saveToDB() bool {
+	p.mu.RLock()
+	baseURL := p.baseURL
+	apiKey := p.apiKey
+	model := p.defaultModel
+	p.mu.RUnlock()
+	if baseURL == "" {
+		return false
+	}
+	metaBytes, _ := json.Marshal(localTTSProfileMeta{
+		BaseURL: baseURL,
+		Model:   model,
+	})
+	email := baseURL
+	if len(email) > 128 {
+		email = email[:128]
+	}
+	return upsertProviderAccountRecord(db.ProviderAccountRecord{
+		ID:          "local-tts-endpoint",
+		Provider:    "local_tts",
+		Email:       email,
+		ProfileMeta: string(metaBytes),
+		Cookie:      apiKey,
+		Status:      "active",
+	})
+}
+
+// SyncConfig 从环境变量或系统配置同步自定义 TTS 端点，避免空配置覆盖数据库持久化端点。
+func (p *LocalTTSProvider) SyncConfig(baseURL, apiKey, defaultModel string) {
+	if p == nil {
+		return
+	}
+	if strings.TrimSpace(baseURL) != "" {
+		p.Configure(baseURL, apiKey, defaultModel)
+		p.mu.Lock()
+		p.configFromEnv = true
+		p.mu.Unlock()
+		return
+	}
+	p.mu.RLock()
+	fromEnv := p.configFromEnv
+	p.mu.RUnlock()
+	if fromEnv {
+		p.Configure("", "", "")
+		p.mu.Lock()
+		p.configFromEnv = false
+		p.mu.Unlock()
+		p.loadFromDatabase()
+	}
 }
 
 // Configure 更新本地 TTS 接入地址、可选密钥与默认模型名。
@@ -299,12 +393,19 @@ func (p *LocalTTSProvider) ImportCredentials(req ImportRequest) (ImportResult, e
 		model = strings.TrimSpace(parts[2])
 	}
 	p.Configure(baseURL, apiKey, model)
+	p.mu.Lock()
+	p.configFromEnv = false
+	p.mu.Unlock()
+	persisted := false
+	if req.Persist {
+		persisted = p.saveToDB()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), localTTSProbeTimeout)
 	defer cancel()
 	if err := p.Probe(ctx); err != nil {
-		return ImportResult{Added: 1, TotalPool: 1, Messages: []string{"已保存地址，但连通探测失败: " + err.Error()}}, nil
+		return ImportResult{Added: 1, TotalPool: 1, Persisted: persisted, Messages: []string{"已保存地址，但连通探测失败: " + err.Error()}}, nil
 	}
-	return ImportResult{Added: 1, TotalPool: 1, Messages: []string{"自定义 TTS 端点配置并连通成功"}}, nil
+	return ImportResult{Added: 1, TotalPool: 1, Persisted: persisted, Messages: []string{"自定义 TTS 端点配置并连通成功"}}, nil
 }
 
 func (p *LocalTTSProvider) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
@@ -326,6 +427,13 @@ func (p *LocalTTSProvider) ExecuteAccountAction(id, action string) (map[string]i
 			"endpoint":    p.Endpoint(),
 			"voice_count": len(voices),
 		}, nil
+	case "delete":
+		p.Configure("", "", "")
+		p.mu.Lock()
+		p.configFromEnv = false
+		p.mu.Unlock()
+		deleteProviderAccountFromDB("local_tts", "local-tts-endpoint")
+		return map[string]interface{}{"status": "deleted", "ok": true, "deleted": true, "id": id}, nil
 	default:
 		return map[string]interface{}{"status": "ok", "action": action, "id": id}, nil
 	}

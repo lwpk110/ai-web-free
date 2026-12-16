@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ai-web-free/internal/accounts"
+	"ai-web-free/internal/db"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/websocket"
@@ -27,9 +28,14 @@ type dashScopeKey struct {
 	Key         string
 	WorkspaceID string
 	IsExhausted bool
+	Disabled    bool
 	TotalCalls  int64
 	FailedCalls int64
 	Remark      string
+}
+
+type dashScopeProfileMeta struct {
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 // DashScopeProvider 阿里云百炼多模态号池与 CosyVoice 语音/万相生图/Wan 视频插件
@@ -55,8 +61,108 @@ func NewDashScopeProvider(keys []string, customBaseURL string) *DashScopeProvide
 			Timeout: 60 * time.Second,
 		},
 	}
+	p.loadFromDatabase()
 	p.AddKeys(keys)
 	return p
+}
+
+func parseDashScopeKeyToken(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "Bearer ")
+	if trimmed == "" {
+		return "", ""
+	}
+	if strings.Contains(trimmed, "#") {
+		parts := strings.SplitN(trimmed, "#", 2)
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	return trimmed, ""
+}
+
+func dashScopeStatusString(k *dashScopeKey) string {
+	if k == nil {
+		return "active"
+	}
+	if k.Disabled {
+		return "disabled"
+	}
+	if k.IsExhausted {
+		return "exhausted"
+	}
+	return "active"
+}
+
+func (p *DashScopeProvider) loadFromDatabase() {
+	records := loadProviderAccountRecords("dashscope")
+	if len(records) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	existing := make(map[string]bool, len(p.keys))
+	for _, k := range p.keys {
+		existing[k.Key] = true
+	}
+
+	for _, r := range records {
+		keyVal := strings.TrimSpace(r.Cookie)
+		if keyVal == "" || existing[keyVal] {
+			continue
+		}
+		wsID := strings.TrimSpace(r.ExternalUserID)
+		if strings.TrimSpace(r.ProfileMeta) != "" {
+			var meta dashScopeProfileMeta
+			if json.Unmarshal([]byte(r.ProfileMeta), &meta) == nil && strings.TrimSpace(meta.WorkspaceID) != "" {
+				wsID = strings.TrimSpace(meta.WorkspaceID)
+			}
+		}
+		status := strings.ToLower(strings.TrimSpace(r.Status))
+		p.keys = append(p.keys, &dashScopeKey{
+			Key:         keyVal,
+			WorkspaceID: wsID,
+			IsExhausted: status == "exhausted" || status == "expired",
+			Disabled:    status == "disabled",
+			TotalCalls:  r.TotalCalls,
+			FailedCalls: r.FailedCalls,
+			Remark:      r.Remark,
+		})
+		existing[keyVal] = true
+	}
+}
+
+func (p *DashScopeProvider) saveKeyToDB(k *dashScopeKey, index int) bool {
+	if k == nil || strings.TrimSpace(k.Key) == "" {
+		return false
+	}
+	metaBytes, _ := json.Marshal(dashScopeProfileMeta{WorkspaceID: k.WorkspaceID})
+	email := fmt.Sprintf("dashscope-%d@aliyun.local", index+1)
+	return upsertProviderAccountRecord(db.ProviderAccountRecord{
+		ID:             stableProviderCredID("dashscope", k.Key),
+		Provider:       "dashscope",
+		Email:          email,
+		ExternalUserID: k.WorkspaceID,
+		ProfileMeta:    string(metaBytes),
+		Remark:         k.Remark,
+		Cookie:         k.Key,
+		Status:         dashScopeStatusString(k),
+		TotalCalls:     k.TotalCalls,
+		FailedCalls:    k.FailedCalls,
+	})
+}
+
+func (p *DashScopeProvider) syncKeyStateToDB(k *dashScopeKey) {
+	if k == nil || strings.TrimSpace(k.Key) == "" {
+		return
+	}
+	updateProviderAccountStateInDB(
+		"dashscope",
+		stableProviderCredID("dashscope", k.Key),
+		dashScopeStatusString(k),
+		k.TotalCalls,
+		k.FailedCalls,
+	)
 }
 
 // AddKeys 批量导入百炼 API Key (格式支持: "dsk-xxx" 或 "dsk-xxx#workspaceId")
@@ -210,7 +316,7 @@ func (p *DashScopeProvider) nextKey() (*dashScopeKey, int, error) {
 	for i := 0; i < n; i++ {
 		candidateIdx := (p.idx + i) % n
 		k := p.keys[candidateIdx]
-		if !k.IsExhausted {
+		if !k.IsExhausted && !k.Disabled {
 			p.idx = (candidateIdx + 1) % n
 			return k, candidateIdx, nil
 		}
@@ -221,9 +327,8 @@ func (p *DashScopeProvider) nextKey() (*dashScopeKey, int, error) {
 
 func (p *DashScopeProvider) reportStatus(idx int, success bool, isExhausted bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if idx < 0 || idx >= len(p.keys) {
+		p.mu.Unlock()
 		return
 	}
 	k := p.keys[idx]
@@ -235,6 +340,10 @@ func (p *DashScopeProvider) reportStatus(idx int, success bool, isExhausted bool
 			k.IsExhausted = true
 		}
 	}
+	snapshot := *k
+	p.mu.Unlock()
+
+	p.syncKeyStateToDB(&snapshot)
 }
 
 // ImageCapableCount 返回当前可用于生图的阿里云百炼活跃 API Key 数。
@@ -294,18 +403,23 @@ func (p *DashScopeProvider) Stats() accounts.PoolStats {
 
 	active := 0
 	expired := 0
+	disabled := 0
 	for _, k := range p.keys {
-		if !k.IsExhausted {
-			active++
-		} else {
+		switch {
+		case k.Disabled:
+			disabled++
+		case k.IsExhausted:
 			expired++
+		default:
+			active++
 		}
 	}
 
 	return accounts.PoolStats{
-		Total:   len(p.keys),
-		Active:  active,
-		Expired: expired,
+		Total:    len(p.keys),
+		Active:   active,
+		Expired:  expired,
+		Disabled: disabled,
 	}
 }
 
@@ -324,10 +438,7 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 			preview = preview[:4] + "..." + preview[len(preview)-4:]
 		}
 
-		st := "active"
-		if k.IsExhausted {
-			st = "exhausted"
-		}
+		st := dashScopeStatusString(k)
 
 		id := fmt.Sprintf("dashscope-key-%d", i+1)
 		email := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
@@ -357,7 +468,7 @@ func (p *DashScopeProvider) ListAccounts(typeFilter, statusFilter, search string
 }
 
 func (p *DashScopeProvider) ImportCredentials(req ImportRequest) (ImportResult, error) {
-	tokens := req.Tokens
+	tokens := append([]string(nil), req.Tokens...)
 	if req.RawText != "" {
 		lines := strings.Split(req.RawText, "\n")
 		for _, l := range lines {
@@ -369,20 +480,53 @@ func (p *DashScopeProvider) ImportCredentials(req ImportRequest) (ImportResult, 
 	}
 
 	added := p.AddKeys(tokens)
+	persisted := false
+	if req.Persist {
+		wanted := make(map[string]bool, len(tokens))
+		for _, raw := range tokens {
+			if keyVal, _ := parseDashScopeKeyToken(raw); keyVal != "" {
+				wanted[keyVal] = true
+			}
+		}
+		type persistItem struct {
+			idx int
+			key dashScopeKey
+		}
+		var toSave []persistItem
+		p.mu.RLock()
+		for i, k := range p.keys {
+			if k != nil && wanted[k.Key] {
+				toSave = append(toSave, persistItem{idx: i, key: *k})
+			}
+		}
+		p.mu.RUnlock()
+		for _, item := range toSave {
+			if p.saveKeyToDB(&item.key, item.idx) {
+				persisted = true
+			}
+		}
+	}
+
 	p.mu.RLock()
 	total := len(p.keys)
 	p.mu.RUnlock()
 
+	skipped := len(tokens) - added
+	if skipped < 0 {
+		skipped = 0
+	}
 	return ImportResult{
 		Added:     added,
-		Skipped:   len(tokens) - added,
+		Skipped:   skipped,
 		TotalPool: total,
+		Persisted: persisted,
 		Messages:  []string{fmt.Sprintf("成功导入 %d 个阿里云百炼 API Key", added)},
 	}, nil
 }
 
 func (p *DashScopeProvider) ExecuteAccountAction(id, action string) (map[string]interface{}, error) {
-	if action == "probe" || action == "test" {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "probe" || act == "test" {
 		k, _, err := p.nextKey()
 		if err != nil {
 			return nil, err
@@ -393,7 +537,71 @@ func (p *DashScopeProvider) ExecuteAccountAction(id, action string) (map[string]
 			"timestamp": time.Now().Unix(),
 		}, nil
 	}
-	return nil, fmt.Errorf("unsupported action: %s", action)
+
+	p.mu.Lock()
+	matchIdx := -1
+	var matched *dashScopeKey
+	var rowID string
+	for i, k := range p.keys {
+		rid := fmt.Sprintf("dashscope-key-%d", i+1)
+		remail := fmt.Sprintf("dashscope-%d@aliyun.local", i+1)
+		if rid == id || remail == id || stableProviderCredID("dashscope", k.Key) == id {
+			matchIdx = i
+			matched = k
+			rowID = rid
+			break
+		}
+	}
+	if matched == nil {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action or account not found: %s", action)
+	}
+
+	switch act {
+	case "delete":
+		deletedKey := matched.Key
+		p.keys = append(p.keys[:matchIdx], p.keys[matchIdx+1:]...)
+		delete(p.configKeys, deletedKey)
+		if len(p.keys) == 0 {
+			p.idx = 0
+		} else {
+			p.idx = p.idx % len(p.keys)
+		}
+		p.mu.Unlock()
+		deleteProviderAccountFromDB("dashscope", stableProviderCredID("dashscope", deletedKey))
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"deleted": true,
+			"message": "账号已删除",
+		}, nil
+	case "disable":
+		matched.Disabled = true
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncKeyStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "disabled",
+			"message": "账号已禁用",
+		}, nil
+	case "enable":
+		matched.Disabled = false
+		matched.IsExhausted = false
+		snapshot := *matched
+		p.mu.Unlock()
+		p.syncKeyStateToDB(&snapshot)
+		return map[string]interface{}{
+			"id":      rowID,
+			"ok":      true,
+			"status":  "active",
+			"message": "账号已启用",
+		}, nil
+	default:
+		p.mu.Unlock()
+		return nil, fmt.Errorf("unsupported action: %s", action)
+	}
 }
 
 // UpdateAccountRemark 更新阿里云百炼 API Key 备注并持久化至数据库。

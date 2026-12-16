@@ -117,12 +117,14 @@ export function CloudKeyConfigModal({
         provider: meta.id,
         credentialType: meta.credentialType,
         rawText: trimmed,
-        persist: false,
+        persist: true,
       });
       const msg =
         res.result?.messages?.[0] ||
         `已成功注入 ${meta.label} 云端凭据并激活号池`;
-      const fullMsg = `${msg}（提示：如需服务重启后自动生效，请同步写入 .env 的 ${meta.envHint}）`;
+      const fullMsg = res.result?.persisted
+        ? `${msg}（已自动持久化至数据库，服务重启后自动恢复）`
+        : `${msg}（已激活当前号池，并同步尝试持久化）`;
       setFeedback({ ok: true, text: fullMsg });
       onSaved?.(meta.id, fullMsg);
     } catch (e) {
